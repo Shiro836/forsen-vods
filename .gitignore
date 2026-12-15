@@ -1,0 +1,29 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local scratch / media / caches
+/tmp/
+/data/
+*.ts
+*.m4s
+*.mp4
+*.mkv
+*.webm
+*.m3u8
+*.log
+
+# IDE & OS
+.DS_Store
+.idea/
+.vscode/
