@@ -41,8 +41,7 @@ type CreateArchiveParams struct {
 	MutedSegments   []MutedSegment
 }
 
-// FinalizeRecordingParams holds inputs for finalizing a recording and atomically
-// enqueueing its post-stream AV1 transcode job.
+// FinalizeRecordingParams holds inputs for finalizing a recorded archive.
 type FinalizeRecordingParams struct {
 	ArchiveID       uuid.UUID
 	EndedAt         time.Time
@@ -51,19 +50,14 @@ type FinalizeRecordingParams struct {
 	HLSH264Key      string
 	SegmentIndexKey string
 	ChatChunkCount  int
-	TranscodePreset int  // defaults to 5 if <= 0
-	SkipTranscode   bool // if true, does not enqueue a transcode job
 }
 
-// PromoteAV1Params holds inputs for atomically switching an archive to AV1 and
-// completing its transcode job.
+// PromoteAV1Params holds inputs for atomically switching an archive to AV1.
 type PromoteAV1Params struct {
 	ArchiveID         uuid.UUID
-	JobID             uuid.UUID
 	HLSAV1Key         string
 	SegmentIndexKey   string
 	ArchivedSizeBytes int64
-	AvgVMAF           *float32
 }
 
 // StitchArchiveUpdateParams holds inputs for updating an archive after lossless VOD gap stitching.
@@ -251,21 +245,14 @@ func (s *Store) UpdateArchiveHLSKeys(ctx context.Context, id uuid.UUID, hlsH264K
 	return nil
 }
 
-// FinalizeRecording transitions an archive to 'recorded' and atomically enqueues
-// a post-stream AV1 transcode job inside a single transaction (unless SkipTranscode is true).
-func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams) (*TranscodeJob, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("db: finalize recording begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
+// FinalizeRecording transitions an archive to 'recorded' with its finalized media keys and duration.
+func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams) error {
 	endedAt := p.EndedAt.UTC()
 	if endedAt.IsZero() {
 		endedAt = time.Now().UTC()
 	}
 
-	tag, err := tx.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE archives
 		SET status = 'recorded',
 		    ended_at = $2,
@@ -279,45 +266,17 @@ func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams
 		WHERE id = $1
 	`, p.ArchiveID, endedAt, p.DurationMS, p.SourceSizeBytes, p.HLSH264Key, p.SegmentIndexKey, p.ChatChunkCount)
 	if err != nil {
-		return nil, fmt.Errorf("db: finalize archive %s: %w", p.ArchiveID, err)
+		return fmt.Errorf("db: finalize archive %s: %w", p.ArchiveID, err)
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, fmt.Errorf("db: finalize archive %s: %w", p.ArchiveID, ErrNotFound)
+		return fmt.Errorf("db: finalize archive %s: %w", p.ArchiveID, ErrNotFound)
 	}
-
-	var job *TranscodeJob
-	if !p.SkipTranscode {
-		preset := p.TranscodePreset
-		if preset <= 0 {
-			preset = 5
-		}
-		j, err := scanTranscodeJob(tx.QueryRow(ctx, `
-			INSERT INTO transcode_jobs (archive_id, status, codec, preset, input_bytes)
-			VALUES ($1, 'queued', 'av1', $2, $3)
-			RETURNING `+transcodeJobSelectColumns,
-			p.ArchiveID, preset, p.SourceSizeBytes,
-		))
-		if err != nil {
-			return nil, fmt.Errorf("db: enqueue transcode job for archive %s: %w", p.ArchiveID, err)
-		}
-		job = j
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("db: finalize recording commit tx: %w", err)
-	}
-	return job, nil
+	return nil
 }
 
-// PromoteAV1 atomically switches an archive to AV1, marks it 'ready', and completes its transcode job.
+// PromoteAV1 switches an archive to AV1 and marks it 'ready'.
 func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("db: promote av1 begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE archives
 		SET active_codec = 'av1',
 		    hls_av1_key = $2,
@@ -333,27 +292,6 @@ func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("db: promote av1 archive %s: %w", p.ArchiveID, ErrNotFound)
-	}
-
-	jobTag, err := tx.Exec(ctx, `
-		UPDATE transcode_jobs
-		SET status = 'completed',
-		    progress_pct = 100,
-		    output_bytes = $2,
-		    avg_vmaf = $3,
-		    finished_at = NOW(),
-		    error_message = ''
-		WHERE id = $1
-	`, p.JobID, p.ArchivedSizeBytes, p.AvgVMAF)
-	if err != nil {
-		return fmt.Errorf("db: promote av1 complete job %s: %w", p.JobID, err)
-	}
-	if jobTag.RowsAffected() == 0 {
-		return fmt.Errorf("db: promote av1 job %s: %w", p.JobID, ErrNotFound)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("db: promote av1 commit tx: %w", err)
 	}
 	return nil
 }
@@ -475,6 +413,24 @@ func (s *Store) MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg stri
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("db: mark archive failed %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// MarkArchiveTranscoding transitions an archive to 'transcoding' and clears any prior error.
+func (s *Store) MarkArchiveTranscoding(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE archives
+		SET status = 'transcoding',
+		    error_message = '',
+		    updated_at = NOW()
+		WHERE id = $1
+	`, id)
+	if err != nil {
+		return fmt.Errorf("db: mark archive transcoding %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: mark archive transcoding %s: %w", id, ErrNotFound)
 	}
 	return nil
 }

@@ -39,9 +39,7 @@ type fakeDB struct {
 	clips         map[uuid.UUID]*db.ClipJob
 	links         map[uuid.UUID]*db.ArchiveLink
 	linkOrder     []uuid.UUID
-	transcodeJobs []db.TranscodeJob
 	retriedIDs    []uuid.UUID
-	enqueuedIDs   []uuid.UUID
 }
 
 func (f *fakeDB) Ping(_ context.Context) error { return f.pingErr }
@@ -115,10 +113,6 @@ func (f *fakeDB) GetClipJob(_ context.Context, id uuid.UUID) (*db.ClipJob, error
 	return &cp, nil
 }
 
-func (f *fakeDB) ListRecentTranscodeJobs(_ context.Context, _ int) ([]db.TranscodeJob, error) {
-	return f.transcodeJobs, nil
-}
-
 func (f *fakeDB) CountRunningJobs(_ context.Context) (int, int, error) {
 	return 1, 0, nil
 }
@@ -126,19 +120,6 @@ func (f *fakeDB) CountRunningJobs(_ context.Context) (int, int, error) {
 func (f *fakeDB) MarkArchiveRecordedForRetry(_ context.Context, id uuid.UUID) error {
 	f.retriedIDs = append(f.retriedIDs, id)
 	return nil
-}
-
-func (f *fakeDB) EnqueueTranscodeJob(_ context.Context, archiveID uuid.UUID, codec string, preset int, inputBytes int64) (*db.TranscodeJob, error) {
-	f.enqueuedIDs = append(f.enqueuedIDs, archiveID)
-	return &db.TranscodeJob{
-		ID:         uuid.New(),
-		ArchiveID:  archiveID,
-		Status:     db.TranscodeQueued,
-		Codec:      codec,
-		Preset:     preset,
-		InputBytes: inputBytes,
-		CreatedAt:  time.Now().UTC(),
-	}, nil
 }
 
 func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.LinkListResult, error) {
@@ -370,29 +351,16 @@ func (f *fakeCutter) DownloadFilename(archive *db.Archive, job *db.ClipJob) stri
 }
 
 type fakeIngest struct {
-	state         LiveState
-	backfillCalls int
-	lastVODID     string
-	lastLimit     int
-	backfillErr   error
+	state LiveState
 }
 
 func (f *fakeIngest) LiveState() LiveState { return f.state }
 
-func (f *fakeIngest) TriggerBackfill(_ context.Context, vodID string, limit int) error {
-	f.backfillCalls++
-	f.lastVODID = vodID
-	f.lastLimit = limit
-	return f.backfillErr
-}
-
 type fakeTranscode struct {
-	running  int
-	notified int
+	running int
 }
 
 func (f *fakeTranscode) RunningCount() int { return f.running }
-func (f *fakeTranscode) Notify()           { f.notified++ }
 
 func newTestServer(t *testing.T, cfg config.Config, fdb *fakeDB, fstore *fakeStore, fq *fakeQuota, fc *fakeCutter, fi *fakeIngest, ft *fakeTranscode) *Server {
 	t.Helper()
@@ -414,7 +382,6 @@ func sampleFixtures() (uuid.UUID, uuid.UUID, *fakeDB) {
 	started := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
 	snapStart := int64(60000)
 	snapEnd := int64(92000)
-	vmaf := float32(95.42)
 
 	fdb := &fakeDB{
 		archives: map[uuid.UUID]*db.Archive{
@@ -523,22 +490,6 @@ func sampleFixtures() (uuid.UUID, uuid.UUID, *fakeDB) {
 				ErrorMessage: "nvenc timeout",
 				CreatedAt:    started.Add(4 * time.Hour),
 				ExpiresAt:    started.Add(28 * time.Hour),
-			},
-		},
-		transcodeJobs: []db.TranscodeJob{
-			{
-				ID:          uuid.New(),
-				ArchiveID:   archID,
-				Status:      db.TranscodeCompleted,
-				Codec:       db.CodecAV1,
-				Preset:      5,
-				ProgressPct: 100,
-				ChunksTotal: 180,
-				ChunksDone:  180,
-				AvgVMAF:     &vmaf,
-				InputBytes:  19_300_000_000,
-				OutputBytes: 5_200_000_000,
-				CreatedAt:   started.Add(6 * time.Hour),
 			},
 		},
 	}
@@ -1069,7 +1020,12 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 
 	ingest := &fakeIngest{state: LiveState{State: "idle"}}
 	tc := &fakeTranscode{}
+	pc := &fakePipelineController{
+		backfillBatch:  &jobs.JobBatch{ID: uuid.New(), Name: "backfill"},
+		transcodeBatch: &jobs.JobBatch{ID: uuid.New(), Name: "transcode"},
+	}
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 65, minGiB: 15}, &fakeCutter{}, ingest, tc)
+	srv.SetPipelineController(pc)
 	srv.oauthAuthURL = oauthSrv.URL + "/oauth2/authorize"
 	srv.oauthTokURL = oauthSrv.URL + "/oauth2/token"
 	srv.oauthUserURL = oauthSrv.URL + "/helix/users"
@@ -1176,26 +1132,26 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 		t.Fatalf("POST /admin/backfill without auth status = %d, want 401", rec.Code)
 	}
 
-	// POST /admin/backfill with admin cookie -> 200
+	// POST /admin/backfill with admin cookie -> 200 & queues DAG batch
 	bfForm := url.Values{"vod_id": {"23456789"}, "limit": {"3"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || ingest.backfillCalls != 1 || ingest.lastVODID != "23456789" || ingest.lastLimit != 3 {
-		t.Fatalf("POST /admin/backfill unexpected result: status=%d calls=%d vod=%q limit=%d",
-			rec.Code, ingest.backfillCalls, ingest.lastVODID, ingest.lastLimit)
+	if rec.Code != http.StatusOK || pc.lastVODID != "23456789" || pc.lastLimit != 3 || pc.lastBy != "shirogopher" {
+		t.Fatalf("POST /admin/backfill unexpected result: status=%d vod=%q limit=%d by=%q",
+			rec.Code, pc.lastVODID, pc.lastLimit, pc.lastBy)
 	}
 
-	// POST /admin/transcode/{id}/retry with admin cookie -> 200 & notifies worker
+	// POST /admin/transcode/{id}/retry with admin cookie -> 200 & queues DAG transcode batch
 	req = httptest.NewRequest(http.MethodPost, "/admin/transcode/"+archID.String()+"/retry", nil)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || len(fdb.retriedIDs) != 1 || len(fdb.enqueuedIDs) != 1 || tc.notified != 1 {
-		t.Fatalf("POST /admin/transcode/retry unexpected result: status=%d retried=%d enqueued=%d notified=%d",
-			rec.Code, len(fdb.retriedIDs), len(fdb.enqueuedIDs), tc.notified)
+	if rec.Code != http.StatusOK || pc.lastArchive != archID || pc.lastBy != "shirogopher" {
+		t.Fatalf("POST /admin/transcode/retry unexpected result: status=%d archive=%s by=%q",
+			rec.Code, pc.lastArchive, pc.lastBy)
 	}
 }
 

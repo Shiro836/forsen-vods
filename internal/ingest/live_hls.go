@@ -64,13 +64,11 @@ type LiveRecorderConfig struct {
 	HTTPClient          *http.Client
 	Logger              *slog.Logger
 	Stream              *twitch.Stream
-	ResumeArchive       *db.Archive
-	ResumeArchiveID     uuid.UUID
-	OnArchiveRecorded   func(uuid.UUID)
-	OnStateChange       func(string)
-	SkipLegacyTranscode bool
-	ChatChunkCount      func() int
-	StopChat            func(context.Context) int
+	ResumeArchive   *db.Archive
+	ResumeArchiveID uuid.UUID
+	OnStateChange   func(string)
+	ChatChunkCount  func() int
+	StopChat        func(context.Context) int
 }
 
 // LiveRunResult summarizes how a LiveRecorder.Run invocation terminated.
@@ -94,12 +92,10 @@ type LiveRecorder struct {
 	httpClient          *http.Client
 	logger              *slog.Logger
 	stream              *twitch.Stream
-	resumeArchive       *db.Archive
-	resumeArchiveID     uuid.UUID
-	onArchiveRecorded   func(uuid.UUID)
-	skipLegacyTranscode bool
-	chatChunkCountFn    func() int
-	stopChatFn          func(context.Context) int
+	resumeArchive    *db.Archive
+	resumeArchiveID  uuid.UUID
+	chatChunkCountFn func() int
+	stopChatFn       func(context.Context) int
 
 	// Atomic / concurrency-safe state read by chat.OffsetClock and LiveSnapshot.
 	recordedMS    atomic.Int64
@@ -149,12 +145,10 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 		httpClient:          httpClient,
 		logger:              logger.With("component", "live_hls"),
 		stream:              cfg.Stream,
-		resumeArchive:       cfg.ResumeArchive,
-		resumeArchiveID:     cfg.ResumeArchiveID,
-		onArchiveRecorded:   cfg.OnArchiveRecorded,
-		skipLegacyTranscode: cfg.SkipLegacyTranscode,
-		chatChunkCountFn:    cfg.ChatChunkCount,
-		stopChatFn:          cfg.StopChat,
+		resumeArchive:    cfg.ResumeArchive,
+		resumeArchiveID:  cfg.ResumeArchiveID,
+		chatChunkCountFn: cfg.ChatChunkCount,
+		stopChatFn:       cfg.StopChat,
 		state:               StateOffline,
 		onStateChange:       cfg.OnStateChange,
 		deduper:             NewSegmentDeduper(defaultDeduperRingSize),
@@ -1057,8 +1051,7 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 	// Close the last chapter's duration cleanly if one exists.
 	r.closeFinalChapter(finCtx, r.segIdx.TotalDurationMS)
 
-	skipTranscode := !r.cfg.TranscodeEnabled || r.skipLegacyTranscode
-	_, err := r.db.FinalizeRecording(finCtx, db.FinalizeRecordingParams{
+	err := r.db.FinalizeRecording(finCtx, db.FinalizeRecordingParams{
 		ArchiveID:       r.archive.ID,
 		EndedAt:         time.Now().UTC(),
 		DurationMS:      r.segIdx.TotalDurationMS,
@@ -1066,8 +1059,6 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 		HLSH264Key:      r.hlsH264Key,
 		SegmentIndexKey: r.segmentIndexKey,
 		ChatChunkCount:  chatChunks,
-		TranscodePreset: r.cfg.SVTAV1Preset,
-		SkipTranscode:   skipTranscode,
 	})
 	if err != nil {
 		return res, fmt.Errorf("ingest: finalize archive %s in DB: %w", r.archive.ID, err)
@@ -1079,12 +1070,8 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 		"duration_ms", r.segIdx.TotalDurationMS,
 		"source_size_bytes", r.sourceSizeBytes,
 		"chat_chunks", chatChunks,
-		"transcode_enqueued", !skipTranscode,
 	)
 
-	if r.onArchiveRecorded != nil {
-		r.onArchiveRecorded(r.archive.ID)
-	}
 	return res, nil
 }
 

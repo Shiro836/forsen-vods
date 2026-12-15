@@ -21,18 +21,16 @@ const (
 )
 
 type adminMetricsViewData struct {
-	Live               LiveState
-	TmpDir             string
-	TmpFreeGiB         float64
-	TmpMinFreeGiB      int
-	TmpLow             bool
-	TmpErr             bool
-	TranscodeRunning   int
-	ClipsRunning       int
-	DBTranscodeRunning int
-	DBClipsRunning     int
-	JobsRunning        int
-	HasJobController   bool
+	Live             LiveState
+	TmpDir           string
+	TmpFreeGiB       float64
+	TmpMinFreeGiB    int
+	TmpLow           bool
+	TmpErr           bool
+	TranscodeRunning int
+	ClipsRunning     int
+	DBClipsRunning   int
+	JobsRunning      int
 }
 
 type adminBatchesViewData struct {
@@ -80,14 +78,12 @@ func (s *Server) buildAdminMetrics(ctx context.Context) adminMetricsViewData {
 	}
 
 	if s.db != nil {
-		if tRun, cRun, err := s.db.CountRunningJobs(ctx); err == nil {
-			m.DBTranscodeRunning = tRun
+		if _, cRun, err := s.db.CountRunningJobs(ctx); err == nil {
 			m.DBClipsRunning = cRun
 		}
 	}
 
 	if jc := s.getJobs(); jc != nil {
-		m.HasJobController = true
 		if running, err := jc.CountRunning(ctx); err == nil {
 			m.JobsRunning = running
 		} else {

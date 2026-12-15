@@ -22,12 +22,6 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
-const (
-	vodReconcileInterval = 30 * time.Second
-	vodReconcileTimeout  = 10 * time.Minute
-	vodReconcileFetchN   = 5
-)
-
 // LiveSnapshot represents the current live capture state for /partials/live-banner and /api/health.
 type LiveSnapshot struct {
 	State       string    `json:"state"`
@@ -60,7 +54,6 @@ type Manager struct {
 	emoteMirror *chat.EmoteMirror
 	httpClient  *http.Client
 	logger      *slog.Logger
-	onRecorded  func(uuid.UUID)
 
 	broadcasterMu sync.Mutex
 	broadcasterID string
@@ -71,7 +64,6 @@ type Manager struct {
 	activeMu  sync.Mutex
 	active    *activeSession
 	sessionWG sync.WaitGroup
-	bgWG      sync.WaitGroup
 
 	eventBus atomic.Pointer[events.Bus]
 	jobSvc   atomic.Pointer[jobs.Service]
@@ -88,7 +80,6 @@ func NewManager(
 	gql *twitch.GQLClient,
 	emoteMirror *chat.EmoteMirror,
 	logger *slog.Logger,
-	onRecorded func(uuid.UUID),
 ) *Manager {
 	if logger == nil {
 		logger = slog.Default()
@@ -102,7 +93,6 @@ func NewManager(
 		emoteMirror:   emoteMirror,
 		httpClient:    newIngestHTTPClient(),
 		logger:        logger.With("component", "ingest"),
-		onRecorded:    onRecorded,
 		broadcasterID: strings.TrimSpace(cfg.TwitchBroadcasterID),
 		snap: LiveSnapshot{
 			State: StateOffline,
@@ -249,7 +239,6 @@ func (m *Manager) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			m.logger.Info("helix poller shutting down; waiting for active recording checkpoint")
 			m.sessionWG.Wait()
-			m.bgWG.Wait()
 			m.logger.Info("ingest manager stopped cleanly")
 			return nil
 		case <-ticker.C:
@@ -434,23 +423,15 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 	}
 	m.activeMu.Unlock()
 
-	useDAG := m.jobSvc.Load() != nil
-	var legacyOnRecorded func(uuid.UUID)
-	if !useDAG {
-		legacyOnRecorded = m.onRecorded
-	}
-
 	liveRec, err := NewLiveRecorder(LiveRecorderConfig{
-		Config:              m.cfg,
-		DB:                  m.db,
-		Store:               m.store,
-		GQL:                 m.gql,
-		HTTPClient:          m.httpClient,
-		Logger:              m.logger,
-		Stream:              stream,
-		ResumeArchive:       resumeArchive,
-		OnArchiveRecorded:   legacyOnRecorded,
-		SkipLegacyTranscode: useDAG,
+		Config:        m.cfg,
+		DB:            m.db,
+		Store:         m.store,
+		GQL:           m.gql,
+		HTTPClient:    m.httpClient,
+		Logger:        m.logger,
+		Stream:        stream,
+		ResumeArchive: resumeArchive,
 	})
 	if err != nil {
 		return err
@@ -629,23 +610,19 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 				"duration_ms": res.DurationMS,
 				"reason":      "recording_finalized",
 			})
-			if m.jobSvc.Load() != nil {
-				title := res.Title
-				if title == "" {
-					title = archive.Title
-				}
-				batchCtx, batchCancel := context.WithTimeout(ctx, 15*time.Second)
-				if _, bErr := m.EnqueuePostStreamBatch(batchCtx, res.ArchiveID, res.StreamID, title); bErr != nil {
-					m.logger.Error("failed to enqueue post-stream DAG batch",
-						"archive_id", res.ArchiveID,
-						"stream_id", res.StreamID,
-						"err", bErr,
-					)
-				}
-				batchCancel()
-			} else if res.StreamID != "" {
-				m.spawnVODReconciler(ctx, broadcasterID, res.ArchiveID, res.StreamID)
+			title := res.Title
+			if title == "" {
+				title = archive.Title
 			}
+			batchCtx, batchCancel := context.WithTimeout(ctx, 15*time.Second)
+			if _, bErr := m.EnqueuePostStreamBatch(batchCtx, res.ArchiveID, res.StreamID, title); bErr != nil {
+				m.logger.Error("failed to enqueue post-stream DAG batch",
+					"archive_id", res.ArchiveID,
+					"stream_id", res.StreamID,
+					"err", bErr,
+				)
+			}
+			batchCancel()
 		}
 	}()
 
@@ -834,8 +811,7 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		endedAt = time.Now().UTC()
 	}
 
-	useDAG := m.jobSvc.Load() != nil
-	if _, err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
+	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
 		DurationMS:      idx.TotalDurationMS,
@@ -843,8 +819,6 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		HLSH264Key:      hlsKey,
 		SegmentIndexKey: segIdxKey,
 		ChatChunkCount:  archive.ChatChunkCount,
-		TranscodePreset: m.cfg.SVTAV1Preset,
-		SkipTranscode:   !m.cfg.TranscodeEnabled || useDAG,
 	}); err != nil {
 		return fmt.Errorf("ingest: finalize orphaned archive %s: %w", archive.ID, err)
 	}
@@ -862,92 +836,13 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		"reason":      "orphaned_finalized",
 	})
 
-	if useDAG {
-		if _, bErr := m.EnqueuePostStreamBatch(ctx, archive.ID, derefString(archive.TwitchStreamID), archive.Title); bErr != nil {
-			m.logger.Error("failed to enqueue post-stream DAG batch for orphaned archive",
-				"archive_id", archive.ID,
-				"err", bErr,
-			)
-		}
-		return nil
-	}
-
-	if m.onRecorded != nil {
-		m.onRecorded(archive.ID)
-	}
-
-	if archive.TwitchStreamID != nil && *archive.TwitchStreamID != "" && (archive.TwitchVODID == nil || *archive.TwitchVODID == "") {
-		m.spawnVODReconciler(ctx, broadcasterID, archive.ID, *archive.TwitchStreamID)
+	if _, bErr := m.EnqueuePostStreamBatch(ctx, archive.ID, derefString(archive.TwitchStreamID), archive.Title); bErr != nil {
+		m.logger.Error("failed to enqueue post-stream DAG batch for orphaned archive",
+			"archive_id", archive.ID,
+			"err", bErr,
+		)
 	}
 	return nil
-}
-
-func (m *Manager) spawnVODReconciler(parentCtx context.Context, broadcasterID string, archiveID uuid.UUID, streamID string) {
-	if streamID == "" {
-		return
-	}
-	m.bgWG.Add(1)
-	go func() {
-		defer m.bgWG.Done()
-
-		recCtx, cancel := context.WithTimeout(parentCtx, vodReconcileTimeout)
-		defer cancel()
-
-		m.logger.Info("starting post-stream Twitch VOD reconciler",
-			"archive_id", archiveID,
-			"stream_id", streamID,
-		)
-
-		ticker := time.NewTicker(vodReconcileInterval)
-		defer ticker.Stop()
-
-		for {
-			videos, err := m.helix.GetArchiveVideos(recCtx, broadcasterID, vodReconcileFetchN)
-			if err != nil {
-				if recCtx.Err() != nil {
-					return
-				}
-				m.logger.Warn("post-stream VOD reconciler helix fetch failed",
-					"archive_id", archiveID,
-					"stream_id", streamID,
-					"err", err,
-				)
-			} else {
-				for _, v := range videos {
-					if v.StreamID == streamID {
-						muted := helixMutedToDB(v.MutedSegments)
-						if err := m.db.UpdateArchiveVODLink(recCtx, archiveID, v.ID, muted); err != nil {
-							m.logger.Error("post-stream VOD reconciler failed to persist VOD link",
-								"archive_id", archiveID,
-								"vod_id", v.ID,
-								"err", err,
-							)
-							return
-						}
-						m.logger.Info("reconciled live archive with Twitch VOD",
-							"archive_id", archiveID,
-							"stream_id", streamID,
-							"twitch_vod_id", v.ID,
-							"muted_ranges", len(muted),
-						)
-						return
-					}
-				}
-			}
-
-			select {
-			case <-recCtx.Done():
-				if parentCtx.Err() == nil {
-					m.logger.Info("post-stream VOD reconciler timed out without matching VOD",
-						"archive_id", archiveID,
-						"stream_id", streamID,
-					)
-				}
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
 }
 
 func helixMutedToDB(ranges []twitch.MutedRange) []db.MutedSegment {

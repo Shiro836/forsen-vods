@@ -29,19 +29,11 @@
     <span class="metric-sub tabular-nums">Safety floor: {{.TmpMinFreeGiB}} GiB</span>
   </div>
 
-  {{if .HasJobController}}
   <div class="metric-card">
     <span class="metric-label">Active Pipeline Jobs</span>
     <strong class="metric-value tabular-nums">{{.JobsRunning}}</strong>
     <span class="metric-sub tabular-nums">Transcode workers: {{.TranscodeRunning}}</span>
   </div>
-  {{else}}
-  <div class="metric-card">
-    <span class="metric-label">Active Transcodes</span>
-    <strong class="metric-value tabular-nums">{{.TranscodeRunning}}</strong>
-    <span class="metric-sub">DB running: {{.DBTranscodeRunning}}</span>
-  </div>
-  {{end}}
 
   <div class="metric-card">
     <span class="metric-label">Active Clip Exports</span>

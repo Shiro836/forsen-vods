@@ -33,14 +33,10 @@ const (
 //   - Uploads CMAF assets & segments.json to MinIO, verifies HEAD, and promotes atomically in DB
 func (w *Worker) TranscodeArchiveAV1(
 	ctx context.Context,
-	job *db.TranscodeJob,
 	archive *db.Archive,
 	segIdx *storage.SegmentIndex,
 	chapters []db.ArchiveChapter,
 ) error {
-	if job == nil {
-		return fmt.Errorf("transcode: transcode job is nil")
-	}
 	if archive == nil {
 		return fmt.Errorf("transcode: archive is nil")
 	}
@@ -55,7 +51,7 @@ func (w *Worker) TranscodeArchiveAV1(
 		return fmt.Errorf("transcode: initial scratch quota check: %w", err)
 	}
 
-	jobDir, err := w.quota.EnsureDir(filepath.Join("transcode", job.ID.String()))
+	jobDir, err := w.quota.EnsureDir(filepath.Join("transcode", archive.ID.String()))
 	if err != nil {
 		return fmt.Errorf("transcode: create job scratch dir: %w", err)
 	}
@@ -77,8 +73,8 @@ func (w *Worker) TranscodeArchiveAV1(
 	}
 
 	preset := w.cfg.SVTAV1Preset
-	if job.Preset > 0 && job.Preset <= 13 {
-		preset = job.Preset
+	if preset <= 0 || preset > 13 {
+		preset = 5
 	}
 
 	isFMP4Source := strings.EqualFold(segIdx.Container, "fmp4")
@@ -91,10 +87,6 @@ func (w *Worker) TranscodeArchiveAV1(
 		if _, err := w.storage.DownloadToFile(ctx, segIdx.InitKey, sourceInitPath); err != nil {
 			return fmt.Errorf("transcode: download source init.mp4: %w", err)
 		}
-	}
-
-	if err := w.store.UpdateTranscodeProgress(ctx, job.ID, len(chunks), 0, 0); err != nil {
-		w.logger.Warn("failed to initialize transcode progress", "job_id", job.ID, "err", err)
 	}
 
 	hb, hasHB := jobs.HeartbeatFromContext(ctx)
@@ -114,14 +106,13 @@ func (w *Worker) TranscodeArchiveAV1(
 			Pct:     pct,
 			Message: msg,
 		}); err != nil && ctx.Err() == nil {
-			w.logger.Warn("failed to report AV1 DAG job heartbeat", "job_id", job.ID, "err", err)
+			w.logger.Warn("failed to report AV1 DAG job heartbeat", "archive_id", archive.ID, "err", err)
 		}
 	}
 	reportHB(0, len(chunks), 0, fmt.Sprintf("Encoding AV1 chunk 0/%d", len(chunks)))
 
 	startTime := time.Now()
-	w.logger.Info("starting chapter-adaptive SVT-AV1 transcode",
-		"job_id", job.ID,
+	w.logger.Info("starting chapter-adaptive AV1 transcode",
 		"archive_id", archive.ID,
 		"chunks", len(chunks),
 		"workers", w.cfg.TranscodeWorkers,
@@ -131,7 +122,7 @@ func (w *Worker) TranscodeArchiveAV1(
 		"fps", fps,
 	)
 
-	chunkOutputs, err := w.encodeChunksParallel(ctx, job, chunks, jobDir, isFMP4Source, sourceInitPath, preset, fps, reportHB)
+	chunkOutputs, err := w.encodeChunksParallel(ctx, chunks, jobDir, isFMP4Source, sourceInitPath, preset, fps, reportHB)
 	if err != nil {
 		return err
 	}
@@ -214,15 +205,12 @@ func (w *Worker) TranscodeArchiveAV1(
 		return fmt.Errorf("transcode: mandatory AV1 verification gate failed: %w", err)
 	}
 
-	_ = w.store.UpdateTranscodeProgress(ctx, job.ID, len(chunks), len(chunks), 94)
-
-	var avgVMAF *float32
+	var avgVMAF float64
 	if w.cfg.TranscodeSampleVMAF {
 		if score, vErr := w.samplePackagedVMAF(ctx, jobDir, pkgDir, av1Index, segIdx, isFMP4Source, sourceInitPath); vErr != nil {
-			w.logger.Warn("sampled VMAF verification failed (non-fatal)", "job_id", job.ID, "err", vErr)
+			w.logger.Warn("sampled VMAF verification failed (non-fatal)", "archive_id", archive.ID, "err", vErr)
 		} else if score > 0 {
-			s32 := float32(score)
-			avgVMAF = &s32
+			avgVMAF = score
 		}
 	}
 
@@ -266,11 +254,9 @@ func (w *Worker) TranscodeArchiveAV1(
 
 	if err := w.store.PromoteAV1(ctx, db.PromoteAV1Params{
 		ArchiveID:         archive.ID,
-		JobID:             job.ID,
 		HLSAV1Key:         playlistKey,
 		SegmentIndexKey:   segIndexKey,
 		ArchivedSizeBytes: archivedSizeBytes,
-		AvgVMAF:           avgVMAF,
 	}); err != nil {
 		return fmt.Errorf("transcode: atomic DB promotion to AV1 failed: %w", err)
 	}
@@ -284,11 +270,11 @@ func (w *Worker) TranscodeArchiveAV1(
 	})
 
 	w.logger.Info("promoted archive to AV1",
-		"job_id", job.ID,
 		"archive_id", archive.ID,
 		"segments", len(av1Index.Segments),
 		"archived_bytes", archivedSizeBytes,
 		"source_bytes", archive.SourceSizeBytes,
+		"avg_vmaf", avgVMAF,
 		"elapsed", time.Since(startTime).Round(time.Second),
 	)
 	return nil
@@ -296,7 +282,6 @@ func (w *Worker) TranscodeArchiveAV1(
 
 func (w *Worker) encodeChunksParallel(
 	ctx context.Context,
-	job *db.TranscodeJob,
 	chunks []ChunkPlan,
 	jobDir string,
 	isFMP4Source bool,
@@ -365,13 +350,6 @@ func (w *Worker) encodeChunksParallel(
 				}
 
 				done := int(doneCounter.Add(1))
-				pct := int16(10 + (done*84)/len(chunks))
-				if pct > 94 {
-					pct = 94
-				}
-				if err := w.store.UpdateTranscodeProgress(poolCtx, job.ID, len(chunks), done, pct); err != nil && poolCtx.Err() == nil {
-					w.logger.Warn("failed to update chunk progress", "job_id", job.ID, "chunks_done", done, "err", err)
-				}
 				if reportHB != nil {
 					hbPct := (done * 85) / len(chunks)
 					reportHB(done, len(chunks), hbPct, fmt.Sprintf("Encoding AV1 chunk %d/%d", done, len(chunks)))

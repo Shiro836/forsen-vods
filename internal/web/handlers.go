@@ -109,7 +109,6 @@ type adminViewData struct {
 	RecentArchives []db.ArchiveSummary
 	FailedArchives []db.ArchiveSummary
 	LinkWarnings   []db.Archive
-	TranscodeJobs  []db.TranscodeJob
 	HasPipeline    bool
 }
 
@@ -602,11 +601,6 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		}); err == nil && recent != nil {
 			view.RecentArchives = recent.Items
 		}
-		if tJobs, err := s.db.ListRecentTranscodeJobs(ctx, 25); err == nil {
-			view.TranscodeJobs = tJobs
-		} else {
-			s.logger.Warn("admin list transcode jobs failed", "error", err)
-		}
 		if failed, err := s.db.ListArchives(ctx, db.ArchiveFilter{
 			Status:  db.StatusFailed,
 			Page:    1,
@@ -644,45 +638,34 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 
-	if pc := s.getPipeline(); pc != nil {
-		adminLogin := ""
-		if u := s.currentUser(r); u != nil {
-			adminLogin = u.Login
-		}
-		batch, err := pc.TriggerBackfillBatch(r.Context(), vodID, limit, adminLogin)
-		if err != nil {
-			s.logger.Error("admin pipeline backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
-			s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-				IsError: true,
-				Message: err.Error(),
-			})
-			return
-		}
-		prefix := fmt.Sprintf("Backfill batch queued for up to %d recent Twitch VOD(s).", limit)
-		if vodID != "" {
-			prefix = fmt.Sprintf("Backfill batch queued for Twitch VOD %s.", vodID)
-		}
-		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-			Message: batchNoticeHTML(prefix, batch),
+	pc := s.getPipeline()
+	if pc == nil {
+		s.renderPartial(w, "admin_notice", http.StatusServiceUnavailable, adminNoticeViewData{
+			IsError: true,
+			Message: "Pipeline job controller unavailable.",
 		})
 		return
 	}
 
-	if err := s.ingest.TriggerBackfill(r.Context(), vodID, limit); err != nil {
-		s.logger.Error("admin backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
+	adminLogin := ""
+	if u := s.currentUser(r); u != nil {
+		adminLogin = u.Login
+	}
+	batch, err := pc.TriggerBackfillBatch(r.Context(), vodID, limit, adminLogin)
+	if err != nil {
+		s.logger.Error("admin pipeline backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
 			Message: err.Error(),
 		})
 		return
 	}
-
-	msg := fmt.Sprintf("Backfill started for up to %d recent Twitch VOD(s).", limit)
+	prefix := fmt.Sprintf("Backfill batch queued for up to %d recent Twitch VOD(s).", limit)
 	if vodID != "" {
-		msg = fmt.Sprintf("Backfill started for Twitch VOD %s.", vodID)
+		prefix = fmt.Sprintf("Backfill batch queued for Twitch VOD %s.", vodID)
 	}
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: msg,
+		Message: batchNoticeHTML(prefix, batch),
 	})
 }
 
@@ -696,69 +679,30 @@ func (s *Server) handleAdminTranscodeRetry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	ctx := r.Context()
-	if pc := s.getPipeline(); pc != nil {
-		adminLogin := ""
-		if u := s.currentUser(r); u != nil {
-			adminLogin = u.Login
-		}
-		batch, pErr := pc.TriggerTranscodeBatch(ctx, archiveID, adminLogin)
-		if pErr != nil {
-			s.logger.Error("admin pipeline transcode retry failed", "archive_id", archiveID, "error", pErr)
-			s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-				IsError: true,
-				Message: "Failed to queue transcode batch: " + pErr.Error(),
-			})
-			return
-		}
-		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-			Message: batchNoticeHTML("Transcode batch queued for "+shortID(archiveID)+".", batch),
-		})
-		return
-	}
-
-	if s.db == nil {
+	pc := s.getPipeline()
+	if pc == nil {
 		s.renderPartial(w, "admin_notice", http.StatusServiceUnavailable, adminNoticeViewData{
 			IsError: true,
-			Message: "Database unavailable.",
+			Message: "Pipeline job controller unavailable.",
 		})
 		return
 	}
 
-	archive, err := s.db.GetArchiveByID(ctx, archiveID)
-	if err != nil {
-		s.renderPartial(w, "admin_notice", http.StatusNotFound, adminNoticeViewData{
-			IsError: true,
-			Message: "Archive not found.",
-		})
-		return
+	adminLogin := ""
+	if u := s.currentUser(r); u != nil {
+		adminLogin = u.Login
 	}
-
-	if err := s.db.MarkArchiveRecordedForRetry(ctx, archiveID); err != nil {
-		s.logger.Error("mark archive for retry failed", "archive_id", archiveID, "error", err)
+	batch, pErr := pc.TriggerTranscodeBatch(r.Context(), archiveID, adminLogin)
+	if pErr != nil {
+		s.logger.Error("admin pipeline transcode retry failed", "archive_id", archiveID, "error", pErr)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
-			Message: "Failed to reset archive status: " + err.Error(),
+			Message: "Failed to queue transcode batch: " + pErr.Error(),
 		})
 		return
 	}
-
-	preset := s.cfg.SVTAV1Preset
-	if preset <= 0 {
-		preset = 5
-	}
-	if _, err := s.db.EnqueueTranscodeJob(ctx, archiveID, db.CodecAV1, preset, archive.SourceSizeBytes); err != nil {
-		s.logger.Error("enqueue retry transcode job failed", "archive_id", archiveID, "error", err)
-		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-			IsError: true,
-			Message: "Failed to enqueue transcode job: " + err.Error(),
-		})
-		return
-	}
-
-	s.transcode.Notify()
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: "Transcode job re-queued for " + archiveID.String()[:8] + ".",
+		Message: batchNoticeHTML("Transcode batch queued for "+shortID(archiveID)+".", batch),
 	})
 }
 

@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -163,25 +162,22 @@ func newTwitchHTTPClient(proxyRaw string) (*http.Client, error) {
 	}, nil
 }
 
-// ingestWebAdapter bridges *ingest.Manager to web.IngestController, translating
-// recorder states and running admin-triggered backfills in tracked background goroutines.
+// ingestWebAdapter bridges *ingest.Manager to web.IngestController and web.PipelineController,
+// translating recorder states and enqueueing admin-triggered DAG batches.
 type ingestWebAdapter struct {
 	baseCtx context.Context
 	mgr     *ingest.Manager
-	wg      *sync.WaitGroup
 	logger  *slog.Logger
 
-	mu             sync.Mutex
-	closed         bool
-	backfillActive atomic.Bool
+	mu     sync.Mutex
+	closed bool
 }
 
-func newIngestWebAdapter(baseCtx context.Context, mgr *ingest.Manager, wg *sync.WaitGroup, logger *slog.Logger) *ingestWebAdapter {
+func newIngestWebAdapter(baseCtx context.Context, mgr *ingest.Manager, logger *slog.Logger) *ingestWebAdapter {
 	return &ingestWebAdapter{
 		baseCtx: baseCtx,
 		mgr:     mgr,
-		wg:      wg,
-		logger:  logger.With("component", "admin_backfill"),
+		logger:  logger.With("component", "admin_pipeline"),
 	}
 }
 
@@ -210,58 +206,6 @@ func (a *ingestWebAdapter) LiveState() web.LiveState {
 		DurationMS:  snap.DurationMS,
 		HasAdWarn:   snap.HasAdWarn,
 	}
-}
-
-func (a *ingestWebAdapter) TriggerBackfill(_ context.Context, vodID string, limit int) error {
-	a.mu.Lock()
-	if a.closed || a.baseCtx.Err() != nil {
-		a.mu.Unlock()
-		return errors.New("server is shutting down")
-	}
-	if !a.backfillActive.CompareAndSwap(false, true) {
-		a.mu.Unlock()
-		return ingest.ErrBackfillInProgress
-	}
-	a.wg.Add(1)
-	a.mu.Unlock()
-
-	go func() {
-		defer a.wg.Done()
-		defer a.backfillActive.Store(false)
-
-		a.logger.Info("admin backfill started", "vod_id", vodID, "limit", limit)
-		report, err := a.mgr.Backfill(a.baseCtx, vodID, limit)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				a.logger.Warn("admin backfill cancelled by shutdown",
-					"vod_id", vodID,
-					"checked", report.Checked,
-					"imported", report.Imported,
-					"skipped", report.Skipped,
-					"failed", report.Failed,
-				)
-				return
-			}
-			a.logger.Error("admin backfill failed",
-				"vod_id", vodID,
-				"checked", report.Checked,
-				"imported", report.Imported,
-				"skipped", report.Skipped,
-				"failed", report.Failed,
-				"err", err,
-			)
-			return
-		}
-		a.logger.Info("admin backfill completed",
-			"vod_id", vodID,
-			"checked", report.Checked,
-			"imported", report.Imported,
-			"skipped", report.Skipped,
-			"failed", report.Failed,
-			"imported_ids", report.ImportedIDs,
-		)
-	}()
-	return nil
 }
 
 func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
@@ -343,13 +287,12 @@ func runServe(args []string) error {
 		logger.Info("database migrations up to date")
 	}
 
-	transcodeReset, clipsReset, err := store.ResetOrphanedJobs(startupCtx)
+	clipsReset, err := store.ResetOrphanedJobs(startupCtx)
 	if err != nil {
 		return fmt.Errorf("serve: reset orphaned jobs: %w", err)
 	}
-	if transcodeReset > 0 || clipsReset > 0 {
-		logger.Warn("re-queued orphaned jobs from previous run",
-			"transcode_reset", transcodeReset,
+	if clipsReset > 0 {
+		logger.Warn("re-queued orphaned clip jobs from previous run",
 			"clips_reset", clipsReset,
 		)
 	}
@@ -429,10 +372,6 @@ func runServe(args []string) error {
 		gqlClient,
 		emoteMirror,
 		logger,
-		func(archiveID uuid.UUID) {
-			logger.Info("archive recorded; notifying transcode worker", "archive_id", archiveID)
-			transcodeWorker.Notify()
-		},
 	)
 	ingestMgr.SetHTTPClient(twitchHTTP)
 	ingestMgr.SetEventBus(eventBus)
@@ -444,7 +383,7 @@ func runServe(args []string) error {
 	defer cancelDaemon()
 
 	var wg sync.WaitGroup
-	ingestAdapter := newIngestWebAdapter(daemonCtx, ingestMgr, &wg, logger)
+	ingestAdapter := newIngestWebAdapter(daemonCtx, ingestMgr, logger)
 
 	webSrv, err := web.NewServer(cfg, store, minioClient, quota, clipSvc, ingestAdapter, transcodeWorker, logger)
 	if err != nil {
@@ -507,7 +446,6 @@ func runServe(args []string) error {
 		jobPool.Run(ctx)
 		return nil
 	})
-	startWorker("transcode", transcodeWorker.Run)
 	startWorker("cutter", clipSvc.Run)
 	startWorker("reaper", reaper.Run)
 	startWorker("metrics", func(ctx context.Context) error {
@@ -667,7 +605,7 @@ func runBackfill(args []string) error {
 	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
-	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger, nil)
+	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger)
 	ingestMgr.SetHTTPClient(twitchHTTP)
 
 	report, err := ingestMgr.Backfill(ctx, *vodID, *limit)
@@ -750,7 +688,7 @@ func runStitch(args []string) error {
 	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
-	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger, nil)
+	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger)
 	ingestMgr.SetHTTPClient(twitchHTTP)
 
 	res, err := ingestMgr.StitchArchiveGaps(ctx, archiveID, func(cur, total int, msg string) {

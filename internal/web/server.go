@@ -48,13 +48,11 @@ type LiveState struct {
 // IngestController decouples internal/web from internal/ingest.
 type IngestController interface {
 	LiveState() LiveState
-	TriggerBackfill(ctx context.Context, vodID string, limit int) error
 }
 
 // TranscodeController decouples internal/web from internal/transcode.
 type TranscodeController interface {
 	RunningCount() int
-	Notify()
 }
 
 // JobController decouples internal/web from internal/jobs.
@@ -97,10 +95,8 @@ type archiveDB interface {
 	ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]db.ViewerSample, error)
 	ListRecentClips(ctx context.Context, limit int) ([]db.ClipJob, error)
 	GetClipJob(ctx context.Context, id uuid.UUID) (*db.ClipJob, error)
-	ListRecentTranscodeJobs(ctx context.Context, limit int) ([]db.TranscodeJob, error)
 	CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error)
 	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
-	EnqueueTranscodeJob(ctx context.Context, archiveID uuid.UUID, codec string, preset int, inputBytes int64) (*db.TranscodeJob, error)
 	ListLinksFeed(ctx context.Context, filter db.LinkFilter) (*db.LinkListResult, error)
 	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
 	GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*db.ArchiveLink, error)
@@ -144,14 +140,9 @@ func (noopIngestController) LiveState() LiveState {
 	return LiveState{State: "idle"}
 }
 
-func (noopIngestController) TriggerBackfill(_ context.Context, _ string, _ int) error {
-	return fmt.Errorf("ingest controller is not configured")
-}
-
 type noopTranscodeController struct{}
 
 func (noopTranscodeController) RunningCount() int { return 0 }
-func (noopTranscodeController) Notify()           {}
 
 // Server serves the SSR HTML UI, HTMX partials, media presign/X-Accel-Redirect
 // endpoints, health check JSON, and HTTP Basic Auth protected admin endpoints.

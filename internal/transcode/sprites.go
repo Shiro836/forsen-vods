@@ -28,23 +28,8 @@ const (
 	spriteBatchWorkers   = 6
 )
 
-// GenerateSprites generates 10x10 160x90 hover-scrubbing WebP sprite sheets in
-// 25-minute batches (without staging the full VOD), uploads each sheet and
-// thumbs.vtt to MinIO, and records the VTT key in PostgreSQL.
-func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segIdx *storage.SegmentIndex, onProgress ...func(done, total int)) (string, error) {
-	var progressCb func(done, total int, msg string)
-	if len(onProgress) > 0 && onProgress[0] != nil {
-		legacy := onProgress[0]
-		progressCb = func(done, total int, _ string) {
-			legacy(done, total)
-		}
-	}
-	return w.GenerateSpritesWithProgress(ctx, archive, segIdx, progressCb)
-}
-
 // GenerateSpritesWithProgress generates 10x10 160x90 hover-scrubbing WebP sprite sheets
-// in 25-minute batches and reports live sheet progress through onProgress without
-// requiring a legacy transcode_jobs row.
+// in 25-minute batches and reports live sheet progress through onProgress.
 func (w *Worker) GenerateSpritesWithProgress(
 	ctx context.Context,
 	archive *db.Archive,

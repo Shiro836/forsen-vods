@@ -398,7 +398,6 @@ func newTestPipelineManager(transcodeEnabled bool) (*Manager, *mockJobRepo, *eve
 		config.Config{TranscodeEnabled: transcodeEnabled},
 		nil, nil, nil, nil, nil,
 		logger,
-		nil,
 	)
 	mgr.SetEventBus(bus)
 	mgr.SetJobService(svc)
@@ -686,7 +685,7 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 
 func TestEnqueueBatches_RequiresJobService(t *testing.T) {
 	ctx := context.Background()
-	mgr := NewManager(config.Config{TranscodeEnabled: true}, nil, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	mgr := NewManager(config.Config{TranscodeEnabled: true}, nil, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	id := uuid.New()
 
 	if _, err := mgr.EnqueuePostStreamBatch(ctx, id, "s1", "t"); err == nil {
@@ -849,7 +848,6 @@ func newTestPipelineManagerWithConfig(cfg config.Config) (*Manager, *mockJobRepo
 		cfg,
 		nil, nil, nil, nil, nil,
 		logger,
-		nil,
 	)
 	mgr.SetEventBus(bus)
 	mgr.SetJobService(svc)

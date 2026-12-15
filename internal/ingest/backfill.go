@@ -436,10 +436,8 @@ func (m *Manager) backfillOneVOD(
 		chatChunks = chunks
 	}
 
-	// 9. Atomically transition archive to status='recorded' and enqueue transcode job when enabled.
-	useDAG := m.jobSvc.Load() != nil
-	skipTranscode := !m.cfg.TranscodeEnabled || useDAG
-	if _, err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
+	// 9. Transition archive to status='recorded' (downstream DAG jobs handle sprites/links/AV1).
+	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
 		DurationMS:      cursorMS,
@@ -447,8 +445,6 @@ func (m *Manager) backfillOneVOD(
 		HLSH264Key:      hlsKey,
 		SegmentIndexKey: segIdxKey,
 		ChatChunkCount:  chatChunks,
-		TranscodePreset: m.cfg.SVTAV1Preset,
-		SkipTranscode:   skipTranscode,
 	}); err != nil {
 		return failArchive(fmt.Errorf("ingest: finalize backfilled archive %s: %w", archive.ID, err))
 	}
@@ -461,7 +457,6 @@ func (m *Manager) backfillOneVOD(
 		"source_size_bytes", totalBytes,
 		"chat_chunks", chatChunks,
 		"muted_ranges", len(mergedMuted),
-		"transcode_enqueued", !skipTranscode,
 	)
 
 	m.publishArchiveUpdated(archive.ID, map[string]any{
@@ -471,9 +466,6 @@ func (m *Manager) backfillOneVOD(
 		"reason":        "vod_backfilled",
 	})
 
-	if !useDAG && m.onRecorded != nil {
-		m.onRecorded(archive.ID)
-	}
 	return archive.ID, nil
 }
 

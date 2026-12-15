@@ -27,14 +27,6 @@ const (
 	CodecAV1  = "av1"
 )
 
-// Transcode job statuses.
-const (
-	TranscodeQueued    = "queued"
-	TranscodeRunning   = "running"
-	TranscodeCompleted = "completed"
-	TranscodeFailed    = "failed"
-)
-
 // Clip modes and job statuses.
 const (
 	ClipModeCopy = "copy"
@@ -161,25 +153,6 @@ type EmoteAsset struct {
 	ZeroWidth   bool      `json:"zero_width"`
 	ContentType string    `json:"content_type"`
 	CreatedAt   time.Time `json:"created_at"`
-}
-
-// TranscodeJob represents a row in transcode_jobs.
-type TranscodeJob struct {
-	ID           uuid.UUID  `json:"id"`
-	ArchiveID    uuid.UUID  `json:"archive_id"`
-	Status       string     `json:"status"`
-	Codec        string     `json:"codec"`
-	Preset       int        `json:"preset"`
-	ProgressPct  int16      `json:"progress_pct"`
-	ChunksTotal  int        `json:"chunks_total"`
-	ChunksDone   int        `json:"chunks_done"`
-	AvgVMAF      *float32   `json:"avg_vmaf,omitempty"`
-	InputBytes   int64      `json:"input_bytes"`
-	OutputBytes  int64      `json:"output_bytes"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	ErrorMessage string     `json:"error_message,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
 }
 
 // ClipJob represents a row in clip_jobs.

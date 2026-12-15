@@ -30,6 +30,14 @@ func TestEmbeddedMigrationSQL(t *testing.T) {
 			t.Errorf("001_init.sql missing expected DDL fragment %q", needle)
 		}
 	}
+
+	dropData, err := fs.ReadFile(migrationsFS, "migrations/004_drop_legacy_transcode_jobs.sql")
+	if err != nil {
+		t.Fatalf("read embedded 004_drop_legacy_transcode_jobs.sql: %v", err)
+	}
+	if !strings.Contains(string(dropData), "DROP TABLE IF EXISTS transcode_jobs") {
+		t.Errorf("004_drop_legacy_transcode_jobs.sql missing DROP TABLE IF EXISTS transcode_jobs")
+	}
 }
 
 func TestArchiveHelpers(t *testing.T) {
