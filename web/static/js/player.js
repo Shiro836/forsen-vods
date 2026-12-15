@@ -671,11 +671,10 @@ function initPlayer() {
     appliedDeepLink = true;
     if (isZoomed()) {
       seekToSeconds(zoomStartSec);
-      tryAutoplay();
     } else if (deepLinkSec !== null) {
       seekToSeconds(deepLinkSec);
-      tryAutoplay();
     }
+    tryAutoplay();
   }
 
   const initialStartPos = isZoomed()
