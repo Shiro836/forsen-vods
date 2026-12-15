@@ -53,6 +53,13 @@ const jobSelectColumns = `
 	created_at, updated_at
 `
 
+const jobsTableSelectColumns = `
+	jobs.id, jobs.batch_id, jobs.archive_id, jobs.job_type, jobs.label, jobs.payload, jobs.status,
+	jobs.error_class, jobs.priority, jobs.progress, jobs.worker_id, jobs.attempts, jobs.max_retries,
+	jobs.timeout_seconds, jobs.scheduled_at, jobs.claimed_at, jobs.completed_at, jobs.error,
+	jobs.created_at, jobs.updated_at
+`
+
 // PGRepo implements Repository backed by PostgreSQL via pgxpool.Pool.
 type PGRepo struct {
 	pool *pgxpool.Pool
@@ -432,7 +439,7 @@ func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) 
 	if len(jobTypes) > 0 {
 		row = r.pool.QueryRow(ctx, `
 			WITH next_job AS (
-				SELECT j.id
+				SELECT j.id AS next_id
 				FROM jobs j
 				WHERE j.status = 'pending'
 				  AND j.scheduled_at <= NOW()
@@ -455,14 +462,14 @@ func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) 
 			    claimed_at = NOW(),
 			    updated_at = NOW()
 			FROM next_job
-			WHERE jobs.id = next_job.id
-			RETURNING `+jobSelectColumns,
+			WHERE jobs.id = next_job.next_id
+			RETURNING `+jobsTableSelectColumns,
 			workerID, jobTypes,
 		)
 	} else {
 		row = r.pool.QueryRow(ctx, `
 			WITH next_job AS (
-				SELECT j.id
+				SELECT j.id AS next_id
 				FROM jobs j
 				WHERE j.status = 'pending'
 				  AND j.scheduled_at <= NOW()
@@ -484,8 +491,8 @@ func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) 
 			    claimed_at = NOW(),
 			    updated_at = NOW()
 			FROM next_job
-			WHERE jobs.id = next_job.id
-			RETURNING `+jobSelectColumns,
+			WHERE jobs.id = next_job.next_id
+			RETURNING `+jobsTableSelectColumns,
 			workerID,
 		)
 	}

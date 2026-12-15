@@ -134,7 +134,7 @@ func Defaults() Config {
 	return Config{
 		AppEnv:                  "production",
 		HTTPAddr:                "127.0.0.1:8180",
-		MetricsAddr:             ":8181",
+		MetricsAddr:             ":8188",
 		GrafanaDashboardURL:     "",
 		PublicBaseURL:           "https://vods.forsen.fun",
 		LogLevel:                "info",

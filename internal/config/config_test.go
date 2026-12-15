@@ -43,8 +43,8 @@ func TestDefaultsAndServeValidation(t *testing.T) {
 	if cfg.HTTPAddr != "127.0.0.1:8180" {
 		t.Errorf("HTTPAddr = %q, want 127.0.0.1:8180", cfg.HTTPAddr)
 	}
-	if cfg.MetricsAddr != ":8181" {
-		t.Errorf("MetricsAddr = %q, want :8181", cfg.MetricsAddr)
+	if cfg.MetricsAddr != ":8188" {
+		t.Errorf("MetricsAddr = %q, want :8188", cfg.MetricsAddr)
 	}
 	if cfg.GrafanaDashboardURL != "" {
 		t.Errorf("GrafanaDashboardURL = %q, want empty default", cfg.GrafanaDashboardURL)

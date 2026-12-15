@@ -3,14 +3,8 @@
 Last updated: 2026-12-15
 
 ## Current Status
-- **Production (`serv2`, `https://vods.forsen.fun`)**: Running commit `09ede26`, actively capturing live stream `a7050bcb-f86a-4c59-bd02-3eb624267264` at `1920x1080@60fps` via `TWITCH_PROXY_URL=socks5://127.0.0.1:1080` (`xray`, Helsinki FI) while finishing AV1 transcode on `04c4cbb4-676a-4970-98c0-c53a10e75d5d`.
-- **Local Workspace (`/home/forsen/repos/forsen_streams`)**: Uncommitted, tested locally (not yet deployed):
-  1. Unified PostgreSQL DAG job system (`internal/jobs/`, `002_jobs_dag.sql`) + in-process Event Bus (`internal/events/`) + resource lanes (`io_ingest`, `cpu_sprites`, `gpu_transcode`).
-  2. Lossless VOD gap stitcher (`internal/ingest/stitch.go`, `internal/chat/merge.go`, `forsen-vods stitch`).
-  3. Server-Sent Events (`GET /sse`) replacing blind polling across live banner, clips, and admin DAG UI.
-  4. **BAJ VODS** rebrand & 1:1 **BAJ AI** (`forsen.fun`) shell/theme parity + fixed player `[hidden]` icon CSS bug.
-  5. **Links & Custom Segments (Option C)**: `003_archive_links.sql`, `internal/links/` FFmpeg+Tesseract OCR + hide/return coalescer + batched 50-ID YouTube Data API v3 resolver, `Links` sidebar tab, zoomed segment focus player mode with 1-click Full VOD expand, Admin Link Warnings (`Mark OK`/`Re-scan`) & Custom Segments.
-  6. **Prometheus + Grafana Public Metrics Page**: `internal/metrics/`, internal scrape listener (`METRICS_ADDR`, default `:8181`), `deploy/grafana-dashboard-baj-vods.json`, and public `/metrics` page matching `forsen.fun/mod`.
+- **Production (`serv2`, `https://vods.forsen.fun`)**: Running **BAJ VODS** (DAG job queue, lossless VOD gap stitcher, SSE real-time UI, 1:1 BAJ AI visual parity, Option C Links & Custom Segments, and Prometheus/Grafana public `/metrics` on `:8188`). Live stream `a7050bcb-f86a-4c59-bd02-3eb624267264` is actively capturing at `1920x1080@60fps` via `TWITCH_PROXY_URL=socks5://127.0.0.1:1080` (`xray`, Helsinki FI).
+- **Observability**: Prometheus (`forsen_ai_api-prometheus-1`) scrapes `host.docker.internal:8188/metrics` (`job=baj_vods`), and Grafana (`forsen_ai_api-grafana-1`) serves dashboard `baj-vods` publicly at `https://forsen.fun/grafana/public-dashboards/1d37c2a682074c7db0dfe1b23374c3a4`, embedded on `https://vods.forsen.fun/metrics`.
 
 ---
 
@@ -43,13 +37,6 @@ Audited `serv2` (`nginx/1.30.7`, OpenSSL 4.1.0, `--with-http_v3_module --with-fi
 
 ---
 
-## Pending Deploy Checklist (When Ready to Deploy to `serv2`)
-1. Commit and push local changes to `Shiro836/forsen-vods`.
-2. On `serv2`:
-   - Install `tesseract` and `tesseract-data-eng` (`pacman -S --noconfirm tesseract tesseract-data-eng`).
-   - Add `YOUTUBE_API_KEY=...`, `METRICS_ADDR=:8181`, and (once provisioned) `GRAFANA_DASHBOARD_URL=https://forsen.fun/grafana/public-dashboards/<uid>` to `~/repos/forsen-vods/.env`.
-   - `cd ~/repos/forsen-vods && git pull --ff-only && make build`.
-   - Update `/etc/nginx/sites-available/vods.forsen.fun` with `location = /sse` (and Nginx optimizations above if approved) and reload Nginx.
-   - Restart `forsen-vods.service` (auto-applies migrations `002_jobs_dag.sql` and `003_archive_links.sql`).
-   - Add `baj_vods` scrape job (`host.docker.internal:8181`) to `~/repos/forsen_ai_api/cfg/prometheus.yml` and copy `deploy/grafana-dashboard-baj-vods.json` into `~/repos/forsen_ai_api/cfg/grafana/dashboards/`, reload Prometheus + Grafana, enable Grafana Public Dashboard, and set `GRAFANA_DASHBOARD_URL` in `.env`.
-   - Once today's live stream `a7050bcb-f86a-4c59-bd02-3eb624267264` finishes, run/verify `stitch` for the missing 8m 24s prefix and run `extract-links` on existing VODs (`1dee910c`, `04c4cbb4`, `a7050bcb`).
+## Remaining Post-Stream / Follow-Up Tasks
+1. Once live stream `a7050bcb-f86a-4c59-bd02-3eb624267264` ends, verify the automatic post-stream DAG (`reconcile_vod -> stitch_gaps -> extract_links & generate_sprites -> transcode_av1`) stitches the prefix + deploy restart gap cleanly.
+2. Apply the deferred Nginx performance optimizations above when desired.
