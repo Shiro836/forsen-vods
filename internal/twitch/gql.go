@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,16 @@ const playbackAccessTokenInlineQuery = `query PlaybackAccessToken_Template($logi
     __typename
   }
 }`
+
+const currentUserTurboQuery = `query CurrentUserTurbo {
+  currentUser {
+    id
+    login
+    hasTurbo
+  }
+}`
+
+const turboVerifyCacheTTL = 10 * time.Minute
 
 var (
 	// ErrTurboNotActive indicates that the acquired Twitch PlaybackAccessToken does not have Turbo active.
@@ -78,6 +89,10 @@ type GQLClient struct {
 	endpoint          string
 	deviceID          string
 	httpClient        *http.Client
+
+	turboMu        sync.Mutex
+	turboCheckedAt time.Time
+	turboVerified  bool
 }
 
 // NewGQLClient constructs a new GQLClient with a stable random 32-character X-Device-Id.
@@ -219,6 +234,7 @@ type TokenPayload struct {
 	ServerAds     bool               `json:"server_ads"`
 	ShowAds       bool               `json:"show_ads"`
 	Turbo         bool               `json:"turbo"`
+	UserID        int64              `json:"user_id"`
 }
 
 // PlaybackToken holds the raw Usher token/signature pair and its parsed JSON payload.
@@ -294,30 +310,41 @@ func (c *GQLClient) GetLivePlaybackToken(ctx context.Context, channelLogin strin
 	}
 
 	if c.assertTurboAdFree {
+		// Twitch legacy/v2 tokens set turbo=true && hide_ads=true directly in the token JSON.
+		// Twitch v3 tokens (2026+) leave legacy turbo/hide_ads false even for active Turbo accounts,
+		// while populating authenticated user_id > 0; in that case we strictly verify BOTH
+		// user_id > 0 AND currentUser.hasTurbo == true via GQL.
 		if !payload.Turbo || !payload.HideAds {
-			if !payload.Turbo {
+			if payload.UserID <= 0 {
+				if !payload.Turbo {
+					return nil, fmt.Errorf(
+						"REFUSING CAPTURE: %w (%w): channel=%q unauthenticated token (user_id=%d turbo=%v hide_ads=%v)",
+						ErrAdFreeAssertionFailed,
+						ErrTurboNotActive,
+						channelLogin,
+						payload.UserID,
+						payload.Turbo,
+						payload.HideAds,
+					)
+				}
 				return nil, fmt.Errorf(
-					"REFUSING CAPTURE: %w (%w): channel=%q turbo=%v hide_ads=%v show_ads=%v server_ads=%v privileged=%v",
+					"REFUSING CAPTURE: %w: channel=%q unauthenticated token (user_id=%d turbo=%v hide_ads=%v)",
 					ErrAdFreeAssertionFailed,
-					ErrTurboNotActive,
 					channelLogin,
+					payload.UserID,
 					payload.Turbo,
 					payload.HideAds,
-					payload.ShowAds,
-					payload.ServerAds,
-					payload.Privileged,
 				)
 			}
-			return nil, fmt.Errorf(
-				"REFUSING CAPTURE: %w: channel=%q turbo=%v hide_ads=%v show_ads=%v server_ads=%v privileged=%v",
-				ErrAdFreeAssertionFailed,
-				channelLogin,
-				payload.Turbo,
-				payload.HideAds,
-				payload.ShowAds,
-				payload.ServerAds,
-				payload.Privileged,
-			)
+			if err := c.VerifyTurboAccount(ctx); err != nil {
+				return nil, fmt.Errorf(
+					"REFUSING CAPTURE: %w: channel=%q user_id=%d: %w",
+					ErrAdFreeAssertionFailed,
+					channelLogin,
+					payload.UserID,
+					err,
+				)
+			}
 		}
 	}
 
@@ -326,6 +353,49 @@ func (c *GQLClient) GetLivePlaybackToken(ctx context.Context, channelLogin strin
 		Signature: tok.Signature,
 		Payload:   payload,
 	}, nil
+}
+
+// VerifyTurboAccount confirms via Twitch GQL that the configured OAuth token belongs
+// to an authenticated account with active Twitch Turbo (cached for 10 minutes).
+func (c *GQLClient) VerifyTurboAccount(ctx context.Context) error {
+	if c.turboOAuthToken == "" {
+		return fmt.Errorf("%w: no OAuth token configured", ErrTurboNotActive)
+	}
+
+	c.turboMu.Lock()
+	if c.turboVerified && time.Since(c.turboCheckedAt) < turboVerifyCacheTTL {
+		c.turboMu.Unlock()
+		return nil
+	}
+	c.turboMu.Unlock()
+
+	var data struct {
+		CurrentUser *struct {
+			ID       string `json:"id"`
+			Login    string `json:"login"`
+			HasTurbo bool   `json:"hasTurbo"`
+		} `json:"currentUser"`
+	}
+	err := c.doGQL(ctx, gqlRequest{
+		OperationName: "CurrentUserTurbo",
+		Query:         currentUserTurboQuery,
+		Variables:     map[string]any{},
+	}, &data)
+	if err != nil {
+		return fmt.Errorf("%w: query currentUser: %v", ErrTurboNotActive, err)
+	}
+	if data.CurrentUser == nil {
+		return fmt.Errorf("%w: OAuth token did not resolve to an authenticated Twitch user", ErrTurboNotActive)
+	}
+	if !data.CurrentUser.HasTurbo {
+		return fmt.Errorf("%w: account %q (id=%s) does not have active Twitch Turbo", ErrTurboNotActive, data.CurrentUser.Login, data.CurrentUser.ID)
+	}
+
+	c.turboMu.Lock()
+	c.turboVerified = true
+	c.turboCheckedAt = time.Now()
+	c.turboMu.Unlock()
+	return nil
 }
 
 // GetVODPlaybackToken requests a VOD PlaybackAccessToken via inline GraphQL.
