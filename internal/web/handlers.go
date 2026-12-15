@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"math"
 	"net/http"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 )
 
 const (
@@ -55,12 +57,20 @@ type vodPlayerConfig struct {
 	MaxH264Sec      int                 `json:"maxH264Sec"`
 	Chapters        []db.ArchiveChapter `json:"chapters"`
 	MutedSegments   []db.MutedSegment   `json:"mutedSegments"`
+	Links           []db.ArchiveLink    `json:"links"`
+	ActiveLinkID    string              `json:"activeLinkId"`
 }
 
 type vodViewData struct {
 	baseViewData
 	Archive          *db.Archive
 	Chapters         []db.ArchiveChapter
+	Links            []db.ArchiveLink
+	LinksJSON        template.JS
+	ActiveLink       *db.ArchiveLink
+	PrevLink         *db.ArchiveLink
+	NextLink         *db.ArchiveLink
+	ActiveLinkID     string
 	ViewerSamples    []db.ViewerSample
 	ViewerLinePoints string
 	ViewerAreaPoints string
@@ -93,22 +103,19 @@ type clipStatusViewData struct {
 
 type adminViewData struct {
 	baseViewData
-	TmpDir             string
-	TmpFreeGiB         float64
-	TmpMinFreeGiB      int
-	TmpLow             bool
-	TmpErr             bool
-	TranscodeRunning   int
-	ClipsRunning       int
-	DBTranscodeRunning int
-	DBClipsRunning     int
-	FailedArchives     []db.ArchiveSummary
-	TranscodeJobs      []db.TranscodeJob
+	Metrics        adminMetricsViewData
+	BatchesView    adminBatchesViewData
+	Batches        []*jobs.BatchSummary
+	RecentArchives []db.ArchiveSummary
+	FailedArchives []db.ArchiveSummary
+	LinkWarnings   []db.Archive
+	TranscodeJobs  []db.TranscodeJob
+	HasPipeline    bool
 }
 
 type adminNoticeViewData struct {
 	IsError bool
-	Message string
+	Message any
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +214,41 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		chapters = []db.ArchiveChapter{}
 	}
 
+	archiveLinks, err := s.db.ListArchiveLinks(ctx, archiveID)
+	if err != nil {
+		s.logger.Warn("list archive links failed", "archive_id", archiveID, "error", err)
+	}
+	if archiveLinks == nil {
+		archiveLinks = []db.ArchiveLink{}
+	}
+
+	var (
+		activeLink   *db.ArchiveLink
+		prevLink     *db.ArchiveLink
+		nextLink     *db.ArchiveLink
+		activeLinkID string
+	)
+	if rawLinkID := strings.TrimSpace(r.URL.Query().Get("link")); rawLinkID != "" {
+		if parsedLinkID, parseErr := uuid.Parse(rawLinkID); parseErr == nil {
+			for i := range archiveLinks {
+				if archiveLinks[i].ID == parsedLinkID {
+					l := archiveLinks[i]
+					activeLink = &l
+					activeLinkID = l.ID.String()
+					if i > 0 {
+						p := archiveLinks[i-1]
+						prevLink = &p
+					}
+					if i+1 < len(archiveLinks) {
+						n := archiveLinks[i+1]
+						nextLink = &n
+					}
+					break
+				}
+			}
+		}
+	}
+
 	rawSamples, err := s.db.ListViewerSamples(ctx, archiveID)
 	if err != nil {
 		s.logger.Warn("list viewer samples failed", "archive_id", archiveID, "error", err)
@@ -254,6 +296,12 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		},
 		Archive:          archive,
 		Chapters:         chapters,
+		Links:            archiveLinks,
+		LinksJSON:        toJSON(archiveLinks),
+		ActiveLink:       activeLink,
+		PrevLink:         prevLink,
+		NextLink:         nextLink,
+		ActiveLinkID:     activeLinkID,
 		ViewerSamples:    samples,
 		ViewerLinePoints: linePts,
 		ViewerAreaPoints: areaPts,
@@ -280,6 +328,8 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 			MaxH264Sec:      maxH264Sec,
 			Chapters:        chapters,
 			MutedSegments:   muted,
+			Links:           archiveLinks,
+			ActiveLinkID:    activeLinkID,
 		},
 	}
 
@@ -343,23 +393,15 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	s.renderPartial(w, "clip_status", http.StatusOK, clipStatusViewData{Job: job})
 }
 
-func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	ctx := r.Context()
-	jobs, err := s.db.ListRecentClips(ctx, recentClipsLimit)
+func (s *Server) loadClipListItems(ctx context.Context) ([]clipListItem, error) {
+	clipJobs, err := s.db.ListRecentClips(ctx, recentClipsLimit)
 	if err != nil {
-		s.logger.Error("list recent clips failed", "error", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+		return nil, err
 	}
 
-	titleCache := make(map[uuid.UUID]string, len(jobs))
-	items := make([]clipListItem, 0, len(jobs))
-	for _, j := range jobs {
+	titleCache := make(map[uuid.UUID]string, len(clipJobs))
+	items := make([]clipListItem, 0, len(clipJobs))
+	for _, j := range clipJobs {
 		title, ok := titleCache[j.ArchiveID]
 		if !ok {
 			if arch, aErr := s.db.GetArchiveByID(ctx, j.ArchiveID); aErr == nil && arch != nil {
@@ -371,6 +413,21 @@ func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
 			Job:          j,
 			ArchiveTitle: title,
 		})
+	}
+	return items, nil
+}
+
+func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	items, err := s.loadClipListItems(r.Context())
+	if err != nil {
+		s.logger.Error("list recent clips failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
 
 	retentionHours := s.cfg.ClipRetentionHours
@@ -390,6 +447,24 @@ func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPage(w, "clips", http.StatusOK, view)
+}
+
+func (s *Server) handleClipsTablePartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	items, err := s.loadClipListItems(r.Context())
+	if err != nil {
+		s.logger.Error("list recent clips partial failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	s.renderPartial(w, "clips_table", http.StatusOK, clipsViewData{
+		Clips: items,
+	})
 }
 
 func (s *Server) handleClipStatus(w http.ResponseWriter, r *http.Request) {
@@ -504,40 +579,31 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	metrics := s.buildAdminMetrics(ctx)
+	batchesView := s.buildAdminBatchesView(ctx, defaultAdminBatchesLimit)
+
 	view := adminViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "admin",
-			Live:         s.ingest.LiveState(),
+			Live:         metrics.Live,
 			User:         s.currentUser(r),
 		},
-		TmpDir:           s.cfg.TmpDir,
-		TmpMinFreeGiB:    s.cfg.TmpMinFreeGiB,
-		TranscodeRunning: s.transcode.RunningCount(),
-	}
-	if s.cutter != nil {
-		view.ClipsRunning = s.cutter.RunningCount()
-	}
-
-	if s.quota != nil {
-		view.TmpDir = s.quota.BaseDir()
-		view.TmpMinFreeGiB = s.quota.MinFreeGiB()
-		freeGiB, err := s.quota.FreeGiB()
-		if err != nil {
-			view.TmpErr = true
-		} else {
-			view.TmpFreeGiB = freeGiB
-			view.TmpLow = freeGiB < float64(s.quota.MinFreeGiB())
-		}
+		Metrics:     metrics,
+		BatchesView: batchesView,
+		Batches:     batchesView.Batches,
+		HasPipeline: s.getPipeline() != nil,
 	}
 
 	if s.db != nil {
-		if tRun, cRun, err := s.db.CountRunningJobs(ctx); err == nil {
-			view.DBTranscodeRunning = tRun
-			view.DBClipsRunning = cRun
+		if recent, err := s.db.ListArchives(ctx, db.ArchiveFilter{
+			Page:    1,
+			PerPage: 20,
+		}); err == nil && recent != nil {
+			view.RecentArchives = recent.Items
 		}
-		if jobs, err := s.db.ListRecentTranscodeJobs(ctx, 25); err == nil {
-			view.TranscodeJobs = jobs
+		if tJobs, err := s.db.ListRecentTranscodeJobs(ctx, 25); err == nil {
+			view.TranscodeJobs = tJobs
 		} else {
 			s.logger.Warn("admin list transcode jobs failed", "error", err)
 		}
@@ -547,6 +613,11 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			PerPage: 20,
 		}); err == nil && failed != nil {
 			view.FailedArchives = failed.Items
+		}
+		if warnings, err := s.db.ListArchivesWithLinkWarnings(ctx, 20); err == nil {
+			view.LinkWarnings = warnings
+		} else {
+			s.logger.Warn("admin list link warnings failed", "error", err)
 		}
 	}
 
@@ -573,6 +644,30 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 
+	if pc := s.getPipeline(); pc != nil {
+		adminLogin := ""
+		if u := s.currentUser(r); u != nil {
+			adminLogin = u.Login
+		}
+		batch, err := pc.TriggerBackfillBatch(r.Context(), vodID, limit, adminLogin)
+		if err != nil {
+			s.logger.Error("admin pipeline backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
+			s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
+				IsError: true,
+				Message: err.Error(),
+			})
+			return
+		}
+		prefix := fmt.Sprintf("Backfill batch queued for up to %d recent Twitch VOD(s).", limit)
+		if vodID != "" {
+			prefix = fmt.Sprintf("Backfill batch queued for Twitch VOD %s.", vodID)
+		}
+		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
+			Message: batchNoticeHTML(prefix, batch),
+		})
+		return
+	}
+
 	if err := s.ingest.TriggerBackfill(r.Context(), vodID, limit); err != nil {
 		s.logger.Error("admin backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
@@ -592,14 +687,6 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminTranscodeRetry(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		s.renderPartial(w, "admin_notice", http.StatusServiceUnavailable, adminNoticeViewData{
-			IsError: true,
-			Message: "Database unavailable.",
-		})
-		return
-	}
-
 	archiveID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		s.renderPartial(w, "admin_notice", http.StatusBadRequest, adminNoticeViewData{
@@ -610,6 +697,34 @@ func (s *Server) handleAdminTranscodeRetry(w http.ResponseWriter, r *http.Reques
 	}
 
 	ctx := r.Context()
+	if pc := s.getPipeline(); pc != nil {
+		adminLogin := ""
+		if u := s.currentUser(r); u != nil {
+			adminLogin = u.Login
+		}
+		batch, pErr := pc.TriggerTranscodeBatch(ctx, archiveID, adminLogin)
+		if pErr != nil {
+			s.logger.Error("admin pipeline transcode retry failed", "archive_id", archiveID, "error", pErr)
+			s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
+				IsError: true,
+				Message: "Failed to queue transcode batch: " + pErr.Error(),
+			})
+			return
+		}
+		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
+			Message: batchNoticeHTML("Transcode batch queued for "+shortID(archiveID)+".", batch),
+		})
+		return
+	}
+
+	if s.db == nil {
+		s.renderPartial(w, "admin_notice", http.StatusServiceUnavailable, adminNoticeViewData{
+			IsError: true,
+			Message: "Database unavailable.",
+		})
+		return
+	}
+
 	archive, err := s.db.GetArchiveByID(ctx, archiveID)
 	if err != nil {
 		s.renderPartial(w, "admin_notice", http.StatusNotFound, adminNoticeViewData{
@@ -670,7 +785,7 @@ func parseHMSString(raw string) (int64, error) {
 	parts := strings.Split(s, ":")
 	if len(parts) < 2 || len(parts) > 3 {
 		sec, err := strconv.ParseFloat(s, 64)
-		if err != nil || sec < 0 {
+		if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
 			return 0, fmt.Errorf("invalid timestamp %q", raw)
 		}
 		return int64(math.Round(sec * 1000)), nil
@@ -678,7 +793,7 @@ func parseHMSString(raw string) (int64, error) {
 	var totalSec float64
 	for _, p := range parts {
 		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
-		if err != nil || v < 0 {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			return 0, fmt.Errorf("invalid timestamp %q", raw)
 		}
 		totalSec = totalSec*60 + v

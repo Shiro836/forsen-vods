@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,6 +45,17 @@ type BackfillReport struct {
 // If vodID is non-empty, only that specific Twitch VOD is checked/imported; otherwise up to limit
 // recent archive VODs (default 20) for the configured channel are scanned.
 func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (BackfillReport, error) {
+	return m.BackfillWithProgress(ctx, vodID, limit, nil)
+}
+
+// BackfillWithProgress runs Backfill while reporting incremental download, chapter,
+// and JustLog chat import progress via progressFn.
+func (m *Manager) BackfillWithProgress(
+	ctx context.Context,
+	vodID string,
+	limit int,
+	progressFn func(current, total int, msg string),
+) (BackfillReport, error) {
 	if !m.backfillRunning.CompareAndSwap(false, true) {
 		return BackfillReport{}, ErrBackfillInProgress
 	}
@@ -53,6 +65,13 @@ func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (Backfi
 		return BackfillReport{}, errors.New("ingest: Manager requires non-nil db, store, helix, and gql clients")
 	}
 
+	reportProgress := func(current, total int, msg string) {
+		if progressFn != nil {
+			progressFn(current, total, msg)
+		}
+	}
+
+	reportProgress(0, 1, "Resolving Twitch channel metadata")
 	broadcasterID, err := m.resolveBroadcasterID(ctx)
 	if err != nil {
 		return BackfillReport{}, err
@@ -148,7 +167,7 @@ func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (Backfi
 			}
 		}
 
-		archiveID, importErr := m.backfillOneVOD(ctx, broadcasterID, video, retryArchive)
+		archiveID, importErr := m.backfillOneVOD(ctx, broadcasterID, video, retryArchive, progressFn)
 		if importErr != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
@@ -183,12 +202,20 @@ func (m *Manager) backfillOneVOD(
 	broadcasterID string,
 	video twitch.Video,
 	retryArchive *db.Archive,
+	progressFn func(current, total int, msg string),
 ) (uuid.UUID, error) {
+	reportProgress := func(current, total int, msg string) {
+		if progressFn != nil {
+			progressFn(current, total, msg)
+		}
+	}
+
 	m.logger.Info("backfill: starting VOD import",
 		"twitch_vod_id", video.ID,
 		"title", video.Title,
 		"duration", video.Duration,
 	)
+	reportProgress(0, 1, fmt.Sprintf("Fetching 1080p60 playlist for VOD %s", video.ID))
 
 	// 1. Acquire VOD playback token & Usher master playlist; strictly assert >=1080p chunked source.
 	tok, err := m.gql.GetVODPlaybackToken(ctx, video.ID)
@@ -318,7 +345,10 @@ func (m *Manager) backfillOneVOD(
 	}
 
 	// 5. Download all .ts segments concurrently via bounded worker pool directly to MinIO (zero disk staging).
-	segBytes, err := m.downloadVODSegmentsToMinIO(ctx, archive.ID, segments)
+	reportProgress(0, len(segments), fmt.Sprintf("Downloading VOD %s segments (0/%d)", video.ID, len(segments)))
+	segBytes, err := m.downloadVODSegmentsToMinIO(ctx, archive.ID, segments, func(done, total int) {
+		reportProgress(done, total, fmt.Sprintf("Downloading VOD %s segments (%d/%d)", video.ID, done, total))
+	})
 	if err != nil {
 		return failArchive(fmt.Errorf("ingest: download VOD %s segments: %w", video.ID, err))
 	}
@@ -375,6 +405,7 @@ func (m *Manager) backfillOneVOD(
 	}
 
 	// 7. Fetch chapters via GQL, cache game metadata, and persist archive_chapters.
+	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing chapters for VOD %s", video.ID))
 	if err := m.importVODChapters(ctx, archive.ID, video, cursorMS); err != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
@@ -387,6 +418,7 @@ func (m *Manager) backfillOneVOD(
 	}
 
 	// 8. Import historical VOD chat replay via JustLog (raw IRCv3 logs with full tags).
+	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing JustLog chat for VOD %s", video.ID))
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	chatChunks := 0
 	importer := chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
@@ -405,6 +437,8 @@ func (m *Manager) backfillOneVOD(
 	}
 
 	// 9. Atomically transition archive to status='recorded' and enqueue transcode job when enabled.
+	useDAG := m.jobSvc.Load() != nil
+	skipTranscode := !m.cfg.TranscodeEnabled || useDAG
 	if _, err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
@@ -414,7 +448,7 @@ func (m *Manager) backfillOneVOD(
 		SegmentIndexKey: segIdxKey,
 		ChatChunkCount:  chatChunks,
 		TranscodePreset: m.cfg.SVTAV1Preset,
-		SkipTranscode:   !m.cfg.TranscodeEnabled,
+		SkipTranscode:   skipTranscode,
 	}); err != nil {
 		return failArchive(fmt.Errorf("ingest: finalize backfilled archive %s: %w", archive.ID, err))
 	}
@@ -427,16 +461,28 @@ func (m *Manager) backfillOneVOD(
 		"source_size_bytes", totalBytes,
 		"chat_chunks", chatChunks,
 		"muted_ranges", len(mergedMuted),
-		"transcode_enqueued", m.cfg.TranscodeEnabled,
+		"transcode_enqueued", !skipTranscode,
 	)
 
-	if m.onRecorded != nil {
+	m.publishArchiveUpdated(archive.ID, map[string]any{
+		"status":        db.StatusRecorded,
+		"twitch_vod_id": video.ID,
+		"duration_ms":   cursorMS,
+		"reason":        "vod_backfilled",
+	})
+
+	if !useDAG && m.onRecorded != nil {
 		m.onRecorded(archive.ID)
 	}
 	return archive.ID, nil
 }
 
-func (m *Manager) downloadVODSegmentsToMinIO(ctx context.Context, archiveID uuid.UUID, segments []twitch.Segment) ([]int64, error) {
+func (m *Manager) downloadVODSegmentsToMinIO(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	segments []twitch.Segment,
+	onProgress func(done, total int),
+) ([]int64, error) {
 	concurrency := m.cfg.BackfillConcurrency
 	if concurrency <= 0 {
 		concurrency = defaultBackfillConcurrency
@@ -453,13 +499,14 @@ func (m *Manager) downloadVODSegmentsToMinIO(ctx context.Context, archiveID uuid
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	jobs := make(chan segJob, concurrency*2)
+	jobsCh := make(chan segJob, concurrency*2)
 	segBytes := make([]int64, len(segments))
 
 	var (
 		errOnce  sync.Once
 		firstErr error
 		wg       sync.WaitGroup
+		doneCnt  atomic.Int64
 	)
 	recordErr := func(err error) {
 		errOnce.Do(func() {
@@ -472,7 +519,7 @@ func (m *Manager) downloadVODSegmentsToMinIO(ctx context.Context, archiveID uuid
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for job := range jobs {
+			for job := range jobsCh {
 				if workCtx.Err() != nil {
 					return
 				}
@@ -494,6 +541,10 @@ func (m *Manager) downloadVODSegmentsToMinIO(ctx context.Context, archiveID uuid
 				cancelSeg()
 
 				segBytes[job.index] = int64(len(data))
+				done := int(doneCnt.Add(1))
+				if onProgress != nil {
+					onProgress(done, len(segments))
+				}
 			}
 		}()
 	}
@@ -503,10 +554,10 @@ enqueueLoop:
 		select {
 		case <-workCtx.Done():
 			break enqueueLoop
-		case jobs <- segJob{index: i, url: seg.URL}:
+		case jobsCh <- segJob{index: i, url: seg.URL}:
 		}
 	}
-	close(jobs)
+	close(jobsCh)
 	wg.Wait()
 
 	if firstErr != nil {

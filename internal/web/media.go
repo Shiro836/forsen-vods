@@ -17,10 +17,11 @@ import (
 
 var (
 	// Strict media key allowlist regexes matching ARCHITECTURE.md Section 9.2.
-	mediaArchiveStreamRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/(h264|av1)/(playlist\.m3u8|init\.mp4|segments\.json|seg_[0-9]{6}\.(ts|m4s))$`)
+	mediaArchiveStreamRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/(h264|av1)/(playlist\.m3u8|init\.mp4|segments\.json|(seg|stitch)_[0-9]{6}\.(ts|m4s))$`)
 	mediaArchiveThumbsRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/thumbs/(thumbs\.vtt|sprite_[0-9]{3}\.webp)$`)
+	mediaArchiveLinksRe  = regexp.MustCompile(`^archives/([0-9a-f-]{36})/links/custom_[0-9a-f-]{36}\.jpg$`)
 	mediaArchiveChatRe   = regexp.MustCompile(`^archives/([0-9a-f-]{36})/chat/(manifest\.json|chunk_([0-9]{4})\.json\.gz)$`)
-	mediaAssetsRe        = regexp.MustCompile(`^assets/(emotes|badges)/[a-zA-Z0-9_./-]+$`)
+	mediaAssetsRe        = regexp.MustCompile(`^assets/(emotes|badges|yt)/[a-zA-Z0-9_./-]+$`)
 
 	// Strict internal clip path regex used only by /clips/{id}/download.
 	clipObjectKeyRe = regexp.MustCompile(`^archives/[0-9a-f-]{36}/clips/[0-9a-f-]{36}\.mp4$`)
@@ -57,6 +58,7 @@ func ValidateMediaKey(rawKey string) (string, error) {
 
 	if mediaArchiveStreamRe.MatchString(rawKey) ||
 		mediaArchiveThumbsRe.MatchString(rawKey) ||
+		mediaArchiveLinksRe.MatchString(rawKey) ||
 		mediaArchiveChatRe.MatchString(rawKey) ||
 		mediaAssetsRe.MatchString(rawKey) {
 		return rawKey, nil

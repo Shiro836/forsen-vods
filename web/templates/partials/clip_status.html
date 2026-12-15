@@ -11,8 +11,10 @@
 <div id="clip-status-card"
      class="clip-status-card is-{{.Job.Status}}"
      {{- if or (eq .Job.Status "queued") (eq .Job.Status "running") }}
+     hx-ext="sse"
+     sse-connect="/sse?topic=clips&amp;clip_id={{.Job.ID}}"
      hx-get="/clips/{{.Job.ID}}"
-     hx-trigger="every 1s"
+     hx-trigger="sse:clip.status_changed"
      hx-swap="outerHTML"
      {{- end }}
      role="status"

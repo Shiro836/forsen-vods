@@ -1,77 +1,195 @@
-{{define "title"}}Admin &middot; forsen-vods{{end}}
+{{define "title"}}Admin &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-admin{{end}}
 
 {{define "content"}}
-<div class="container">
-  <div class="page-head">
-    <div>
-      <h1 class="page-title">System Administration</h1>
-      <p class="page-subtitle">Live recorder telemetry, tmpfs scratch headroom, VOD backfill controls, and SVT-AV1 transcode queue.</p>
+<div class="page-head">
+  <div>
+    <h1 class="page-title">System Administration</h1>
+    {{if .User}}<p class="page-subtitle">Signed in as {{.User.DisplayName}}</p>{{end}}
+  </div>
+  <a class="btn btn-secondary btn-sm" href="/api/health">Health JSON</a>
+</div>
+
+  <div id="sse-live-status" class="sr-only" role="status" aria-live="polite"></div>
+
+  <div id="admin-metrics-live-hook"
+       aria-hidden="true"
+       hx-ext="sse"
+       sse-connect="/sse?topic=live"
+       hx-get="/admin/partials/metrics"
+       hx-target="#admin-metrics-panel"
+       hx-swap="outerHTML"
+       hx-trigger="sse:live.state_changed delay:250ms"></div>
+
+  <div id="admin-jobs-sse"
+       hx-ext="sse"
+       sse-connect="/sse?topic=jobs"
+       data-sse-job-progress="true">
+    {{template "admin_metrics" .Metrics}}
+
+    <div class="admin-actions-grid">
+      <section class="panel" aria-labelledby="backfill-heading">
+        <h2 id="backfill-heading" class="panel-title">Backfill Twitch VODs</h2>
+
+        <form class="admin-form"
+              hx-post="/admin/backfill"
+              hx-target="#admin-backfill-result"
+              hx-swap="innerHTML">
+          <div class="form-row">
+            <div class="form-group">
+              <label class="label" for="backfill-vod-id">Twitch VOD ID (optional)</label>
+              <input id="backfill-vod-id" class="input" type="text" name="vod_id" placeholder="e.g. 2345678901">
+            </div>
+            <div class="form-group form-group-sm">
+              <label class="label" for="backfill-limit">Max VODs</label>
+              <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="50">
+            </div>
+            <div class="form-group form-group-btn">
+              <button type="submit" class="btn btn-primary">Start Backfill</button>
+            </div>
+          </div>
+        </form>
+        <div id="admin-backfill-result"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="stitch-heading">
+        <h2 id="stitch-heading" class="panel-title">Stitch Archive Gaps</h2>
+
+        <form class="admin-form"
+              hx-post="/admin/stitch"
+              hx-target="#admin-stitch-result"
+              hx-swap="innerHTML">
+          <div class="form-row">
+            <div class="form-group">
+              <label class="label" for="stitch-archive-id">Target Archive</label>
+              <select id="stitch-archive-id" class="select" name="archive_id" required>
+                <option value="">Select an archive&hellip;</option>
+                {{range .RecentArchives}}
+                <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}} ({{.Status}})</option>
+                {{end}}
+              </select>
+            </div>
+            <div class="form-group form-group-btn">
+              <button type="submit" class="btn btn-secondary">Stitch Gaps</button>
+            </div>
+          </div>
+        </form>
+        <div id="admin-stitch-result"></div>
+      </section>
     </div>
-    <a class="btn btn-secondary btn-sm" href="/api/health">Health JSON</a>
+
+    {{template "admin_batches" .BatchesView}}
   </div>
 
-  <section class="metrics-grid" aria-label="System metrics">
-    <div class="metric-card">
-      <span class="metric-label">Live Recorder</span>
-      <strong class="metric-value">
-        {{- if eq .Live.State "recording" -}}
-        <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> RECORDING</span>
-        {{- else if eq .Live.State "grace_period" -}}
-        <span class="badge badge-warn">GRACE PERIOD</span>
-        {{- else -}}
-        <span class="badge badge-neutral">IDLE</span>
-        {{- end -}}
-      </strong>
-      <span class="metric-sub tabular-nums">
-        {{if ne .Live.State "idle"}}{{.Live.GameName}} &middot; {{formatDuration .Live.DurationMS}}{{else}}Waiting for broadcast{{end}}
-      </span>
-    </div>
-
-    <div class="metric-card">
-      <span class="metric-label">Scratch Space ({{.TmpDir}})</span>
-      <strong class="metric-value tabular-nums {{if .TmpLow}}text-danger{{end}}">
-        {{if .TmpErr}}Unavailable{{else}}{{printf "%.1f" .TmpFreeGiB}} GiB{{end}}
-      </strong>
-      <span class="metric-sub tabular-nums">Safety floor: {{.TmpMinFreeGiB}} GiB</span>
-    </div>
-
-    <div class="metric-card">
-      <span class="metric-label">Active Transcodes</span>
-      <strong class="metric-value tabular-nums">{{.TranscodeRunning}}</strong>
-      <span class="metric-sub">DB running: {{.DBTranscodeRunning}}</span>
-    </div>
-
-    <div class="metric-card">
-      <span class="metric-label">Active Clip Exports</span>
-      <strong class="metric-value tabular-nums">{{.ClipsRunning}}</strong>
-      <span class="metric-sub">DB running: {{.DBClipsRunning}}</span>
+  {{if gt (len .LinkWarnings) 0}}
+  <section class="panel" aria-labelledby="link-warnings-heading">
+    <h2 id="link-warnings-heading" class="panel-title">Link Extraction Warnings ({{len .LinkWarnings}})</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Archive</th>
+            <th scope="col">Status</th>
+            <th scope="col">Warning</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .LinkWarnings}}
+          <tr>
+            <td class="cell-title">
+              <a href="/vod/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{shortID .ID}}{{end}}</a>
+              <div class="text-muted tabular-nums">{{formatDate .StartedAt}}</div>
+            </td>
+            <td>
+              {{- if eq .LinksScanStatus "failed" -}}
+              <span class="badge badge-danger">Failed</span>
+              {{- else -}}
+              <span class="badge badge-warn">Warning</span>
+              {{- end -}}
+            </td>
+            <td class="link-warning-msg">{{if .LinksScanWarning}}{{.LinksScanWarning}}{{else}}0 links detected{{end}}</td>
+            <td>
+              <div class="link-warning-actions">
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/dismiss"
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Mark OK
+                </button>
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Re-scan
+                </button>
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-vals='{"full_vod":"1"}'
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Full VOD Scan
+                </button>
+              </div>
+              <div id="link-warn-result-{{.ID}}"></div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
     </div>
   </section>
+  {{end}}
 
-  <section class="panel" aria-labelledby="backfill-heading">
-    <h2 id="backfill-heading" class="panel-title">Trigger Twitch VOD Backfill</h2>
-    <p class="panel-copy">Backfill recent Twitch archive VODs or target a specific Twitch VOD ID. Existing VODs are skipped automatically.</p>
-
+  <section class="panel" aria-labelledby="custom-segment-heading">
+    <h2 id="custom-segment-heading" class="panel-title">Add Custom Segment</h2>
     <form class="admin-form"
-          hx-post="/admin/backfill"
-          hx-target="#admin-backfill-result"
+          action="/admin/segments"
+          method="POST"
+          hx-post="/admin/segments"
+          hx-target="#admin-segment-result"
           hx-swap="innerHTML">
       <div class="form-row">
         <div class="form-group">
-          <label class="label" for="backfill-vod-id">Specific Twitch VOD ID (optional)</label>
-          <input id="backfill-vod-id" class="input" type="text" name="vod_id" placeholder="e.g. 2345678901">
+          <label class="label" for="admin-seg-archive">Archive</label>
+          <select id="admin-seg-archive" class="select" name="archive_id" required>
+            <option value="">Select an archive&hellip;</option>
+            {{range .RecentArchives}}
+            <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="label" for="admin-seg-title">Title (optional if YouTube URL)</label>
+          <input id="admin-seg-title" class="input" type="text" name="title" placeholder="e.g. Game Showcase or leave blank for YT">
+        </div>
+      </div>
+      <div class="form-row segment-admin-row">
+        <div class="form-group">
+          <label class="label" for="admin-seg-url">URL (optional)</label>
+          <input id="admin-seg-url" class="input" type="url" name="url" placeholder="https://www.youtube.com/watch?v=...">
         </div>
         <div class="form-group form-group-sm">
-          <label class="label" for="backfill-limit">Max VODs</label>
-          <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="50">
+          <label class="label" for="admin-seg-tag">Tag</label>
+          <input id="admin-seg-tag" class="input" type="text" name="tag" placeholder="Event, Highlight">
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="admin-seg-start">Start</label>
+          <input id="admin-seg-start" class="input tabular-nums" type="text" name="start_time" placeholder="HH:MM:SS" required>
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="admin-seg-end">End</label>
+          <input id="admin-seg-end" class="input tabular-nums" type="text" name="end_time" placeholder="HH:MM:SS" required>
         </div>
         <div class="form-group form-group-btn">
-          <button type="submit" class="btn btn-primary">Start Backfill</button>
+          <button type="submit" class="btn">Save Segment</button>
         </div>
       </div>
     </form>
-    <div id="admin-backfill-result"></div>
+    <div id="admin-segment-result"></div>
   </section>
 
   {{if gt (len .FailedArchives) 0}}
@@ -111,11 +229,9 @@
   </section>
   {{end}}
 
+  {{if and (eq (len .Batches) 0) (gt (len .TranscodeJobs) 0)}}
   <section class="panel" aria-labelledby="jobs-heading">
-    <h2 id="jobs-heading" class="panel-title">Recent Transcode Jobs</h2>
-    {{if eq (len .TranscodeJobs) 0}}
-    <p class="panel-copy">No transcode jobs recorded yet.</p>
-    {{else}}
+    <h2 id="jobs-heading" class="panel-title">Recent Transcode Jobs (Legacy)</h2>
     <div class="table-wrap">
       <table class="data-table">
         <thead>
@@ -146,7 +262,7 @@
             <td class="cell-mono"><a href="/vod/{{.ArchiveID}}">{{truncate .ArchiveID.String 8}}</a></td>
             <td>
               <div class="progress-cell">
-                <progress class="job-progress" value="{{.ProgressPct}}" max="100"></progress>
+                <progress class="job-progress is-{{.Status}}" value="{{.ProgressPct}}" max="100" aria-label="Transcode progress"></progress>
                 <span class="tabular-nums">{{.ProgressPct}}% ({{.ChunksDone}}/{{.ChunksTotal}})</span>
               </div>
             </td>
@@ -171,7 +287,6 @@
         </tbody>
       </table>
     </div>
-    {{end}}
   </section>
-</div>
+  {{end}}
 {{end}}

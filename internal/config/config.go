@@ -28,11 +28,13 @@ const (
 // Config holds all runtime configuration for forsen-vods.
 type Config struct {
 	// Core Server & Logging
-	AppEnv        string
-	HTTPAddr      string
-	PublicBaseURL string
-	LogLevel      string
-	AutoMigrate       bool
+	AppEnv              string
+	HTTPAddr            string
+	MetricsAddr         string
+	GrafanaDashboardURL string
+	PublicBaseURL       string
+	LogLevel            string
+	AutoMigrate         bool
 	SessionSecret     string
 	AdminTwitchLogins []string
 	AdminUsername     string
@@ -115,6 +117,13 @@ type Config struct {
 	CutTimeoutSec         int
 	ClipRetentionHours    int
 
+	// Links & Custom Segments Extraction
+	YouTubeAPIKey           string
+	TesseractBin            string
+	LinksExtractEnabled     bool
+	LinksHideMergeWindowSec int
+	LinksMinPresenceSec     int
+
 	// External Binaries
 	FFmpegBin  string
 	FFprobeBin string
@@ -125,6 +134,8 @@ func Defaults() Config {
 	return Config{
 		AppEnv:                  "production",
 		HTTPAddr:                "127.0.0.1:8180",
+		MetricsAddr:             ":8181",
+		GrafanaDashboardURL:     "",
 		PublicBaseURL:           "https://vods.forsen.fun",
 		LogLevel:                "info",
 		AutoMigrate:             true,
@@ -184,6 +195,11 @@ func Defaults() Config {
 		CutMaxDurationH264Sec:   0,
 		CutTimeoutSec:           1800,
 		ClipRetentionHours:      24,
+		YouTubeAPIKey:           "",
+		TesseractBin:            "tesseract",
+		LinksExtractEnabled:     true,
+		LinksHideMergeWindowSec: 300,
+		LinksMinPresenceSec:     4,
 		FFmpegBin:               "ffmpeg",
 		FFprobeBin:              "ffprobe",
 	}
@@ -313,6 +329,8 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	// Core Server & Logging
 	getStr("APP_ENV", &cfg.AppEnv)
 	getStr("HTTP_ADDR", &cfg.HTTPAddr)
+	getStr("METRICS_ADDR", &cfg.MetricsAddr)
+	getStr("GRAFANA_DASHBOARD_URL", &cfg.GrafanaDashboardURL)
 	getStr("PUBLIC_BASE_URL", &cfg.PublicBaseURL)
 	getStr("LOG_LEVEL", &cfg.LogLevel)
 	getBool("AUTO_MIGRATE", &cfg.AutoMigrate)
@@ -407,6 +425,13 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getInt("CUT_MAX_DURATION_H264_SEC", &cfg.CutMaxDurationH264Sec)
 	getInt("CUT_TIMEOUT_SEC", &cfg.CutTimeoutSec)
 	getInt("CLIP_RETENTION_HOURS", &cfg.ClipRetentionHours)
+
+	// Links & Custom Segments Extraction
+	getStr("YOUTUBE_API_KEY", &cfg.YouTubeAPIKey)
+	getStr("TESSERACT_BIN", &cfg.TesseractBin)
+	getBool("LINKS_EXTRACT_ENABLED", &cfg.LinksExtractEnabled)
+	getInt("LINKS_HIDE_MERGE_WINDOW_SEC", &cfg.LinksHideMergeWindowSec)
+	getInt("LINKS_MIN_PRESENCE_SEC", &cfg.LinksMinPresenceSec)
 
 	// External Binaries
 	getStr("FFMPEG_BIN", &cfg.FFmpegBin)
@@ -666,6 +691,18 @@ func (c Config) Validate(mode Mode) error {
 		requireNonEmpty("HTTP_ADDR", c.HTTPAddr)
 		requireNonEmpty("PUBLIC_BASE_URL", c.PublicBaseURL)
 		requireNonEmpty("SESSION_SECRET", c.SessionSecret)
+		if raw := strings.TrimSpace(c.GrafanaDashboardURL); raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" {
+				errs = append(errs, fmt.Sprintf("GRAFANA_DASHBOARD_URL must be a valid http/https URL, got %q", raw))
+			} else {
+				switch strings.ToLower(u.Scheme) {
+				case "http", "https":
+				default:
+					errs = append(errs, fmt.Sprintf("GRAFANA_DASHBOARD_URL scheme must be http or https, got %q", u.Scheme))
+				}
+			}
+		}
 		if len(c.AdminTwitchLogins) == 0 {
 			errs = append(errs, "ADMIN_TWITCH_LOGINS must contain at least one Twitch login")
 		}
@@ -696,6 +733,15 @@ func (c Config) Validate(mode Mode) error {
 		}
 		validateTranscode()
 		validateCutter()
+		if c.LinksHideMergeWindowSec < 0 {
+			errs = append(errs, fmt.Sprintf("LINKS_HIDE_MERGE_WINDOW_SEC must be >= 0, got %d", c.LinksHideMergeWindowSec))
+		}
+		if c.LinksMinPresenceSec < 1 {
+			errs = append(errs, fmt.Sprintf("LINKS_MIN_PRESENCE_SEC must be >= 1, got %d", c.LinksMinPresenceSec))
+		}
+		if c.LinksExtractEnabled {
+			requireNonEmpty("TESSERACT_BIN", c.TesseractBin)
+		}
 	default:
 		errs = append(errs, fmt.Sprintf("unknown validation mode %q", mode))
 	}
@@ -717,6 +763,8 @@ func (c Config) EmoteRefreshInterval() time.Duration { return time.Duration(c.Em
 func (c Config) H264Retention() time.Duration        { return time.Duration(c.H264RetentionHours) * time.Hour }
 func (c Config) CutTimeout() time.Duration           { return time.Duration(c.CutTimeoutSec) * time.Second }
 func (c Config) ClipRetention() time.Duration        { return time.Duration(c.ClipRetentionHours) * time.Hour }
+func (c Config) LinksHideMergeWindow() time.Duration { return time.Duration(c.LinksHideMergeWindowSec) * time.Second }
+func (c Config) LinksMinPresence() time.Duration     { return time.Duration(c.LinksMinPresenceSec) * time.Second }
 
 func parseDotEnvFile(path string) (map[string]string, error) {
 	f, err := os.Open(path)

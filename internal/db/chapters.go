@@ -101,6 +101,94 @@ func (s *Store) InsertChapterAndClosePrevious(ctx context.Context, ch ArchiveCha
 	return &out, nil
 }
 
+// InsertChapterIfAbsent inserts a chapter if no chapter already exists at (archive_id, offset_ms).
+// Returns true if a new row was inserted, or false if a chapter at that offset already existed.
+func (s *Store) InsertChapterIfAbsent(ctx context.Context, ch ArchiveChapter) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		INSERT INTO archive_chapters (archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (archive_id, offset_ms) DO NOTHING
+	`, ch.ArchiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL)
+	if err != nil {
+		return false, fmt.Errorf("db: insert chapter if absent for archive %s offset=%d: %w", ch.ArchiveID, ch.OffsetMS, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ShiftArchiveOffsets atomically shifts offset_ms for all archive_chapters and
+// archive_viewer_samples belonging to archiveID by deltaMS inside a single transaction.
+// Uses a two-phase disjoint shift so PostgreSQL UNIQUE/PRIMARY KEY checks on
+// (archive_id, offset_ms) never collide mid-statement while preserving offset_ms >= 0.
+func (s *Store) ShiftArchiveOffsets(ctx context.Context, archiveID uuid.UUID, deltaMS int64) error {
+	if deltaMS == 0 {
+		return nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db: shift archive offsets begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	absDelta := deltaMS
+	if absDelta < 0 {
+		absDelta = -absDelta
+	}
+
+	var maxChapterOffset int64
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(offset_ms), 0)
+		FROM archive_chapters
+		WHERE archive_id = $1
+	`, archiveID).Scan(&maxChapterOffset); err != nil {
+		return fmt.Errorf("db: read max chapter offset for archive %s: %w", archiveID, err)
+	}
+	chapterStage := maxChapterOffset + absDelta + 1
+	if _, err := tx.Exec(ctx, `
+		UPDATE archive_chapters
+		SET offset_ms = offset_ms + $2
+		WHERE archive_id = $1
+	`, archiveID, chapterStage); err != nil {
+		return fmt.Errorf("db: stage chapter offset shift for archive %s: %w", archiveID, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE archive_chapters
+		SET offset_ms = offset_ms - $2
+		WHERE archive_id = $1
+	`, archiveID, chapterStage-deltaMS); err != nil {
+		return fmt.Errorf("db: apply chapter offset shift for archive %s: %w", archiveID, err)
+	}
+
+	var maxSampleOffset int64
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(offset_ms), 0)
+		FROM archive_viewer_samples
+		WHERE archive_id = $1
+	`, archiveID).Scan(&maxSampleOffset); err != nil {
+		return fmt.Errorf("db: read max viewer sample offset for archive %s: %w", archiveID, err)
+	}
+	sampleStage := maxSampleOffset + absDelta + 1
+	if _, err := tx.Exec(ctx, `
+		UPDATE archive_viewer_samples
+		SET offset_ms = offset_ms + $2
+		WHERE archive_id = $1
+	`, archiveID, sampleStage); err != nil {
+		return fmt.Errorf("db: stage viewer sample offset shift for archive %s: %w", archiveID, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE archive_viewer_samples
+		SET offset_ms = offset_ms - $2
+		WHERE archive_id = $1
+	`, archiveID, sampleStage-deltaMS); err != nil {
+		return fmt.Errorf("db: apply viewer sample offset shift for archive %s: %w", archiveID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("db: shift archive offsets commit tx: %w", err)
+	}
+	return nil
+}
+
 // ReplaceArchiveChapters atomically replaces all chapters for an archive (used by VOD backfill).
 func (s *Store) ReplaceArchiveChapters(ctx context.Context, archiveID uuid.UUID, chapters []ArchiveChapter) error {
 	tx, err := s.pool.Begin(ctx)

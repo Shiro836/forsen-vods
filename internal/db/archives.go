@@ -17,7 +17,8 @@ const archiveSelectColumns = `
 	duration_ms, source_size_bytes, archived_size_bytes,
 	hls_h264_key, hls_av1_key, segment_index_key, thumbs_vtt_key,
 	emote_manifest_key, chat_chunk_count, muted_segments, has_ad_warning,
-	h264_deleted_at, error_message, created_at, updated_at
+	h264_deleted_at, error_message, links_scan_status, links_scan_warning,
+	created_at, updated_at
 `
 
 // CreateArchiveParams holds inputs for inserting a new archive row.
@@ -65,6 +66,19 @@ type PromoteAV1Params struct {
 	AvgVMAF           *float32
 }
 
+// StitchArchiveUpdateParams holds inputs for updating an archive after lossless VOD gap stitching.
+type StitchArchiveUpdateParams struct {
+	ArchiveID       uuid.UUID
+	StartedAt       time.Time
+	EndedAt         time.Time
+	DurationMS      int64
+	SourceSizeBytes int64
+	ChatChunkCount  int
+	MutedSegments   []MutedSegment
+	HLSH264Key      string
+	SegmentIndexKey string
+}
+
 func scanArchive(row pgx.Row) (*Archive, error) {
 	var a Archive
 	var mutedRaw []byte
@@ -94,6 +108,8 @@ func scanArchive(row pgx.Row) (*Archive, error) {
 		&a.HasAdWarning,
 		&a.H264DeletedAt,
 		&a.ErrorMessage,
+		&a.LinksScanStatus,
+		&a.LinksScanWarning,
 		&a.CreatedAt,
 		&a.UpdatedAt,
 	)
@@ -398,6 +414,37 @@ func (s *Store) UpdateArchiveVODLink(ctx context.Context, id uuid.UUID, vodID st
 	return nil
 }
 
+// UpdateArchiveAfterStitch updates timeline, byte size, chat chunk count, muted segments,
+// and H.264 HLS keys on an archive after lossless VOD gap stitching.
+func (s *Store) UpdateArchiveAfterStitch(ctx context.Context, p StitchArchiveUpdateParams) error {
+	mutedJSON, err := marshalMutedSegments(p.MutedSegments)
+	if err != nil {
+		return err
+	}
+
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE archives
+		SET started_at = $2,
+		    ended_at = $3,
+		    duration_ms = $4,
+		    source_size_bytes = $5,
+		    chat_chunk_count = $6,
+		    muted_segments = $7,
+		    hls_h264_key = $8,
+		    segment_index_key = $9,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, p.ArchiveID, p.StartedAt.UTC(), p.EndedAt.UTC(), p.DurationMS, p.SourceSizeBytes,
+		p.ChatChunkCount, mutedJSON, p.HLSH264Key, p.SegmentIndexKey)
+	if err != nil {
+		return fmt.Errorf("db: update archive after stitch %s: %w", p.ArchiveID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: update archive after stitch %s: %w", p.ArchiveID, ErrNotFound)
+	}
+	return nil
+}
+
 // SetArchiveAdWarning flags or clears the ad warning indicator on an archive.
 func (s *Store) SetArchiveAdWarning(ctx context.Context, id uuid.UUID, hasWarning bool) error {
 	tag, err := s.pool.Exec(ctx, `
@@ -465,6 +512,60 @@ func (s *Store) MarkH264Deleted(ctx context.Context, id uuid.UUID) error {
 		return fmt.Errorf("db: mark h264 deleted %s: %w", id, ErrNotFound)
 	}
 	return nil
+}
+
+// UpdateArchiveLinksScanStatus updates the links extraction scan status and warning text on an archive.
+func (s *Store) UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE archives
+		SET links_scan_status = $2,
+		    links_scan_warning = $3,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, archiveID, status, warning)
+	if err != nil {
+		return fmt.Errorf("db: update archive links scan status %s: %w", archiveID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: update archive links scan status %s: %w", archiveID, ErrNotFound)
+	}
+	return nil
+}
+
+// ListArchivesWithLinkWarnings returns archives whose links scan resulted in a warning or failure,
+// ordered by started_at descending.
+func (s *Store) ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]Archive, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	query := `
+		SELECT ` + archiveSelectColumns + `
+		FROM archives
+		WHERE links_scan_status IN ('warning', 'failed')
+		ORDER BY started_at DESC
+		LIMIT $1
+	`
+	rows, err := s.pool.Query(ctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("db: list archives with link warnings: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Archive
+	for rows.Next() {
+		a, err := scanArchive(rows)
+		if err != nil {
+			return nil, fmt.Errorf("db: scan link warning archive: %w", err)
+		}
+		out = append(out, *a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate link warning archives: %w", err)
+	}
+	return out, nil
 }
 
 // ListH264EligibleForCleanup returns AV1-ready archives whose raw H.264 source

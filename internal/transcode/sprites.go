@@ -32,6 +32,25 @@ const (
 // 25-minute batches (without staging the full VOD), uploads each sheet and
 // thumbs.vtt to MinIO, and records the VTT key in PostgreSQL.
 func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segIdx *storage.SegmentIndex, onProgress ...func(done, total int)) (string, error) {
+	var progressCb func(done, total int, msg string)
+	if len(onProgress) > 0 && onProgress[0] != nil {
+		legacy := onProgress[0]
+		progressCb = func(done, total int, _ string) {
+			legacy(done, total)
+		}
+	}
+	return w.GenerateSpritesWithProgress(ctx, archive, segIdx, progressCb)
+}
+
+// GenerateSpritesWithProgress generates 10x10 160x90 hover-scrubbing WebP sprite sheets
+// in 25-minute batches and reports live sheet progress through onProgress without
+// requiring a legacy transcode_jobs row.
+func (w *Worker) GenerateSpritesWithProgress(
+	ctx context.Context,
+	archive *db.Archive,
+	segIdx *storage.SegmentIndex,
+	onProgress func(done, total int, msg string),
+) (string, error) {
 	if archive == nil {
 		return "", fmt.Errorf("transcode: generate sprites: archive is nil")
 	}
@@ -81,12 +100,8 @@ func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segId
 		}
 	}
 
-	var reportProgress func(done, total int)
-	if len(onProgress) > 0 {
-		reportProgress = onProgress[0]
-	}
-	if reportProgress != nil {
-		reportProgress(0, numBatches)
+	if onProgress != nil {
+		onProgress(0, numBatches, fmt.Sprintf("Generating hover sprites (0/%d sheets)", numBatches))
 	}
 
 	w.logger.Info("starting sprite generation",
@@ -171,8 +186,8 @@ func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segId
 				}
 
 				done := int(doneCnt.Add(1))
-				if reportProgress != nil {
-					reportProgress(done, numBatches)
+				if onProgress != nil {
+					onProgress(done, numBatches, fmt.Sprintf("Generating hover sprites (%d/%d sheets)", done, numBatches))
 				}
 			}
 		}()
@@ -184,6 +199,10 @@ func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segId
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+
+	if onProgress != nil {
+		onProgress(numBatches, numBatches, "Uploading hover sprite manifest")
 	}
 
 	vttContent := buildVTT(archive.ID.String(), totalDurationMS, intervalSec)

@@ -1,81 +1,18 @@
-{{define "title"}}Recent Clips &middot; forsen-vods{{end}}
+{{define "title"}}Recent Clips &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-clips{{end}}
 
 {{define "content"}}
-<div class="container">
-  <div class="page-head">
-    <div>
-      <h1 class="page-title">Recent Clips</h1>
-      <p class="page-subtitle">Public VOD clips exported in Fast Copy or Frame-Accurate 1080p H.264 mode. Clips are retained for {{.ClipRetentionHours}} hours.</p>
-    </div>
-    <a class="btn btn-secondary" href="/vods">Browse VODs</a>
+<div class="page-head">
+  <div class="page-head-inline">
+    <h1 class="page-title">Recent Clips</h1>
+    <span class="page-meta tabular-nums">Retained {{.ClipRetentionHours}}h</span>
   </div>
+  <a class="btn btn-secondary btn-sm" href="/vods">Browse VODs</a>
+</div>
 
-  {{if eq (len .Clips) 0}}
-  <section class="empty-state" aria-label="No recent clips">
-    <h2 class="empty-title">No clips exported yet</h2>
-    <p class="empty-copy">Open any VOD and use the built-in VOD Cutter below the player to cut a clip.</p>
-    <a class="btn btn-primary" href="/vods">Explore VODs</a>
-  </section>
-  {{else}}
-  <div class="table-wrap">
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Status</th>
-          <th scope="col">VOD</th>
-          <th scope="col">Range</th>
-          <th scope="col">Duration</th>
-          <th scope="col">Mode</th>
-          <th scope="col">Size</th>
-          <th scope="col">Created</th>
-          <th scope="col">Action</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{range .Clips}}
-        <tr>
-          <td>
-            {{- if eq .Job.Status "ready" -}}
-            <span class="badge badge-success">Ready</span>
-            {{- else if eq .Job.Status "running" -}}
-            <span class="badge badge-accent">Running</span>
-            {{- else if eq .Job.Status "queued" -}}
-            <span class="badge badge-info">Queued</span>
-            {{- else -}}
-            <span class="badge badge-danger" title="{{.Job.ErrorMessage}}">Failed</span>
-            {{- end -}}
-          </td>
-          <td class="cell-title">
-            <a href="/vod/{{.Job.ArchiveID}}?t={{div64 .Job.StartMS 1000}}">{{if .ArchiveTitle}}{{.ArchiveTitle}}{{else}}{{.Job.ArchiveID}}{{end}}</a>
-          </td>
-          <td class="tabular-nums">
-            {{formatTimeHMS .Job.StartMS}} &ndash; {{formatTimeHMS .Job.EndMS}}
-          </td>
-          <td class="tabular-nums">{{formatDuration (sub64 .Job.EndMS .Job.StartMS)}}</td>
-          <td>
-            <span class="badge {{if eq .Job.Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">
-              {{if eq .Job.Mode "h264"}}H.264 Exact{{else}}Fast Copy{{end}}
-            </span>
-          </td>
-          <td class="tabular-nums">
-            {{if gt .Job.FileSizeBytes 0}}{{formatBytes .Job.FileSizeBytes}}{{else}}&mdash;{{end}}
-          </td>
-          <td class="tabular-nums">{{formatDateTime .Job.CreatedAt}}</td>
-          <td>
-            {{- if eq .Job.Status "ready" -}}
-            <a class="btn btn-primary btn-sm" href="/clips/{{.Job.ID}}/download" download>Download</a>
-            {{- else if eq .Job.Status "failed" -}}
-            <span class="text-danger">{{if .Job.ErrorMessage}}{{truncate .Job.ErrorMessage 48}}{{else}}Failed{{end}}</span>
-            {{- else -}}
-            <span class="text-muted">Processing&hellip;</span>
-            {{- end -}}
-          </td>
-        </tr>
-        {{end}}
-      </tbody>
-    </table>
-  </div>
-  {{end}}
+<div id="clips-table-sse"
+     hx-ext="sse"
+     sse-connect="/sse?topic=clips">
+  {{template "clips_table" .}}
 </div>
 {{end}}

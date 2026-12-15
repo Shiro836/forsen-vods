@@ -1,0 +1,42 @@
+{{define "title"}}Links &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-links{{end}}
+
+{{define "content"}}
+<search class="filter-bar">
+  <form class="filter-form"
+        action="/links"
+        method="GET"
+        hx-get="/links"
+        hx-target="#links-grid-partial"
+        hx-swap="outerHTML"
+        hx-push-url="true"
+        hx-trigger="submit, change from:select">
+    <div class="filter-field filter-search">
+      <label class="sr-only" for="filter-links-q">Search links, channels, tags, or streams</label>
+      <input id="filter-links-q"
+             class="input"
+             type="search"
+             name="q"
+             value="{{.FilterQuery}}"
+             placeholder="Search links, channels, tags, or streams..."
+             hx-get="/links"
+             hx-trigger="input changed delay:250ms, search"
+             hx-include="closest form"
+             hx-target="#links-grid-partial"
+             hx-swap="outerHTML"
+             hx-push-url="true">
+    </div>
+
+    <div class="filter-field filter-kind">
+      <label class="sr-only" for="filter-kind">Filter by type</label>
+      <select id="filter-kind" class="select" name="kind">
+        <option value="all"{{if or (eq .FilterKind "") (eq .FilterKind "all")}} selected{{end}}>All Types</option>
+        <option value="youtube"{{if eq .FilterKind "youtube"}} selected{{end}}>YouTube</option>
+        <option value="custom"{{if eq .FilterKind "custom"}} selected{{end}}>Custom</option>
+      </select>
+    </div>
+  </form>
+</search>
+
+{{template "links_grid" .}}
+{{end}}

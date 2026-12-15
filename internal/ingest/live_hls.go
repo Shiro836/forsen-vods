@@ -57,24 +57,27 @@ func (e *httpStatusError) Error() string {
 
 // LiveRecorderConfig configures a LiveRecorder instance.
 type LiveRecorderConfig struct {
-	Config            config.Config
-	DB                *db.Store
-	Store             *storage.Client
-	GQL               *twitch.GQLClient
-	HTTPClient        *http.Client
-	Logger            *slog.Logger
-	Stream            *twitch.Stream
-	ResumeArchive     *db.Archive
-	ResumeArchiveID   uuid.UUID
-	OnArchiveRecorded func(uuid.UUID)
-	ChatChunkCount    func() int
-	StopChat          func(context.Context) int
+	Config              config.Config
+	DB                  *db.Store
+	Store               *storage.Client
+	GQL                 *twitch.GQLClient
+	HTTPClient          *http.Client
+	Logger              *slog.Logger
+	Stream              *twitch.Stream
+	ResumeArchive       *db.Archive
+	ResumeArchiveID     uuid.UUID
+	OnArchiveRecorded   func(uuid.UUID)
+	OnStateChange       func(string)
+	SkipLegacyTranscode bool
+	ChatChunkCount      func() int
+	StopChat            func(context.Context) int
 }
 
 // LiveRunResult summarizes how a LiveRecorder.Run invocation terminated.
 type LiveRunResult struct {
 	ArchiveID   uuid.UUID
 	StreamID    string
+	Title       string
 	Finalized   bool
 	Interrupted bool
 	DurationMS  int64
@@ -84,24 +87,26 @@ type LiveRunResult struct {
 // LiveRecorder captures a live 1080p ad-free Twitch HLS stream directly to MinIO
 // without remuxing or root-filesystem staging, and implements chat.OffsetClock.
 type LiveRecorder struct {
-	cfg               config.Config
-	db                *db.Store
-	store             *storage.Client
-	gql               *twitch.GQLClient
-	httpClient        *http.Client
-	logger            *slog.Logger
-	stream            *twitch.Stream
-	resumeArchive     *db.Archive
-	resumeArchiveID   uuid.UUID
-	onArchiveRecorded func(uuid.UUID)
-	chatChunkCountFn  func() int
-	stopChatFn        func(context.Context) int
+	cfg                 config.Config
+	db                  *db.Store
+	store               *storage.Client
+	gql                 *twitch.GQLClient
+	httpClient          *http.Client
+	logger              *slog.Logger
+	stream              *twitch.Stream
+	resumeArchive       *db.Archive
+	resumeArchiveID     uuid.UUID
+	onArchiveRecorded   func(uuid.UUID)
+	skipLegacyTranscode bool
+	chatChunkCountFn    func() int
+	stopChatFn          func(context.Context) int
 
 	// Atomic / concurrency-safe state read by chat.OffsetClock and LiveSnapshot.
-	recordedMS   atomic.Int64
-	hasAdWarning atomic.Bool
-	stateMu      sync.RWMutex
-	state        string
+	recordedMS    atomic.Int64
+	hasAdWarning  atomic.Bool
+	stateMu       sync.RWMutex
+	state         string
+	onStateChange func(string)
 
 	// Recording session state (owned by Prepare/Run goroutine after Prepare returns).
 	archive                *db.Archive
@@ -137,20 +142,22 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 	}
 
 	return &LiveRecorder{
-		cfg:               cfg.Config,
-		db:                cfg.DB,
-		store:             cfg.Store,
-		gql:               cfg.GQL,
-		httpClient:        httpClient,
-		logger:            logger.With("component", "live_hls"),
-		stream:            cfg.Stream,
-		resumeArchive:     cfg.ResumeArchive,
-		resumeArchiveID:   cfg.ResumeArchiveID,
-		onArchiveRecorded: cfg.OnArchiveRecorded,
-		chatChunkCountFn:  cfg.ChatChunkCount,
-		stopChatFn:        cfg.StopChat,
-		state:             StateOffline,
-		deduper:           NewSegmentDeduper(defaultDeduperRingSize),
+		cfg:                 cfg.Config,
+		db:                  cfg.DB,
+		store:               cfg.Store,
+		gql:                 cfg.GQL,
+		httpClient:          httpClient,
+		logger:              logger.With("component", "live_hls"),
+		stream:              cfg.Stream,
+		resumeArchive:       cfg.ResumeArchive,
+		resumeArchiveID:     cfg.ResumeArchiveID,
+		onArchiveRecorded:   cfg.OnArchiveRecorded,
+		skipLegacyTranscode: cfg.SkipLegacyTranscode,
+		chatChunkCountFn:    cfg.ChatChunkCount,
+		stopChatFn:          cfg.StopChat,
+		state:               StateOffline,
+		onStateChange:       cfg.OnStateChange,
+		deduper:             NewSegmentDeduper(defaultDeduperRingSize),
 	}, nil
 }
 
@@ -167,10 +174,23 @@ func (r *LiveRecorder) State() string {
 	return r.state
 }
 
+// SetOnStateChange registers a callback invoked whenever the recorder transitions
+// between offline, recording, and grace_period states.
+func (r *LiveRecorder) SetOnStateChange(fn func(string)) {
+	r.stateMu.Lock()
+	r.onStateChange = fn
+	r.stateMu.Unlock()
+}
+
 func (r *LiveRecorder) setState(st string) {
 	r.stateMu.Lock()
+	changed := r.state != st
 	r.state = st
+	cb := r.onStateChange
 	r.stateMu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
 }
 
 // HasAdWarning reports whether an ad-free assertion violation or stitched ad marker was observed.
@@ -1008,6 +1028,7 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 	res := LiveRunResult{
 		ArchiveID:  r.archive.ID,
 		StreamID:   streamID,
+		Title:      r.archive.Title,
 		Finalized:  true,
 		DurationMS: r.segIdx.TotalDurationMS,
 		TotalBytes: r.sourceSizeBytes,
@@ -1036,6 +1057,7 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 	// Close the last chapter's duration cleanly if one exists.
 	r.closeFinalChapter(finCtx, r.segIdx.TotalDurationMS)
 
+	skipTranscode := !r.cfg.TranscodeEnabled || r.skipLegacyTranscode
 	_, err := r.db.FinalizeRecording(finCtx, db.FinalizeRecordingParams{
 		ArchiveID:       r.archive.ID,
 		EndedAt:         time.Now().UTC(),
@@ -1045,7 +1067,7 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 		SegmentIndexKey: r.segmentIndexKey,
 		ChatChunkCount:  chatChunks,
 		TranscodePreset: r.cfg.SVTAV1Preset,
-		SkipTranscode:   !r.cfg.TranscodeEnabled,
+		SkipTranscode:   skipTranscode,
 	})
 	if err != nil {
 		return res, fmt.Errorf("ingest: finalize archive %s in DB: %w", r.archive.ID, err)
@@ -1057,7 +1079,7 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 		"duration_ms", r.segIdx.TotalDurationMS,
 		"source_size_bytes", r.sourceSizeBytes,
 		"chat_chunks", chatChunks,
-		"transcode_enqueued", r.cfg.TranscodeEnabled,
+		"transcode_enqueued", !skipTranscode,
 	)
 
 	if r.onArchiveRecorded != nil {
@@ -1113,6 +1135,7 @@ func (r *LiveRecorder) checkpointShutdown() (LiveRunResult, error) {
 	return LiveRunResult{
 		ArchiveID:   r.archive.ID,
 		StreamID:    derefString(r.archive.TwitchStreamID),
+		Title:       r.archive.Title,
 		Finalized:   false,
 		Interrupted: true,
 		DurationMS:  r.segIdx.TotalDurationMS,

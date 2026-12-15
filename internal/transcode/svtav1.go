@@ -16,6 +16,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -96,6 +97,28 @@ func (w *Worker) TranscodeArchiveAV1(
 		w.logger.Warn("failed to initialize transcode progress", "job_id", job.ID, "err", err)
 	}
 
+	hb, hasHB := jobs.HeartbeatFromContext(ctx)
+	reportHB := func(current, total, pct int, msg string) {
+		if !hasHB {
+			return
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		if err := hb(&jobs.JobProgress{
+			Current: current,
+			Total:   total,
+			Pct:     pct,
+			Message: msg,
+		}); err != nil && ctx.Err() == nil {
+			w.logger.Warn("failed to report AV1 DAG job heartbeat", "job_id", job.ID, "err", err)
+		}
+	}
+	reportHB(0, len(chunks), 0, fmt.Sprintf("Encoding AV1 chunk 0/%d", len(chunks)))
+
 	startTime := time.Now()
 	w.logger.Info("starting chapter-adaptive SVT-AV1 transcode",
 		"job_id", job.ID,
@@ -108,12 +131,13 @@ func (w *Worker) TranscodeArchiveAV1(
 		"fps", fps,
 	)
 
-	chunkOutputs, err := w.encodeChunksParallel(ctx, job, chunks, jobDir, isFMP4Source, sourceInitPath, preset, fps)
+	chunkOutputs, err := w.encodeChunksParallel(ctx, job, chunks, jobDir, isFMP4Source, sourceInitPath, preset, fps, reportHB)
 	if err != nil {
 		return err
 	}
 
 	// Stage 2b: Concatenate ordered chunks directly into CMAF HLS fMP4.
+	reportHB(len(chunks), len(chunks), 88, "Packaging CMAF fMP4")
 	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
 		return fmt.Errorf("transcode: scratch quota check before CMAF packaging: %w", err)
 	}
@@ -181,6 +205,7 @@ func (w *Worker) TranscodeArchiveAV1(
 	}
 
 	// Mandatory Verification Gate: ffprobe init.mp4 + seg_000000.m4s (and last segment) + total duration parity.
+	reportHB(len(chunks), len(chunks), 92, "Verifying 1080p60 AV1")
 	expectedDurationMS := segIdx.TotalDurationMS
 	if expectedDurationMS <= 0 {
 		expectedDurationMS = archive.DurationMS
@@ -202,6 +227,7 @@ func (w *Worker) TranscodeArchiveAV1(
 	}
 
 	// Upload CMAF fMP4 assets to MinIO under archives/{id}/av1/.
+	reportHB(len(chunks), len(chunks), 95, "Uploading to MinIO")
 	av1Prefix := fmt.Sprintf("archives/%s/av1", archive.ID)
 	initKey := av1Prefix + "/init.mp4"
 	playlistKey := av1Prefix + "/playlist.m3u8"
@@ -249,6 +275,14 @@ func (w *Worker) TranscodeArchiveAV1(
 		return fmt.Errorf("transcode: atomic DB promotion to AV1 failed: %w", err)
 	}
 
+	reportHB(len(chunks), len(chunks), 100, "Promoted to AV1")
+	w.publishArchiveUpdated(archive.ID, map[string]any{
+		"status":              db.StatusReady,
+		"active_codec":        db.CodecAV1,
+		"archived_size_bytes": archivedSizeBytes,
+		"reason":              "promoted_av1",
+	})
+
 	w.logger.Info("promoted archive to AV1",
 		"job_id", job.ID,
 		"archive_id", archive.ID,
@@ -269,6 +303,7 @@ func (w *Worker) encodeChunksParallel(
 	sourceInitPath string,
 	preset int,
 	fps float64,
+	reportHB func(current, total, pct int, msg string),
 ) ([]string, error) {
 	useNVENC := strings.EqualFold(strings.TrimSpace(w.cfg.TranscodeEncoder), "nvenc")
 	workerCount := w.cfg.TranscodeWorkers
@@ -336,6 +371,10 @@ func (w *Worker) encodeChunksParallel(
 				}
 				if err := w.store.UpdateTranscodeProgress(poolCtx, job.ID, len(chunks), done, pct); err != nil && poolCtx.Err() == nil {
 					w.logger.Warn("failed to update chunk progress", "job_id", job.ID, "chunks_done", done, "err", err)
+				}
+				if reportHB != nil {
+					hbPct := (done * 85) / len(chunks)
+					reportHB(done, len(chunks), hbPct, fmt.Sprintf("Encoding AV1 chunk %d/%d", done, len(chunks)))
 				}
 			}
 		}(slotGPU)

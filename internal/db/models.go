@@ -55,6 +55,24 @@ const (
 	ProviderTwitchBadge = "twitch_badge"
 )
 
+// Archive link kinds and sources.
+const (
+	LinkKindYouTube = "youtube"
+	LinkKindCustom  = "custom"
+
+	LinkSourceAuto   = "auto"
+	LinkSourceManual = "manual"
+)
+
+// Archive links scan statuses.
+const (
+	LinksScanPending   = "pending"
+	LinksScanOK        = "ok"
+	LinksScanWarning   = "warning"
+	LinksScanDismissed = "dismissed"
+	LinksScanFailed    = "failed"
+)
+
 // MutedSegment represents a muted audio range within a Twitch VOD.
 type MutedSegment struct {
 	OffsetMS   int64 `json:"offset_ms"`
@@ -88,6 +106,8 @@ type Archive struct {
 	HasAdWarning      bool           `json:"has_ad_warning"`
 	H264DeletedAt     *time.Time     `json:"h264_deleted_at,omitempty"`
 	ErrorMessage      string         `json:"error_message,omitempty"`
+	LinksScanStatus   string         `json:"links_scan_status"`
+	LinksScanWarning  string         `json:"links_scan_warning,omitempty"`
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
@@ -210,4 +230,53 @@ type GameOption struct {
 	GameID       string `json:"game_id"`
 	GameName     string `json:"game_name"`
 	ArchiveCount int    `json:"archive_count"`
+}
+
+// ArchiveLink represents a detected YouTube link or manually added custom segment
+// within an archive.
+type ArchiveLink struct {
+	ID           uuid.UUID `json:"id"`
+	ArchiveID    uuid.UUID `json:"archive_id"`
+	Kind         string    `json:"kind"`
+	Source       string    `json:"source"`
+	YouTubeID    string    `json:"youtube_id"`
+	URL          string    `json:"url"`
+	Title        string    `json:"title"`
+	ChannelName  string    `json:"channel_name"`
+	ChannelURL   string    `json:"channel_url"`
+	Tag          string    `json:"tag"`
+	ThumbnailKey string    `json:"thumbnail_key"`
+	StartMS      int64     `json:"start_ms"`
+	EndMS        int64     `json:"end_ms"`
+	WatchedMS    int64     `json:"watched_ms"`
+	YTDurationMS int64     `json:"yt_duration_ms"`
+	YTStartSec   int       `json:"yt_start_sec"`
+	CreatedBy    string    `json:"created_by"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// ArchiveLinkWithVOD combines an ArchiveLink with parent VOD metadata for the global links feed.
+type ArchiveLinkWithVOD struct {
+	ArchiveLink
+	ArchiveTitle     string    `json:"archive_title"`
+	ArchiveStartedAt time.Time `json:"archive_started_at"`
+	ArchiveStatus    string    `json:"archive_status"`
+}
+
+// LinkFilter controls search, filtering, and pagination in ListLinksFeed.
+type LinkFilter struct {
+	Query     string
+	Kind      string
+	ArchiveID *uuid.UUID
+	Page      int
+	PerPage   int
+}
+
+// LinkListResult holds a paginated list of archive links with parent VOD metadata.
+type LinkListResult struct {
+	Items      []ArchiveLinkWithVOD `json:"items"`
+	TotalCount int                  `json:"total_count"`
+	Page       int                  `json:"page"`
+	PerPage    int                  `json:"per_page"`
+	TotalPages int                  `json:"total_pages"`
 }

@@ -43,6 +43,12 @@ func TestDefaultsAndServeValidation(t *testing.T) {
 	if cfg.HTTPAddr != "127.0.0.1:8180" {
 		t.Errorf("HTTPAddr = %q, want 127.0.0.1:8180", cfg.HTTPAddr)
 	}
+	if cfg.MetricsAddr != ":8181" {
+		t.Errorf("MetricsAddr = %q, want :8181", cfg.MetricsAddr)
+	}
+	if cfg.GrafanaDashboardURL != "" {
+		t.Errorf("GrafanaDashboardURL = %q, want empty default", cfg.GrafanaDashboardURL)
+	}
 	if cfg.NginxAccelCachePrefix != "/_minio_cache" {
 		t.Errorf("NginxAccelCachePrefix = %q, want /_minio_cache", cfg.NginxAccelCachePrefix)
 	}
@@ -143,6 +149,18 @@ func TestValidateInvariants(t *testing.T) {
 			mode:   ModeServe,
 			mutate: func(c *Config) { c.NginxAccelCachePrefix = "_minio_cache" },
 			want:   "NGINX_ACCEL_CACHE_PREFIX",
+		},
+		{
+			name:   "reject invalid grafana dashboard url",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.GrafanaDashboardURL = "not-a-url" },
+			want:   "GRAFANA_DASHBOARD_URL",
+		},
+		{
+			name:   "reject non-http grafana dashboard url scheme",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.GrafanaDashboardURL = "javascript:alert(1)" },
+			want:   "GRAFANA_DASHBOARD_URL",
 		},
 	}
 

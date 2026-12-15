@@ -1,8 +1,27 @@
-{{define "title"}}{{if .Archive.Title}}{{.Archive.Title}}{{else}}VOD{{end}} &middot; forsen-vods{{end}}
+{{define "title"}}{{if .Archive.Title}}{{.Archive.Title}}{{else}}VOD{{end}} &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-vod{{end}}
+{{define "layout_mode"}}full{{end}}
 
 {{define "head_extra"}}
 <script defer src="/static/vendor/hls.min.js?v={{.AssetVersion}}"></script>
+{{end}}
+
+{{define "shell"}}
+<main id="main-content" class="watch-page-shell">
+  <div class="watch-topbar">
+    <nav class="watch-breadcrumb" aria-label="Breadcrumb">
+      <a class="watch-back-link" href="/vods">&larr; Back to VODs</a>
+    </nav>
+    <div class="watch-topbar-links">
+      <a class="watch-nav-link" href="/links">Links</a>
+      <a class="watch-nav-link" href="/clips">Clips</a>
+      {{if and .User .User.IsAdmin}}
+      <a class="watch-nav-link" href="/admin">Admin</a>
+      {{end}}
+    </div>
+  </div>
+  {{block "content" .}}{{end}}
+</main>
 {{end}}
 
 {{define "content"}}
@@ -131,60 +150,73 @@
       </div>
     </section>
 
+    <div id="segment-focus-bar" class="segment-focus-bar"{{if not .ActiveLink}} hidden{{end}} role="region" aria-label="Segment focus mode">
+      <div class="segment-focus-info">
+        <span class="badge badge-accent segment-focus-badge">Watching</span>
+        <span id="segment-focus-title" class="segment-focus-title">{{if .ActiveLink}}{{.ActiveLink.Title}}{{end}}</span>
+        <span id="segment-focus-meta" class="segment-focus-meta tabular-nums">
+          {{- if .ActiveLink -}}
+            {{- if gt .ActiveLink.YTDurationMS 0 -}}
+              Watched {{formatClockMS .ActiveLink.WatchedMS}} / {{formatClockMS .ActiveLink.YTDurationMS}}
+            {{- else -}}
+              Watched {{formatClockMS .ActiveLink.WatchedMS}}
+            {{- end -}}
+          {{- end -}}
+        </span>
+      </div>
+      <div class="segment-focus-actions">
+        <button id="btn-segment-prev" type="button" class="btn btn-sm"{{if not .PrevLink}} disabled{{end}} title="Previous link/segment">&#9664; Prev</button>
+        <button id="btn-segment-next" type="button" class="btn btn-sm"{{if not .NextLink}} disabled{{end}} title="Next link/segment">Next &#9654;</button>
+        <a id="btn-segment-external"
+           class="btn btn-sm"
+           href="{{if and .ActiveLink .ActiveLink.URL}}{{.ActiveLink.URL}}{{else}}#{{end}}"
+           target="_blank"
+           rel="noopener noreferrer"
+           {{if or (not .ActiveLink) (eq .ActiveLink.URL "")}}hidden{{end}}>YouTube &#8599;</a>
+        <button id="btn-exit-segment-focus" type="button" class="btn btn-sm btn-full-vod">Full VOD</button>
+      </div>
+    </div>
+
     <div class="watch-details">
       <header class="vod-header">
         <div class="vod-header-main">
           <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
-          <div class="vod-meta-row">
+          <div class="vod-meta-row tabular-nums">
             <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDateTime .Archive.StartedAt}}</time>
             <span aria-hidden="true">&middot;</span>
-            <span class="tabular-nums">{{formatDuration .Archive.DurationMS}}</span>
+            <span>{{formatDuration .Archive.DurationMS}}</span>
             <span aria-hidden="true">&middot;</span>
-            <span class="badge badge-quality tabular-nums">{{.Archive.Width}}&times;{{.Archive.Height}} @ {{formatFPS .Archive.FPS}}fps</span>
-            {{if eq .Archive.ActiveCodec "av1"}}
-            <span class="badge badge-av1">AV1</span>
-            {{else}}
-            <span class="badge badge-h264">H.264</span>
-            {{end}}
-            {{if eq .Archive.Status "recording"}}
-            <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE DVR</span>
-            {{else if eq .Archive.Status "transcoding"}}
-            <span class="badge badge-info">Transcoding to AV1</span>
-            {{end}}
-            {{if .Archive.HasAdWarning}}
-            <span class="badge badge-warn">Ad-Free Check Warning</span>
-            {{end}}
-            {{if gt (len .Archive.MutedSegments) 0}}
-            <span class="badge badge-muted">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
-            {{end}}
+            <span class="vod-meta-tech">{{.Archive.Height}}p{{formatFPS .Archive.FPS}} {{if eq .Archive.ActiveCodec "av1"}}AV1{{else}}H.264{{end}}</span>
+            {{- if gt (len .Archive.MutedSegments) 0 -}}
+            <span aria-hidden="true">&middot;</span>
+            <span class="vod-muted-note">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
+            {{- end -}}
+            {{- if eq .Archive.Status "recording" -}}
+            <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span>
+            {{- else if eq .Archive.Status "transcoding" -}}
+            <span class="badge badge-info">Transcoding</span>
+            {{- end -}}
+            {{- if .Archive.HasAdWarning -}}
+            <span class="badge badge-warn">Ad Warning</span>
+            {{- end -}}
           </div>
         </div>
 
         <div class="vod-stats-row tabular-nums">
           {{if gt .PeakViewers 0}}
-          <div class="stat-chip">
-            <span class="stat-label">Peak</span>
-            <strong>{{formatCount .PeakViewers}}</strong>
-          </div>
+          <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
           {{end}}
           {{if gt .AvgViewers 0}}
-          <div class="stat-chip">
-            <span class="stat-label">Avg</span>
-            <strong>{{formatCount .AvgViewers}}</strong>
-          </div>
+          <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
           {{end}}
           {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
-          <div class="stat-chip">
-            <span class="stat-label">Archived</span>
-            <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
+          <span class="vod-stat">
+            <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
             {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
             {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
-          </div>
+          </span>
           {{else if gt .Archive.SourceSizeBytes 0}}
-          <div class="stat-chip">
-            <span class="stat-label">Source</span>
-            <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong>
-          </div>
+          <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
           {{end}}
         </div>
       </header>
@@ -223,11 +255,111 @@
       </section>
       {{end}}
 
+      {{if or (gt (len .Links) 0) (and .User .User.IsAdmin)}}
+      <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading">
+        <div class="panel-head-row">
+          <h2 id="vod-links-heading" class="panel-title">Links &amp; Segments ({{len .Links}})</h2>
+        </div>
+
+        {{if gt (len .Links) 0}}
+        <ul id="vod-links-list" class="vod-links-list">
+          {{range .Links}}
+          <li class="vod-link-row{{if eq $.ActiveLinkID .ID.String}} is-active{{end}}" id="vod-link-row-{{.ID}}" data-link-id="{{.ID}}">
+            <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
+              <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
+              <span class="vod-link-body">
+                <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
+                <span class="vod-link-sub">
+                  {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
+                  &nbsp;&middot;&nbsp;
+                  <span class="tabular-nums">
+                    {{- if gt .YTDurationMS 0 -}}
+                      Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
+                    {{- else -}}
+                      Watched {{formatClockMS .WatchedMS}}
+                    {{- end -}}
+                  </span>
+                </span>
+              </span>
+            </button>
+            <div class="vod-link-row-actions">
+              {{if .URL}}
+              <a class="btn btn-sm" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">YouTube &#8599;</a>
+              {{end}}
+              {{if and $.User $.User.IsAdmin}}
+              <button type="button"
+                      class="btn btn-danger btn-sm"
+                      title="Delete segment"
+                      aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
+                      hx-post="/admin/segments/{{.ID}}/delete"
+                      hx-target="#vod-link-row-{{.ID}}"
+                      hx-swap="outerHTML"
+                      hx-confirm="Delete this link/segment?">&times;</button>
+              {{end}}
+            </div>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p class="panel-copy">No links or segments added to this VOD yet.</p>
+        {{end}}
+
+        {{if and .User .User.IsAdmin}}
+        <details class="panel-details">
+          <summary>+ Add Custom Segment</summary>
+          <form id="vod-add-segment-form"
+                class="segment-add-form"
+                action="/admin/segments"
+                method="POST"
+                hx-post="/admin/segments"
+                hx-target="#vod-add-segment-result"
+                hx-swap="innerHTML">
+            <input type="hidden" name="archive_id" value="{{.Archive.ID}}">
+            <div class="segment-form-grid">
+              <div class="form-group">
+                <label class="label" for="seg-title">Title (optional if YouTube URL)</label>
+                <input id="seg-title" class="input" type="text" name="title" placeholder="e.g. Game Showcase or leave blank for YT">
+              </div>
+              <div class="form-group">
+                <label class="label" for="seg-url">URL (optional)</label>
+                <input id="seg-url" class="input" type="url" name="url" placeholder="https://www.youtube.com/watch?v=...">
+              </div>
+              <div class="form-group form-group-tag">
+                <label class="label" for="seg-tag">Tag (optional)</label>
+                <input id="seg-tag" class="input" type="text" name="tag" placeholder="Event, Showcase, Highlight">
+              </div>
+            </div>
+            <div class="segment-time-row">
+              <div class="bound-group">
+                <label class="label" for="seg-start-time">Start</label>
+                <div class="bound-input-row">
+                  <input id="seg-start-time" class="input tabular-nums" type="text" name="start_time" placeholder="HH:MM:SS" required>
+                  <button type="button" class="btn btn-sm" data-fill-current-time="seg-start-time">Use current time</button>
+                </div>
+              </div>
+              <div class="bound-group">
+                <label class="label" for="seg-end-time">End</label>
+                <div class="bound-input-row">
+                  <input id="seg-end-time" class="input tabular-nums" type="text" name="end_time" placeholder="HH:MM:SS" required>
+                  <button type="button" class="btn btn-sm" data-fill-current-time="seg-end-time">Use current time</button>
+                </div>
+              </div>
+              <div class="form-group-btn">
+                <button type="submit" class="btn">Save Segment</button>
+              </div>
+            </div>
+          </form>
+          <div id="vod-add-segment-result"></div>
+        </details>
+        {{end}}
+      </section>
+      {{end}}
+
       <section id="cutter-panel" class="panel cutter-panel" aria-labelledby="cutter-heading">
         <div class="panel-head-row">
           <div>
-            <h2 id="cutter-heading" class="panel-title">VOD Cutter</h2>
-            <p class="panel-copy">Cut any range directly to MP4. Use <kbd>[</kbd> and <kbd>]</kbd> while watching or drag handles on the timeline.</p>
+            <h2 id="cutter-heading" class="panel-title">Cut Clip</h2>
+            <p class="panel-copy">Press <kbd>[</kbd> / <kbd>]</kbd> or drag handles on the timeline.</p>
           </div>
           <button id="btn-preview-range" type="button" class="btn btn-secondary btn-sm">Jump to Start</button>
         </div>
@@ -255,7 +387,7 @@
                        placeholder="HH:MM:SS"
                        inputmode="numeric"
                        aria-describedby="clip-range-summary">
-                <button id="btn-set-start" type="button" class="btn btn-secondary btn-sm" title="Set start to current playback time ([)">Set Start [</button>
+                <button id="btn-set-start" type="button" class="btn btn-secondary btn-sm" title="Set start to current playback time ([)">Set [</button>
               </div>
             </div>
 
@@ -270,7 +402,7 @@
                        placeholder="HH:MM:SS"
                        inputmode="numeric"
                        aria-describedby="clip-range-summary">
-                <button id="btn-set-end" type="button" class="btn btn-secondary btn-sm" title="Set end to current playback time (])">Set End ]</button>
+                <button id="btn-set-end" type="button" class="btn btn-secondary btn-sm" title="Set end to current playback time (])">Set ]</button>
               </div>
             </div>
 
@@ -282,16 +414,16 @@
           </div>
 
           <fieldset class="mode-fieldset">
-            <legend class="label">Output Format</legend>
+            <legend class="label">Format</legend>
             <div class="mode-grid">
               <label class="mode-option">
                 <input type="radio" name="mode" value="copy" checked>
                 <span class="mode-body">
                   <span class="mode-title">
                     {{upper .Archive.ActiveCodec}} MP4
-                    <span class="badge badge-av1">Instant &middot; Lossless</span>
+                    <span class="badge badge-av1">Instant</span>
                   </span>
-                  <span class="mode-desc">Direct stream copy with MP4 edit-list trimming (no re-encode, no length limit). Plays in Chrome, Firefox, VLC, Telegram &amp; Discord.</span>
+                  <span class="mode-desc">Lossless stream copy. Plays in Chrome, Firefox, VLC, Telegram &amp; Discord.</span>
                 </span>
               </label>
 
@@ -302,7 +434,7 @@
                     H.264 MP4
                     <span class="badge badge-h264">Universal</span>
                   </span>
-                  <span class="mode-desc">Full 1080p GPU re-encode + AAC 192k (no length limit). Zero pre-roll, guaranteed playback on older iPhones/Safari, Twitter/X &amp; video editors.</span>
+                  <span class="mode-desc">Frame-accurate 1080p GPU re-encode for Safari, iOS, X &amp; editors.</span>
                 </span>
               </label>
             </div>
@@ -349,8 +481,8 @@
           <svg class="viewer-sparkline" viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Viewer count over broadcast duration">
             <defs>
               <linearGradient id="viewer-grad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#9147ff" stop-opacity="0.45"/>
-                <stop offset="100%" stop-color="#9147ff" stop-opacity="0.02"/>
+                <stop offset="0%" stop-color="#9146ff" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#9146ff" stop-opacity="0.02"/>
               </linearGradient>
             </defs>
             <polygon points="{{.ViewerAreaPoints}}" fill="url(#viewer-grad)"/>
@@ -369,7 +501,7 @@
         <span id="chat-status-badge" class="chat-status-text">
           {{if .ChatManifestURL}}Syncing&hellip;{{else}}Unavailable{{end}}
         </span>
-        <button id="btn-close-chat" type="button" class="ctrl-btn ctrl-btn-xs" aria-label="Collapse chat">
+        <button id="btn-close-chat" type="button" class="ctrl-btn ctrl-btn-xs chat-close-btn" aria-label="Collapse chat">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M18 6L6 18M6 6l12 12"/>
           </svg>
@@ -391,7 +523,7 @@
   <div class="dialog-head">
     <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
     <form method="dialog">
-      <button type="submit" class="ctrl-btn" aria-label="Close shortcuts dialog">&times;</button>
+      <button type="submit" class="btn-1 dialog-close-btn" aria-label="Close shortcuts dialog">&times;</button>
     </form>
   </div>
   <dl class="shortcuts-list">

@@ -27,7 +27,11 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
@@ -61,6 +65,10 @@ func run(args []string) int {
 		return exitOnErr(runMigrate(args[1:]))
 	case "backfill":
 		return exitOnErr(runBackfill(args[1:]))
+	case "stitch":
+		return exitOnErr(runStitch(args[1:]))
+	case "extract-links":
+		return exitOnErr(runExtractLinks(args[1:]))
 	case "import-chat":
 		return exitOnErr(runImportChat(args[1:]))
 	case "transcode":
@@ -97,7 +105,9 @@ Commands:
   serve       Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
   migrate     Apply pending embedded PostgreSQL migrations and exit
   backfill    Import past Twitch archive VODs (1080p source, chapters, chat replay)
-  import-chat Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
+  stitch        Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
+  extract-links Scan Just Chatting (or full VOD) for reacted YouTube links via OCR + YouTube API
+  import-chat   Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   transcode   Manually run sprite generation and SVT-AV1 transcode for one archive
   bench       Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
   reap        One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
@@ -254,6 +264,46 @@ func (a *ingestWebAdapter) TriggerBackfill(_ context.Context, vodID string, limi
 	return nil
 }
 
+func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueBackfillBatch(ctx, vodID, limit, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueStitchBatch(ctx, archiveID, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueTranscodeBatch(ctx, archiveID, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueExtractLinksBatch(ctx, archiveID, fullVOD, createdBy)
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -347,9 +397,29 @@ func runServe(args []string) error {
 		return fmt.Errorf("serve: init twitch gql client: %w", err)
 	}
 
+	eventBus := events.NewBus()
+	defer eventBus.Close()
+
+	jobRepo := jobs.NewPGRepo(store.Pool())
+	jobSvc := jobs.NewService(jobRepo, eventBus)
+	if dagReset, err := jobSvc.ResetOrphanedJobs(startupCtx); err != nil {
+		return fmt.Errorf("serve: reset orphaned DAG jobs: %w", err)
+	} else if dagReset > 0 {
+		logger.Warn("re-queued orphaned DAG jobs from previous run", "jobs_reset", dagReset)
+	}
+
+	jobPool := jobs.NewPool(jobRepo, eventBus, logger.With("component", "jobs"), jobs.PoolConfig{})
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeBackfillVOD, jobs.TypeImportChat, jobs.TypeExtractLinks)
+	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
+	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
+	jobSvc.AttachPool(jobPool)
+
+	linkExtractor := links.NewExtractor(cfg, store, minioClient, quota, logger)
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
+	transcodeWorker.SetEventBus(eventBus)
 	clipSvc := cutter.NewService(cfg, store, minioClient, quota, logger.With("component", "cutter"))
+	clipSvc.SetEventBus(eventBus)
 
 	ingestMgr := ingest.NewManager(
 		cfg,
@@ -365,6 +435,10 @@ func runServe(args []string) error {
 		},
 	)
 	ingestMgr.SetHTTPClient(twitchHTTP)
+	ingestMgr.SetEventBus(eventBus)
+	ingestMgr.SetJobService(jobSvc)
+	ingestMgr.RegisterJobHandlers(jobPool, transcodeWorker)
+	ingestMgr.RegisterLinkExtractorHandler(jobPool, linkExtractor)
 
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	defer cancelDaemon()
@@ -376,6 +450,10 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("serve: init web server: %w", err)
 	}
+	webSrv.SetEventBus(eventBus)
+	webSrv.SetJobController(jobSvc)
+	webSrv.SetPipelineController(ingestAdapter)
+	webSrv.SetLinkHelper(linkExtractor)
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -398,6 +476,22 @@ func runServe(args []string) error {
 		close(httpErrCh)
 	}()
 
+	var metricsSrv *http.Server
+	if addr := strings.TrimSpace(cfg.MetricsAddr); addr != "" {
+		mln, err := net.Listen("tcp", addr)
+		if err != nil {
+			_ = httpSrv.Close()
+			return fmt.Errorf("serve: listen metrics %s: %w", addr, err)
+		}
+		metricsSrv = metrics.NewMetricsServer(addr)
+		go func() {
+			logger.Info("prometheus metrics server listening", "addr", mln.Addr().String())
+			if err := metricsSrv.Serve(mln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("prometheus metrics server failed", "err", err)
+			}
+		}()
+	}
+
 	startWorker := func(name string, fn func(context.Context) error) {
 		wg.Add(1)
 		go func() {
@@ -409,9 +503,28 @@ func runServe(args []string) error {
 	}
 
 	startWorker("ingest", ingestMgr.Run)
+	startWorker("jobs", func(ctx context.Context) error {
+		jobPool.Run(ctx)
+		return nil
+	})
 	startWorker("transcode", transcodeWorker.Run)
 	startWorker("cutter", clipSvc.Run)
 	startWorker("reaper", reaper.Run)
+	startWorker("metrics", func(ctx context.Context) error {
+		metrics.StartSnapshotCollector(
+			ctx,
+			store.GetPublicStats,
+			quota.FreeGiB,
+			func() (bool, int, int64) {
+				snap := ingestMgr.LiveSnapshot()
+				recording := snap.State == ingest.StateRecording || snap.State == ingest.StateGracePeriod
+				return recording, snap.ViewerCount, snap.DurationMS
+			},
+			15*time.Second,
+			logger.With("component", "metrics"),
+		)
+		return nil
+	})
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -429,12 +542,19 @@ func runServe(args []string) error {
 	}
 
 	// Deterministic bounded 40s shutdown sequence:
-	// 1. Stop accepting new HTTP requests and drain active handlers (5s timeout).
+	// 1. Close event bus so long-lived SSE connections exit cleanly before HTTP drain.
 	ingestAdapter.StopAccepting()
+	eventBus.Close()
 	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
 		logger.Warn("http server graceful shutdown timed out; closing", "err", err)
 		_ = httpSrv.Close()
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(httpShutdownCtx); err != nil {
+			logger.Warn("prometheus metrics server graceful shutdown timed out; closing", "err", err)
+			_ = metricsSrv.Close()
+		}
 	}
 	cancelHTTP()
 
@@ -566,6 +686,148 @@ func runBackfill(args []string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("backfill: %w", err)
+	}
+	return nil
+}
+
+func runStitch(args []string) error {
+	fs := flag.NewFlagSet("stitch", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Archive UUID to detect and stitch missing VOD gaps for (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	archiveID, err := uuid.Parse(strings.TrimSpace(*archiveIDStr))
+	if err != nil {
+		return fmt.Errorf("stitch: invalid --archive-id: %w", err)
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns)
+	if err != nil {
+		return fmt.Errorf("stitch: open database: %w", err)
+	}
+	defer store.Close()
+
+	minioClient, err := storage.New(cfg)
+	if err != nil {
+		return fmt.Errorf("stitch: init minio: %w", err)
+	}
+	if err := minioClient.EnsureBucket(ctx); err != nil {
+		return fmt.Errorf("stitch: ensure minio bucket: %w", err)
+	}
+
+	twitchHTTP, err := newTwitchHTTPClient(cfg.TwitchProxyURL)
+	if err != nil {
+		return fmt.Errorf("stitch: init twitch http client: %w", err)
+	}
+
+	helixClient, err := twitch.NewHelixClient(twitch.HelixConfig{
+		ClientID:     cfg.TwitchClientID,
+		ClientSecret: cfg.TwitchClientSecret,
+		HTTPClient:   twitchHTTP,
+	})
+	if err != nil {
+		return fmt.Errorf("stitch: init twitch helix client: %w", err)
+	}
+
+	gqlClient, err := twitch.NewGQLClient(twitch.GQLConfig{
+		ClientID:          cfg.TwitchGQLClientID,
+		TurboOAuthToken:   cfg.TwitchTurboOAuthToken,
+		AssertTurboAdFree: false,
+		HTTPClient:        twitchHTTP,
+	})
+	if err != nil {
+		return fmt.Errorf("stitch: init twitch gql client: %w", err)
+	}
+
+	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
+	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger, nil)
+	ingestMgr.SetHTTPClient(twitchHTTP)
+
+	res, err := ingestMgr.StitchArchiveGaps(ctx, archiveID, func(cur, total int, msg string) {
+		logger.Info("stitch progress", "archive_id", archiveID, "current", cur, "total", total, "message", msg)
+	})
+	if res != nil {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+	}
+	if err != nil {
+		return fmt.Errorf("stitch: %w", err)
+	}
+	logger.Info("stitch completed",
+		"archive_id", res.ArchiveID,
+		"twitch_vod_id", res.TwitchVODID,
+		"gaps_found", res.GapsFound,
+		"gaps_stitched", res.GapsStitched,
+		"segments_added", res.SegmentsAdded,
+		"prefix_shift_ms", res.PrefixShiftMS,
+		"new_duration_ms", res.NewDurationMS,
+	)
+	return nil
+}
+
+func runExtractLinks(args []string) error {
+	fs := flag.NewFlagSet("extract-links", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Archive UUID to extract reacted YouTube links from (required)")
+	fullVOD := fs.Bool("full-vod", false, "Scan the entire VOD instead of only Just Chatting chapters")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	archiveID, err := uuid.Parse(strings.TrimSpace(*archiveIDStr))
+	if err != nil {
+		return fmt.Errorf("extract-links: invalid --archive-id: %w", err)
+	}
+
+	cfg, err := config.LoadForMode(config.ModeTranscode)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns)
+	if err != nil {
+		return fmt.Errorf("extract-links: open database: %w", err)
+	}
+	defer store.Close()
+
+	minioClient, err := storage.New(cfg)
+	if err != nil {
+		return fmt.Errorf("extract-links: init minio: %w", err)
+	}
+	if err := minioClient.EnsureBucket(ctx); err != nil {
+		return fmt.Errorf("extract-links: ensure minio bucket: %w", err)
+	}
+
+	quota, err := storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+	if err != nil {
+		return fmt.Errorf("extract-links: init scratch quota guard: %w", err)
+	}
+
+	ext := links.NewExtractor(cfg, store, minioClient, quota, logger)
+	res, err := ext.ExtractArchiveLinks(ctx, archiveID, *fullVOD, func(cur, total int, msg string) {
+		logger.Info("extract-links progress", "archive_id", archiveID, "current", cur, "total", total, "message", msg)
+	})
+	if res != nil {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+	}
+	if err != nil {
+		return fmt.Errorf("extract-links: %w", err)
 	}
 	return nil
 }

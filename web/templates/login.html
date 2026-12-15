@@ -1,48 +1,27 @@
-{{define "title"}}Sign in &middot; forsen-vods{{end}}
+{{define "title"}}Sign in &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-login{{end}}
+{{define "layout_mode"}}centered{{end}}
+
+{{define "shell"}}
+<main id="main-content" class="centered-shell">
+  {{block "content" .}}{{end}}
+</main>
+{{end}}
 
 {{define "content"}}
 <section class="login-hero" aria-labelledby="login-heading">
-  <div class="login-card">
-    <div class="login-badge-row">
-      <span class="badge badge-av1">1080p60 Source</span>
-      <span class="badge badge-h264">Unmuted Live Capture</span>
-      <span class="badge badge-admin">AV1 Archive</span>
-    </div>
-
-    <h1 id="login-heading" class="login-title">forsen<span class="brand-accent">vods</span></h1>
-    <p class="login-lead">
-      A private, self-hosted daily archive of Forsen's Twitch broadcasts &mdash; recorded live at full 1080p60 so VOD audio is never muted, compressed into fast-seeking 10-bit AV1, and paired with synced chat and instant clipping.
-    </p>
-
-    <div class="login-cta-row">
-      <a class="btn-twitch btn-twitch-lg" href="/auth/twitch/login{{if .Next}}?next={{urlquery .Next}}{{end}}">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-          <path d="M4 3h16v11l-4 4h-4l-3 3v-3H4V3zm14 10V5H6v10h4v2l2-2h3l3-2zM14 7h2v5h-2V7zm-5 0h2v5H9V7z"/>
-        </svg>
-        Sign in with Twitch to continue
-      </a>
-      <p class="login-note">Sign-in only reads your public Twitch username and avatar. Access to VODs, playback, chat replay, and the clip tool unlocks immediately after login.</p>
-    </div>
-
-    <div class="login-features" aria-label="What this archive includes">
-      <article class="login-feature">
-        <h2>Unmuted Daily Live DVR</h2>
-        <p>Streams are captured live at 1080p60 with Twitch Turbo (zero ads, zero DMCA mutes) and playable while the broadcast is still live.</p>
-      </article>
-      <article class="login-feature">
-        <h2>Chapters &amp; Hover Previews</h2>
-        <p>Automatic game/category transition markers on the scrub bar with 15-second WebP thumbnail preview sprites for instant scrubbing across 6-hour VODs.</p>
-      </article>
-      <article class="login-feature">
-        <h2>Synced Chat &amp; Mirrored Emotes</h2>
-        <p>60fps chat replay with archived 7TV, BTTV, FFZ, and Twitch emotes &amp; badges stored locally so historical emotes never break.</p>
-      </article>
-      <article class="login-feature">
-        <h2>Unrestricted Direct Clip Cutter</h2>
-        <p>Drag A/B handles right on the timeline and download any range instantly as lossless AV1 MP4 (with edit-list trim) or universal GPU-encoded 1080p H.264 MP4.</p>
-      </article>
-    </div>
+  <div class="login-stack">
+    <h1 id="login-heading" class="sr-only">Sign in to BAJ VODS</h1>
+    <a class="btn-twitch-login" href="/auth/twitch/login{{if .Next}}?next={{urlquery .Next}}{{end}}">
+      <svg class="twitch-glitch-icon" width="88" height="88" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <path d="M11.25 2.5L5 8.75v22.5h7.5v6.25l6.25-6.25h5L35 20V2.5H11.25z" fill="#9146FF"/>
+        <polygon points="32.5,18.75 27.5,23.75 22.5,23.75 18.125,28.125 18.125,23.75 12.5,23.75 12.5,5 32.5,5" fill="#FFFFFF"/>
+        <rect x="26.25" y="9.375" width="2.5" height="7.5" fill="#9146FF"/>
+        <rect x="19.375" y="9.375" width="2.5" height="7.5" fill="#9146FF"/>
+      </svg>
+      <span>Login with Twitch</span>
+    </a>
+    <p class="login-lead">BAJ VODS &mdash; 1080p60 ad-free Forsen VOD archive &amp; clip cutter</p>
   </div>
 </section>
 {{end}}

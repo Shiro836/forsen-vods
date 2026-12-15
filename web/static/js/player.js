@@ -209,9 +209,24 @@ function initPlayer() {
   const scrubChaptersEl = document.getElementById('scrub-chapters');
   const scrubMutedEl = document.getElementById('scrub-muted');
 
+  const segmentFocusBar = document.getElementById('segment-focus-bar');
+  const segmentFocusTitle = document.getElementById('segment-focus-title');
+  const segmentFocusMeta = document.getElementById('segment-focus-meta');
+  const segmentPrevBtn = document.getElementById('btn-segment-prev');
+  const segmentNextBtn = document.getElementById('btn-segment-next');
+  const segmentExternalBtn = document.getElementById('btn-segment-external');
+  const exitSegmentFocusBtn = document.getElementById('btn-exit-segment-focus');
+  const vodLinksList = document.getElementById('vod-links-list');
+
+  const btnToggleClip = document.getElementById('btn-toggle-clip');
+  const btnSetStart = document.getElementById('btn-set-start');
+  const btnSetEnd = document.getElementById('btn-set-end');
+
   const chapterCards = Array.from(document.querySelectorAll('.chapter-card'));
   const chapters = Array.isArray(cfg.chapters) ? cfg.chapters : [];
   const mutedSegments = Array.isArray(cfg.mutedSegments) ? cfg.mutedSegments : [];
+  const links = Array.isArray(cfg.links) ? cfg.links : [];
+  const initialLinkId = cfg.activeLinkId || new URLSearchParams(window.location.search).get('link') || '';
 
   let hls = null;
   let vttCues = [];
@@ -221,6 +236,135 @@ function initPlayer() {
   let idleTimer = null;
   let statusTimer = null;
   let mediaRecoveryCooldown = 0;
+
+  // Option C: Zoomed Segment Mode state
+  let activeLink = null;
+  let activeLinkIndex = -1;
+  let zoomStartSec = 0;
+  let zoomEndSec = 0;
+  let segmentEndPaused = false;
+
+  function isZoomed() {
+    return activeLink !== null && zoomEndSec > zoomStartSec;
+  }
+
+  function formatCompactClockMs(ms) {
+    const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+    return `${pad(m)}:${pad(s)}`;
+  }
+
+  function computeZoomBounds(link) {
+    const totalDur = getDurationSec();
+    const startSec = Math.max(0, (link.start_ms || 0) / 1000);
+    const endSec = Math.max(startSec + 1, (link.end_ms || 0) / 1000);
+    const zStart = Math.max(0, startSec - 5);
+    let zEnd = totalDur > 0 ? Math.min(totalDur, endSec + 10) : endSec + 10;
+    if (zEnd <= zStart) zEnd = zStart + 1;
+    return { start: zStart, end: zEnd };
+  }
+
+  function updateSegmentRowHighlights() {
+    if (!vodLinksList) return;
+    vodLinksList.querySelectorAll('.vod-link-row').forEach((row) => {
+      row.classList.toggle('is-active', activeLink !== null && row.dataset.linkId === activeLink.id);
+    });
+  }
+
+  function renderSegmentFocusBar() {
+    if (!segmentFocusBar) return;
+    if (!activeLink) {
+      segmentFocusBar.hidden = true;
+      segmentNextBtn?.classList.remove('is-next-ready');
+      return;
+    }
+
+    segmentFocusBar.hidden = false;
+    if (segmentFocusTitle) {
+      segmentFocusTitle.textContent = activeLink.title || 'Untitled Segment';
+    }
+    if (segmentFocusMeta) {
+      const watched = formatCompactClockMs(activeLink.watched_ms || Math.max(0, (activeLink.end_ms || 0) - (activeLink.start_ms || 0)));
+      if (activeLink.yt_duration_ms > 0) {
+        segmentFocusMeta.textContent = `Watched ${watched} / ${formatCompactClockMs(activeLink.yt_duration_ms)}`;
+      } else {
+        segmentFocusMeta.textContent = `Watched ${watched}`;
+      }
+    }
+    if (segmentPrevBtn) {
+      segmentPrevBtn.disabled = activeLinkIndex <= 0;
+    }
+    if (segmentNextBtn) {
+      segmentNextBtn.disabled = activeLinkIndex < 0 || activeLinkIndex >= links.length - 1;
+      segmentNextBtn.classList.remove('is-next-ready');
+    }
+    if (segmentExternalBtn) {
+      if (activeLink.url) {
+        segmentExternalBtn.href = activeLink.url;
+        segmentExternalBtn.hidden = false;
+      } else {
+        segmentExternalBtn.hidden = true;
+      }
+    }
+  }
+
+  function enterSegmentFocus(linkId, seekNow = true) {
+    const idx = links.findIndex((l) => l.id === linkId);
+    if (idx < 0) return false;
+
+    activeLink = links[idx];
+    activeLinkIndex = idx;
+    segmentEndPaused = false;
+    const bounds = computeZoomBounds(activeLink);
+    zoomStartSec = bounds.start;
+    zoomEndSec = bounds.end;
+
+    const u = new URL(window.location.href);
+    u.searchParams.set('link', activeLink.id);
+    u.searchParams.delete('t');
+    window.history.replaceState(null, '', u.toString());
+
+    scrubContainer?.classList.add('is-segment-zoomed');
+    renderSegmentFocusBar();
+    updateSegmentRowHighlights();
+    renderTimelineOverlays();
+
+    if (seekNow) {
+      seekToSeconds(zoomStartSec);
+    } else {
+      syncProgressUI();
+    }
+    return true;
+  }
+
+  function exitSegmentFocus() {
+    if (!activeLink) return;
+    const curSec = Math.floor(video.currentTime || 0);
+    activeLink = null;
+    activeLinkIndex = -1;
+    zoomStartSec = 0;
+    zoomEndSec = 0;
+    segmentEndPaused = false;
+
+    const u = new URL(window.location.href);
+    u.searchParams.delete('link');
+    if (curSec > 0) {
+      u.searchParams.set('t', String(curSec));
+    } else {
+      u.searchParams.delete('t');
+    }
+    window.history.replaceState(null, '', u.toString());
+
+    scrubContainer?.classList.remove('is-segment-zoomed');
+    renderSegmentFocusBar();
+    updateSegmentRowHighlights();
+    renderTimelineOverlays();
+    syncProgressUI();
+  }
 
   function showStatus(msg, persist = false) {
     if (!statusOverlay) return;
@@ -253,9 +397,14 @@ function initPlayer() {
     const durMs = getDurationSec() * 1000;
     if (durMs <= 0) return;
 
+    const zoomed = isZoomed();
+    const rangeStartMs = zoomed ? zoomStartSec * 1000 : 0;
+    const rangeEndMs = zoomed ? zoomEndSec * 1000 : durMs;
+    const rangeSpanMs = Math.max(1, rangeEndMs - rangeStartMs);
+
     if (scrubChaptersEl) {
       scrubChaptersEl.textContent = '';
-      if (chapters.length > 1) {
+      if (!zoomed && chapters.length > 1) {
         const frag = document.createDocumentFragment();
         chapters.forEach((ch, idx) => {
           const startPct = Math.max(0, Math.min(100, (ch.offset_ms / durMs) * 100));
@@ -279,8 +428,13 @@ function initPlayer() {
       if (mutedSegments.length > 0) {
         const frag = document.createDocumentFragment();
         mutedSegments.forEach((m) => {
-          const startPct = Math.max(0, Math.min(100, (m.offset_ms / durMs) * 100));
-          const widthPct = Math.max(0.3, Math.min(100 - startPct, (m.duration_ms / durMs) * 100));
+          const mStart = m.offset_ms;
+          const mEnd = m.offset_ms + m.duration_ms;
+          if (mEnd <= rangeStartMs || mStart >= rangeEndMs) return;
+          const visStart = Math.max(rangeStartMs, mStart);
+          const visEnd = Math.min(rangeEndMs, mEnd);
+          const startPct = Math.max(0, Math.min(100, ((visStart - rangeStartMs) / rangeSpanMs) * 100));
+          const widthPct = Math.max(0.3, Math.min(100 - startPct, ((visEnd - visStart) / rangeSpanMs) * 100));
           const seg = document.createElement('span');
           seg.className = 'scrub-muted-seg';
           seg.style.insetInlineStart = `${startPct}%`;
@@ -336,22 +490,70 @@ function initPlayer() {
   function syncProgressUI() {
     const dur = getDurationSec();
     const cur = Math.max(0, video.currentTime || 0);
-    const forceHours = dur >= 3600;
 
-    if (timeCurrentEl) timeCurrentEl.textContent = formatTime(cur, forceHours);
-    if (timeTotalEl && dur > 0) timeTotalEl.textContent = formatTime(dur, forceHours);
+    if (isZoomed()) {
+      const span = Math.max(0.1, zoomEndSec - zoomStartSec);
+      const relCur = Math.max(0, Math.min(span, cur - zoomStartSec));
+      const forceHours = span >= 3600;
 
-    if (scrubContainer && dur > 0) {
-      const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
-      scrubContainer.style.setProperty('--played-pct', `${pct}%`);
-      scrubContainer.setAttribute('aria-valuemax', String(Math.floor(dur)));
-      scrubContainer.setAttribute('aria-valuenow', String(Math.floor(cur)));
-      scrubContainer.setAttribute('aria-valuetext', formatTime(cur, forceHours));
+      if (timeCurrentEl) timeCurrentEl.textContent = formatTime(relCur, forceHours);
+      if (timeTotalEl) timeTotalEl.textContent = formatTime(span, forceHours);
 
-      if (video.buffered && video.buffered.length > 0) {
-        const bufEnd = video.buffered.end(video.buffered.length - 1);
-        const bufPct = Math.max(0, Math.min(100, (bufEnd / dur) * 100));
-        scrubContainer.style.setProperty('--buffered-pct', `${bufPct}%`);
+      if (scrubContainer) {
+        const pct = Math.max(0, Math.min(100, (relCur / span) * 100));
+        scrubContainer.style.setProperty('--played-pct', `${pct}%`);
+        scrubContainer.setAttribute('aria-valuemax', String(Math.floor(span)));
+        scrubContainer.setAttribute('aria-valuenow', String(Math.floor(relCur)));
+        scrubContainer.setAttribute('aria-valuetext', formatTime(relCur, forceHours));
+
+        if (video.buffered && video.buffered.length > 0) {
+          let bufEnd = 0;
+          for (let i = 0; i < video.buffered.length; i += 1) {
+            if (video.buffered.start(i) <= cur + 1 && video.buffered.end(i) > bufEnd) {
+              bufEnd = video.buffered.end(i);
+            }
+          }
+          if (bufEnd === 0) {
+            bufEnd = video.buffered.end(video.buffered.length - 1);
+          }
+          const bufPct = Math.max(0, Math.min(100, ((bufEnd - zoomStartSec) / span) * 100));
+          scrubContainer.style.setProperty('--buffered-pct', `${bufPct}%`);
+        }
+      }
+
+      // Pause cleanly at end of zoomed segment with subtle Next Link highlight.
+      if (!video.paused && !isScrubbing && cur >= zoomEndSec) {
+        if (!segmentEndPaused) {
+          segmentEndPaused = true;
+          video.pause();
+          if (segmentNextBtn && !segmentNextBtn.disabled) {
+            segmentNextBtn.classList.add('is-next-ready');
+            showStatus('Segment finished — click Next or Full VOD');
+          } else {
+            showStatus('Segment finished — click Full VOD to continue');
+          }
+        }
+      } else if (cur < zoomEndSec - 0.5) {
+        segmentEndPaused = false;
+        segmentNextBtn?.classList.remove('is-next-ready');
+      }
+    } else {
+      const forceHours = dur >= 3600;
+      if (timeCurrentEl) timeCurrentEl.textContent = formatTime(cur, forceHours);
+      if (timeTotalEl && dur > 0) timeTotalEl.textContent = formatTime(dur, forceHours);
+
+      if (scrubContainer && dur > 0) {
+        const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+        scrubContainer.style.setProperty('--played-pct', `${pct}%`);
+        scrubContainer.setAttribute('aria-valuemax', String(Math.floor(dur)));
+        scrubContainer.setAttribute('aria-valuenow', String(Math.floor(cur)));
+        scrubContainer.setAttribute('aria-valuetext', formatTime(cur, forceHours));
+
+        if (video.buffered && video.buffered.length > 0) {
+          const bufEnd = video.buffered.end(video.buffered.length - 1);
+          const bufPct = Math.max(0, Math.min(100, (bufEnd / dur) * 100));
+          scrubContainer.style.setProperty('--buffered-pct', `${bufPct}%`);
+        }
       }
     }
 
@@ -375,6 +577,15 @@ function initPlayer() {
     video.currentTime = clamped;
     syncProgressUI();
     dispatch('vod:seeked', { currentTimeMs: Math.floor(clamped * 1000) });
+  }
+
+  function seekRelativeSeconds(deltaSec) {
+    const next = (video.currentTime || 0) + deltaSec;
+    if (isZoomed()) {
+      seekToSeconds(Math.max(zoomStartSec, Math.min(zoomEndSec, next)));
+      return;
+    }
+    seekToSeconds(next);
   }
 
   function togglePlay() {
@@ -429,11 +640,19 @@ function initPlayer() {
 
   // Initialize HLS playback.
   const deepLinkSec = parseDeepLinkSeconds();
+  if (initialLinkId) {
+    enterSegmentFocus(initialLinkId, false);
+  }
+
   let appliedDeepLink = false;
   function applyDeepLinkOnce() {
-    if (appliedDeepLink || deepLinkSec === null) return;
+    if (appliedDeepLink) return;
     appliedDeepLink = true;
-    seekToSeconds(deepLinkSec);
+    if (isZoomed()) {
+      seekToSeconds(zoomStartSec);
+    } else if (deepLinkSec !== null) {
+      seekToSeconds(deepLinkSec);
+    }
   }
 
   if (cfg.hlsUrl) {
@@ -454,6 +673,11 @@ function initPlayer() {
       hls.on(window.Hls.Events.LEVEL_UPDATED, (_evt, data) => {
         if (data?.details?.totalduration && data.details.totalduration > knownDurationSec) {
           knownDurationSec = data.details.totalduration;
+          if (activeLink) {
+            const bounds = computeZoomBounds(activeLink);
+            zoomStartSec = bounds.start;
+            zoomEndSec = bounds.end;
+          }
           renderTimelineOverlays();
           dispatch('vod:durationchange', { durationMs: Math.floor(knownDurationSec * 1000) });
         }
@@ -519,6 +743,11 @@ function initPlayer() {
     const dur = getDurationSec();
     if (dur > 0) {
       knownDurationSec = dur;
+      if (activeLink) {
+        const bounds = computeZoomBounds(activeLink);
+        zoomStartSec = bounds.start;
+        zoomEndSec = bounds.end;
+      }
       renderTimelineOverlays();
       syncProgressUI();
       dispatch('vod:durationchange', { durationMs: Math.floor(dur * 1000) });
@@ -543,8 +772,8 @@ function initPlayer() {
   video.addEventListener('dblclick', toggleFullscreen);
   centerPlayBtn?.addEventListener('click', togglePlay);
   playBtn?.addEventListener('click', togglePlay);
-  back10Btn?.addEventListener('click', () => seekToSeconds(video.currentTime - 10));
-  fwd10Btn?.addEventListener('click', () => seekToSeconds(video.currentTime + 10));
+  back10Btn?.addEventListener('click', () => seekRelativeSeconds(-10));
+  fwd10Btn?.addEventListener('click', () => seekRelativeSeconds(10));
 
   muteBtn?.addEventListener('click', () => {
     if (video.muted || video.volume === 0) {
@@ -578,10 +807,16 @@ function initPlayer() {
 
   shareBtn?.addEventListener('click', async () => {
     const url = new URL(window.location.href);
-    url.searchParams.set('t', formatDeepLinkTime(video.currentTime));
+    if (isZoomed() && activeLink) {
+      url.searchParams.set('link', activeLink.id);
+      url.searchParams.delete('t');
+    } else {
+      url.searchParams.delete('link');
+      url.searchParams.set('t', formatDeepLinkTime(video.currentTime));
+    }
     try {
       await navigator.clipboard.writeText(url.toString());
-      showStatus(`Copied link at ${formatTime(video.currentTime, getDurationSec() >= 3600)}`);
+      showStatus(isZoomed() ? 'Copied segment link' : `Copied link at ${formatTime(video.currentTime, getDurationSec() >= 3600)}`);
     } catch {
       window.history.replaceState(null, '', url.toString());
       showStatus('Updated URL with current timestamp');
@@ -594,9 +829,61 @@ function initPlayer() {
     }
   });
 
+  // Segment focus bar & Links list interactions.
+  exitSegmentFocusBtn?.addEventListener('click', () => {
+    exitSegmentFocus();
+  });
+
+  segmentPrevBtn?.addEventListener('click', () => {
+    if (activeLinkIndex > 0) {
+      enterSegmentFocus(links[activeLinkIndex - 1].id, true);
+      video.play().catch(() => {});
+    }
+  });
+
+  segmentNextBtn?.addEventListener('click', () => {
+    if (activeLinkIndex >= 0 && activeLinkIndex < links.length - 1) {
+      enterSegmentFocus(links[activeLinkIndex + 1].id, true);
+      video.play().catch(() => {});
+    }
+  });
+
+  vodLinksList?.addEventListener('click', (evt) => {
+    const trigger = evt.target instanceof Element ? evt.target.closest('.vod-link-trigger') : null;
+    if (!trigger) return;
+    const linkId = trigger.getAttribute('data-link-id');
+    if (linkId && enterSegmentFocus(linkId, true)) {
+      video.play().catch(() => {});
+      container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
+
+  // Ensure Cut Clip mode exits segment zoom cleanly (capture phase runs before cutter.js).
+  [btnToggleClip, btnSetStart, btnSetEnd].forEach((el) => {
+    el?.addEventListener('click', () => {
+      if (isZoomed()) {
+        exitSegmentFocus();
+      }
+    }, true);
+  });
+
+  // Admin quick-fill buttons ("Use current time") on watch page segment form.
+  document.querySelectorAll('[data-fill-current-time]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-fill-current-time');
+      const input = targetId ? document.getElementById(targetId) : null;
+      if (input && 'value' in input) {
+        input.value = formatTime(Math.floor(video.currentTime || 0), true);
+      }
+    });
+  });
+
   // Chapters strip click handlers.
   chapterCards.forEach((card) => {
     card.addEventListener('click', () => {
+      if (isZoomed()) {
+        exitSegmentFocus();
+      }
       const offsetMs = Number(card.dataset.offsetMs || '0');
       if (Number.isFinite(offsetMs)) {
         seekToSeconds(offsetMs / 1000);
@@ -617,10 +904,23 @@ function initPlayer() {
   if (scrubContainer) {
     const pointerToSeconds = (clientX) => {
       const rect = scrubContainer.getBoundingClientRect();
-      if (rect.width <= 0) return { sec: 0, x: 0, width: 0 };
+      if (rect.width <= 0) return { sec: 0, relSec: 0, span: 0, x: 0, width: 0 };
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      if (isZoomed()) {
+        const span = Math.max(0.1, zoomEndSec - zoomStartSec);
+        return {
+          sec: zoomStartSec + ratio * span,
+          relSec: ratio * span,
+          span,
+          x: ratio * rect.width,
+          width: rect.width,
+        };
+      }
+      const dur = getDurationSec();
       return {
-        sec: ratio * getDurationSec(),
+        sec: ratio * dur,
+        relSec: ratio * dur,
+        span: dur,
         x: ratio * rect.width,
         width: rect.width,
       };
@@ -629,20 +929,25 @@ function initPlayer() {
     const updateTooltip = (clientX) => {
       if (!scrubTooltip) return;
       const dur = getDurationSec();
-      if (dur <= 0) return;
+      if (dur <= 0 && !isZoomed()) return;
 
-      const { sec, x, width } = pointerToSeconds(clientX);
+      const { sec, relSec, span, x, width } = pointerToSeconds(clientX);
       const halfTip = vttCues.length > 0 ? 88 : 42;
       const clampedX = Math.max(halfTip, Math.min(width - halfTip, x));
       scrubTooltip.style.setProperty('--tooltip-x', `${clampedX}px`);
 
       if (scrubTooltipTime) {
-        scrubTooltipTime.textContent = formatTime(sec, dur >= 3600);
+        const displaySec = isZoomed() ? relSec : sec;
+        scrubTooltipTime.textContent = formatTime(displaySec, span >= 3600);
       }
 
       if (scrubTooltipChapter) {
-        const chIdx = findChapterAt(chapters, sec * 1000);
-        scrubTooltipChapter.textContent = chIdx >= 0 && chapters[chIdx] ? chapters[chIdx].game_name : '';
+        if (isZoomed() && activeLink) {
+          scrubTooltipChapter.textContent = activeLink.title || '';
+        } else {
+          const chIdx = findChapterAt(chapters, sec * 1000);
+          scrubTooltipChapter.textContent = chIdx >= 0 && chapters[chIdx] ? chapters[chIdx].game_name : '';
+        }
       }
 
       if (scrubSprite) {
@@ -702,10 +1007,10 @@ function initPlayer() {
     scrubContainer.addEventListener('keydown', (evt) => {
       if (evt.key === 'ArrowLeft') {
         evt.preventDefault();
-        seekToSeconds(video.currentTime - (evt.shiftKey ? 30 : 5));
+        seekRelativeSeconds(evt.shiftKey ? -30 : -5);
       } else if (evt.key === 'ArrowRight') {
         evt.preventDefault();
-        seekToSeconds(video.currentTime + (evt.shiftKey ? 30 : 5));
+        seekRelativeSeconds(evt.shiftKey ? 30 : 5);
       }
     });
   }
@@ -725,16 +1030,16 @@ function initPlayer() {
       togglePlay();
     } else if (key === 'j' || key === 'J') {
       evt.preventDefault();
-      seekToSeconds(video.currentTime - 10);
+      seekRelativeSeconds(-10);
     } else if (key === 'l' || key === 'L') {
       evt.preventDefault();
-      seekToSeconds(video.currentTime + 10);
+      seekRelativeSeconds(10);
     } else if (key === 'ArrowLeft') {
       evt.preventDefault();
-      seekToSeconds(video.currentTime - (evt.shiftKey ? 30 : 5));
+      seekRelativeSeconds(evt.shiftKey ? -30 : -5);
     } else if (key === 'ArrowRight') {
       evt.preventDefault();
-      seekToSeconds(video.currentTime + (evt.shiftKey ? 30 : 5));
+      seekRelativeSeconds(evt.shiftKey ? 30 : 5);
     } else if (key === 'm' || key === 'M') {
       evt.preventDefault();
       video.muted = !video.muted;
@@ -742,10 +1047,16 @@ function initPlayer() {
       evt.preventDefault();
       toggleFullscreen();
     } else if (key >= '0' && key <= '9') {
-      const dur = getDurationSec();
-      if (dur > 0) {
+      if (isZoomed()) {
         evt.preventDefault();
-        seekToSeconds((Number(key) / 10) * dur);
+        const span = zoomEndSec - zoomStartSec;
+        seekToSeconds(zoomStartSec + (Number(key) / 10) * span);
+      } else {
+        const dur = getDurationSec();
+        if (dur > 0) {
+          evt.preventDefault();
+          seekToSeconds((Number(key) / 10) * dur);
+        }
       }
     } else if (key === '<') {
       evt.preventDefault();
@@ -759,9 +1070,11 @@ function initPlayer() {
       setSpeed(next);
     } else if (key === '[') {
       evt.preventDefault();
+      if (isZoomed()) exitSegmentFocus();
       dispatch('vod:cliphotkey', { which: 'start', timeMs: Math.floor((video.currentTime || 0) * 1000) });
     } else if (key === ']') {
       evt.preventDefault();
+      if (isZoomed()) exitSegmentFocus();
       dispatch('vod:cliphotkey', { which: 'end', timeMs: Math.floor((video.currentTime || 0) * 1000) });
     } else if (key === '?') {
       evt.preventDefault();

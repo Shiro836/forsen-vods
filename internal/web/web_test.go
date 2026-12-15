@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,17 +22,23 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/links"
 )
 
 // --- In-memory test doubles ---
 
 type fakeDB struct {
+	mu            sync.Mutex
 	pingErr       error
 	archives      map[uuid.UUID]*db.Archive
 	chapters      map[uuid.UUID][]db.ArchiveChapter
 	viewerSamples map[uuid.UUID][]db.ViewerSample
 	games         []db.GameOption
 	clips         map[uuid.UUID]*db.ClipJob
+	links         map[uuid.UUID]*db.ArchiveLink
+	linkOrder     []uuid.UUID
 	transcodeJobs []db.TranscodeJob
 	retriedIDs    []uuid.UUID
 	enqueuedIDs   []uuid.UUID
@@ -131,6 +139,170 @@ func (f *fakeDB) EnqueueTranscodeJob(_ context.Context, archiveID uuid.UUID, cod
 		InputBytes: inputBytes,
 		CreatedAt:  time.Now().UTC(),
 	}, nil
+}
+
+func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.LinkListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	kind := strings.TrimSpace(filter.Kind)
+	var items []db.ArchiveLinkWithVOD
+	for _, id := range f.linkOrder {
+		l, ok := f.links[id]
+		if !ok {
+			continue
+		}
+		if kind != "" && l.Kind != kind {
+			continue
+		}
+		if filter.ArchiveID != nil && l.ArchiveID != *filter.ArchiveID {
+			continue
+		}
+		var archTitle, archStatus string
+		var archStarted time.Time
+		if a, ok := f.archives[l.ArchiveID]; ok {
+			archTitle = a.Title
+			archStarted = a.StartedAt
+			archStatus = a.Status
+		}
+		if q != "" {
+			hay := strings.ToLower(l.Title + " " + l.ChannelName + " " + l.Tag + " " + l.YouTubeID + " " + archTitle)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		items = append(items, db.ArchiveLinkWithVOD{
+			ArchiveLink:      *l,
+			ArchiveTitle:     archTitle,
+			ArchiveStartedAt: archStarted,
+			ArchiveStatus:    archStatus,
+		})
+	}
+	totalPages := 0
+	if len(items) > 0 {
+		totalPages = 1
+	}
+	return &db.LinkListResult{
+		Items:      items,
+		TotalCount: len(items),
+		Page:       max(1, filter.Page),
+		PerPage:    max(1, filter.PerPage),
+		TotalPages: totalPages,
+	}, nil
+}
+
+func (f *fakeDB) ListArchiveLinks(_ context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]db.ArchiveLink, 0)
+	for _, id := range f.linkOrder {
+		l, ok := f.links[id]
+		if ok && l.ArchiveID == archiveID {
+			out = append(out, *l)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDB) GetArchiveLinkByID(_ context.Context, id uuid.UUID) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	l, ok := f.links[id]
+	if !ok {
+		return nil, db.ErrNotFound
+	}
+	cp := *l
+	return &cp, nil
+}
+
+func (f *fakeDB) CreateArchiveLink(_ context.Context, link db.ArchiveLink) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.links == nil {
+		f.links = make(map[uuid.UUID]*db.ArchiveLink)
+	}
+	if link.ID == uuid.Nil {
+		link.ID = uuid.New()
+	}
+	if link.CreatedAt.IsZero() {
+		link.CreatedAt = time.Now().UTC()
+	}
+	cp := link
+	f.links[cp.ID] = &cp
+	f.linkOrder = append(f.linkOrder, cp.ID)
+	ret := cp
+	return &ret, nil
+}
+
+func (f *fakeDB) DeleteArchiveLink(_ context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.links[id]; !ok {
+		return db.ErrNotFound
+	}
+	delete(f.links, id)
+	return nil
+}
+
+func (f *fakeDB) UpdateArchiveLinksScanStatus(_ context.Context, archiveID uuid.UUID, status, warning string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.archives[archiveID]
+	if !ok {
+		return db.ErrNotFound
+	}
+	a.LinksScanStatus = status
+	a.LinksScanWarning = warning
+	return nil
+}
+
+func (f *fakeDB) ListArchivesWithLinkWarnings(_ context.Context, limit int) ([]db.Archive, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []db.Archive
+	for _, a := range f.archives {
+		if a.LinksScanStatus == db.LinksScanWarning || a.LinksScanStatus == db.LinksScanFailed {
+			out = append(out, *a)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDB) GetPublicStats(_ context.Context) (*db.PublicStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stats := &db.PublicStats{}
+	for _, a := range f.archives {
+		stats.TotalArchives++
+		if a.Status == db.StatusReady {
+			stats.ReadyArchives++
+		}
+		if a.ActiveCodec == db.CodecAV1 {
+			stats.AV1Archives++
+		}
+		stats.TotalDurationMS += a.DurationMS
+		stats.TotalSourceBytes += a.SourceSizeBytes
+		stats.TotalArchivedBytes += a.ArchivedSizeBytes
+	}
+	for _, l := range f.links {
+		stats.TotalLinks++
+		switch l.Kind {
+		case db.LinkKindYouTube:
+			stats.YouTubeLinks++
+		case db.LinkKindCustom:
+			stats.CustomSegments++
+		}
+	}
+	for _, c := range f.clips {
+		stats.TotalClips++
+		if c.Status == db.ClipReady {
+			stats.ReadyClips++
+		}
+	}
+	return stats, nil
 }
 
 type fakeStore struct {
@@ -633,11 +805,26 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		return r
 	}
 
-	// 0. Unauthenticated GET / shows About + Sign in with Twitch landing page, and /vods redirects to /login.
+	// 0. Unauthenticated GET / and /login render BAJ VODS login page without VOD grid, sidebar, or footer, and /vods redirects to /login.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign in with Twitch to continue") || strings.Contains(rec.Body.String(), `id="vod-grid-partial"`) {
-		t.Fatalf("unauthenticated GET / should render login/about page without VOD grid: status=%d", rec.Code)
+	loginBody := rec.Body.String()
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(loginBody, "BAJ VODS") ||
+		!strings.Contains(loginBody, "Login with Twitch") ||
+		!strings.Contains(loginBody, "/static/img/logo.png") ||
+		!strings.Contains(loginBody, `data-layout="centered"`) ||
+		strings.Contains(loginBody, `id="vod-grid-partial"`) ||
+		strings.Contains(loginBody, `id="tabs"`) ||
+		strings.Contains(loginBody, "<footer") {
+		t.Fatalf("unauthenticated GET / should render BAJ VODS centered login page without VOD grid/sidebar/footer: status=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "BAJ VODS") ||
+		!strings.Contains(rec.Body.String(), "Login with Twitch") {
+		t.Fatalf("GET /login should render BAJ VODS login page: status=%d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods", nil))
@@ -652,8 +839,14 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Fatalf("GET / status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "<!DOCTYPE html>") || !strings.Contains(body, `id="vod-grid-partial"`) {
-		t.Errorf("GET / missing expected document shell or grid")
+	if !strings.Contains(body, "<!DOCTYPE html>") ||
+		!strings.Contains(body, `id="vod-grid-partial"`) ||
+		!strings.Contains(body, `data-layout="sidebar"`) ||
+		!strings.Contains(body, `id="tabs"`) ||
+		!strings.Contains(body, "Logout") ||
+		strings.Contains(body, "<footer") ||
+		strings.Contains(body, "user-chip") {
+		t.Errorf("GET / missing expected BAJ AI sidebar shell or contains forbidden footer/user-chip")
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("missing nosniff header")
@@ -681,6 +874,12 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Fatalf("GET /vod/{id} status = %d, want 200", rec.Code)
 	}
 	vodBody := rec.Body.String()
+	if !strings.Contains(vodBody, `data-layout="full"`) ||
+		!strings.Contains(vodBody, "Back to VODs") ||
+		strings.Contains(vodBody, `id="tabs"`) ||
+		strings.Contains(vodBody, "<footer") {
+		t.Errorf("vod page should render full theater layout without sidebar or footer")
+	}
 	if strings.Contains(vodBody, "<script>alert(1)</script>") {
 		t.Errorf("XSS payload was not escaped in vod page!")
 	}
@@ -715,23 +914,38 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Fatalf("GET /clips failed: status=%d", rec.Code)
 	}
 
-	// 5. Clip status partials: queued polls every 1s, ready stops polling & shows download
+	// 5. Clip status partials: queued connects via SSE, ready stops SSE & shows download
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/clips/"+clipQueuedID.String()))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `hx-trigger="every 1s"`) {
-		t.Errorf("queued clip partial should poll every 1s: %s", rec.Body.String())
+	queuedBody := rec.Body.String()
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(queuedBody, `sse-connect="/sse?topic=clips&amp;clip_id=`+clipQueuedID.String()+`"`) ||
+		!strings.Contains(queuedBody, `hx-trigger="sse:clip.status_changed"`) ||
+		strings.Contains(queuedBody, `every 1s`) {
+		t.Errorf("queued clip partial should subscribe via SSE (no polling): %s", queuedBody)
 	}
 
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/clips/"+clipReadyID.String()))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `hx-trigger="every 1s"`) || !strings.Contains(rec.Body.String(), "/clips/"+clipReadyID.String()+"/download") {
-		t.Errorf("ready clip partial should stop polling and show download link: %s", rec.Body.String())
+	readyBody := rec.Body.String()
+	if rec.Code != http.StatusOK ||
+		strings.Contains(readyBody, `sse-connect`) ||
+		strings.Contains(readyBody, `every 1s`) ||
+		!strings.Contains(readyBody, "/clips/"+clipReadyID.String()+"/download") {
+		t.Errorf("ready clip partial should omit sse-connect and show download link: %s", readyBody)
 	}
 
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/clips/"+clipFailedID.String()))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "nvenc timeout") {
-		t.Errorf("failed clip partial should render error message: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `sse-connect`) || !strings.Contains(rec.Body.String(), "nvenc timeout") {
+		t.Errorf("failed clip partial should omit sse-connect and render error message: %s", rec.Body.String())
+	}
+
+	// 5b. Clips table partial
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, authedGet("/partials/clips-table"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="clips-table-panel"`) {
+		t.Errorf("GET /partials/clips-table failed: status=%d", rec.Code)
 	}
 
 	// 6. POST /clips
@@ -754,15 +968,15 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	// 7. Live banner partial (live vs idle)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/partials/live-banner"))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Watch Live DVR") {
-		t.Errorf("live banner missing live DVR CTA: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Watch Live") {
+		t.Errorf("live banner missing Watch Live CTA: %s", rec.Body.String())
 	}
 
 	ingest.state = LiveState{State: "idle"}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/partials/live-banner"))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Watch Live DVR") {
-		t.Errorf("idle live banner should not show Watch Live DVR: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Watch Live") {
+		t.Errorf("idle live banner should not show Watch Live: %s", rec.Body.String())
 	}
 
 	// 8. Health API
@@ -791,8 +1005,12 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	// 9. Static assets embedded
 	for _, assetPath := range []string{
 		"/static/style.css",
+		"/static/img/logo.png",
 		"/static/vendor/htmx.min.js",
+		"/static/vendor/htmx-ext-sse.js",
 		"/static/vendor/hls.min.js",
+		"/static/js/theme.js",
+		"/static/js/sse.js",
 		"/static/js/player.js",
 		"/static/js/cutter.js",
 		"/static/js/chat.js",
@@ -801,6 +1019,11 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, assetPath, nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Errorf("GET %s failed: status=%d len=%d", assetPath, rec.Code, rec.Body.Len())
+		}
+		if assetPath == "/static/img/logo.png" {
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/png") {
+				t.Errorf("GET %s Content-Type = %q, want image/png", assetPath, ct)
+			}
 		}
 	}
 }
@@ -973,5 +1196,1068 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 	if rec.Code != http.StatusOK || len(fdb.retriedIDs) != 1 || len(fdb.enqueuedIDs) != 1 || tc.notified != 1 {
 		t.Fatalf("POST /admin/transcode/retry unexpected result: status=%d retried=%d enqueued=%d notified=%d",
 			rec.Code, len(fdb.retriedIDs), len(fdb.enqueuedIDs), tc.notified)
+	}
+}
+
+// --- SSE & DAG Job Batches test doubles and tests ---
+
+type fakeJobController struct {
+	mu              sync.Mutex
+	batches         map[uuid.UUID]*jobs.JobBatch
+	jobs            map[uuid.UUID]*jobs.Job
+	cancelledJobs   []uuid.UUID
+	cancelledBatch  []uuid.UUID
+	retriedJobs     []uuid.UUID
+	retriedBatches  []uuid.UUID
+}
+
+func (f *fakeJobController) ListBatches(_ context.Context, limit int) ([]*jobs.BatchSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*jobs.BatchSummary, 0, len(f.batches))
+	for _, b := range f.batches {
+		var bJobs []*jobs.Job
+		for _, j := range f.jobs {
+			if j.BatchID != nil && *j.BatchID == b.ID {
+				bJobs = append(bJobs, j)
+			}
+		}
+		sum := summarizeBatch(b, bJobs)
+		out = append(out, &sum)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeJobController) GetBatch(_ context.Context, id uuid.UUID) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.batches[id]
+	if !ok {
+		return nil, jobs.ErrNotFound
+	}
+	cp := *b
+	return &cp, nil
+}
+
+func (f *fakeJobController) ListJobsByBatch(_ context.Context, batchID uuid.UUID) ([]*jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*jobs.Job
+	for _, j := range f.jobs {
+		if j.BatchID != nil && *j.BatchID == batchID {
+			cp := *j
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeJobController) ListRecentJobs(_ context.Context, limit int) ([]*jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*jobs.Job, 0, len(f.jobs))
+	for _, j := range f.jobs {
+		cp := *j
+		out = append(out, &cp)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeJobController) GetJob(_ context.Context, id uuid.UUID) (*jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.jobs[id]
+	if !ok {
+		return nil, jobs.ErrNotFound
+	}
+	cp := *j
+	return &cp, nil
+}
+
+func (f *fakeJobController) CancelJob(_ context.Context, id uuid.UUID) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.jobs[id]
+	if !ok {
+		return false, jobs.ErrNotFound
+	}
+	f.cancelledJobs = append(f.cancelledJobs, id)
+	j.Status = jobs.StatusCancelled
+	return true, nil
+}
+
+func (f *fakeJobController) CancelBatch(_ context.Context, batchID uuid.UUID) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelledBatch = append(f.cancelledBatch, batchID)
+	count := 0
+	for _, j := range f.jobs {
+		if j.BatchID != nil && *j.BatchID == batchID && !j.IsTerminal() {
+			j.Status = jobs.StatusCancelled
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (f *fakeJobController) RetryJob(_ context.Context, id uuid.UUID) (*jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.jobs[id]
+	if !ok {
+		return nil, jobs.ErrNotFound
+	}
+	f.retriedJobs = append(f.retriedJobs, id)
+	j.Status = jobs.StatusPending
+	j.Error = nil
+	j.Attempts = 0
+	cp := *j
+	return &cp, nil
+}
+
+func (f *fakeJobController) RetryBatch(_ context.Context, batchID uuid.UUID) ([]*jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retriedBatches = append(f.retriedBatches, batchID)
+	var retried []*jobs.Job
+	for _, j := range f.jobs {
+		if j.BatchID != nil && *j.BatchID == batchID && j.Status == jobs.StatusFailed {
+			j.Status = jobs.StatusPending
+			j.Error = nil
+			j.Attempts = 0
+			cp := *j
+			retried = append(retried, &cp)
+		}
+	}
+	return retried, nil
+}
+
+func (f *fakeJobController) CountRunning(_ context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, j := range f.jobs {
+		if j.Status == jobs.StatusRunning {
+			n++
+		}
+	}
+	return n, nil
+}
+
+type fakePipelineController struct {
+	mu               sync.Mutex
+	backfillBatch    *jobs.JobBatch
+	stitchBatch      *jobs.JobBatch
+	transcodeBatch   *jobs.JobBatch
+	extractLinkBatch *jobs.JobBatch
+	lastVODID        string
+	lastLimit        int
+	lastArchive      uuid.UUID
+	lastFullVOD      bool
+	lastBy           string
+}
+
+func (f *fakePipelineController) TriggerBackfillBatch(_ context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastVODID = vodID
+	f.lastLimit = limit
+	f.lastBy = createdBy
+	return f.backfillBatch, nil
+}
+
+func (f *fakePipelineController) TriggerStitchBatch(_ context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastArchive = archiveID
+	f.lastBy = createdBy
+	return f.stitchBatch, nil
+}
+
+func (f *fakePipelineController) TriggerTranscodeBatch(_ context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastArchive = archiveID
+	f.lastBy = createdBy
+	return f.transcodeBatch, nil
+}
+
+func (f *fakePipelineController) TriggerExtractLinksBatch(_ context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastArchive = archiveID
+	f.lastFullVOD = fullVOD
+	f.lastBy = createdBy
+	return f.extractLinkBatch, nil
+}
+
+type fakeLinkHelper struct {
+	mu          sync.Mutex
+	resolveMeta *links.VideoMeta
+	resolveThumb string
+	resolveStart int
+	resolveErr  error
+	captureKey  string
+	captureErr  error
+	resolveCalls int
+	captureCalls int
+}
+
+func (f *fakeLinkHelper) ResolveYouTubeLink(_ context.Context, _ string) (*links.VideoMeta, string, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolveCalls++
+	if f.resolveErr != nil {
+		return nil, "", 0, f.resolveErr
+	}
+	return f.resolveMeta, f.resolveThumb, f.resolveStart, nil
+}
+
+func (f *fakeLinkHelper) CaptureFrameThumbnail(_ context.Context, _ uuid.UUID, _ int64) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.captureCalls++
+	if f.captureErr != nil {
+		return "", f.captureErr
+	}
+	return f.captureKey, nil
+}
+
+func readSSEEvent(t *testing.T, reader *bufio.Reader) (eventName string, data string) {
+	t.Helper()
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("readSSEEvent failed: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if line == "" {
+			if eventName != "" || data != "" {
+				return eventName, data
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			eventName = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+func TestSSEAuthScopeAndStreaming(t *testing.T) {
+	_, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	userCookie := mustSessionCookie(t, srv, "viewer1")
+	adminCookie := mustSessionCookie(t, srv, "shirogopher")
+
+	// 1. Unauthenticated GET /sse -> 401
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=live", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /sse = %d, want 401", rec.Code)
+	}
+
+	// 2. Missing or unknown topic -> 400
+	req := httptest.NewRequest(http.MethodGet, "/sse?topic=unknown", nil)
+	req.AddCookie(userCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid topic GET /sse = %d, want 400", rec.Code)
+	}
+
+	// 3. Non-admin on topic=jobs -> 403
+	req = httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil)
+	req.AddCookie(userCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin GET /sse?topic=jobs = %d, want 403", rec.Code)
+	}
+
+	// 4. Nil eventBus -> 503
+	req = httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil)
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil eventBus GET /sse = %d, want 503", rec.Code)
+	}
+
+	// Attach event bus and test live HTTP streaming via httptest.Server
+	bus := events.NewBus()
+	defer bus.Close()
+	srv.SetEventBus(bus)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 5. Admin streaming topic=jobs with batch_id scope filtering
+	ctxAdmin, cancelAdmin := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelAdmin()
+	adminReq, _ := http.NewRequestWithContext(ctxAdmin, http.MethodGet, ts.URL+"/sse?topic=jobs&batch_id=batch-1", nil)
+	adminReq.AddCookie(adminCookie)
+	adminResp, err := ts.Client().Do(adminReq)
+	if err != nil {
+		t.Fatalf("admin SSE connect failed: %v", err)
+	}
+	defer adminResp.Body.Close()
+
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin SSE status = %d, want 200", adminResp.StatusCode)
+	}
+	if ct := adminResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
+	}
+	if buf := adminResp.Header.Get("X-Accel-Buffering"); buf != "no" {
+		t.Errorf("X-Accel-Buffering = %q, want no", buf)
+	}
+
+	adminReader := bufio.NewReader(adminResp.Body)
+	firstLine, err := adminReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstLine) != ": connected" {
+		t.Fatalf("expected ': connected' banner, got %q (err=%v)", firstLine, err)
+	}
+
+	// Publish mismatched batch (should be filtered out) followed by matching batch
+	bus.Publish(events.TopicJobs, events.Event{
+		Type:  events.JobProgress,
+		Scope: map[string]string{"batch_id": "batch-other"},
+		Data:  map[string]any{"job_id": "ignored"},
+	})
+	bus.Publish(events.TopicJobs, events.Event{
+		Type:  events.JobProgress,
+		Scope: map[string]string{"batch_id": "batch-1", "job_id": "job-42"},
+		Data:  map[string]any{"job_id": "job-42", "progress": map[string]any{"pct": 65}},
+	})
+
+	evtName, evtData := readSSEEvent(t, adminReader)
+	if evtName != events.JobProgress {
+		t.Errorf("admin SSE event = %q, want %q", evtName, events.JobProgress)
+	}
+	if !strings.Contains(evtData, `"job-42"`) || strings.Contains(evtData, `"ignored"`) {
+		t.Errorf("admin SSE unexpected data: %s", evtData)
+	}
+	cancelAdmin()
+
+	// 6. Regular user streaming topic=clips with clip_id scope & UserID filtering
+	ctxUser, cancelUser := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelUser()
+	userReq, _ := http.NewRequestWithContext(ctxUser, http.MethodGet, ts.URL+"/sse?topic=clips&clip_id=clip-99", nil)
+	userReq.AddCookie(userCookie)
+	userResp, err := ts.Client().Do(userReq)
+	if err != nil {
+		t.Fatalf("user SSE connect failed: %v", err)
+	}
+	defer userResp.Body.Close()
+
+	if userResp.StatusCode != http.StatusOK {
+		t.Fatalf("user SSE status = %d, want 200", userResp.StatusCode)
+	}
+	userReader := bufio.NewReader(userResp.Body)
+	firstLine, err = userReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstLine) != ": connected" {
+		t.Fatalf("expected ': connected' banner for user, got %q (err=%v)", firstLine, err)
+	}
+
+	// Event for a different user must be skipped; event for viewer1 must arrive.
+	bus.Publish(events.TopicClips, events.Event{
+		Type:   events.ClipStatusChanged,
+		Scope:  map[string]string{"clip_id": "clip-99"},
+		UserID: "someone_else",
+		Data:   map[string]any{"status": "secret"},
+	})
+	bus.Publish(events.TopicClips, events.Event{
+		Type:   events.ClipStatusChanged,
+		Scope:  map[string]string{"clip_id": "clip-99"},
+		UserID: "viewer1",
+		Data:   map[string]any{"clip_id": "clip-99", "status": "ready"},
+	})
+
+	evtName, evtData = readSSEEvent(t, userReader)
+	if evtName != events.ClipStatusChanged || !strings.Contains(evtData, `"ready"`) || strings.Contains(evtData, `"secret"`) {
+		t.Errorf("user SSE unexpected event=%q data=%s", evtName, evtData)
+	}
+}
+
+func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	batchID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	jobRootID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	jobChildID := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	jobFailedID := uuid.MustParse("44444444-4444-4444-8444-444444444444")
+
+	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	errMsg := "ffmpeg exited with code 1"
+	errClass := jobs.ErrClassTransient
+	workerID := "worker:transcode:1"
+
+	fjc := &fakeJobController{
+		batches: map[uuid.UUID]*jobs.JobBatch{
+			batchID: {
+				ID:        batchID,
+				Name:      "Post-Live Pipeline",
+				ArchiveID: &archID,
+				CreatedBy: "shirogopher",
+				CreatedAt: now,
+			},
+		},
+		jobs: map[uuid.UUID]*jobs.Job{
+			// Insert child before root to verify topological sort puts root first.
+			jobChildID: {
+				ID:         jobChildID,
+				BatchID:    &batchID,
+				ArchiveID:  &archID,
+				JobType:    jobs.TypeTranscodeAV1,
+				Label:      "AV1 Transcode",
+				Status:     jobs.StatusRunning,
+				Progress:   &jobs.JobProgress{Current: 45, Total: 100, Pct: 45, Message: "Encoding chunk 45/100"},
+				WorkerID:   &workerID,
+				Attempts:   1,
+				MaxRetries: 3,
+				DependsOn:  []uuid.UUID{jobRootID},
+				ClaimedAt:  &now,
+				CreatedAt:  now.Add(time.Second),
+			},
+			jobRootID: {
+				ID:          jobRootID,
+				BatchID:     &batchID,
+				ArchiveID:   &archID,
+				JobType:     jobs.TypeReconcileVOD,
+				Label:       "Reconcile VOD",
+				Status:      jobs.StatusCompleted,
+				Progress:    &jobs.JobProgress{Current: 1, Total: 1, Pct: 100, Message: "Reconciled"},
+				Attempts:    1,
+				MaxRetries:  3,
+				CompletedAt: &now,
+				CreatedAt:   now,
+			},
+			jobFailedID: {
+				ID:         jobFailedID,
+				BatchID:    &batchID,
+				ArchiveID:  &archID,
+				JobType:    jobs.TypeGenerateSprites,
+				Label:      "Generate Sprites",
+				Status:     jobs.StatusFailed,
+				Error:      &errMsg,
+				ErrorClass: &errClass,
+				Attempts:   3,
+				MaxRetries: 3,
+				DependsOn:  []uuid.UUID{jobRootID},
+				CreatedAt:  now.Add(2 * time.Second),
+			},
+		},
+	}
+
+	stitchBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Stitch Gaps", ArchiveID: &archID, CreatedBy: "shirogopher", CreatedAt: now}
+	backfillBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Backfill VOD 999", CreatedBy: "shirogopher", CreatedAt: now}
+	transcodeBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Retry AV1", ArchiveID: &archID, CreatedBy: "shirogopher", CreatedAt: now}
+	fpc := &fakePipelineController{
+		stitchBatch:    stitchBatch,
+		backfillBatch:  backfillBatch,
+		transcodeBatch: transcodeBatch,
+	}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 55, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	srv.SetJobController(fjc)
+	srv.SetPipelineController(fpc)
+
+	adminCookie := mustSessionCookie(t, srv, "shirogopher")
+	adminReq := func(method, target string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, target, body)
+		r.AddCookie(adminCookie)
+		return r
+	}
+
+	// 1. GET /admin shows batch summary, SSE hooks, and Stitch Gaps form
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin status = %d, want 200", rec.Code)
+	}
+	adminBody := rec.Body.String()
+	for _, want := range []string{
+		`sse-connect="/sse?topic=jobs"`,
+		`sse-connect="/sse?topic=live"`,
+		"Post-Live Pipeline",
+		"/admin/batches/" + batchID.String(),
+		"Stitch Archive Gaps",
+		`id="admin-batches-panel"`,
+		`id="admin-metrics-panel"`,
+	} {
+		if !strings.Contains(adminBody, want) {
+			t.Errorf("GET /admin missing %q", want)
+		}
+	}
+
+	// 2. GET /admin/batches/{id} renders DAG in topological order with dependency pills & progress bars
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/batches/"+batchID.String(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/batches/{id} status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	batchBody := rec.Body.String()
+	if !strings.Contains(batchBody, `sse-connect="/sse?topic=jobs&amp;batch_id=`+batchID.String()+`"`) {
+		t.Errorf("batch detail missing scoped SSE connect")
+	}
+	if !strings.Contains(batchBody, "after: Reconcile VOD") {
+		t.Errorf("batch detail missing dependency pill 'after: Reconcile VOD'")
+	}
+	if !strings.Contains(batchBody, `data-job-progress="`+jobChildID.String()+`"`) {
+		t.Errorf("batch detail missing data-job-progress attribute")
+	}
+	if !strings.Contains(batchBody, errMsg) {
+		t.Errorf("batch detail missing failed job error message")
+	}
+	// Verify topological order: Reconcile VOD card must appear before AV1 Transcode card
+	rootIdx := strings.Index(batchBody, `data-job-card="`+jobRootID.String()+`"`)
+	childIdx := strings.Index(batchBody, `data-job-card="`+jobChildID.String()+`"`)
+	if rootIdx < 0 || childIdx < 0 || rootIdx >= childIdx {
+		t.Errorf("jobs not in topological order: rootIdx=%d childIdx=%d", rootIdx, childIdx)
+	}
+
+	// 3. Admin HTMX partials
+	for _, path := range []string{
+		"/admin/partials/batches",
+		"/admin/partials/batch/" + batchID.String(),
+		"/admin/partials/metrics",
+	} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, adminReq(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "<!DOCTYPE html>") {
+			t.Errorf("GET %s failed: status=%d", path, rec.Code)
+		}
+	}
+
+	// 4. JSON API: GET /api/batches & GET /api/batches/{id}/jobs
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/api/batches", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), batchID.String()) {
+		t.Fatalf("GET /api/batches failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/api/batches/"+batchID.String()+"/jobs", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), jobChildID.String()) {
+		t.Fatalf("GET /api/batches/{id}/jobs failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. POST /admin/stitch (form field) returns clickable link to batch
+	stitchForm := url.Values{"archive_id": {archID.String()}}
+	req := adminReq(http.MethodPost, "/admin/stitch", strings.NewReader(stitchForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+stitchBatch.ID.String()) {
+		t.Fatalf("POST /admin/stitch failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastArchive != archID || fpc.lastBy != "shirogopher" {
+		t.Errorf("TriggerStitchBatch called with archive=%s by=%q", fpc.lastArchive, fpc.lastBy)
+	}
+
+	// 6. POST /admin/backfill with pipeline returns clickable link to batch
+	bfForm := url.Values{"vod_id": {"999"}, "limit": {"2"}}
+	req = adminReq(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+backfillBatch.ID.String()) {
+		t.Fatalf("POST /admin/backfill with pipeline failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7. POST /admin/transcode/{id}/retry with pipeline returns clickable link to batch
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/transcode/"+archID.String()+"/retry", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+transcodeBatch.ID.String()) {
+		t.Fatalf("POST /admin/transcode/retry with pipeline failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8. POST /admin/jobs/{id}/retry & cancel (HTMX targeting batch-jobs-panel)
+	req = adminReq(http.MethodPost, "/admin/jobs/"+jobFailedID.String()+"/retry", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Target", "batch-jobs-panel")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="batch-jobs-panel"`) || len(fjc.retriedJobs) != 1 {
+		t.Fatalf("POST /admin/jobs/{id}/retry failed: status=%d retried=%d", rec.Code, len(fjc.retriedJobs))
+	}
+
+	req = adminReq(http.MethodPost, "/admin/jobs/"+jobChildID.String()+"/cancel", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Target", "batch-jobs-panel")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="batch-jobs-panel"`) || len(fjc.cancelledJobs) != 1 {
+		t.Fatalf("POST /admin/jobs/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledJobs))
+	}
+
+	// 9. POST /admin/batches/{id}/cancel and /retry
+	req = adminReq(http.MethodPost, "/admin/batches/"+batchID.String()+"/cancel", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Target", "batch-jobs-panel")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(fjc.cancelledBatch) != 1 {
+		t.Fatalf("POST /admin/batches/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledBatch))
+	}
+
+	// Mark failed again so RetryBatch exercises JSON response too
+	fjc.jobs[jobFailedID].Status = jobs.StatusFailed
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/batches/"+batchID.String()+"/retry", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"retried":1`) {
+		t.Fatalf("POST /admin/batches/{id}/retry JSON failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLinksFeedAndVODSegmentFocusMode(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	ytLinkID := uuid.MustParse("aaaa1111-1111-4111-8111-111111111111")
+	customLinkID := uuid.MustParse("bbbb2222-2222-4222-8222-222222222222")
+
+	_, _ = fdb.CreateArchiveLink(context.Background(), db.ArchiveLink{
+		ID:           ytLinkID,
+		ArchiveID:    archID,
+		Kind:         db.LinkKindYouTube,
+		Source:       db.LinkSourceAuto,
+		YouTubeID:    "dQw4w9WgXcQ",
+		URL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		Title:        "Daily Dose of Internet",
+		ChannelName:  "DailyDose",
+		ThumbnailKey: "assets/yt/dQw4w9WgXcQ.jpg",
+		StartMS:      120_000,
+		EndMS:        269_000,
+		WatchedMS:    149_000,
+		YTDurationMS: 300_000,
+	})
+	_, _ = fdb.CreateArchiveLink(context.Background(), db.ArchiveLink{
+		ID:        customLinkID,
+		ArchiveID: archID,
+		Kind:      db.LinkKindCustom,
+		Source:    db.LinkSourceManual,
+		Title:     "Summer Game Fest Showcase",
+		Tag:       "Showcase",
+		StartMS:   600_000,
+		EndMS:     900_000,
+		WatchedMS: 300_000,
+	})
+
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	userCookie := mustSessionCookie(t, srv, "viewer1")
+	adminCookie := mustSessionCookie(t, srv, "shirogopher")
+
+	// 1. Unauthenticated GET /links -> redirect to login
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/links", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("unauthenticated GET /links = %d, want 302", rec.Code)
+	}
+
+	// 2. Full page GET /links for regular viewer
+	req := httptest.NewRequest(http.MethodGet, "/links", nil)
+	req.AddCookie(userCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /links status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`class="side-tab tab-active" href="/links"`,
+		"Daily Dose of Internet",
+		"Summer Game Fest Showcase",
+		"DailyDose",
+		"Showcase",
+		"/vod/" + archID.String() + "?link=" + ytLinkID.String(),
+		"Watch Reaction",
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		"02:29 / 05:00",
+		"Watched 05:00",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /links missing %q", want)
+		}
+	}
+	if strings.Contains(body, "link-card-delete") {
+		t.Errorf("non-admin GET /links should not render delete button")
+	}
+
+	// 3. HTMX partial GET /links?q=Daily&kind=youtube
+	req = httptest.NewRequest(http.MethodGet, "/links?q=Daily&kind=youtube", nil)
+	req.Header.Set("HX-Request", "true")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTMX GET /links status = %d, want 200", rec.Code)
+	}
+	partialBody := rec.Body.String()
+	if strings.Contains(partialBody, "<!DOCTYPE html>") {
+		t.Errorf("HTMX GET /links returned full HTML document")
+	}
+	if !strings.Contains(partialBody, "Daily Dose of Internet") || strings.Contains(partialBody, "Summer Game Fest Showcase") {
+		t.Errorf("HTMX GET /links filter mismatch: %s", partialBody)
+	}
+	if !strings.Contains(partialBody, "link-card-delete") {
+		t.Errorf("admin HTMX GET /links should render delete button")
+	}
+
+	// 4. GET /vod/{id}?link=<ytLinkID> renders Option C Segment Focus Bar & links JSON
+	req = httptest.NewRequest(http.MethodGet, "/vod/"+archID.String()+"?link="+ytLinkID.String(), nil)
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vod/{id}?link= status = %d, want 200", rec.Code)
+	}
+	vodBody := rec.Body.String()
+	for _, want := range []string{
+		`id="segment-focus-bar" class="segment-focus-bar" role="region"`,
+		`id="btn-exit-segment-focus"`,
+		`Full VOD`,
+		`"activeLinkId":"` + ytLinkID.String() + `"`,
+		`"links":[`,
+		`Links &amp; Segments (2)`,
+		`+ Add Custom Segment`,
+		`data-fill-current-time="seg-start-time"`,
+	} {
+		if !strings.Contains(vodBody, want) {
+			t.Errorf("GET /vod/{id}?link= missing %q", want)
+		}
+	}
+
+	// 5. GET /vod/{id} without ?link= keeps #segment-focus-bar hidden and hides admin form for viewer
+	req = httptest.NewRequest(http.MethodGet, "/vod/"+archID.String(), nil)
+	req.AddCookie(userCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vod/{id} status = %d, want 200", rec.Code)
+	}
+	vodPlain := rec.Body.String()
+	if !strings.Contains(vodPlain, `id="segment-focus-bar" class="segment-focus-bar" hidden`) {
+		t.Errorf("GET /vod/{id} without ?link= should render #segment-focus-bar hidden")
+	}
+	if strings.Contains(vodPlain, "+ Add Custom Segment") {
+		t.Errorf("non-admin GET /vod/{id} should not render + Add Custom Segment")
+	}
+}
+
+func TestAdminLinksWarningsAndCustomSegments(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	fdb.archives[archID].LinksScanStatus = db.LinksScanWarning
+	fdb.archives[archID].LinksScanWarning = "0 YouTube links detected in 45m Just Chatting segment"
+
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	rescanBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Extract Links", ArchiveID: &archID, CreatedBy: "shirogopher", CreatedAt: time.Now().UTC()}
+	fpc := &fakePipelineController{extractLinkBatch: rescanBatch}
+	flh := &fakeLinkHelper{
+		resolveMeta: &links.VideoMeta{
+			ID:          "abc123XYZ90",
+			Title:       "Resolved YouTube Video",
+			ChannelName: "CoolChannel",
+			ChannelURL:  "https://www.youtube.com/channel/UC123",
+			DurationMS:  420_000,
+			Verified:    true,
+		},
+		resolveThumb: "assets/yt/abc123XYZ90.jpg",
+		resolveStart: 30,
+		captureKey:   "archives/" + archID.String() + "/links/custom_frame.jpg",
+	}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	srv.SetPipelineController(fpc)
+	srv.SetLinkHelper(flh)
+
+	adminCookie := mustSessionCookie(t, srv, "shirogopher")
+	adminReq := func(method, target string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, target, body)
+		r.AddCookie(adminCookie)
+		return r
+	}
+
+	// 1. GET /admin renders Link Extraction Warnings & Add Custom Segment panels
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin status = %d, want 200", rec.Code)
+	}
+	adminBody := rec.Body.String()
+	for _, want := range []string{
+		"Link Extraction Warnings (1)",
+		"0 YouTube links detected in 45m Just Chatting segment",
+		"/admin/links/" + archID.String() + "/dismiss",
+		"/admin/links/" + archID.String() + "/rescan",
+		"Full VOD Scan",
+		"Add Custom Segment",
+		`action="/admin/segments"`,
+	} {
+		if !strings.Contains(adminBody, want) {
+			t.Errorf("GET /admin missing %q", want)
+		}
+	}
+
+	// 2. POST /admin/links/{id}/dismiss sets dismissed status & clears warning
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/links/"+archID.String()+"/dismiss", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Marked OK") {
+		t.Fatalf("POST /admin/links/{id}/dismiss failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fdb.archives[archID].LinksScanStatus != db.LinksScanDismissed || fdb.archives[archID].LinksScanWarning != "" {
+		t.Errorf("archive links scan status = %q warning = %q, want dismissed & empty",
+			fdb.archives[archID].LinksScanStatus, fdb.archives[archID].LinksScanWarning)
+	}
+
+	// 3. POST /admin/links/{id}/rescan (default & full_vod=1)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/links/"+archID.String()+"/rescan", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+rescanBatch.ID.String()) {
+		t.Fatalf("POST /admin/links/{id}/rescan failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastArchive != archID || fpc.lastFullVOD || fpc.lastBy != "shirogopher" {
+		t.Errorf("TriggerExtractLinksBatch got archive=%s fullVOD=%v by=%q", fpc.lastArchive, fpc.lastFullVOD, fpc.lastBy)
+	}
+
+	fullForm := url.Values{"full_vod": {"1"}}
+	req := adminReq(http.MethodPost, "/admin/links/"+archID.String()+"/rescan", strings.NewReader(fullForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !fpc.lastFullVOD {
+		t.Fatalf("POST /admin/links/{id}/rescan full_vod=1 failed: status=%d fullVOD=%v", rec.Code, fpc.lastFullVOD)
+	}
+
+	// 4. POST /admin/segments — custom segment with frame thumbnail capture
+	customForm := url.Values{
+		"archive_id": {archID.String()},
+		"title":      {"GTA RP Heist"},
+		"tag":        {"Highlight"},
+		"start_time": {"01:00"},
+		"end_time":   {"00:05:30"},
+	}
+	req = adminReq(http.MethodPost, "/admin/segments", strings.NewReader(customForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/vod/"+archID.String()+"?link=") {
+		t.Fatalf("POST /admin/segments custom failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if flh.captureCalls != 1 {
+		t.Errorf("expected 1 CaptureFrameThumbnail call, got %d", flh.captureCalls)
+	}
+
+	// 5. POST /admin/segments — YouTube URL with empty title resolves metadata automatically
+	ytForm := url.Values{
+		"archive_id": {archID.String()},
+		"url":        {"https://youtu.be/abc123XYZ90?t=30"},
+		"start_time": {"600"},
+		"end_time":   {"900"},
+	}
+	req = adminReq(http.MethodPost, "/admin/segments", strings.NewReader(ytForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Resolved YouTube Video") {
+		t.Fatalf("POST /admin/segments youtube failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if flh.resolveCalls != 1 {
+		t.Errorf("expected 1 ResolveYouTubeLink call, got %d", flh.resolveCalls)
+	}
+
+	allLinks, _ := fdb.ListArchiveLinks(context.Background(), archID)
+	if len(allLinks) != 2 {
+		t.Fatalf("expected 2 created segments, got %d", len(allLinks))
+	}
+	if allLinks[0].Kind != db.LinkKindCustom || allLinks[0].Source != db.LinkSourceManual || allLinks[0].ThumbnailKey != flh.captureKey {
+		t.Errorf("unexpected custom segment: %+v", allLinks[0])
+	}
+	if allLinks[1].Kind != db.LinkKindYouTube || allLinks[1].Source != db.LinkSourceManual || allLinks[1].YouTubeID != "abc123XYZ90" || allLinks[1].ChannelName != "CoolChannel" || allLinks[1].YTDurationMS != 420_000 || allLinks[1].YTStartSec != 30 {
+		t.Errorf("unexpected resolved YouTube segment: %+v", allLinks[1])
+	}
+
+	// 6. Validation errors: end <= start & end > duration
+	badRange := url.Values{
+		"archive_id": {archID.String()},
+		"title":      {"Bad"},
+		"start_time": {"00:05:00"},
+		"end_time":   {"00:02:00"},
+	}
+	req = adminReq(http.MethodPost, "/admin/segments", strings.NewReader(badRange.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /admin/segments end<=start status = %d, want 400", rec.Code)
+	}
+
+	exceedRange := url.Values{
+		"archive_id": {archID.String()},
+		"title":      {"Too Long"},
+		"start_time": {"00:01:00"},
+		"end_time":   {"10:00:00"},
+	}
+	req = adminReq(http.MethodPost, "/admin/segments", strings.NewReader(exceedRange.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /admin/segments end>duration status = %d, want 400", rec.Code)
+	}
+
+	// 7. POST /admin/segments/{id}/delete (HTMX empty body removal + 404 on second delete)
+	delID := allLinks[0].ID
+	req = adminReq(http.MethodPost, "/admin/segments/"+delID.String()+"/delete", nil)
+	req.Header.Set("HX-Request", "true")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("HTMX POST /admin/segments/{id}/delete failed: status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/segments/"+delID.String()+"/delete", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("second delete status = %d, want 404", rec.Code)
+	}
+}
+
+func TestPublicMetricsPage(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	fdb.links = map[uuid.UUID]*db.ArchiveLink{
+		uuid.MustParse("11111111-1111-1111-1111-111111111111"): {
+			ID:        uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+			ArchiveID: archID,
+			Kind:      db.LinkKindYouTube,
+			Title:     "Test YT Link",
+		},
+		uuid.MustParse("22222222-2222-2222-2222-222222222222"): {
+			ID:        uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+			ArchiveID: archID,
+			Kind:      db.LinkKindCustom,
+			Title:     "Custom Moment",
+		},
+	}
+
+	ingest := &fakeIngest{
+		state: LiveState{
+			State:       "recording",
+			ArchiveID:   archID.String(),
+			Title:       "Forsen Live",
+			GameName:    "Just Chatting",
+			ViewerCount: 11420,
+			DurationMS:  5_400_000,
+		},
+	}
+
+	// 1. Unauthenticated GET /metrics without GrafanaDashboardURL -> 200 OK, wide layout, empty state.
+	cfgNoGrafana := config.Defaults()
+	cfgNoGrafana.SessionSecret = "test-session-secret-0123456789abcdef"
+	srvNoGrafana := newTestServer(t, cfgNoGrafana, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, ingest, &fakeTranscode{})
+
+	rec := httptest.NewRecorder()
+	srvNoGrafana.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`data-layout="public-wide"`,
+		`class="public-wide-shell"`,
+		"VODs Archived",
+		"8h 0m",
+		"1 YT",
+		"1 custom",
+		"11,420 viewers",
+		"GRAFANA_DASHBOARD_URL",
+		`href="/login"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("unauthenticated GET /metrics (no grafana) missing %q", want)
+		}
+	}
+	if strings.Contains(body, `id="tabs"`) {
+		t.Error("unauthenticated GET /metrics should not render logged-in sidebar #tabs")
+	}
+	if strings.Contains(body, `id="grafana-metrics-frame"`) {
+		t.Error("GET /metrics without GrafanaDashboardURL should not render iframe")
+	}
+
+	// 2. Unauthenticated GET /metrics WITH GrafanaDashboardURL -> 200 OK + iframe.
+	cfgWithGrafana := config.Defaults()
+	cfgWithGrafana.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfgWithGrafana.GrafanaDashboardURL = "https://forsen.fun/grafana/public-dashboards/baj-vods-uid"
+	srvWithGrafana := newTestServer(t, cfgWithGrafana, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, ingest, &fakeTranscode{})
+
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET /metrics (with grafana) status = %d, want 200", rec.Code)
+	}
+	body = rec.Body.String()
+	if !strings.Contains(body, `id="grafana-metrics-frame"`) ||
+		!strings.Contains(body, `src="https://forsen.fun/grafana/public-dashboards/baj-vods-uid"`) {
+		t.Fatalf("GET /metrics with GrafanaDashboardURL should render Grafana iframe, got snippet: %s", body[max(0, len(body)-600):])
+	}
+
+	// 3. Authenticated GET /metrics -> 200 OK with normal sidebar layout + active Metrics tab.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.AddCookie(mustSessionCookie(t, srvWithGrafana, "viewer1"))
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated GET /metrics status = %d, want 200", rec.Code)
+	}
+	authedBody := rec.Body.String()
+	for _, want := range []string{
+		`data-layout="sidebar"`,
+		`id="tabs"`,
+		`class="side-tab tab-active" href="/metrics" aria-current="page"`,
+		`id="grafana-metrics-frame"`,
+	} {
+		if !strings.Contains(authedBody, want) {
+			t.Errorf("authenticated GET /metrics missing %q", want)
+		}
+	}
+	if strings.Contains(authedBody, `class="public-wide-shell"`) {
+		t.Error("authenticated GET /metrics should use sidebar layout, not public-wide-shell")
+	}
+
+	// 4. GET /login header shows subtle Metrics link and does NOT show Login link.
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /login status = %d, want 200", rec.Code)
+	}
+	loginBody := rec.Body.String()
+	if !strings.Contains(loginBody, `href="/metrics"`) {
+		t.Error("GET /login header should show subtle Metrics link")
+	}
+	if strings.Contains(loginBody, `href="/login"`) {
+		t.Error("GET /login header should not show Login link on /login itself")
 	}
 }

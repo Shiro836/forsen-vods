@@ -1,0 +1,6 @@
+# Add this scrape job under `scrape_configs:` in ~/repos/forsen_ai_api/cfg/prometheus.yml
+- job_name: 'baj_vods'
+  static_configs:
+    - targets: ['host.docker.internal:8181']
+      labels:
+        service: 'baj-vods'

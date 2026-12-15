@@ -1,31 +1,36 @@
 {{define "vod_grid"}}
 <div id="vod-grid-partial" class="vod-grid-wrap">
   <div class="results-bar">
-    <p class="results-count tabular-nums">
-      {{if eq .Result.TotalCount 0}}
-        No VODs found
-      {{else}}
-        Showing <strong>{{len .Result.Items}}</strong> of <strong>{{.Result.TotalCount}}</strong> archive{{if ne .Result.TotalCount 1}}s{{end}}
+    <div class="results-summary">
+      <p class="results-count tabular-nums">
+        {{if eq .Result.TotalCount 0}}
+          No VODs
+        {{else}}
+          <strong>{{.Result.TotalCount}}</strong> VOD{{if ne .Result.TotalCount 1}}s{{end}}
+        {{end}}
+        {{if .FilterQuery}} &middot; &ldquo;{{.FilterQuery}}&rdquo;{{end}}
+        {{if .FilterGame}} &middot; {{.FilterGame}}{{end}}
+        {{if and .FilterCodec (ne .FilterCodec "all")}} &middot; {{upper .FilterCodec}}{{end}}
+      </p>
+      {{if or .FilterQuery .FilterGame (and .FilterCodec (ne .FilterCodec "all"))}}
+      <a class="results-reset" href="/vods">Reset</a>
       {{end}}
-      {{if .FilterQuery}} matching &ldquo;{{.FilterQuery}}&rdquo;{{end}}
-      {{if .FilterGame}} in <strong>{{.FilterGame}}</strong>{{end}}
-      {{if and .FilterCodec (ne .FilterCodec "all")}} ({{upper .FilterCodec}}){{end}}
-    </p>
+    </div>
     {{if gt .Result.TotalPages 1}}
     <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
     {{end}}
   </div>
 
   {{if eq (len .Result.Items) 0}}
-  <section class="empty-state" aria-label="No archives">
-    <h2 class="empty-title">No archives match your filters</h2>
-    <p class="empty-copy">Try clearing the search query or selecting a different game or codec filter.</p>
-    <a class="btn btn-secondary" href="/vods">Reset Filters</a>
+  <section class="empty-state" aria-label="No VODs">
+    <h2 class="empty-title">No VODs found</h2>
+    <p class="empty-copy">Try adjusting your search or game filter.</p>
+    <a class="btn btn-secondary" href="/vods">Reset</a>
   </section>
   {{else}}
   <div class="vod-grid">
     {{range $idx, $item := .Result.Items}}
-    <article class="vod-card">
+    <article class="vod-card hover-lift">
       <a class="vod-card-media" href="/vod/{{$item.ID}}">
         <div class="vod-thumb-frame">
           {{- if $item.ThumbsVTTKey -}}
@@ -47,44 +52,22 @@
                  loading="lazy"
                  decoding="async">
             {{- end -}}
-            <span class="vod-thumb-fallback-label">
-              {{if eq $item.Status "recording"}}LIVE DVR{{else if eq $item.Status "transcoding"}}PROCESSING{{else}}1080p60{{end}}
-            </span>
           </div>
           {{- end -}}
 
-          {{- if and (gt (len $item.Chapters) 0) (ne (index $item.Chapters 0).BoxArtURL "") -}}
-          <img class="vod-card-cover"
-               src="{{boxArtURL (index $item.Chapters 0).BoxArtURL 72 96}}"
-               alt=""
-               width="36"
-               height="48"
-               loading="lazy"
-               decoding="async">
-          {{- end -}}
-
+          {{- if ne $item.Status "ready" -}}
           <div class="vod-badges-top">
             {{- if eq $item.Status "recording" -}}
             <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span>LIVE</span>
             {{- else if eq $item.Status "transcoding" -}}
-            <span class="badge badge-info">TRANSCODING</span>
+            <span class="badge badge-info">PROCESSING</span>
             {{- else if eq $item.Status "failed" -}}
             <span class="badge badge-danger">FAILED</span>
             {{- end -}}
-            <span class="badge badge-quality tabular-nums">{{$item.Height}}p{{formatFPS $item.FPS}}</span>
-            {{- if eq $item.ActiveCodec "av1" -}}
-            <span class="badge badge-av1">AV1</span>
-            {{- else -}}
-            <span class="badge badge-h264">H.264</span>
-            {{- end -}}
           </div>
+          {{- end -}}
 
           <div class="vod-badges-bottom">
-            {{- if gt (len $item.MutedSegments) 0 -}}
-            <span class="badge badge-muted" title="Contains muted segments from Twitch VOD backfill">
-              {{len $item.MutedSegments}} muted
-            </span>
-            {{- end -}}
             <span class="badge badge-duration tabular-nums">{{formatDuration $item.DurationMS}}</span>
           </div>
         </div>
@@ -97,20 +80,10 @@
 
         <div class="vod-card-meta">
           <time datetime="{{$item.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDate $item.StartedAt}}</time>
+          {{- if gt (len $item.MutedSegments) 0 -}}
           <span aria-hidden="true">&middot;</span>
-          <span class="tabular-nums">
-            {{- if and (eq $item.ActiveCodec "av1") (gt $item.ArchivedSizeBytes 0) -}}
-              {{formatBytes $item.ArchivedSizeBytes}}
-              {{- $saved := pctSaved $item.SourceSizeBytes $item.ArchivedSizeBytes -}}
-              {{- if gt $saved 0 -}}
-                <span class="savings-pill" title="Saved vs {{formatBytes $item.SourceSizeBytes}} H.264 source">-{{$saved}}%</span>
-              {{- end -}}
-            {{- else if gt $item.SourceSizeBytes 0 -}}
-              {{formatBytes $item.SourceSizeBytes}}
-            {{- else -}}
-              &mdash;
-            {{- end -}}
-          </span>
+          <span class="vod-muted-note" title="Contains muted segments from Twitch VOD backfill">{{len $item.MutedSegments}} muted</span>
+          {{- end -}}
         </div>
 
         {{if gt (len $item.GameNames) 0}}
@@ -133,7 +106,7 @@
   </div>
 
   {{if gt .Result.TotalPages 1}}
-  <nav class="pagination" aria-label="Archive pages">
+  <nav class="pagination" aria-label="VOD pages">
     {{if gt .Result.Page 1}}
     <a class="btn btn-secondary btn-sm"
        href="{{pageURL .FilterQuery .FilterGame .FilterCodec (sub .Result.Page 1)}}"

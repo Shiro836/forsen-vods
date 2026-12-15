@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +26,10 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	webassets "github.com/Shiro836/forsen-vods/web"
 )
@@ -52,6 +57,35 @@ type TranscodeController interface {
 	Notify()
 }
 
+// JobController decouples internal/web from internal/jobs.
+// Satisfied directly by *jobs.Service.
+type JobController interface {
+	ListBatches(ctx context.Context, limit int) ([]*jobs.BatchSummary, error)
+	GetBatch(ctx context.Context, id uuid.UUID) (*jobs.JobBatch, error)
+	ListJobsByBatch(ctx context.Context, batchID uuid.UUID) ([]*jobs.Job, error)
+	ListRecentJobs(ctx context.Context, limit int) ([]*jobs.Job, error)
+	GetJob(ctx context.Context, id uuid.UUID) (*jobs.Job, error)
+	CancelJob(ctx context.Context, id uuid.UUID) (bool, error)
+	CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error)
+	RetryJob(ctx context.Context, id uuid.UUID) (*jobs.Job, error)
+	RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*jobs.Job, error)
+	CountRunning(ctx context.Context) (int, error)
+}
+
+// PipelineController decouples internal/web from the pipeline DAG orchestrator.
+type PipelineController interface {
+	TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error)
+	TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error)
+}
+
+// LinkHelper decouples internal/web from internal/links for manual segment creation.
+type LinkHelper interface {
+	ResolveYouTubeLink(ctx context.Context, rawURL string) (*links.VideoMeta, string, int, error)
+	CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error)
+}
+
 // Narrow internal interfaces satisfied by *db.Store, *storage.Client,
 // *storage.QuotaGuard, and *cutter.Service for clean unit testing.
 type archiveDB interface {
@@ -67,6 +101,14 @@ type archiveDB interface {
 	CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error)
 	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
 	EnqueueTranscodeJob(ctx context.Context, archiveID uuid.UUID, codec string, preset int, inputBytes int64) (*db.TranscodeJob, error)
+	ListLinksFeed(ctx context.Context, filter db.LinkFilter) (*db.LinkListResult, error)
+	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
+	GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*db.ArchiveLink, error)
+	CreateArchiveLink(ctx context.Context, link db.ArchiveLink) (*db.ArchiveLink, error)
+	DeleteArchiveLink(ctx context.Context, id uuid.UUID) error
+	UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error
+	ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]db.Archive, error)
+	GetPublicStats(ctx context.Context) (*db.PublicStats, error)
 }
 
 type objectStore interface {
@@ -92,6 +134,8 @@ var (
 	_ objectStore    = (*storage.Client)(nil)
 	_ scratchQuota   = (*storage.QuotaGuard)(nil)
 	_ clipController = (*cutter.Service)(nil)
+	_ JobController  = (*jobs.Service)(nil)
+	_ LinkHelper     = (*links.Extractor)(nil)
 )
 
 type noopIngestController struct{}
@@ -120,6 +164,12 @@ type Server struct {
 	ingest    IngestController
 	transcode TranscodeController
 	logger    *slog.Logger
+
+	depMu      sync.RWMutex
+	eventBus   *events.Bus
+	jobs       JobController
+	pipeline   PipelineController
+	linkHelper LinkHelper
 
 	pages        map[string]*template.Template
 	partials     map[string]*template.Template
@@ -211,6 +261,62 @@ func newServerWithDeps(
 	return s, nil
 }
 
+// SetEventBus wires the pub/sub event bus used by GET /sse.
+func (s *Server) SetEventBus(bus *events.Bus) {
+	s.depMu.Lock()
+	s.eventBus = bus
+	s.depMu.Unlock()
+}
+
+// SetJobController wires the DAG job queue controller used by Admin & /api/batches endpoints.
+func (s *Server) SetJobController(jc JobController) {
+	s.depMu.Lock()
+	s.jobs = jc
+	s.depMu.Unlock()
+}
+
+// SetPipelineController wires the pipeline batch orchestrator used by backfill/stitch/transcode actions.
+func (s *Server) SetPipelineController(pc PipelineController) {
+	s.depMu.Lock()
+	s.pipeline = pc
+	s.depMu.Unlock()
+}
+
+// SetLinkHelper wires the YouTube metadata resolver & frame thumbnail capturer for manual segments.
+func (s *Server) SetLinkHelper(h LinkHelper) {
+	s.depMu.Lock()
+	s.linkHelper = h
+	s.depMu.Unlock()
+}
+
+func (s *Server) getEventBus() *events.Bus {
+	s.depMu.RLock()
+	b := s.eventBus
+	s.depMu.RUnlock()
+	return b
+}
+
+func (s *Server) getJobs() JobController {
+	s.depMu.RLock()
+	jc := s.jobs
+	s.depMu.RUnlock()
+	return jc
+}
+
+func (s *Server) getPipeline() PipelineController {
+	s.depMu.RLock()
+	pc := s.pipeline
+	s.depMu.RUnlock()
+	return pc
+}
+
+func (s *Server) getLinkHelper() LinkHelper {
+	s.depMu.RLock()
+	lh := s.linkHelper
+	s.depMu.RUnlock()
+	return lh
+}
+
 // Handler returns the root http.Handler wrapped with recovery, logging, and security headers.
 func (s *Server) Handler() http.Handler {
 	return s.handler
@@ -224,16 +330,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public landing / Twitch OAuth2 login
+	// Public landing, metrics & Twitch OAuth2 login
 	mux.HandleFunc("GET /{$}", s.handleRoot)
 	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 
-	// Authenticated VOD catalog, player, media, chat, clips & live banner
+	// Authenticated VOD catalog, links, player, media, chat, clips & live banner
 	mux.Handle("GET /vods", s.requireLogin(http.HandlerFunc(s.handleIndex)))
+	mux.Handle("GET /links", s.requireLogin(http.HandlerFunc(s.handleLinks)))
 	mux.Handle("GET /vod/{id}", s.requireLogin(http.HandlerFunc(s.handleVODWatch)))
 	mux.Handle("GET /media/{key...}", s.requireLogin(http.HandlerFunc(s.handleMedia)))
 	mux.Handle("GET /vod/{id}/chat/{chunk}", s.requireLogin(http.HandlerFunc(s.handleVODChatChunk)))
@@ -242,11 +350,31 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /clips/{id}", s.requireLogin(http.HandlerFunc(s.handleClipStatus)))
 	mux.Handle("GET /clips/{id}/download", s.requireLogin(http.HandlerFunc(s.handleClipDownload)))
 	mux.Handle("GET /partials/live-banner", s.requireLogin(http.HandlerFunc(s.handleLiveBanner)))
+	mux.Handle("GET /partials/clips-table", s.requireLogin(http.HandlerFunc(s.handleClipsTablePartial)))
+
+	// Server-Sent Events push stream (401 unauthenticated, 403 non-admin on topic=jobs)
+	mux.Handle("GET /sse", s.requireSSEAuth(http.HandlerFunc(s.handleSSE)))
 
 	// Admin endpoints (Twitch OAuth2 session + ADMIN_TWITCH_LOGINS allowlist)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
+	mux.Handle("GET /admin/batches/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchDetail)))
+	mux.Handle("GET /admin/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchesPartial)))
+	mux.Handle("GET /admin/partials/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchJobsPartial)))
+	mux.Handle("GET /admin/partials/metrics", s.requireAdminAuth(http.HandlerFunc(s.handleAdminMetricsPartial)))
 	mux.Handle("POST /admin/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBackfill)))
+	mux.Handle("POST /admin/stitch", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
+	mux.Handle("POST /admin/stitch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
 	mux.Handle("POST /admin/transcode/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminTranscodeRetry)))
+	mux.Handle("POST /admin/batches/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchCancel)))
+	mux.Handle("POST /admin/batches/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchRetry)))
+	mux.Handle("POST /admin/jobs/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobCancel)))
+	mux.Handle("POST /admin/jobs/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobRetry)))
+	mux.Handle("POST /admin/links/{id}/dismiss", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkDismiss)))
+	mux.Handle("POST /admin/links/{id}/rescan", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkRescan)))
+	mux.Handle("POST /admin/segments", s.requireAdminAuth(http.HandlerFunc(s.handleAdminCreateSegment)))
+	mux.Handle("POST /admin/segments/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteSegment)))
+	mux.Handle("GET /api/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatches)))
+	mux.Handle("GET /api/batches/{id}/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
 
 	// Embedded static assets
 	staticSub, err := fs.Sub(webassets.StaticFS, "static")
@@ -256,7 +384,7 @@ func (s *Server) buildHandler() http.Handler {
 	fileSrv := http.StripPrefix("/static/", http.FileServerFS(staticSub))
 	mux.Handle("GET /static/{path...}", s.staticCacheMiddleware(fileSrv))
 
-	return s.recoverMiddleware(s.loggingMiddleware(s.securityHeadersMiddleware(mux)))
+	return metrics.Middleware(s.recoverMiddleware(s.loggingMiddleware(s.securityHeadersMiddleware(mux))))
 }
 
 func (s *Server) staticCacheMiddleware(next http.Handler) http.Handler {
@@ -297,6 +425,12 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	n, err := sr.ResponseWriter.Write(p)
 	sr.bytes += n
 	return n, err
+}
+
+func (sr *statusRecorder) Flush() {
+	if fl, ok := sr.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 func (sr *statusRecorder) Unwrap() http.ResponseWriter {
@@ -405,6 +539,12 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/vod_grid.html",
 			"templates/index.html",
 		},
+		"links": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/links_grid.html",
+			"templates/links.html",
+		},
 		"vod": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
@@ -414,13 +554,28 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"clips": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
+			"templates/partials/clips_table.html",
 			"templates/clips.html",
+		},
+		"metrics": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/metrics.html",
 		},
 		"admin": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
 			"templates/partials/admin_notice.html",
+			"templates/partials/admin_metrics.html",
+			"templates/partials/admin_batches.html",
 			"templates/admin.html",
+		},
+		"admin_batch": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/admin_batch_jobs.html",
+			"templates/admin_batch.html",
 		},
 	}
 
@@ -434,10 +589,15 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 	}
 
 	partialSpecs := map[string]string{
-		"vod_grid":     "templates/partials/vod_grid.html",
-		"live_banner":  "templates/partials/live_banner.html",
-		"clip_status":  "templates/partials/clip_status.html",
-		"admin_notice": "templates/partials/admin_notice.html",
+		"vod_grid":         "templates/partials/vod_grid.html",
+		"links_grid":       "templates/partials/links_grid.html",
+		"live_banner":      "templates/partials/live_banner.html",
+		"clip_status":      "templates/partials/clip_status.html",
+		"clips_table":      "templates/partials/clips_table.html",
+		"admin_notice":     "templates/partials/admin_notice.html",
+		"admin_batches":    "templates/partials/admin_batches.html",
+		"admin_batch_jobs": "templates/partials/admin_batch_jobs.html",
+		"admin_metrics":    "templates/partials/admin_metrics.html",
 	}
 
 	partials = make(map[string]*template.Template, len(partialSpecs))
@@ -479,9 +639,11 @@ func templateFuncs() template.FuncMap {
 	return template.FuncMap{
 		"formatDuration": formatDuration,
 		"formatBytes":    formatBytes,
-		"formatDate":     formatDate,
-		"formatDateTime": formatDateTime,
+		"formatDate":        formatDate,
+		"formatDateTime":    formatDateTime,
+		"formatDateTimePtr": formatDateTimePtr,
 		"formatTimeHMS":  formatTimeHMS,
+		"formatClockMS":  formatClockMS,
 		"formatFPS":      formatFPS,
 		"formatCount":    formatCount,
 		"boxArtURL":      boxArtURL,
@@ -503,9 +665,10 @@ func templateFuncs() template.FuncMap {
 			return a / b
 		},
 		"upper":    strings.ToUpper,
-		"urlQuery": url.QueryEscape,
-		"pageURL":  buildVODPageURL,
-		"truncate": truncateRunes,
+		"urlQuery":     url.QueryEscape,
+		"pageURL":      buildVODPageURL,
+		"linksPageURL": buildLinksPageURL,
+		"truncate":     truncateRunes,
 		"derefInt64": func(p *int64) int64 {
 			if p == nil {
 				return 0
@@ -518,7 +681,144 @@ func templateFuncs() template.FuncMap {
 			}
 			return *p
 		},
+		"derefStr": func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		},
+		"percent":            calcPercent,
+		"pctFloat":           calcPctFloat,
+		"shortID":            shortID,
+		"shortIDPtr":         shortIDPtr,
+		"statusBadgeClass":   statusBadgeClass,
+		"statusLabel":        statusLabel,
+		"jobDepLabels":       jobDepLabels,
+		"formatJobType":      formatJobType,
+		"isIndeterminateJob": isIndeterminateJob,
 	}
+}
+
+func calcPercent(cur, total int) int {
+	if total <= 0 || cur <= 0 {
+		return 0
+	}
+	if cur >= total {
+		return 100
+	}
+	return (cur * 100) / total
+}
+
+func calcPctFloat(cur, total int) string {
+	if total <= 0 || cur <= 0 {
+		return "0%"
+	}
+	pct := (float64(cur) / float64(total)) * 100.0
+	if pct > 100 {
+		pct = 100
+	}
+	return fmt.Sprintf("%.2f%%", pct)
+}
+
+func shortID(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()[:8]
+}
+
+func shortIDPtr(id *uuid.UUID) string {
+	if id == nil {
+		return ""
+	}
+	return shortID(*id)
+}
+
+func statusBadgeClass(status string) string {
+	switch status {
+	case jobs.StatusCompleted, db.ClipReady:
+		return "badge-success"
+	case jobs.StatusRunning:
+		return "badge-accent"
+	case jobs.StatusPending, db.ClipQueued:
+		return "badge-info"
+	case jobs.StatusBlocked:
+		return "badge-warn"
+	case jobs.StatusFailed:
+		return "badge-danger"
+	case jobs.StatusCancelled:
+		return "badge-neutral"
+	default:
+		return "badge-neutral"
+	}
+}
+
+func statusLabel(status string) string {
+	switch status {
+	case jobs.StatusPending:
+		return "Pending"
+	case jobs.StatusBlocked:
+		return "Blocked"
+	case jobs.StatusRunning:
+		return "Running"
+	case jobs.StatusCompleted:
+		return "Completed"
+	case jobs.StatusFailed:
+		return "Failed"
+	case jobs.StatusCancelled:
+		return "Cancelled"
+	default:
+		if status == "" {
+			return "Unknown"
+		}
+		return strings.ToUpper(status[:1]) + status[1:]
+	}
+}
+
+func jobDepLabels(job *jobs.Job, jobMap map[uuid.UUID]*jobs.Job) []string {
+	if job == nil || len(job.DependsOn) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(job.DependsOn))
+	for _, depID := range job.DependsOn {
+		if parent, ok := jobMap[depID]; ok && parent != nil && strings.TrimSpace(parent.Label) != "" {
+			out = append(out, parent.Label)
+		} else {
+			out = append(out, shortID(depID))
+		}
+	}
+	return out
+}
+
+func formatJobType(jobType string) string {
+	switch jobType {
+	case jobs.TypeReconcileVOD:
+		return "Reconcile VOD"
+	case jobs.TypeStitchGaps:
+		return "Stitch Gaps"
+	case jobs.TypeBackfillVOD:
+		return "Backfill VOD"
+	case jobs.TypeImportChat:
+		return "Import Chat"
+	case jobs.TypeGenerateSprites:
+		return "Generate Sprites"
+	case jobs.TypeTranscodeAV1:
+		return "AV1 Transcode"
+	case jobs.TypeExtractLinks:
+		return "Extract Links"
+	default:
+		return jobType
+	}
+}
+
+func isIndeterminateJob(job *jobs.Job) bool {
+	if job == nil || job.Status != jobs.StatusRunning {
+		return false
+	}
+	if job.Progress == nil {
+		return true
+	}
+	return job.Progress.Total <= 0 && job.Progress.Pct <= 0
 }
 
 func formatDuration(ms int64) string {
@@ -577,6 +877,13 @@ func formatDateTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04 UTC")
 }
 
+func formatDateTimePtr(t *time.Time) string {
+	if t == nil {
+		return "—"
+	}
+	return formatDateTime(*t)
+}
+
 func formatTimeHMS(ms int64) string {
 	if ms < 0 {
 		ms = 0
@@ -586,6 +893,20 @@ func formatTimeHMS(ms int64) string {
 	m := (totalSec % 3600) / 60
 	s := totalSec % 60
 	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
+func formatClockMS(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
 func formatFPS(fps float64) string {
@@ -671,6 +992,24 @@ func buildVODPageURL(q, game, codec string, page int) string {
 		return "/vods"
 	}
 	return "/vods?" + enc
+}
+
+func buildLinksPageURL(q, kind string, page int) string {
+	vals := url.Values{}
+	if q != "" {
+		vals.Set("q", q)
+	}
+	if kind != "" && kind != "all" {
+		vals.Set("kind", kind)
+	}
+	if page > 1 {
+		vals.Set("page", strconv.Itoa(page))
+	}
+	enc := vals.Encode()
+	if enc == "" {
+		return "/links"
+	}
+	return "/links?" + enc
 }
 
 func truncateRunes(s string, maxLen int) string {

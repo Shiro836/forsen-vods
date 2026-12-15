@@ -16,6 +16,8 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -71,6 +73,9 @@ type Manager struct {
 	sessionWG sync.WaitGroup
 	bgWG      sync.WaitGroup
 
+	eventBus atomic.Pointer[events.Bus]
+	jobSvc   atomic.Pointer[jobs.Service]
+
 	backfillRunning atomic.Bool
 }
 
@@ -111,6 +116,51 @@ func (m *Manager) SetHTTPClient(c *http.Client) {
 	if c != nil {
 		m.httpClient = c
 	}
+}
+
+// SetEventBus configures the optional in-process event bus for live state, telemetry,
+// and archive update notifications.
+func (m *Manager) SetEventBus(bus *events.Bus) {
+	m.eventBus.Store(bus)
+}
+
+// SetJobService configures the DAG job service used for post-stream, backfill,
+// stitch, and transcode batches.
+func (m *Manager) SetJobService(svc *jobs.Service) {
+	m.jobSvc.Store(svc)
+}
+
+func (m *Manager) publishLiveEvent(eventType string, snap LiveSnapshot) {
+	bus := m.eventBus.Load()
+	if bus == nil {
+		return
+	}
+	var scope map[string]string
+	if snap.ArchiveID != uuid.Nil {
+		scope = map[string]string{"archive_id": snap.ArchiveID.String()}
+	}
+	bus.Publish(events.TopicLive, events.Event{
+		Type:  eventType,
+		Scope: scope,
+		Data:  snap,
+	})
+}
+
+func (m *Manager) publishArchiveUpdated(archiveID uuid.UUID, data map[string]any) {
+	bus := m.eventBus.Load()
+	if bus == nil || archiveID == uuid.Nil {
+		return
+	}
+	payload := make(map[string]any, len(data)+1)
+	for k, v := range data {
+		payload[k] = v
+	}
+	payload["archive_id"] = archiveID
+	bus.Publish(events.TopicArchives, events.Event{
+		Type:  events.ArchiveUpdated,
+		Scope: map[string]string{"archive_id": archiveID.String()},
+		Data:  payload,
+	})
 }
 
 // LiveSnapshot returns a thread-safe snapshot of the current live recording state.
@@ -307,6 +357,7 @@ func (m *Manager) pollOnce(ctx context.Context, broadcasterID string, pendingInt
 		} else {
 			// Still waiting within grace period while stream is offline.
 			m.snapMu.Lock()
+			prevState := m.snap.State
 			m.snap = LiveSnapshot{
 				State:      StateGracePeriod,
 				ArchiveID:  pending.ID,
@@ -314,7 +365,13 @@ func (m *Manager) pollOnce(ctx context.Context, broadcasterID string, pendingInt
 				DurationMS: pending.DurationMS,
 				HasAdWarn:  pending.HasAdWarning,
 			}
+			snap := m.snap
 			m.snapMu.Unlock()
+			if prevState != snap.State {
+				m.publishLiveEvent(events.LiveStateChanged, snap)
+			} else {
+				m.publishLiveEvent(events.LiveTelemetry, snap)
+			}
 			return
 		}
 	}
@@ -326,14 +383,26 @@ func (m *Manager) pollOnce(ctx context.Context, broadcasterID string, pendingInt
 	if stream == nil {
 		if sess == nil {
 			m.snapMu.Lock()
+			prevState := m.snap.State
 			m.snap = LiveSnapshot{State: StateOffline}
+			snap := m.snap
 			m.snapMu.Unlock()
+			if prevState != StateOffline {
+				m.publishLiveEvent(events.LiveStateChanged, snap)
+			}
 		} else {
 			m.snapMu.Lock()
+			prevState := m.snap.State
 			m.snap.State = sess.liveRec.State()
 			m.snap.DurationMS = sess.liveRec.CurrentOffsetMS()
 			m.snap.HasAdWarn = sess.liveRec.HasAdWarning()
+			snap := m.snap
 			m.snapMu.Unlock()
+			if prevState != snap.State {
+				m.publishLiveEvent(events.LiveStateChanged, snap)
+			} else {
+				m.publishLiveEvent(events.LiveTelemetry, snap)
+			}
 		}
 		return
 	}
@@ -365,16 +434,23 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 	}
 	m.activeMu.Unlock()
 
+	useDAG := m.jobSvc.Load() != nil
+	var legacyOnRecorded func(uuid.UUID)
+	if !useDAG {
+		legacyOnRecorded = m.onRecorded
+	}
+
 	liveRec, err := NewLiveRecorder(LiveRecorderConfig{
-		Config:            m.cfg,
-		DB:                m.db,
-		Store:             m.store,
-		GQL:               m.gql,
-		HTTPClient:        m.httpClient,
-		Logger:            m.logger,
-		Stream:            stream,
-		ResumeArchive:     resumeArchive,
-		OnArchiveRecorded: m.onRecorded,
+		Config:              m.cfg,
+		DB:                  m.db,
+		Store:               m.store,
+		GQL:                 m.gql,
+		HTTPClient:          m.httpClient,
+		Logger:              m.logger,
+		Stream:              stream,
+		ResumeArchive:       resumeArchive,
+		OnArchiveRecorded:   legacyOnRecorded,
+		SkipLegacyTranscode: useDAG,
 	})
 	if err != nil {
 		return err
@@ -479,6 +555,7 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 		m.recordLiveTelemetry(ctx, sess, stream)
 	} else {
 		m.snapMu.Lock()
+		prevState := m.snap.State
 		m.snap = LiveSnapshot{
 			State:      liveRec.State(),
 			ArchiveID:  archive.ID,
@@ -486,8 +563,30 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 			DurationMS: liveRec.CurrentOffsetMS(),
 			HasAdWarn:  liveRec.HasAdWarning(),
 		}
+		snap := m.snap
 		m.snapMu.Unlock()
+		if prevState != snap.State {
+			m.publishLiveEvent(events.LiveStateChanged, snap)
+		}
 	}
+
+	liveRec.SetOnStateChange(func(state string) {
+		m.snapMu.Lock()
+		prevState := m.snap.State
+		if state == StateOffline {
+			m.snap = LiveSnapshot{State: StateOffline}
+		} else {
+			m.snap.State = state
+			m.snap.ArchiveID = sess.archiveID
+			m.snap.DurationMS = liveRec.CurrentOffsetMS()
+			m.snap.HasAdWarn = liveRec.HasAdWarning()
+		}
+		snap := m.snap
+		m.snapMu.Unlock()
+		if prevState != state {
+			m.publishLiveEvent(events.LiveStateChanged, snap)
+		}
+	})
 
 	m.sessionWG.Add(1)
 	go func() {
@@ -507,8 +606,13 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 			m.activeMu.Unlock()
 
 			m.snapMu.Lock()
+			prevState := m.snap.State
 			m.snap = LiveSnapshot{State: StateOffline}
+			snap := m.snap
 			m.snapMu.Unlock()
+			if prevState != StateOffline {
+				m.publishLiveEvent(events.LiveStateChanged, snap)
+			}
 		}()
 
 		res, runErr := liveRec.Run(ctx)
@@ -519,8 +623,29 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 			)
 		}
 
-		if res.Finalized && res.StreamID != "" && ctx.Err() == nil {
-			m.spawnVODReconciler(ctx, broadcasterID, res.ArchiveID, res.StreamID)
+		if res.Finalized && ctx.Err() == nil {
+			m.publishArchiveUpdated(res.ArchiveID, map[string]any{
+				"status":      db.StatusRecorded,
+				"duration_ms": res.DurationMS,
+				"reason":      "recording_finalized",
+			})
+			if m.jobSvc.Load() != nil {
+				title := res.Title
+				if title == "" {
+					title = archive.Title
+				}
+				batchCtx, batchCancel := context.WithTimeout(ctx, 15*time.Second)
+				if _, bErr := m.EnqueuePostStreamBatch(batchCtx, res.ArchiveID, res.StreamID, title); bErr != nil {
+					m.logger.Error("failed to enqueue post-stream DAG batch",
+						"archive_id", res.ArchiveID,
+						"stream_id", res.StreamID,
+						"err", bErr,
+					)
+				}
+				batchCancel()
+			} else if res.StreamID != "" {
+				m.spawnVODReconciler(ctx, broadcasterID, res.ArchiveID, res.StreamID)
+			}
 		}
 	}()
 
@@ -575,6 +700,7 @@ func (m *Manager) recordLiveTelemetry(ctx context.Context, sess *activeSession, 
 	}
 
 	m.snapMu.Lock()
+	prevState := m.snap.State
 	m.snap = LiveSnapshot{
 		State:       sess.liveRec.State(),
 		ArchiveID:   sess.archiveID,
@@ -584,7 +710,14 @@ func (m *Manager) recordLiveTelemetry(ctx context.Context, sess *activeSession, 
 		DurationMS:  offsetMS,
 		HasAdWarn:   sess.liveRec.HasAdWarning(),
 	}
+	snap := m.snap
 	m.snapMu.Unlock()
+
+	if prevState != snap.State {
+		m.publishLiveEvent(events.LiveStateChanged, snap)
+	} else {
+		m.publishLiveEvent(events.LiveTelemetry, snap)
+	}
 }
 
 func (m *Manager) ensureGameCached(ctx context.Context, gameID, fallbackName string) (name string, boxArtURL string) {
@@ -701,6 +834,7 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		endedAt = time.Now().UTC()
 	}
 
+	useDAG := m.jobSvc.Load() != nil
 	if _, err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
@@ -710,7 +844,7 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		SegmentIndexKey: segIdxKey,
 		ChatChunkCount:  archive.ChatChunkCount,
 		TranscodePreset: m.cfg.SVTAV1Preset,
-		SkipTranscode:   !m.cfg.TranscodeEnabled,
+		SkipTranscode:   !m.cfg.TranscodeEnabled || useDAG,
 	}); err != nil {
 		return fmt.Errorf("ingest: finalize orphaned archive %s: %w", archive.ID, err)
 	}
@@ -721,6 +855,22 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, broadcasterID str
 		"duration_ms", idx.TotalDurationMS,
 		"source_size_bytes", totalBytes,
 	)
+
+	m.publishArchiveUpdated(archive.ID, map[string]any{
+		"status":      db.StatusRecorded,
+		"duration_ms": idx.TotalDurationMS,
+		"reason":      "orphaned_finalized",
+	})
+
+	if useDAG {
+		if _, bErr := m.EnqueuePostStreamBatch(ctx, archive.ID, derefString(archive.TwitchStreamID), archive.Title); bErr != nil {
+			m.logger.Error("failed to enqueue post-stream DAG batch for orphaned archive",
+				"archive_id", archive.ID,
+				"err", bErr,
+			)
+		}
+		return nil
+	}
 
 	if m.onRecorded != nil {
 		m.onRecorded(archive.ID)

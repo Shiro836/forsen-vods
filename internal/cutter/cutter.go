@@ -22,6 +22,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -55,6 +56,7 @@ type Service struct {
 	gpuRR     atomic.Uint64
 	running   atomic.Int32
 	notifyCh  chan struct{}
+	eventBus  atomic.Pointer[events.Bus]
 }
 
 // NewService constructs a configured VOD cutter Service.
@@ -95,6 +97,31 @@ func NewService(
 		nvencGPUs: gpus,
 		notifyCh:  make(chan struct{}, 1),
 	}
+}
+
+// SetEventBus configures the optional in-process event bus for clip status notifications.
+func (s *Service) SetEventBus(bus *events.Bus) {
+	s.eventBus.Store(bus)
+}
+
+func (s *Service) publishClipStatus(job *db.ClipJob, status, errMsg string) {
+	bus := s.eventBus.Load()
+	if bus == nil || job == nil {
+		return
+	}
+	bus.Publish(events.TopicClips, events.Event{
+		Type: events.ClipStatusChanged,
+		Scope: map[string]string{
+			"clip_id":    job.ID.String(),
+			"archive_id": job.ArchiveID.String(),
+		},
+		Data: map[string]any{
+			"clip_id":    job.ID,
+			"archive_id": job.ArchiveID,
+			"status":     status,
+			"error":      errMsg,
+		},
+	})
 }
 
 // RunningCount returns the number of clip export jobs currently executing.
@@ -144,6 +171,7 @@ func (s *Service) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, 
 		return nil, fmt.Errorf("cutter: create clip job: %w", err)
 	}
 
+	s.publishClipStatus(job, db.ClipQueued, "")
 	s.signalWakeup()
 	return job, nil
 }
@@ -258,6 +286,7 @@ func (s *Service) dispatchMode(ctx context.Context, mode string, sem chan struct
 			return
 		}
 
+		s.publishClipStatus(job, db.ClipRunning, "")
 		wg.Add(1)
 		go s.runJob(ctx, job, sem, wg)
 	}
@@ -304,14 +333,17 @@ func (s *Service) runJob(ctx context.Context, job *db.ClipJob, sem chan struct{}
 			"error", err,
 		)
 
+		errMsg := truncateError(err.Error(), maxErrorMessageLen)
 		failCtx, failCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer failCancel()
-		if failErr := s.db.FailClipJob(failCtx, job.ID, truncateError(err.Error(), maxErrorMessageLen)); failErr != nil {
+		if failErr := s.db.FailClipJob(failCtx, job.ID, errMsg); failErr != nil {
 			s.logger.Error("failed to mark clip job failed", "clip_id", job.ID, "error", failErr)
 		}
+		s.publishClipStatus(job, db.ClipFailed, errMsg)
 		return
 	}
 
+	s.publishClipStatus(job, db.ClipReady, "")
 	s.logger.Info("clip job completed",
 		"clip_id", job.ID,
 		"archive_id", job.ArchiveID,

@@ -1,0 +1,152 @@
+{{define "links_grid"}}
+<div id="links-grid-partial" class="vod-grid-wrap">
+  <div class="results-bar">
+    <div class="results-summary">
+      <p class="results-count tabular-nums">
+        {{if eq .Result.TotalCount 0}}
+          No links
+        {{else}}
+          <strong>{{.Result.TotalCount}}</strong> link{{if ne .Result.TotalCount 1}}s{{end}}
+        {{end}}
+        {{if .FilterQuery}} &middot; &ldquo;{{.FilterQuery}}&rdquo;{{end}}
+        {{if and .FilterKind (ne .FilterKind "all")}} &middot; {{if eq .FilterKind "youtube"}}YouTube{{else}}Custom{{end}}{{end}}
+      </p>
+      {{if or .FilterQuery (and .FilterKind (ne .FilterKind "all"))}}
+      <a class="results-reset" href="/links">Reset</a>
+      {{end}}
+    </div>
+    {{if gt .Result.TotalPages 1}}
+    <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
+    {{end}}
+  </div>
+
+  {{if eq (len .Result.Items) 0}}
+  <section class="empty-state" aria-label="No links">
+    <h2 class="empty-title">No links or segments found</h2>
+    <p class="empty-copy">Try adjusting your search query or type filter.</p>
+    {{if or .FilterQuery (and .FilterKind (ne .FilterKind "all"))}}
+    <a class="btn btn-secondary" href="/links">Reset</a>
+    {{end}}
+  </section>
+  {{else}}
+  <div class="links-grid">
+    {{range $idx, $item := .Result.Items}}
+    <article class="link-card hover-lift" id="link-card-{{$item.ID}}">
+      <div class="link-card-media-wrap">
+        <a class="link-card-media" href="/vod/{{$item.ArchiveID}}?link={{$item.ID}}">
+          <div class="link-thumb-frame">
+            {{- if $item.ThumbnailKey -}}
+            <img class="link-thumb-img"
+                 src="/media/{{$item.ThumbnailKey}}"
+                 alt=""
+                 width="480"
+                 height="270"
+                 {{if lt $idx 4}}fetchpriority="high" loading="eager"{{else}}loading="lazy"{{end}}
+                 decoding="async">
+            {{- else -}}
+            <div class="link-thumb-placeholder" aria-hidden="true">
+              {{- if eq $item.Kind "youtube" -}}
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75">
+                <rect x="2" y="5" width="20" height="14" rx="3"/>
+                <polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"/>
+              </svg>
+              <span class="link-thumb-kind">YT</span>
+              {{- else -}}
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.75">
+                <path d="M5 4h14v16l-7-4-7 4V4z"/>
+              </svg>
+              <span class="link-thumb-kind">CUSTOM</span>
+              {{- end -}}
+            </div>
+            {{- end -}}
+
+            <div class="vod-badges-bottom">
+              <span class="badge badge-duration tabular-nums">
+                {{- if gt $item.YTDurationMS 0 -}}
+                  {{formatClockMS $item.WatchedMS}} / {{formatClockMS $item.YTDurationMS}}
+                {{- else -}}
+                  Watched {{formatClockMS $item.WatchedMS}}
+                {{- end -}}
+              </span>
+            </div>
+          </div>
+        </a>
+
+        {{if and $.User $.User.IsAdmin}}
+        <button type="button"
+                class="link-card-delete"
+                title="Delete link/segment"
+                aria-label="Delete {{if $item.Title}}{{$item.Title}}{{else}}segment{{end}}"
+                hx-post="/admin/segments/{{$item.ID}}/delete"
+                hx-target="#link-card-{{$item.ID}}"
+                hx-swap="outerHTML"
+                hx-confirm="Delete this link/segment?">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+        {{end}}
+      </div>
+
+      <div class="link-card-body">
+        <h2 class="link-card-title">
+          <a href="/vod/{{$item.ArchiveID}}?link={{$item.ID}}">{{if $item.Title}}{{$item.Title}}{{else}}Untitled Segment{{end}}</a>
+        </h2>
+
+        <div class="link-card-meta">
+          {{- if $item.ChannelName -}}
+          <span class="link-meta-channel">{{$item.ChannelName}}</span>
+          {{- else if $item.Tag -}}
+          <span class="link-tag-pill">{{$item.Tag}}</span>
+          {{- else if eq $item.Kind "custom" -}}
+          <span class="link-tag-pill">Custom</span>
+          {{- end -}}
+          {{- if or $item.ChannelName $item.Tag (eq $item.Kind "custom") -}}
+          <span aria-hidden="true">&middot;</span>
+          {{- end -}}
+          <time datetime="{{$item.ArchiveStartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDate $item.ArchiveStartedAt}}</time>
+          <span aria-hidden="true">&middot;</span>
+          <a class="link-meta-vod" href="/vod/{{$item.ArchiveID}}">{{if $item.ArchiveTitle}}{{truncate $item.ArchiveTitle 40}}{{else}}VOD{{end}}</a>
+        </div>
+
+        <div class="link-card-actions">
+          <a class="btn btn-sm" href="/vod/{{$item.ArchiveID}}?link={{$item.ID}}">Watch Reaction</a>
+          {{if $item.URL}}
+          <a class="btn btn-sm" href="{{$item.URL}}" target="_blank" rel="noopener noreferrer">YouTube &#8599;</a>
+          {{end}}
+        </div>
+      </div>
+    </article>
+    {{end}}
+  </div>
+
+  {{if gt .Result.TotalPages 1}}
+  <nav class="pagination" aria-label="Links pages">
+    {{if gt .Result.Page 1}}
+    <a class="btn btn-secondary btn-sm"
+       href="{{linksPageURL .FilterQuery .FilterKind (sub .Result.Page 1)}}"
+       hx-get="{{linksPageURL .FilterQuery .FilterKind (sub .Result.Page 1)}}"
+       hx-target="#links-grid-partial"
+       hx-swap="outerHTML"
+       hx-push-url="true">&larr; Previous</a>
+    {{else}}
+    <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">&larr; Previous</span>
+    {{end}}
+
+    <span class="pagination-info tabular-nums">Page {{.Result.Page}} / {{.Result.TotalPages}}</span>
+
+    {{if lt .Result.Page .Result.TotalPages}}
+    <a class="btn btn-secondary btn-sm"
+       href="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
+       hx-get="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
+       hx-target="#links-grid-partial"
+       hx-swap="outerHTML"
+       hx-push-url="true">Next &rarr;</a>
+    {{else}}
+    <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">Next &rarr;</span>
+    {{end}}
+  </nav>
+  {{end}}
+  {{end}}
+</div>
+{{end}}

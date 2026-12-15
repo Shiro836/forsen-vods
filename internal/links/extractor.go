@@ -1,0 +1,1050 @@
+package links
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+)
+
+const (
+	baseFrameWidth  = 1920
+	baseFrameHeight = 1080
+
+	// 1080p Forsen Chrome layout crop coordinates.
+	urlCropX = 154
+	urlCropY = 44
+	urlCropW = 586
+	urlCropH = 28
+
+	tabCropX = 68
+	tabCropY = 8
+	tabCropW = 184
+	tabCropH = 24
+
+	frameDiffThreshold        = 2.5
+	periodicOCRIntervalFrames = 15 // 15 * 2s = 30s static sanity check
+	maxScanChunkDurationMS    = 30 * 60 * 1000
+	defaultNoChapterLimitMS   = 90 * 60 * 1000
+	minWarningJustChattingMS  = 10 * 60 * 1000
+	downloadConcurrency       = 6
+)
+
+// ExtractResult summarizes the outcome of a VOD link extraction pass.
+type ExtractResult struct {
+	ArchiveID        uuid.UUID `json:"archive_id"`
+	LinksFound       int       `json:"links_found"`
+	ChaptersScanned  int       `json:"chapters_scanned"`
+	KeyframesScanned int       `json:"keyframes_scanned"`
+	ChangedFrames    int       `json:"changed_frames"`
+	ScanStatus       string    `json:"scan_status"`
+	ScanWarning      string    `json:"scan_warning,omitempty"`
+}
+
+// OCRFunc extracts text from a local image file (defaults to Tesseract CLI).
+type OCRFunc func(ctx context.Context, imagePath string) (string, error)
+
+// Extractor extracts YouTube links from archived VODs via keyframe URL-bar diffing,
+// Tesseract OCR, hide/return coalescing, and YouTube Data API v3 / oEmbed verification.
+type Extractor struct {
+	cfg        config.Config
+	store      *db.Store
+	storage    *storage.Client
+	quota      *storage.QuotaGuard
+	logger     *slog.Logger
+	httpClient *http.Client
+
+	Resolver *YouTubeResolver
+	OCRFunc  OCRFunc
+}
+
+// NewExtractor constructs an Extractor wired to the DB store, MinIO storage, and scratch quota guard.
+func NewExtractor(
+	cfg config.Config,
+	store *db.Store,
+	storageClient *storage.Client,
+	quota *storage.QuotaGuard,
+	logger *slog.Logger,
+) *Extractor {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	e := &Extractor{
+		cfg:        cfg,
+		store:      store,
+		storage:    storageClient,
+		quota:      quota,
+		logger:     logger,
+		httpClient: httpClient,
+		Resolver:   NewYouTubeResolver(cfg.YouTubeAPIKey, httpClient),
+	}
+	e.OCRFunc = e.defaultOCR
+	return e
+}
+
+func (e *Extractor) defaultOCR(ctx context.Context, imagePath string) (string, error) {
+	return RunTesseract(ctx, e.tesseractBin(), imagePath)
+}
+
+func (e *Extractor) ffmpegBin() string {
+	if strings.TrimSpace(e.cfg.FFmpegBin) != "" {
+		return e.cfg.FFmpegBin
+	}
+	return "ffmpeg"
+}
+
+func (e *Extractor) tesseractBin() string {
+	if strings.TrimSpace(e.cfg.TesseractBin) != "" {
+		return e.cfg.TesseractBin
+	}
+	return "tesseract"
+}
+
+// RunTesseract invokes tesseract in single-line mode (--psm 7 -l eng) on imagePath
+// and returns the trimmed recognized text.
+func RunTesseract(ctx context.Context, tesseractBin, imagePath string) (string, error) {
+	if strings.TrimSpace(tesseractBin) == "" {
+		tesseractBin = "tesseract"
+	}
+	cmd := exec.CommandContext(ctx, tesseractBin, imagePath, "stdout", "--psm", "7", "-l", "eng")
+	cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("links: tesseract failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+type scanWindow struct {
+	StartMS int64
+	EndMS   int64
+	Label   string
+}
+
+type cropRect struct {
+	X, Y, W, H int
+}
+
+func scaledCropRect(frameW, frameH, x, y, w, h int) cropRect {
+	if frameW <= 0 || frameH <= 0 || (frameW == baseFrameWidth && frameH == baseFrameHeight) {
+		return cropRect{X: x, Y: y, W: w, H: h}
+	}
+	sx := float64(frameW) / float64(baseFrameWidth)
+	sy := float64(frameH) / float64(baseFrameHeight)
+	rx := int(math.Round(float64(x) * sx))
+	ry := int(math.Round(float64(y) * sy))
+	rw := int(math.Round(float64(w) * sx))
+	rh := int(math.Round(float64(h) * sy))
+	if rw < 1 {
+		rw = 1
+	}
+	if rh < 1 {
+		rh = 1
+	}
+	if rx+rw > frameW {
+		rw = max(1, frameW-rx)
+	}
+	if ry+rh > frameH {
+		rh = max(1, frameH-ry)
+	}
+	return cropRect{X: rx, Y: ry, W: rw, H: rh}
+}
+
+func computeScanWindows(durationMS int64, chapters []db.ArchiveChapter, fullVOD bool) ([]scanWindow, int64) {
+	if durationMS <= 0 {
+		return nil, 0
+	}
+
+	// Calculate total Just Chatting duration from chapters (used for zero-links warning logic).
+	sortedChapters := make([]db.ArchiveChapter, len(chapters))
+	copy(sortedChapters, chapters)
+	sort.SliceStable(sortedChapters, func(i, j int) bool {
+		return sortedChapters[i].OffsetMS < sortedChapters[j].OffsetMS
+	})
+
+	var (
+		jcWindows []scanWindow
+		jcTotalMS int64
+	)
+	for i, ch := range sortedChapters {
+		chStart := ch.OffsetMS
+		if chStart < 0 {
+			chStart = 0
+		}
+		if chStart >= durationMS {
+			continue
+		}
+		chEnd := durationMS
+		if i+1 < len(sortedChapters) && sortedChapters[i+1].OffsetMS > chStart && sortedChapters[i+1].OffsetMS < chEnd {
+			chEnd = sortedChapters[i+1].OffsetMS
+		} else if ch.DurationMS > 0 && chStart+ch.DurationMS < chEnd {
+			chEnd = chStart + ch.DurationMS
+		}
+		if chEnd <= chStart {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(ch.GameName), "Just Chatting") {
+			jcWindows = append(jcWindows, scanWindow{
+				StartMS: chStart,
+				EndMS:   chEnd,
+				Label:   "Just Chatting",
+			})
+			jcTotalMS += chEnd - chStart
+		}
+	}
+
+	if fullVOD {
+		if len(sortedChapters) == 0 {
+			jcTotalMS = durationMS
+		}
+		return []scanWindow{{
+			StartMS: 0,
+			EndMS:   durationMS,
+			Label:   "Full VOD",
+		}}, jcTotalMS
+	}
+
+	if len(sortedChapters) == 0 {
+		endMS := durationMS
+		if endMS > defaultNoChapterLimitMS {
+			endMS = defaultNoChapterLimitMS
+		}
+		return []scanWindow{{
+			StartMS: 0,
+			EndMS:   endMS,
+			Label:   "Intro (no chapters)",
+		}}, endMS
+	}
+
+	return jcWindows, jcTotalMS
+}
+
+// ExtractArchiveLinks scans an archive's Just Chatting chapters (or the entire VOD when fullVOD is true),
+// detects YouTube links in the browser address bar, coalesces hide/return spans, verifies via
+// YouTube Data API v3 / oEmbed, mirrors thumbnails to MinIO, and atomically replaces auto links in Postgres.
+func (e *Extractor) ExtractArchiveLinks(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	fullVOD bool,
+	progressFn func(cur, total int, msg string),
+) (*ExtractResult, error) {
+	if e.store == nil {
+		return nil, fmt.Errorf("links: db store is nil")
+	}
+	if e.storage == nil {
+		return nil, fmt.Errorf("links: storage client is nil")
+	}
+
+	archive, err := e.store.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		return nil, fmt.Errorf("links: load archive %s: %w", archiveID, err)
+	}
+
+	chapters, err := e.store.ListChapters(ctx, archiveID)
+	if err != nil {
+		return nil, fmt.Errorf("links: load chapters for archive %s: %w", archiveID, err)
+	}
+
+	segIdx, err := e.loadSegmentIndex(ctx, archive)
+	if err != nil {
+		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		return nil, err
+	}
+
+	durationMS := archive.DurationMS
+	if durationMS <= 0 {
+		durationMS = segIdx.TotalDurationMS
+	}
+	if durationMS <= 0 && len(segIdx.Segments) > 0 {
+		durationMS = segIdx.Segments[len(segIdx.Segments)-1].EndMS()
+	}
+
+	windows, justChattingMS := computeScanWindows(durationMS, chapters, fullVOD)
+	if len(windows) == 0 {
+		if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, nil); err != nil {
+			return nil, err
+		}
+		if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanOK, ""); err != nil {
+			return nil, err
+		}
+		return &ExtractResult{
+			ArchiveID:  archiveID,
+			ScanStatus: db.LinksScanOK,
+		}, nil
+	}
+
+	// Split scan windows into bounded 30-minute chunks to cap peak tmpfs usage.
+	chunks := splitWindowsIntoChunks(windows, maxScanChunkDurationMS)
+	if progressFn != nil {
+		progressFn(0, len(chunks), fmt.Sprintf("Scanning %d window(s) for YouTube links", len(windows)))
+	}
+
+	workDir, err := e.ensureWorkDir(filepath.Join("links", archiveID.String()))
+	if err != nil {
+		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		return nil, err
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(workDir); rmErr != nil {
+			e.logger.Warn("links extractor failed to remove workdir", "archive_id", archiveID, "workdir", workDir, "error", rmErr)
+		}
+	}()
+
+	urlRect := scaledCropRect(segIdx.Width, segIdx.Height, urlCropX, urlCropY, urlCropW, urlCropH)
+	tabRect := scaledCropRect(segIdx.Width, segIdx.Height, tabCropX, tabCropY, tabCropW, tabCropH)
+
+	var (
+		allObs           []Observation
+		keyframesScanned int
+		changedFrames    int
+	)
+
+	for chunkIdx, chunk := range chunks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if e.quota != nil {
+			if err := e.quota.RequireFree(e.cfg.TmpMinFreeGiB); err != nil {
+				_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+				return nil, fmt.Errorf("links: scratch quota check failed: %w", err)
+			}
+		}
+
+		chunkObs, kf, chg, err := e.scanChunk(ctx, workDir, chunkIdx, segIdx, chunk, urlRect, tabRect)
+		if err != nil {
+			_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+			return nil, err
+		}
+		allObs = append(allObs, chunkObs...)
+		keyframesScanned += kf
+		changedFrames += chg
+
+		if progressFn != nil {
+			progressFn(chunkIdx+1, len(chunks), fmt.Sprintf("Scanned chunk %d/%d (%d keyframes, %d transitions)", chunkIdx+1, len(chunks), keyframesScanned, changedFrames))
+		}
+	}
+
+	minPresenceMS := int64(e.cfg.LinksMinPresenceSec) * 1000
+	if minPresenceMS <= 0 {
+		minPresenceMS = 4000
+	}
+	hideMergeWindowMS := int64(e.cfg.LinksHideMergeWindowSec) * 1000
+	if hideMergeWindowMS < 0 {
+		hideMergeWindowMS = 0
+	}
+
+	rawSegments := CoalesceObservations(allObs, minPresenceMS, hideMergeWindowMS)
+
+	// Resolve each coalesced segment against YouTube Data API v3 / oEmbed (with homoglyph expansion).
+	resolvedLinks := make([]db.ArchiveLink, 0, len(rawSegments))
+	metaCache := make(map[string]*VideoMeta)
+	for _, seg := range rawSegments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cacheKey := seg.YouTubeID + "\x00" + seg.TabTitleHint
+		meta, cached := metaCache[cacheKey]
+		if !cached {
+			var resolveErr error
+			meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, seg.YouTubeID, seg.TabTitleHint)
+			if resolveErr != nil {
+				e.logger.Warn("links youtube resolve failed",
+					"archive_id", archiveID,
+					"raw_id", seg.YouTubeID,
+					"error", resolveErr,
+				)
+				continue
+			}
+			metaCache[cacheKey] = meta
+		}
+		if meta == nil {
+			continue
+		}
+
+		thumbKey, thumbErr := e.mirrorYouTubeThumbnail(ctx, meta.ID, meta.ThumbnailURL)
+		if thumbErr != nil {
+			e.logger.Warn("links failed to mirror youtube thumbnail",
+				"archive_id", archiveID,
+				"youtube_id", meta.ID,
+				"error", thumbErr,
+			)
+		}
+
+		resolvedLinks = append(resolvedLinks, db.ArchiveLink{
+			ArchiveID:    archiveID,
+			Kind:         db.LinkKindYouTube,
+			Source:       db.LinkSourceAuto,
+			YouTubeID:    meta.ID,
+			URL:          "https://www.youtube.com/watch?v=" + meta.ID,
+			Title:        meta.Title,
+			ChannelName:  meta.ChannelName,
+			ChannelURL:   meta.ChannelURL,
+			ThumbnailKey: thumbKey,
+			StartMS:      seg.StartMS,
+			EndMS:        seg.EndMS,
+			WatchedMS:    seg.WatchedMS,
+			YTDurationMS: meta.DurationMS,
+			YTStartSec:   seg.YTStartSec,
+		})
+	}
+
+	// Deduplicate adjacent segments that resolved to the exact same verified YouTube ID
+	// within hideMergeWindowMS (catches OCR I/l flips on return from hide/fullscreen).
+	resolvedLinks = MergeAdjacentResolvedLinks(resolvedLinks, hideMergeWindowMS)
+
+	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, resolvedLinks); err != nil {
+		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		return nil, fmt.Errorf("links: persist auto links for archive %s: %w", archiveID, err)
+	}
+
+	scanStatus := db.LinksScanOK
+	scanWarning := ""
+	if len(resolvedLinks) == 0 && justChattingMS >= minWarningJustChattingMS {
+		mins := int(math.Round(float64(justChattingMS) / 60000.0))
+		if mins < 1 {
+			mins = 1
+		}
+		scanStatus = db.LinksScanWarning
+		scanWarning = fmt.Sprintf(
+			"0 YouTube links detected in %dm Just Chatting segment (may be a non-links intro, game showcase, or different browser layout)",
+			mins,
+		)
+	}
+
+	if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, scanStatus, scanWarning); err != nil {
+		return nil, fmt.Errorf("links: update scan status for archive %s: %w", archiveID, err)
+	}
+
+	return &ExtractResult{
+		ArchiveID:        archiveID,
+		LinksFound:       len(resolvedLinks),
+		ChaptersScanned:  len(windows),
+		KeyframesScanned: keyframesScanned,
+		ChangedFrames:    changedFrames,
+		ScanStatus:       scanStatus,
+		ScanWarning:      scanWarning,
+	}, nil
+}
+
+// CaptureFrameThumbnail extracts a single 16:9 480x270 JPEG frame at offsetMS from the archive's
+// segment index (downloading only the 1 covering segment + init.mp4 for fMP4), uploads it to
+// MinIO under archives/{archiveID}/links/custom_{uuid}.jpg, and returns the MinIO key.
+func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error) {
+	if e.store == nil {
+		return "", fmt.Errorf("links: db store is nil")
+	}
+	if e.storage == nil {
+		return "", fmt.Errorf("links: storage client is nil")
+	}
+
+	archive, err := e.store.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		return "", fmt.Errorf("links: load archive %s: %w", archiveID, err)
+	}
+
+	segIdx, err := e.loadSegmentIndex(ctx, archive)
+	if err != nil {
+		return "", err
+	}
+	if len(segIdx.Segments) == 0 {
+		return "", fmt.Errorf("links: archive %s has no indexed segments", archiveID)
+	}
+
+	totalDur := segIdx.TotalDurationMS
+	if totalDur <= 0 {
+		totalDur = segIdx.Segments[len(segIdx.Segments)-1].EndMS()
+	}
+	if offsetMS < 0 {
+		offsetMS = 0
+	}
+	if totalDur > 1000 && offsetMS >= totalDur {
+		offsetMS = totalDur - 1000
+	}
+
+	firstIdx, _, ok := segIdx.FindOverlappingRange(offsetMS, offsetMS+1000)
+	if !ok {
+		// Fall back to last segment if offsetMS is right at the tail.
+		firstIdx = len(segIdx.Segments) - 1
+	}
+
+	if e.quota != nil {
+		if err := e.quota.RequireFree(e.cfg.TmpMinFreeGiB); err != nil {
+			return "", fmt.Errorf("links: scratch quota check failed: %w", err)
+		}
+	}
+
+	thumbID := uuid.New()
+	workDir, err := e.ensureWorkDir(filepath.Join("links", "thumb-"+thumbID.String()))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	seg := segIdx.Segments[firstIdx]
+	playlistPath, err := e.prepareLocalPlaylist(ctx, workDir, segIdx, []storage.SegmentEntry{seg})
+	if err != nil {
+		return "", fmt.Errorf("links: prepare single-segment playlist: %w", err)
+	}
+
+	relMS := offsetMS - seg.StartMS
+	if relMS < 0 {
+		relMS = 0
+	}
+	if seg.DurationMS > 500 && relMS >= seg.DurationMS {
+		relMS = seg.DurationMS - 500
+	}
+
+	outJPG := filepath.Join(workDir, "thumb.jpg")
+	args := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-ss", fmt.Sprintf("%.3f", float64(relMS)/1000.0),
+		"-allowed_extensions", "ALL",
+		"-i", playlistPath,
+		"-frames:v", "1",
+		"-an", "-sn", "-dn",
+		"-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",
+		"-q:v", "3",
+		outJPG,
+	}
+	if err := runFFmpegCommand(ctx, e.ffmpegBin(), args); err != nil {
+		return "", fmt.Errorf("links: capture frame thumbnail ffmpeg failed: %w", err)
+	}
+
+	key := fmt.Sprintf("archives/%s/links/custom_%s.jpg", archiveID.String(), thumbID.String())
+	if _, err := e.storage.PutFile(ctx, key, outJPG, "image/jpeg"); err != nil {
+		return "", fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
+	}
+	return key, nil
+}
+
+// ResolveYouTubeLink parses a manually supplied YouTube URL (or 11-char video ID),
+// resolves its exact metadata via YouTubeResolver, mirrors its thumbnail to MinIO,
+// and returns the metadata, MinIO thumbnail key, and parsed YouTube start timestamp (seconds).
+func (e *Extractor) ResolveYouTubeLink(ctx context.Context, rawURL string) (*VideoMeta, string, int, error) {
+	videoID, ytStartSec, ok := ParseYouTubeURL(rawURL)
+	if !ok {
+		trimmed := strings.TrimSpace(rawURL)
+		if IsValidYouTubeID(trimmed) {
+			videoID = trimmed
+			ok = true
+		}
+	}
+	if !ok {
+		return nil, "", 0, fmt.Errorf("links: invalid YouTube URL %q", rawURL)
+	}
+
+	resolved, err := e.Resolver.ResolveBatch(ctx, []string{videoID})
+	if err != nil {
+		return nil, "", 0, err
+	}
+	meta, exists := resolved[videoID]
+	if !exists {
+		return nil, "", 0, fmt.Errorf("links: YouTube video %q not found or unavailable", videoID)
+	}
+
+	var thumbKey string
+	if e.storage != nil {
+		thumbKey, err = e.mirrorYouTubeThumbnail(ctx, meta.ID, meta.ThumbnailURL)
+		if err != nil {
+			e.logger.Warn("links failed to mirror manual youtube thumbnail",
+				"youtube_id", meta.ID,
+				"error", err,
+			)
+		}
+	}
+	return &meta, thumbKey, ytStartSec, nil
+}
+
+func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (*storage.SegmentIndex, error) {
+	candidates := make([]string, 0, 3)
+	if strings.TrimSpace(archive.SegmentIndexKey) != "" {
+		candidates = append(candidates, archive.SegmentIndexKey)
+	}
+	av1Key := fmt.Sprintf("archives/%s/av1/segments.json", archive.ID.String())
+	h264Key := fmt.Sprintf("archives/%s/h264/segments.json", archive.ID.String())
+	if archive.ActiveCodec == db.CodecAV1 {
+		candidates = append(candidates, av1Key, h264Key)
+	} else {
+		candidates = append(candidates, h264Key, av1Key)
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	var lastErr error
+	for _, key := range candidates {
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		idx, err := e.storage.GetSegmentIndex(ctx, key)
+		if err == nil && idx != nil {
+			return idx, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("links: load segment index for archive %s: %w", archive.ID, lastErr)
+}
+
+func (e *Extractor) ensureWorkDir(relSubpath string) (string, error) {
+	if e.quota != nil {
+		return e.quota.EnsureDir(relSubpath)
+	}
+	base := strings.TrimSpace(e.cfg.TmpDir)
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, relSubpath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", fmt.Errorf("links: mkdir scratch %q: %w", dir, err)
+	}
+	return dir, nil
+}
+
+func splitWindowsIntoChunks(windows []scanWindow, maxChunkMS int64) []scanWindow {
+	if maxChunkMS <= 0 {
+		return windows
+	}
+	out := make([]scanWindow, 0, len(windows))
+	for _, w := range windows {
+		for start := w.StartMS; start < w.EndMS; start += maxChunkMS {
+			end := start + maxChunkMS
+			if end > w.EndMS {
+				end = w.EndMS
+			}
+			out = append(out, scanWindow{
+				StartMS: start,
+				EndMS:   end,
+				Label:   w.Label,
+			})
+		}
+	}
+	return out
+}
+
+type ocrSamplePoint struct {
+	frameIdx int
+	relSec   float64
+	offsetMS int64
+}
+
+type ocrFrameResult struct {
+	youtubeID    string
+	ytStartSec   int
+	tabTitleHint string
+}
+
+func (e *Extractor) scanChunk(
+	ctx context.Context,
+	workDir string,
+	chunkIdx int,
+	segIdx *storage.SegmentIndex,
+	chunk scanWindow,
+	urlRect cropRect,
+	tabRect cropRect,
+) ([]Observation, int, int, error) {
+	firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(chunk.StartMS, chunk.EndMS)
+	if !ok {
+		return nil, 0, 0, nil
+	}
+
+	chunkDir := filepath.Join(workDir, fmt.Sprintf("chunk_%03d", chunkIdx))
+	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+		return nil, 0, 0, fmt.Errorf("links: mkdir chunk dir %q: %w", chunkDir, err)
+	}
+	defer func() { _ = os.RemoveAll(chunkDir) }()
+
+	segs := segIdx.Segments[firstIdx : lastIdx+1]
+	playlistPath, err := e.prepareLocalPlaylist(ctx, chunkDir, segIdx, segs)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("links: prepare chunk %d playlist: %w", chunkIdx, err)
+	}
+
+	leadMS := chunk.StartMS - segs[0].StartMS
+	if leadMS < 0 {
+		leadMS = 0
+	}
+	durMS := chunk.EndMS - chunk.StartMS
+	if durMS <= 0 {
+		return nil, 0, 0, nil
+	}
+
+	leadSec := float64(leadMS) / 1000.0
+	durSec := float64(durMS) / 1000.0
+
+	// Pass 1: Stream 0.5 fps keyframe-only gray URL crops to detect transitions via L1 pixel diff.
+	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=gray", urlRect.W, urlRect.H, urlRect.X, urlRect.Y)
+	args := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-skip_frame", "nokey",
+		"-allowed_extensions", "ALL",
+		"-i", playlistPath,
+		"-ss", fmt.Sprintf("%.3f", leadSec),
+		"-t", fmt.Sprintf("%.3f", durSec),
+		"-an", "-sn", "-dn",
+		"-vf", vf,
+		"-f", "rawvideo",
+		"-pix_fmt", "gray",
+		"pipe:1",
+	}
+
+	cmd := exec.CommandContext(ctx, e.ffmpegBin(), args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
+	}
+
+	frameSize := urlRect.W * urlRect.H
+	curBuf := make([]byte, frameSize)
+	prevBuf := make([]byte, frameSize)
+
+	var (
+		totalFrames   int
+		changedFrames int
+		lastOCRFrame  = -periodicOCRIntervalFrames
+		points        []ocrSamplePoint
+	)
+
+	for {
+		_, readErr := io.ReadFull(stdout, curBuf)
+		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			break
+		}
+		if readErr != nil {
+			_ = cmd.Wait()
+			return nil, 0, 0, fmt.Errorf("links: read raw gray frame %d: %w", totalFrames, readErr)
+		}
+
+		isChanged := totalFrames == 0 || meanAbsDiff(prevBuf, curBuf) > frameDiffThreshold
+		isPeriodic := totalFrames-lastOCRFrame >= periodicOCRIntervalFrames
+		if isChanged || isPeriodic {
+			if isChanged {
+				changedFrames++
+			}
+			points = append(points, ocrSamplePoint{
+				frameIdx: totalFrames,
+				relSec:   leadSec + float64(totalFrames)*2.0,
+				offsetMS: chunk.StartMS + int64(totalFrames)*defaultSampleStepMS,
+			})
+			lastOCRFrame = totalFrames
+		}
+
+		copy(prevBuf, curBuf)
+		totalFrames++
+	}
+
+	if err := cmd.Wait(); err != nil {
+		return nil, 0, 0, fmt.Errorf("links: ffmpeg keyframe scan failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+
+	if totalFrames == 0 {
+		return nil, 0, 0, nil
+	}
+
+	// Pass 2: Extract 3x bicubic upscaled PNG crops and run OCR ONLY on transition / periodic frames.
+	urlPNG := filepath.Join(chunkDir, "ocr_url.png")
+	tabPNG := filepath.Join(chunkDir, "ocr_tab.png")
+	filterComplex := fmt.Sprintf(
+		"[0:v]crop=%d:%d:%d:%d,scale=%d:%d:flags=bicubic,format=gray[url];[0:v]crop=%d:%d:%d:%d,scale=%d:%d:flags=bicubic,format=gray[tab]",
+		urlRect.W, urlRect.H, urlRect.X, urlRect.Y, urlRect.W*3, urlRect.H*3,
+		tabRect.W, tabRect.H, tabRect.X, tabRect.Y, tabRect.W*3, tabRect.H*3,
+	)
+
+	pointResults := make([]ocrFrameResult, len(points))
+	for i, pt := range points {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, 0, err
+		}
+		cropArgs := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", fmt.Sprintf("%.3f", pt.relSec),
+			"-allowed_extensions", "ALL",
+			"-i", playlistPath,
+			"-frames:v", "1",
+			"-an", "-sn", "-dn",
+			"-filter_complex", filterComplex,
+			"-map", "[url]", urlPNG,
+			"-map", "[tab]", tabPNG,
+		}
+		if err := runFFmpegCommand(ctx, e.ffmpegBin(), cropArgs); err != nil {
+			e.logger.Debug("links crop extraction failed at transition frame",
+				"chunk", chunkIdx,
+				"offset_ms", pt.offsetMS,
+				"error", err,
+			)
+			continue
+		}
+
+		urlText, err := e.OCRFunc(ctx, urlPNG)
+		if err != nil {
+			e.logger.Debug("links url ocr failed", "offset_ms", pt.offsetMS, "error", err)
+			continue
+		}
+
+		ytID, ytStartSec, ok := ParseYouTubeURL(urlText)
+		if !ok {
+			continue
+		}
+
+		var tabHint string
+		if tabText, tabErr := e.OCRFunc(ctx, tabPNG); tabErr == nil {
+			tabHint = strings.TrimSpace(tabText)
+		}
+
+		pointResults[i] = ocrFrameResult{
+			youtubeID:    ytID,
+			ytStartSec:   ytStartSec,
+			tabTitleHint: tabHint,
+		}
+	}
+
+	// Expand cached OCR results across all consecutive static frames between transitions.
+	obs := make([]Observation, totalFrames)
+	ptCursor := 0
+	var active ocrFrameResult
+	for f := 0; f < totalFrames; f++ {
+		if ptCursor < len(points) && points[ptCursor].frameIdx == f {
+			active = pointResults[ptCursor]
+			ptCursor++
+		}
+		obs[f] = Observation{
+			OffsetMS:     chunk.StartMS + int64(f)*defaultSampleStepMS,
+			YouTubeID:    active.youtubeID,
+			YTStartSec:   active.ytStartSec,
+			TabTitleHint: active.tabTitleHint,
+		}
+	}
+
+	return obs, totalFrames, changedFrames, nil
+}
+
+type segDownloadTask struct {
+	key     string
+	dstPath string
+}
+
+func (e *Extractor) prepareLocalPlaylist(
+	ctx context.Context,
+	dir string,
+	segIdx *storage.SegmentIndex,
+	segs []storage.SegmentEntry,
+) (string, error) {
+	isFMP4 := strings.EqualFold(segIdx.Container, "fmp4")
+	ext := ".ts"
+	if isFMP4 {
+		ext = ".m4s"
+	}
+
+	tasks := make([]segDownloadTask, 0, len(segs)+1)
+	if isFMP4 {
+		if strings.TrimSpace(segIdx.InitKey) == "" {
+			return "", fmt.Errorf("fmp4 segment index missing init_key")
+		}
+		tasks = append(tasks, segDownloadTask{
+			key:     segIdx.InitKey,
+			dstPath: filepath.Join(dir, "init.mp4"),
+		})
+	}
+
+	localNames := make([]string, len(segs))
+	for i, seg := range segs {
+		name := fmt.Sprintf("seg_%06d%s", i, ext)
+		localNames[i] = name
+		tasks = append(tasks, segDownloadTask{
+			key:     seg.Key,
+			dstPath: filepath.Join(dir, name),
+		})
+	}
+
+	if err := e.downloadConcurrently(ctx, tasks, downloadConcurrency); err != nil {
+		return "", err
+	}
+
+	playlistPath := filepath.Join(dir, "playlist.m3u8")
+	if err := writeLocalHLSPlaylist(playlistPath, isFMP4, segs, localNames); err != nil {
+		return "", err
+	}
+	return playlistPath, nil
+}
+
+func (e *Extractor) downloadConcurrently(ctx context.Context, tasks []segDownloadTask, maxWorkers int) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	if maxWorkers > len(tasks) {
+		maxWorkers = len(tasks)
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan segDownloadTask, len(tasks))
+	for _, t := range tasks {
+		ch <- t
+	}
+	close(ch)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+
+	for range maxWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range ch {
+				if dlCtx.Err() != nil {
+					return
+				}
+				if _, err := e.storage.DownloadToFile(dlCtx, t.key, t.dstPath); err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("download %q: %w", t.key, err)
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	return firstErr
+}
+
+func writeLocalHLSPlaylist(path string, isFMP4 bool, segs []storage.SegmentEntry, localNames []string) error {
+	maxDurSec := 2
+	for _, s := range segs {
+		d := int(math.Ceil(float64(s.DurationMS) / 1000.0))
+		if d > maxDurSec {
+			maxDurSec = d
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	if isFMP4 {
+		b.WriteString("#EXT-X-VERSION:7\n")
+	} else {
+		b.WriteString("#EXT-X-VERSION:3\n")
+	}
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", maxDurSec)
+	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
+	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
+	if isFMP4 {
+		b.WriteString("#EXT-X-MAP:URI=\"init.mp4\"\n")
+	}
+	for i, s := range segs {
+		if s.Discontinuity && i > 0 {
+			b.WriteString("#EXT-X-DISCONTINUITY\n")
+		}
+		durSec := float64(s.DurationMS) / 1000.0
+		if durSec <= 0 {
+			durSec = 2.0
+		}
+		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s\n", durSec, localNames[i])
+	}
+	b.WriteString("#EXT-X-ENDLIST\n")
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o640); err != nil {
+		return fmt.Errorf("write local playlist %q: %w", path, err)
+	}
+	return nil
+}
+
+func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbURL string) (string, error) {
+	if e.storage == nil || strings.TrimSpace(videoID) == "" {
+		return "", nil
+	}
+	key := fmt.Sprintf("assets/yt/%s.jpg", videoID)
+	exists, err := e.storage.Exists(ctx, key)
+	if err == nil && exists {
+		return key, nil
+	}
+
+	if strings.TrimSpace(thumbURL) == "" {
+		thumbURL = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", videoID)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, thumbURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("links: build thumbnail request: %w", err)
+	}
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("links: fetch thumbnail %q: %w", thumbURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("links: fetch thumbnail %q returned status %d", thumbURL, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", fmt.Errorf("links: read thumbnail %q: %w", thumbURL, err)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("links: empty thumbnail body from %q", thumbURL)
+	}
+
+	contentType := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(contentType, "image/") {
+		contentType = "image/jpeg"
+	}
+	if err := e.storage.PutBytes(ctx, key, data, contentType, ""); err != nil {
+		return "", fmt.Errorf("links: upload thumbnail %q: %w", key, err)
+	}
+	return key, nil
+}
+
+func meanAbsDiff(a, b []byte) float64 {
+	if len(a) != len(b) || len(a) == 0 {
+		return 255.0
+	}
+	var sum int64
+	for i := range a {
+		d := int(a[i]) - int(b[i])
+		if d < 0 {
+			d = -d
+		}
+		sum += int64(d)
+	}
+	return float64(sum) / float64(len(a))
+}
+
+func runFFmpegCommand(ctx context.Context, ffmpegBin string, args []string) error {
+	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}

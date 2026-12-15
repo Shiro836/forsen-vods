@@ -7,7 +7,7 @@ import "embed"
 //go:embed templates/*.html templates/partials/*.html
 var TemplatesFS embed.FS
 
-// StaticFS embeds all CSS, vanilla ES modules, and vendored frontend libraries.
+// StaticFS embeds all CSS, images, vanilla ES modules, and vendored frontend libraries.
 //
-//go:embed static/* static/js/* static/vendor/*
+//go:embed static/* static/img/* static/js/* static/vendor/*
 var StaticFS embed.FS

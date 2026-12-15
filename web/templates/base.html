@@ -3,80 +3,101 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
-  <title>{{block "title" .}}forsen-vods{{end}}</title>
+  <meta name="color-scheme" content="light dark">
+  <script>try{var s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){}</script>
+  <title>{{block "title" .}}BAJ VODS{{end}}</title>
+  <link rel="icon" type="image/png" href="/static/img/logo.png?v={{.AssetVersion}}">
+  <link rel="apple-touch-icon" href="/static/img/logo.png?v={{.AssetVersion}}">
   <link rel="stylesheet" href="/static/style.css?v={{.AssetVersion}}">
+  <script defer src="/static/js/theme.js?v={{.AssetVersion}}"></script>
   <script defer src="/static/vendor/htmx.min.js?v={{.AssetVersion}}"></script>
+  <script defer src="/static/vendor/htmx-ext-sse.js?v={{.AssetVersion}}"></script>
+  <script defer src="/static/js/sse.js?v={{.AssetVersion}}"></script>
   {{block "head_extra" .}}{{end}}
 </head>
-<body class="{{block "body_class" .}}{{end}}">
+<body class="{{block "body_class" .}}{{end}}" data-layout="{{block "layout_mode" .}}sidebar{{end}}">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <header class="site-header">
+  <header id="header" class="site-header">
     <div class="header-inner">
-      <a class="brand" href="/" aria-label="forsen-vods home">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-            <path d="M4 3h16v11l-4 4h-4l-3 3v-3H4V3zm14 10V5H6v10h4v2l2-2h3l3-2zM14 7h2v5h-2V7zm-5 0h2v5H9V7z"/>
-          </svg>
-        </span>
-        <span class="brand-text">forsen<span class="brand-accent">vods</span></span>
-        <span class="brand-tag">1080p60 Archive</span>
-      </a>
+      <div class="header-left">
+        <a class="brand" href="/" aria-label="BAJ VODS home">
+          <img src="/static/img/logo.png?v={{.AssetVersion}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
+          <span class="brand-text">BAJ VODS</span>
+        </a>
+      </div>
 
-      <nav class="site-nav" aria-label="Primary">
-        <ul class="nav-list">
-          {{if .User}}
-          <li><a class="nav-link{{if eq .ActiveNav "vods"}} is-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a></li>
-          <li><a class="nav-link{{if eq .ActiveNav "clips"}} is-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a></li>
-          {{if .User.IsAdmin}}
-          <li><a class="nav-link{{if eq .ActiveNav "admin"}} is-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a></li>
-          {{end}}
-          <li class="nav-auth">
-            <span class="user-chip">
-              {{if .User.AvatarURL}}<img class="user-avatar" src="{{.User.AvatarURL}}" alt="" width="24" height="24" decoding="async">{{end}}
-              <span class="user-name">{{.User.DisplayName}}</span>
-              {{if .User.IsAdmin}}<span class="badge badge-admin">Admin</span>{{end}}
-            </span>
-            <form method="post" action="/auth/logout" class="logout-form">
-              <button type="submit" class="btn-ghost-sm">Log out</button>
-            </form>
-          </li>
-          {{else}}
-          <li class="nav-auth">
-            <a class="btn-twitch" href="/auth/twitch/login">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-                <path d="M4 3h16v11l-4 4h-4l-3 3v-3H4V3zm14 10V5H6v10h4v2l2-2h3l3-2zM14 7h2v5h-2V7zm-5 0h2v5H9V7z"/>
-              </svg>
-              Sign in with Twitch
-            </a>
-          </li>
-          {{end}}
-        </ul>
-      </nav>
+      <div class="header-right">
+        {{if not .User}}
+        <a class="btn-1 btn-header-nav{{if eq .ActiveNav "metrics"}} is-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
+        {{end}}
+
+        <button id="light_switch" type="button" class="btn-1 theme-toggle">
+          <span class="theme-opt theme-opt-to-light">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+            <span class="sr-only">Switch to light theme</span>
+          </span>
+          <span class="theme-opt theme-opt-to-dark">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <span class="sr-only">Switch to dark theme</span>
+          </span>
+        </button>
+
+        {{if .User}}
+        <form method="post" action="/auth/logout" class="logout-form">
+          <button type="submit" class="btn-1 btn-header-logout">
+            <svg viewBox="0 0 18 16" width="18" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 8h11m0 0L8 4m4 4-4 4m4-11h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-3"/>
+            </svg>
+            <span class="logout-label">Logout</span>
+          </button>
+        </form>
+        {{else if ne .ActiveNav "login"}}
+        <a class="btn-1 btn-header-nav" href="/login">Login</a>
+        {{end}}
+      </div>
     </div>
   </header>
 
+  {{block "shell" .}}
   {{if .User}}
-  <div id="live-banner-slot"
-       hx-get="/partials/live-banner"
-       hx-trigger="load, every 30s"
-       hx-swap="innerHTML"
-       aria-live="polite">
-    {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
-  </div>
-  {{end}}
+  <div id="content" class="app-shell">
+    <nav id="tabs" class="side-tabs" aria-label="Primary">
+      <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
+      <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
+      <a class="side-tab{{if eq .ActiveNav "clips"}} tab-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a>
+      <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
+      {{if .User.IsAdmin}}
+      <div class="side-tabs-section">
+        <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a>
+      </div>
+      {{end}}
+    </nav>
 
-  <main id="main-content" class="site-main">
+    <main id="main-content" class="tab-content">
+      <div id="live-banner-slot"
+           hx-ext="sse"
+           sse-connect="/sse?topic=live"
+           hx-get="/partials/live-banner"
+           hx-trigger="load, sse:live.state_changed, sse:live.telemetry"
+           hx-swap="innerHTML"
+           aria-live="polite">
+        {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
+      </div>
+      {{block "content" .}}{{end}}
+    </main>
+  </div>
+  {{else}}
+  <main id="main-content" class="{{block "unauth_shell_class" .}}centered-shell{{end}}">
     {{block "content" .}}{{end}}
   </main>
-
-  <footer class="site-footer">
-    <div class="footer-inner">
-      <p class="footer-copy">forsen-vods &middot; Ad-free 1080p60 source archive with SVT-AV1 &amp; synced chat replay</p>
-      <p class="footer-meta"><a href="/api/health">System Health</a></p>
-    </div>
-  </footer>
+  {{end}}
+  {{end}}
 
   {{block "scripts_extra" .}}{{end}}
 </body>
