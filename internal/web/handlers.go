@@ -335,6 +335,116 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "vod", http.StatusOK, view)
 }
 
+func (s *Server) handleVODHeaderPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	archiveID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	archive, err := s.db.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		s.logger.Error("vod header partial load archive failed", "archive_id", archiveID, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	rawSamples, err := s.db.ListViewerSamples(ctx, archiveID)
+	if err != nil {
+		s.logger.Warn("vod header partial list viewer samples failed", "archive_id", archiveID, "error", err)
+	}
+	peakViewers, avgViewers := computeViewerStats(rawSamples)
+	s.renderPartial(w, "vod_header", http.StatusOK, vodViewData{
+		Archive:     archive,
+		PeakViewers: peakViewers,
+		AvgViewers:  avgViewers,
+	})
+}
+
+func (s *Server) handleVODLinksPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	archiveID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	archive, err := s.db.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		s.logger.Error("vod links partial load archive failed", "archive_id", archiveID, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	archiveLinks, err := s.db.ListArchiveLinks(ctx, archiveID)
+	if err != nil {
+		s.logger.Warn("vod links partial list links failed", "archive_id", archiveID, "error", err)
+	}
+	if archiveLinks == nil {
+		archiveLinks = []db.ArchiveLink{}
+	}
+	s.renderPartial(w, "vod_links", http.StatusOK, vodViewData{
+		baseViewData: baseViewData{User: s.currentUser(r)},
+		Archive:      archive,
+		Links:        archiveLinks,
+		LinksJSON:    toJSON(archiveLinks),
+		ActiveLinkID: strings.TrimSpace(r.URL.Query().Get("link")),
+	})
+}
+
+func (s *Server) handleVODClipsPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	archiveID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ctx := r.Context()
+	archive, err := s.db.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		s.logger.Error("vod clips partial load archive failed", "archive_id", archiveID, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	allClips, err := s.db.ListRecentClips(ctx, recentClipsLimit)
+	if err != nil {
+		s.logger.Warn("vod clips partial list recent clips failed", "archive_id", archiveID, "error", err)
+	}
+	var vodClips []db.ClipJob
+	for _, c := range allClips {
+		if c.ArchiveID == archiveID {
+			vodClips = append(vodClips, c)
+			if len(vodClips) >= vodRecentClipsLimit {
+				break
+			}
+		}
+	}
+	s.renderPartial(w, "vod_clips", http.StatusOK, vodViewData{
+		Archive:     archive,
+		RecentClips: vodClips,
+	})
+}
+
 func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	isHTMX := r.Header.Get("HX-Request") == "true"
 	renderErr := func(msg string, status int) {
@@ -616,6 +726,38 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPage(w, "admin", http.StatusOK, view)
+}
+
+func (s *Server) handleAdminLinkWarningsPartial(w http.ResponseWriter, r *http.Request) {
+	var warnings []db.Archive
+	if s.db != nil {
+		if fetched, err := s.db.ListArchivesWithLinkWarnings(r.Context(), 20); err == nil {
+			warnings = fetched
+		} else {
+			s.logger.Warn("admin link warnings partial query failed", "error", err)
+		}
+	}
+	s.renderPartial(w, "admin_link_warnings", http.StatusOK, adminViewData{
+		LinkWarnings: warnings,
+	})
+}
+
+func (s *Server) handleAdminFailedArchivesPartial(w http.ResponseWriter, r *http.Request) {
+	var failedItems []db.ArchiveSummary
+	if s.db != nil {
+		if failed, err := s.db.ListArchives(r.Context(), db.ArchiveFilter{
+			Status:  db.StatusFailed,
+			Page:    1,
+			PerPage: 20,
+		}); err == nil && failed != nil {
+			failedItems = failed.Items
+		} else if err != nil {
+			s.logger.Warn("admin failed archives partial query failed", "error", err)
+		}
+	}
+	s.renderPartial(w, "admin_failed_archives", http.StatusOK, adminViewData{
+		FailedArchives: failedItems,
+	})
 }
 
 func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {

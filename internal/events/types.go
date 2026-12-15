@@ -6,6 +6,8 @@ const (
 	TopicLive     = "live"
 	TopicClips    = "clips"
 	TopicArchives = "archives"
+	TopicLinks    = "links"
+	TopicMetrics  = "metrics"
 )
 
 // Canonical event type identifiers.
@@ -18,6 +20,8 @@ const (
 	LiveTelemetry     = "live.telemetry"
 	ClipStatusChanged = "clip.status_changed"
 	ArchiveUpdated    = "archive.updated"
+	LinksUpdated      = "links.updated"
+	MetricsUpdated    = "metrics.updated"
 )
 
 // Event represents a single domain notification published onto the event bus.

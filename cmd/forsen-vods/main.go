@@ -358,6 +358,7 @@ func runServe(args []string) error {
 	jobSvc.AttachPool(jobPool)
 
 	linkExtractor := links.NewExtractor(cfg, store, minioClient, quota, logger)
+	linkExtractor.SetEventBus(eventBus)
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
 	transcodeWorker.SetEventBus(eventBus)

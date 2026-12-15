@@ -177,49 +177,10 @@
       </div>
     </div>
 
-    <div class="watch-details">
-      <header class="vod-header">
-        <div class="vod-header-main">
-          <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
-          <div class="vod-meta-row tabular-nums">
-            <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDateTime .Archive.StartedAt}}</time>
-            <span aria-hidden="true">&middot;</span>
-            <span>{{formatDuration .Archive.DurationMS}}</span>
-            <span aria-hidden="true">&middot;</span>
-            <span class="vod-meta-tech">{{.Archive.Height}}p{{formatFPS .Archive.FPS}} {{if eq .Archive.ActiveCodec "av1"}}AV1{{else}}H.264{{end}}</span>
-            {{- if gt (len .Archive.MutedSegments) 0 -}}
-            <span aria-hidden="true">&middot;</span>
-            <span class="vod-muted-note">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
-            {{- end -}}
-            {{- if eq .Archive.Status "recording" -}}
-            <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span>
-            {{- else if eq .Archive.Status "transcoding" -}}
-            <span class="badge badge-info">Transcoding</span>
-            {{- end -}}
-            {{- if .Archive.HasAdWarning -}}
-            <span class="badge badge-warn">Ad Warning</span>
-            {{- end -}}
-          </div>
-        </div>
-
-        <div class="vod-stats-row tabular-nums">
-          {{if gt .PeakViewers 0}}
-          <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
-          {{end}}
-          {{if gt .AvgViewers 0}}
-          <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
-          {{end}}
-          {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
-          <span class="vod-stat">
-            <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
-            {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
-            {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
-          </span>
-          {{else if gt .Archive.SourceSizeBytes 0}}
-          <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
-          {{end}}
-        </div>
-      </header>
+    <div class="watch-details"
+         hx-ext="sse"
+         sse-connect="/sse?topic=archives,links,clips&amp;archive_id={{.Archive.ID}}">
+      {{template "vod_header" .}}
 
       {{if gt (len .Chapters) 0}}
       <section class="chapters-section" aria-labelledby="chapters-heading">
@@ -255,54 +216,8 @@
       </section>
       {{end}}
 
-      {{if or (gt (len .Links) 0) (and .User .User.IsAdmin)}}
-      <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading">
-        <div class="panel-head-row">
-          <h2 id="vod-links-heading" class="panel-title">Links &amp; Segments ({{len .Links}})</h2>
-        </div>
-
-        {{if gt (len .Links) 0}}
-        <ul id="vod-links-list" class="vod-links-list">
-          {{range .Links}}
-          <li class="vod-link-row{{if eq $.ActiveLinkID .ID.String}} is-active{{end}}" id="vod-link-row-{{.ID}}" data-link-id="{{.ID}}">
-            <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
-              <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
-              <span class="vod-link-body">
-                <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
-                <span class="vod-link-sub">
-                  {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
-                  &nbsp;&middot;&nbsp;
-                  <span class="tabular-nums">
-                    {{- if gt .YTDurationMS 0 -}}
-                      Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
-                    {{- else -}}
-                      Watched {{formatClockMS .WatchedMS}}
-                    {{- end -}}
-                  </span>
-                </span>
-              </span>
-            </button>
-            <div class="vod-link-row-actions">
-              {{if .URL}}
-              <a class="btn btn-sm" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">YouTube &#8599;</a>
-              {{end}}
-              {{if and $.User $.User.IsAdmin}}
-              <button type="button"
-                      class="btn btn-danger btn-sm"
-                      title="Delete segment"
-                      aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
-                      hx-post="/admin/segments/{{.ID}}/delete"
-                      hx-target="#vod-link-row-{{.ID}}"
-                      hx-swap="outerHTML"
-                      hx-confirm="Delete this link/segment?">&times;</button>
-              {{end}}
-            </div>
-          </li>
-          {{end}}
-        </ul>
-        {{else}}
-        <p class="panel-copy">No links or segments added to this VOD yet.</p>
-        {{end}}
+      <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading"{{if and (eq (len .Links) 0) (not (and .User .User.IsAdmin))}} hidden{{end}}>
+        {{template "vod_links" .}}
 
         {{if and .User .User.IsAdmin}}
         <details class="panel-details">
@@ -353,7 +268,6 @@
         </details>
         {{end}}
       </section>
-      {{end}}
 
       <section id="cutter-panel" class="panel cutter-panel" aria-labelledby="cutter-heading">
         <div class="panel-head-row">
@@ -454,24 +368,7 @@
 
         <div id="clip-result" class="clip-result-slot"></div>
 
-        {{if gt (len .RecentClips) 0}}
-        <details class="recent-vod-clips">
-          <summary>Recent clips from this VOD ({{len .RecentClips}})</summary>
-          <ul class="mini-clips-list">
-            {{range .RecentClips}}
-            <li class="mini-clip-item">
-              <span class="tabular-nums">{{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}</span>
-              <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{.Mode}}</span>
-              {{if eq .Status "ready"}}
-              <a class="btn btn-secondary btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
-              {{else}}
-              <span class="badge badge-neutral">{{.Status}}</span>
-              {{end}}
-            </li>
-            {{end}}
-          </ul>
-        </details>
-        {{end}}
+        {{template "vod_clips" .}}
       </section>
 
       {{if gt (len .ViewerSamples) 1}}

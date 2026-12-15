@@ -1,0 +1,25 @@
+{{define "vod_clips"}}
+<div id="vod-clips-dynamic"
+     hx-get="/vod/{{.Archive.ID}}/partials/clips"
+     hx-trigger="sse:clip.status_changed delay:250ms"
+     hx-swap="outerHTML">
+  {{if gt (len .RecentClips) 0}}
+  <details class="recent-vod-clips">
+    <summary>Recent clips from this VOD ({{len .RecentClips}})</summary>
+    <ul class="mini-clips-list">
+      {{range .RecentClips}}
+      <li class="mini-clip-item">
+        <span class="tabular-nums">{{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}</span>
+        <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{.Mode}}</span>
+        {{if eq .Status "ready"}}
+        <a class="btn btn-secondary btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
+        {{else}}
+        <span class="badge badge-neutral">{{.Status}}</span>
+        {{end}}
+      </li>
+      {{end}}
+    </ul>
+  </details>
+  {{end}}
+</div>
+{{end}}

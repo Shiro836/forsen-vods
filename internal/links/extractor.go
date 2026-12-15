@@ -16,12 +16,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -73,9 +75,39 @@ type Extractor struct {
 	quota      *storage.QuotaGuard
 	logger     *slog.Logger
 	httpClient *http.Client
+	eventBus   atomic.Pointer[events.Bus]
 
 	Resolver *YouTubeResolver
 	OCRFunc  OCRFunc
+}
+
+// SetEventBus configures the optional in-process event bus for real-time SSE notifications.
+func (e *Extractor) SetEventBus(bus *events.Bus) {
+	e.eventBus.Store(bus)
+}
+
+func (e *Extractor) publishLinksUpdated(archiveID uuid.UUID, scanStatus string, linksFound int) {
+	bus := e.eventBus.Load()
+	if bus == nil {
+		return
+	}
+	scope := map[string]string{"archive_id": archiveID.String()}
+	data := map[string]any{
+		"archive_id":  archiveID,
+		"scan_status": scanStatus,
+		"links_found": linksFound,
+		"reason":      "links_extracted",
+	}
+	bus.Publish(events.TopicLinks, events.Event{
+		Type:  events.LinksUpdated,
+		Scope: scope,
+		Data:  data,
+	})
+	bus.Publish(events.TopicArchives, events.Event{
+		Type:  events.ArchiveUpdated,
+		Scope: scope,
+		Data:  data,
+	})
 }
 
 // NewExtractor constructs an Extractor wired to the DB store, MinIO storage, and scratch quota guard.
@@ -308,6 +340,7 @@ func (e *Extractor) ExtractArchiveLinks(
 		if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanOK, ""); err != nil {
 			return nil, err
 		}
+		e.publishLinksUpdated(archiveID, db.LinksScanOK, 0)
 		return &ExtractResult{
 			ArchiveID:  archiveID,
 			ScanStatus: db.LinksScanOK,
@@ -455,6 +488,7 @@ func (e *Extractor) ExtractArchiveLinks(
 	if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, scanStatus, scanWarning); err != nil {
 		return nil, fmt.Errorf("links: update scan status for archive %s: %w", archiveID, err)
 	}
+	e.publishLinksUpdated(archiveID, scanStatus, len(resolvedLinks))
 
 	return &ExtractResult{
 		ArchiveID:        archiveID,

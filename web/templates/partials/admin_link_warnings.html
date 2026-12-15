@@ -1,0 +1,69 @@
+{{define "admin_link_warnings"}}
+<div id="admin-link-warnings-panel"
+     hx-get="/admin/partials/link-warnings"
+     hx-trigger="sse:archive.updated delay:250ms, sse:links.updated delay:250ms"
+     hx-swap="outerHTML">
+  {{if gt (len .LinkWarnings) 0}}
+  <section class="panel" aria-labelledby="link-warnings-heading">
+    <h2 id="link-warnings-heading" class="panel-title">Link Extraction Warnings ({{len .LinkWarnings}})</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Archive</th>
+            <th scope="col">Status</th>
+            <th scope="col">Warning</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .LinkWarnings}}
+          <tr>
+            <td class="cell-title">
+              <a href="/vod/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{shortID .ID}}{{end}}</a>
+              <div class="text-muted tabular-nums">{{formatDate .StartedAt}}</div>
+            </td>
+            <td>
+              {{- if eq .LinksScanStatus "failed" -}}
+              <span class="badge badge-danger">Failed</span>
+              {{- else -}}
+              <span class="badge badge-warn">Warning</span>
+              {{- end -}}
+            </td>
+            <td class="link-warning-msg">{{if .LinksScanWarning}}{{.LinksScanWarning}}{{else}}0 links detected{{end}}</td>
+            <td>
+              <div class="link-warning-actions">
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/dismiss"
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Mark OK
+                </button>
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Re-scan
+                </button>
+                <button type="button"
+                        class="btn btn-sm"
+                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-vals='{"full_vod":"1"}'
+                        hx-target="#link-warn-result-{{.ID}}"
+                        hx-swap="innerHTML">
+                  Full VOD Scan
+                </button>
+              </div>
+              <div id="link-warn-result-{{.ID}}"></div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
+</div>
+{{end}}

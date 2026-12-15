@@ -325,6 +325,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleRoot)
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /partials/metrics-strip", s.handleMetricsStripPartial)
 	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
@@ -334,6 +335,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /vods", s.requireLogin(http.HandlerFunc(s.handleIndex)))
 	mux.Handle("GET /links", s.requireLogin(http.HandlerFunc(s.handleLinks)))
 	mux.Handle("GET /vod/{id}", s.requireLogin(http.HandlerFunc(s.handleVODWatch)))
+	mux.Handle("GET /vod/{id}/partials/header", s.requireLogin(http.HandlerFunc(s.handleVODHeaderPartial)))
+	mux.Handle("GET /vod/{id}/partials/links", s.requireLogin(http.HandlerFunc(s.handleVODLinksPartial)))
+	mux.Handle("GET /vod/{id}/partials/clips", s.requireLogin(http.HandlerFunc(s.handleVODClipsPartial)))
 	mux.Handle("GET /media/{key...}", s.requireLogin(http.HandlerFunc(s.handleMedia)))
 	mux.Handle("GET /vod/{id}/chat/{chunk}", s.requireLogin(http.HandlerFunc(s.handleVODChatChunk)))
 	mux.Handle("POST /clips", s.requireLogin(http.HandlerFunc(s.handleCreateClip)))
@@ -343,8 +347,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /partials/live-banner", s.requireLogin(http.HandlerFunc(s.handleLiveBanner)))
 	mux.Handle("GET /partials/clips-table", s.requireLogin(http.HandlerFunc(s.handleClipsTablePartial)))
 
-	// Server-Sent Events push stream (401 unauthenticated, 403 non-admin on topic=jobs)
-	mux.Handle("GET /sse", s.requireSSEAuth(http.HandlerFunc(s.handleSSE)))
+	// Server-Sent Events push stream (public for topic=metrics; 401 unauthenticated for all other topics; 403 non-admin for topic=jobs)
+	mux.HandleFunc("GET /sse", s.handleSSE)
 
 	// Admin endpoints (Twitch OAuth2 session + ADMIN_TWITCH_LOGINS allowlist)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
@@ -352,6 +356,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /admin/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchesPartial)))
 	mux.Handle("GET /admin/partials/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchJobsPartial)))
 	mux.Handle("GET /admin/partials/metrics", s.requireAdminAuth(http.HandlerFunc(s.handleAdminMetricsPartial)))
+	mux.Handle("GET /admin/partials/link-warnings", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkWarningsPartial)))
+	mux.Handle("GET /admin/partials/failed-archives", s.requireAdminAuth(http.HandlerFunc(s.handleAdminFailedArchivesPartial)))
 	mux.Handle("POST /admin/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBackfill)))
 	mux.Handle("POST /admin/stitch", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
 	mux.Handle("POST /admin/stitch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
@@ -540,6 +546,9 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/base.html",
 			"templates/partials/live_banner.html",
 			"templates/partials/clip_status.html",
+			"templates/partials/vod_header.html",
+			"templates/partials/vod_links.html",
+			"templates/partials/vod_clips.html",
 			"templates/vod.html",
 		},
 		"clips": {
@@ -551,6 +560,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"metrics": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
+			"templates/partials/metrics_strip.html",
 			"templates/metrics.html",
 		},
 		"admin": {
@@ -559,6 +569,8 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/admin_notice.html",
 			"templates/partials/admin_metrics.html",
 			"templates/partials/admin_batches.html",
+			"templates/partials/admin_link_warnings.html",
+			"templates/partials/admin_failed_archives.html",
 			"templates/admin.html",
 		},
 		"admin_batch": {
@@ -580,15 +592,21 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 	}
 
 	partialSpecs := map[string]string{
-		"vod_grid":         "templates/partials/vod_grid.html",
-		"links_grid":       "templates/partials/links_grid.html",
-		"live_banner":      "templates/partials/live_banner.html",
-		"clip_status":      "templates/partials/clip_status.html",
-		"clips_table":      "templates/partials/clips_table.html",
-		"admin_notice":     "templates/partials/admin_notice.html",
-		"admin_batches":    "templates/partials/admin_batches.html",
-		"admin_batch_jobs": "templates/partials/admin_batch_jobs.html",
-		"admin_metrics":    "templates/partials/admin_metrics.html",
+		"vod_grid":              "templates/partials/vod_grid.html",
+		"links_grid":            "templates/partials/links_grid.html",
+		"live_banner":           "templates/partials/live_banner.html",
+		"clip_status":           "templates/partials/clip_status.html",
+		"clips_table":           "templates/partials/clips_table.html",
+		"metrics_strip":         "templates/partials/metrics_strip.html",
+		"vod_header":            "templates/partials/vod_header.html",
+		"vod_links":             "templates/partials/vod_links.html",
+		"vod_clips":             "templates/partials/vod_clips.html",
+		"admin_notice":          "templates/partials/admin_notice.html",
+		"admin_batches":         "templates/partials/admin_batches.html",
+		"admin_batch_jobs":      "templates/partials/admin_batch_jobs.html",
+		"admin_metrics":         "templates/partials/admin_metrics.html",
+		"admin_link_warnings":   "templates/partials/admin_link_warnings.html",
+		"admin_failed_archives": "templates/partials/admin_failed_archives.html",
 	}
 
 	partials = make(map[string]*template.Template, len(partialSpecs))

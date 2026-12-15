@@ -1,0 +1,50 @@
+{{define "vod_header"}}
+<header id="vod-header-panel"
+        class="vod-header"
+        hx-get="/vod/{{.Archive.ID}}/partials/header"
+        hx-trigger="sse:archive.updated delay:300ms"
+        hx-swap="outerHTML">
+  <div class="vod-header-main">
+    <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
+    <div class="vod-meta-row tabular-nums">
+      <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDateTime .Archive.StartedAt}}</time>
+      <span aria-hidden="true">&middot;</span>
+      <span>{{formatDuration .Archive.DurationMS}}</span>
+      <span aria-hidden="true">&middot;</span>
+      <span class="vod-meta-tech">{{.Archive.Height}}p{{formatFPS .Archive.FPS}} {{if eq .Archive.ActiveCodec "av1"}}AV1{{else}}H.264{{end}}</span>
+      {{- if gt (len .Archive.MutedSegments) 0 -}}
+      <span aria-hidden="true">&middot;</span>
+      <span class="vod-muted-note">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
+      {{- end -}}
+      {{- if eq .Archive.Status "recording" -}}
+      <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span>
+      {{- else if eq .Archive.Status "transcoding" -}}
+      <span class="badge badge-info">Transcoding</span>
+      {{- else if eq .Archive.Status "failed" -}}
+      <span class="badge badge-danger">Failed</span>
+      {{- end -}}
+      {{- if .Archive.HasAdWarning -}}
+      <span class="badge badge-warn">Ad Warning</span>
+      {{- end -}}
+    </div>
+  </div>
+
+  <div class="vod-stats-row tabular-nums">
+    {{if gt .PeakViewers 0}}
+    <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
+    {{end}}
+    {{if gt .AvgViewers 0}}
+    <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
+    {{end}}
+    {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
+    <span class="vod-stat">
+      <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
+      {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
+      {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
+    </span>
+    {{else if gt .Archive.SourceSizeBytes 0}}
+    <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
+    {{end}}
+  </div>
+</header>
+{{end}}

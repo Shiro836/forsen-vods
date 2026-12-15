@@ -446,6 +446,10 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 		}
 		return err
 	}
+	m.publishArchiveUpdated(archive.ID, map[string]any{
+		"status": db.StatusRecording,
+		"reason": "recording_started",
+	})
 
 	chatRec, err := chat.NewLiveRecorder(chat.LiveRecorderConfig{
 		ArchiveID:     archive.ID,
@@ -661,6 +665,11 @@ func (m *Manager) recordLiveTelemetry(ctx context.Context, sess *activeSession, 
 			sess.lastTitle = stream.Title
 			sess.hasChapter = true
 			m.activeMu.Unlock()
+			m.publishArchiveUpdated(sess.archiveID, map[string]any{
+				"game_name": gameName,
+				"title":     stream.Title,
+				"reason":    "chapter_changed",
+			})
 		}
 	}
 

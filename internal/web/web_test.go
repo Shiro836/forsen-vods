@@ -1651,13 +1651,15 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	}
 	adminBody := rec.Body.String()
 	for _, want := range []string{
-		`sse-connect="/sse?topic=jobs"`,
+		`sse-connect="/sse?topic=jobs,archives,links,clips,live"`,
 		`sse-connect="/sse?topic=live"`,
 		"Post-Live Pipeline",
 		"/admin/batches/" + batchID.String(),
 		"Stitch Archive Gaps",
 		`id="admin-batches-panel"`,
 		`id="admin-metrics-panel"`,
+		`id="admin-link-warnings-panel"`,
+		`id="admin-failed-archives-panel"`,
 	} {
 		if !strings.Contains(adminBody, want) {
 			t.Errorf("GET /admin missing %q", want)
@@ -2215,5 +2217,244 @@ func TestPublicMetricsPage(t *testing.T) {
 	}
 	if strings.Contains(loginBody, `href="/login"`) {
 		t.Error("GET /login header should not show Login link on /login itself")
+	}
+}
+
+func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	bus := events.NewBus()
+	defer bus.Close()
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	srv.SetEventBus(bus)
+
+	viewerCookie := mustSessionCookie(t, srv, "viewer1")
+	adminCookie := mustSessionCookie(t, srv, "shirogopher")
+
+	// 1. Verify every dynamic page wires SSE connect + refresh triggers.
+	checks := []struct {
+		path   string
+		cookie *http.Cookie
+		wants  []string
+	}{
+		{
+			path:   "/vods",
+			cookie: viewerCookie,
+			wants:  []string{`sse-connect="/sse?topic=archives"`, `hx-trigger="sse:archive.updated delay:300ms"`, `id="vods-current-page"`},
+		},
+		{
+			path:   "/links",
+			cookie: viewerCookie,
+			wants:  []string{`sse-connect="/sse?topic=links"`, `hx-trigger="sse:links.updated delay:250ms"`, `id="links-current-page"`},
+		},
+		{
+			path:   "/vod/" + archID.String(),
+			cookie: viewerCookie,
+			wants: []string{
+				`sse-connect="/sse?topic=archives,links,clips&amp;archive_id=` + archID.String() + `"`,
+				`hx-get="/vod/` + archID.String() + `/partials/header"`,
+				`hx-get="/vod/` + archID.String() + `/partials/links"`,
+				`hx-get="/vod/` + archID.String() + `/partials/clips"`,
+			},
+		},
+		{
+			path:   "/metrics",
+			cookie: nil,
+			wants:  []string{`sse-connect="/sse?topic=metrics"`, `hx-get="/partials/metrics-strip"`, `hx-trigger="sse:metrics.updated delay:400ms"`},
+		},
+	}
+
+	for _, tc := range checks {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if tc.cookie != nil {
+			req.AddCookie(tc.cookie)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, w := range tc.wants {
+			if !strings.Contains(body, w) {
+				t.Errorf("GET %s missing %q", tc.path, w)
+			}
+		}
+	}
+
+	// 2. Verify all new partial endpoints render 200 OK.
+	partialChecks := []struct {
+		path   string
+		cookie *http.Cookie
+		wantID string
+	}{
+		{"/partials/metrics-strip", nil, `id="metrics-telemetry-strip"`},
+		{"/vod/" + archID.String() + "/partials/header", viewerCookie, `id="vod-header-panel"`},
+		{"/vod/" + archID.String() + "/partials/links", viewerCookie, `id="vod-links-dynamic"`},
+		{"/vod/" + archID.String() + "/partials/clips", viewerCookie, `id="vod-clips-dynamic"`},
+		{"/admin/partials/link-warnings", adminCookie, `id="admin-link-warnings-panel"`},
+		{"/admin/partials/failed-archives", adminCookie, `id="admin-failed-archives-panel"`},
+	}
+	for _, pc := range partialChecks {
+		req := httptest.NewRequest(http.MethodGet, pc.path, nil)
+		if pc.cookie != nil {
+			req.AddCookie(pc.cookie)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), pc.wantID) {
+			t.Errorf("GET %s status=%d missing %s", pc.path, rec.Code, pc.wantID)
+		}
+	}
+
+	// 3. Non-admin requesting multiplexed topic containing jobs -> 403 Forbidden.
+	req := httptest.NewRequest(http.MethodGet, "/sse?topic=links,jobs", nil)
+	req.AddCookie(viewerCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /sse?topic=links,jobs as viewer status = %d, want 403", rec.Code)
+	}
+
+	// 4. Unauthenticated GET /sse?topic=links -> 401 Unauthorized.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=links", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /sse?topic=links unauthenticated status = %d, want 401", rec.Code)
+	}
+
+	// 5. Public unauthenticated GET /sse?topic=metrics receives coalesced metrics.updated frames.
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	metricsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/sse?topic=metrics", nil)
+	resp, err := ts.Client().Do(metricsReq)
+	if err != nil {
+		t.Fatalf("connect public /sse?topic=metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sse?topic=metrics status = %d, want 200", resp.StatusCode)
+	}
+	metricsDone := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc strings.Builder
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				if strings.Contains(acc.String(), "event: metrics.updated") {
+					metricsDone <- acc.String()
+					return
+				}
+			}
+			if rErr != nil {
+				metricsDone <- acc.String()
+				return
+			}
+		}
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	bus.Publish(events.TopicLinks, events.Event{
+		Type:  events.LinksUpdated,
+		Scope: map[string]string{"archive_id": archID.String()},
+		Data:  map[string]any{"secret_should_not_leak": "hidden"},
+	})
+	select {
+	case got := <-metricsDone:
+		if !strings.Contains(got, "event: metrics.updated") {
+			t.Fatalf("public metrics SSE missing metrics.updated frame: %q", got)
+		}
+		if strings.Contains(got, "secret_should_not_leak") {
+			t.Errorf("public metrics SSE leaked internal event data: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for public metrics SSE frame")
+	}
+
+	// 6. Multiplexed scoped stream (?topic=archives,links&archive_id=archID) receives both topics and drops other archives.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	muxReq, _ := http.NewRequestWithContext(ctx2, http.MethodGet, ts.URL+"/sse?topic=archives,links&archive_id="+archID.String(), nil)
+	muxReq.AddCookie(viewerCookie)
+	resp2, err := ts.Client().Do(muxReq)
+	if err != nil {
+		t.Fatalf("connect multiplexed SSE: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("GET multiplexed /sse status = %d, want 200", resp2.StatusCode)
+	}
+
+	muxDone := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc strings.Builder
+		for {
+			n, rErr := resp2.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				s := acc.String()
+				if strings.Contains(s, "event: links.updated") && strings.Contains(s, "event: archive.updated") {
+					muxDone <- s
+					return
+				}
+			}
+			if rErr != nil {
+				muxDone <- acc.String()
+				return
+			}
+		}
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	// Different archive should be filtered out by scope.
+	bus.Publish(events.TopicLinks, events.Event{
+		Type:  events.LinksUpdated,
+		Scope: map[string]string{"archive_id": uuid.New().String()},
+		Data:  map[string]any{"marker": "wrong-archive"},
+	})
+	// Admin create segment + dismiss warning should emit links.updated & archive.updated for archID.
+	createForm := url.Values{
+		"archive_id": {archID.String()},
+		"title":      {"Live Event Test"},
+		"start_time": {"00:00:10"},
+		"end_time":   {"00:00:30"},
+	}
+	createReq := httptest.NewRequest(http.MethodPost, "/admin/segments", strings.NewReader(createForm.Encode()))
+	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	createReq.AddCookie(adminCookie)
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/segments status = %d, body=%s", createRec.Code, createRec.Body.String())
+	}
+
+	dismissReq := httptest.NewRequest(http.MethodPost, "/admin/links/"+archID.String()+"/dismiss", nil)
+	dismissReq.AddCookie(adminCookie)
+	dismissRec := httptest.NewRecorder()
+	srv.ServeHTTP(dismissRec, dismissReq)
+	if dismissRec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/links/dismiss status = %d", dismissRec.Code)
+	}
+
+	select {
+	case got := <-muxDone:
+		if strings.Contains(got, "wrong-archive") {
+			t.Errorf("multiplexed SSE leaked event from different archive: %q", got)
+		}
+		if !strings.Contains(got, "event: links.updated") || !strings.Contains(got, "event: archive.updated") {
+			t.Fatalf("multiplexed SSE missing expected events: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for multiplexed SSE events")
 	}
 }

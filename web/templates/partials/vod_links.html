@@ -1,0 +1,55 @@
+{{define "vod_links"}}
+<div id="vod-links-dynamic"
+     hx-get="/vod/{{.Archive.ID}}/partials/links"
+     hx-trigger="sse:links.updated delay:250ms"
+     hx-swap="outerHTML">
+  <div class="panel-head-row">
+    <h2 id="vod-links-heading" class="panel-title">Links &amp; Segments ({{len .Links}})</h2>
+  </div>
+
+  {{if gt (len .Links) 0}}
+  <ul id="vod-links-list" class="vod-links-list">
+    {{range .Links}}
+    <li class="vod-link-row{{if eq $.ActiveLinkID .ID.String}} is-active{{end}}" id="vod-link-row-{{.ID}}" data-link-id="{{.ID}}">
+      <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
+        <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
+        <span class="vod-link-body">
+          <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
+          <span class="vod-link-sub">
+            {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
+            &nbsp;&middot;&nbsp;
+            <span class="tabular-nums">
+              {{- if gt .YTDurationMS 0 -}}
+                Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
+              {{- else -}}
+                Watched {{formatClockMS .WatchedMS}}
+              {{- end -}}
+            </span>
+          </span>
+        </span>
+      </button>
+      <div class="vod-link-row-actions">
+        {{if .URL}}
+        <a class="btn btn-sm" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">YouTube &#8599;</a>
+        {{end}}
+        {{if and $.User $.User.IsAdmin}}
+        <button type="button"
+                class="btn btn-danger btn-sm"
+                title="Delete segment"
+                aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
+                hx-post="/admin/segments/{{.ID}}/delete"
+                hx-target="#vod-link-row-{{.ID}}"
+                hx-swap="outerHTML"
+                hx-confirm="Delete this link/segment?">&times;</button>
+        {{end}}
+      </div>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="panel-copy">No links or segments added to this VOD yet.</p>
+  {{end}}
+
+  <script id="vod-links-data" type="application/json">{{.LinksJSON}}</script>
+</div>
+{{end}}

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/links"
 )
 
@@ -98,6 +99,42 @@ func (s *Server) renderAdminNoticeErr(w http.ResponseWriter, r *http.Request, st
 	})
 }
 
+func (s *Server) publishLinksUpdated(archiveID uuid.UUID, reason string) {
+	bus := s.getEventBus()
+	if bus == nil {
+		return
+	}
+	var scope map[string]string
+	data := map[string]any{"reason": reason}
+	if archiveID != uuid.Nil {
+		scope = map[string]string{"archive_id": archiveID.String()}
+		data["archive_id"] = archiveID
+	}
+	bus.Publish(events.TopicLinks, events.Event{
+		Type:  events.LinksUpdated,
+		Scope: scope,
+		Data:  data,
+	})
+}
+
+func (s *Server) publishArchiveUpdated(archiveID uuid.UUID, reason string) {
+	bus := s.getEventBus()
+	if bus == nil {
+		return
+	}
+	var scope map[string]string
+	data := map[string]any{"reason": reason}
+	if archiveID != uuid.Nil {
+		scope = map[string]string{"archive_id": archiveID.String()}
+		data["archive_id"] = archiveID
+	}
+	bus.Publish(events.TopicArchives, events.Event{
+		Type:  events.ArchiveUpdated,
+		Scope: scope,
+		Data:  data,
+	})
+}
+
 func (s *Server) handleAdminLinkDismiss(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
 		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
@@ -120,6 +157,7 @@ func (s *Server) handleAdminLinkDismiss(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.publishArchiveUpdated(archiveID, "link_warning_dismissed")
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 		Message: "Marked OK — warning dismissed",
 	})
@@ -301,6 +339,7 @@ func (s *Server) handleAdminCreateSegment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	s.publishLinksUpdated(archiveID, "segment_created")
 	href := fmt.Sprintf("/vod/%s?link=%s", archiveID.String(), created.ID.String())
 	msg := template.HTML(fmt.Sprintf(
 		`Saved segment &ldquo;%s&rdquo;. <a class="admin-notice-link" href="%s">Watch segment &rarr;</a>`,
@@ -324,6 +363,11 @@ func (s *Server) handleAdminDeleteSegment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	var archiveID uuid.UUID
+	if existing, lookupErr := s.db.GetArchiveLinkByID(r.Context(), id); lookupErr == nil && existing != nil {
+		archiveID = existing.ArchiveID
+	}
+
 	if err := s.db.DeleteArchiveLink(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Segment not found.")
@@ -334,6 +378,7 @@ func (s *Server) handleAdminDeleteSegment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	s.publishLinksUpdated(archiveID, "segment_deleted")
 	if r.Header.Get("HX-Request") == "true" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)

@@ -3,7 +3,8 @@
 
 {{define "content"}}
 <search class="filter-bar">
-  <form class="filter-form"
+  <form id="vods-filter-form"
+        class="filter-form"
         action="/vods"
         method="GET"
         hx-get="/vods"
@@ -41,5 +42,9 @@
   </form>
 </search>
 
-{{template "vod_grid" .}}
+<div id="vods-sse-wrap"
+     hx-ext="sse"
+     sse-connect="/sse?topic=archives">
+  {{template "vod_grid" .}}
+</div>
 {{end}}

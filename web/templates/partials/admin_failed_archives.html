@@ -1,0 +1,43 @@
+{{define "admin_failed_archives"}}
+<div id="admin-failed-archives-panel"
+     hx-get="/admin/partials/failed-archives"
+     hx-trigger="sse:archive.updated delay:250ms, sse:job.status_changed delay:300ms"
+     hx-swap="outerHTML">
+  {{if gt (len .FailedArchives) 0}}
+  <section class="panel" aria-labelledby="failed-heading">
+    <h2 id="failed-heading" class="panel-title">Failed Archives</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Archive</th>
+            <th scope="col">Started</th>
+            <th scope="col">Error</th>
+            <th scope="col">Retry</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .FailedArchives}}
+          <tr>
+            <td class="cell-title"><a href="/vod/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}}</a></td>
+            <td class="tabular-nums">{{formatDateTime .StartedAt}}</td>
+            <td class="text-danger">{{truncate .ErrorMessage 120}}</td>
+            <td>
+              <button type="button"
+                      class="btn btn-secondary btn-sm"
+                      hx-post="/admin/transcode/{{.ID}}/retry"
+                      hx-target="#retry-status-{{.ID}}"
+                      hx-swap="innerHTML">
+                Retry Transcode
+              </button>
+              <div id="retry-status-{{.ID}}"></div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
+</div>
+{{end}}

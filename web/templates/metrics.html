@@ -11,71 +11,11 @@
   </div>
 </div>
 
-<section class="telemetry-strip" aria-label="Archive telemetry">
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">VODs Archived</span>
-    <strong class="metric-value tabular-nums">{{formatCount .Stats.TotalArchives}}</strong>
-    <span class="metric-sub tabular-nums">{{formatCount .Stats.AV1Archives}} AV1 &middot; {{formatCount .Stats.ReadyArchives}} ready</span>
-  </div>
-
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">Total Hours</span>
-    <strong class="metric-value tabular-nums">{{.TotalHoursFormatted}}</strong>
-    <span class="metric-sub">Captured 1080p60 footage</span>
-  </div>
-
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">Storage &amp; AV1 Savings</span>
-    <strong class="metric-value tabular-nums">
-      {{- if gt .Stats.TotalArchivedBytes 0 -}}
-      {{formatBytes .Stats.TotalArchivedBytes}}
-      {{- else if gt .Stats.TotalSourceBytes 0 -}}
-      {{formatBytes .Stats.TotalSourceBytes}}
-      {{- else -}}
-      0 B
-      {{- end -}}
-    </strong>
-    <span class="metric-sub tabular-nums">
-      {{- if and (gt .Stats.TotalArchivedBytes 0) (gt .StorageSavedPct 0) -}}
-      <span class="savings-pill">-{{.StorageSavedPct}}% saved</span> vs {{formatBytes .Stats.TotalSourceBytes}}
-      {{- else if gt .Stats.TotalSourceBytes 0 -}}
-      H.264 source archive
-      {{- else -}}
-      No archived media yet
-      {{- end -}}
-    </span>
-  </div>
-
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">Reacted Links</span>
-    <strong class="metric-value tabular-nums">{{formatCount .Stats.TotalLinks}}</strong>
-    <span class="metric-sub tabular-nums">{{formatCount .Stats.YouTubeLinks}} YT &middot; {{formatCount .Stats.CustomSegments}} custom</span>
-  </div>
-
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">Clips</span>
-    <strong class="metric-value tabular-nums">{{formatCount .Stats.TotalClips}}</strong>
-    <span class="metric-sub tabular-nums">{{formatCount .Stats.ReadyClips}} ready for download</span>
-  </div>
-
-  <div class="metric-card telemetry-card">
-    <span class="metric-label">Live Status</span>
-    <strong class="metric-value tabular-nums">
-      {{- if .IsLive -}}
-      <span class="live-status-inline"><span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span> &middot; {{formatCount .Live.ViewerCount}} viewers</span>
-      {{- else -}}
-      Offline
-      {{- end -}}
-    </strong>
-    <span class="metric-sub tabular-nums">
-      {{- if .IsLive -}}
-      {{if .Live.GameName}}{{.Live.GameName}} &middot; {{end}}{{formatDuration .Live.DurationMS}}
-      {{- else -}}
-      Recorder idle
-      {{- end -}}
-    </span>
-  </div>
-</section>
+<div id="metrics-sse-wrap"
+     hx-ext="sse"
+     sse-connect="/sse?topic=metrics">
+  {{template "metrics_strip" .}}
+</div>
 
 <section class="grafana-section" aria-labelledby="grafana-heading">
   <div class="grafana-section-head">

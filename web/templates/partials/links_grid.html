@@ -1,5 +1,11 @@
 {{define "links_grid"}}
-<div id="links-grid-partial" class="vod-grid-wrap">
+<div id="links-grid-partial"
+     class="vod-grid-wrap"
+     hx-get="/links"
+     hx-include="#links-filter-form, #links-current-page"
+     hx-trigger="sse:links.updated delay:250ms"
+     hx-swap="outerHTML">
+  <input id="links-current-page" type="hidden" name="page" value="{{.Result.Page}}">
   <div class="results-bar">
     <div class="results-summary">
       <p class="results-count tabular-nums">

@@ -216,7 +216,7 @@ function initPlayer() {
   const segmentNextBtn = document.getElementById('btn-segment-next');
   const segmentExternalBtn = document.getElementById('btn-segment-external');
   const exitSegmentFocusBtn = document.getElementById('btn-exit-segment-focus');
-  const vodLinksList = document.getElementById('vod-links-list');
+  const vodLinksPanel = document.getElementById('vod-links-panel');
 
   const btnToggleClip = document.getElementById('btn-toggle-clip');
   const btnSetStart = document.getElementById('btn-set-start');
@@ -225,7 +225,7 @@ function initPlayer() {
   const chapterCards = Array.from(document.querySelectorAll('.chapter-card'));
   const chapters = Array.isArray(cfg.chapters) ? cfg.chapters : [];
   const mutedSegments = Array.isArray(cfg.mutedSegments) ? cfg.mutedSegments : [];
-  const links = Array.isArray(cfg.links) ? cfg.links : [];
+  let links = Array.isArray(cfg.links) ? cfg.links : [];
   const initialLinkId = cfg.activeLinkId || new URLSearchParams(window.location.search).get('link') || '';
 
   let hls = null;
@@ -269,8 +269,9 @@ function initPlayer() {
   }
 
   function updateSegmentRowHighlights() {
-    if (!vodLinksList) return;
-    vodLinksList.querySelectorAll('.vod-link-row').forEach((row) => {
+    const listEl = document.getElementById('vod-links-list');
+    if (!listEl) return;
+    listEl.querySelectorAll('.vod-link-row').forEach((row) => {
       row.classList.toggle('is-active', activeLink !== null && row.dataset.linkId === activeLink.id);
     });
   }
@@ -848,7 +849,7 @@ function initPlayer() {
     }
   });
 
-  vodLinksList?.addEventListener('click', (evt) => {
+  vodLinksPanel?.addEventListener('click', (evt) => {
     const trigger = evt.target instanceof Element ? evt.target.closest('.vod-link-trigger') : null;
     if (!trigger) return;
     const linkId = trigger.getAttribute('data-link-id');
@@ -856,6 +857,36 @@ function initPlayer() {
       video.play().catch(() => {});
       container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+  });
+
+  // Sync in-memory links list when HTMX/SSE refreshes #vod-links-dynamic.
+  document.addEventListener('htmx:afterSwap', (evt) => {
+    const target = evt.target;
+    if (!(target instanceof Element)) return;
+    const dataEl = target.id === 'vod-links-dynamic'
+      ? target.querySelector('#vod-links-data')
+      : target.querySelector('#vod-links-dynamic #vod-links-data');
+    if (!dataEl) return;
+    try {
+      const parsed = JSON.parse(dataEl.textContent || '[]');
+      if (Array.isArray(parsed)) {
+        links = parsed;
+        if (vodLinksPanel && links.length > 0) {
+          vodLinksPanel.hidden = false;
+        }
+        if (activeLink) {
+          const nextIdx = links.findIndex((l) => l.id === activeLink.id);
+          if (nextIdx >= 0) {
+            activeLink = links[nextIdx];
+            activeLinkIndex = nextIdx;
+            renderSegmentFocusBar();
+          } else {
+            exitSegmentFocus();
+          }
+        }
+        updateSegmentRowHighlights();
+      }
+    } catch (_err) {}
   });
 
   // Ensure Cut Clip mode exits segment zoom cleanly (capture phase runs before cutter.js).

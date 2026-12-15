@@ -1,5 +1,11 @@
 {{define "vod_grid"}}
-<div id="vod-grid-partial" class="vod-grid-wrap">
+<div id="vod-grid-partial"
+     class="vod-grid-wrap"
+     hx-get="/vods"
+     hx-include="#vods-filter-form, #vods-current-page"
+     hx-trigger="sse:archive.updated delay:300ms"
+     hx-swap="outerHTML">
+  <input id="vods-current-page" type="hidden" name="page" value="{{.Result.Page}}">
   <div class="results-bar">
     <div class="results-summary">
       <p class="results-count tabular-nums">

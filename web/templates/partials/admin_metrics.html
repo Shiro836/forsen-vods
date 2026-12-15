@@ -3,7 +3,7 @@
          class="metrics-grid"
          aria-label="System metrics"
          hx-get="/admin/partials/metrics"
-         hx-trigger="sse:job.status_changed delay:250ms, sse:batch.created delay:250ms, sse:batch.updated delay:250ms"
+         hx-trigger="sse:job.status_changed delay:250ms, sse:batch.created delay:250ms, sse:batch.updated delay:250ms, sse:live.state_changed delay:250ms, sse:clip.status_changed delay:250ms"
          hx-swap="outerHTML">
   <div class="metric-card">
     <span class="metric-label">Live Recorder</span>

@@ -872,6 +872,10 @@ func (m *Manager) StitchArchiveGaps(
 	if chatRes.ManifestKey != "" && archive.EmoteManifestKey == "" {
 		_ = m.db.UpdateArchiveEmoteManifest(ctx, archive.ID, chatRes.ManifestKey, chatRes.ChunkCount)
 	}
+	m.publishArchiveUpdated(archive.ID, map[string]any{
+		"duration_ms": newSegIdx.TotalDurationMS,
+		"reason":      "gaps_stitched",
+	})
 
 	res := &StitchResult{
 		ArchiveID:         archiveID,

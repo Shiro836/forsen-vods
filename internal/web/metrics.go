@@ -17,7 +17,7 @@ type metricsViewData struct {
 	IsLive              bool
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+func (s *Server) buildMetricsView(r *http.Request) metricsViewData {
 	stats := &db.PublicStats{}
 	if s.db != nil {
 		if fetched, err := s.db.GetPublicStats(r.Context()); err != nil {
@@ -35,7 +35,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		grafanaURL = ""
 	}
 
-	view := metricsViewData{
+	return metricsViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "metrics",
@@ -48,8 +48,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		StorageSavedPct:     pctSaved(stats.TotalSourceBytes, stats.TotalArchivedBytes),
 		IsLive:              isLive,
 	}
+}
 
-	s.renderPage(w, "metrics", http.StatusOK, view)
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	s.renderPage(w, "metrics", http.StatusOK, s.buildMetricsView(r))
+}
+
+func (s *Server) handleMetricsStripPartial(w http.ResponseWriter, r *http.Request) {
+	s.renderPartial(w, "metrics_strip", http.StatusOK, s.buildMetricsView(r))
 }
 
 func formatHoursMinutes(ms int64) string {

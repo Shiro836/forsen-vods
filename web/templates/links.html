@@ -3,7 +3,8 @@
 
 {{define "content"}}
 <search class="filter-bar">
-  <form class="filter-form"
+  <form id="links-filter-form"
+        class="filter-form"
         action="/links"
         method="GET"
         hx-get="/links"
@@ -38,5 +39,9 @@
   </form>
 </search>
 
-{{template "links_grid" .}}
+<div id="links-sse-wrap"
+     hx-ext="sse"
+     sse-connect="/sse?topic=links">
+  {{template "links_grid" .}}
+</div>
 {{end}}

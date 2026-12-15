@@ -239,6 +239,10 @@ func (w *Worker) RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) er
 	if err := w.store.MarkArchiveTranscoding(ctx, archive.ID); err != nil {
 		return fmt.Errorf("transcode: mark archive %s transcoding: %w", archiveID, err)
 	}
+	w.publishArchiveUpdated(archive.ID, map[string]any{
+		"status": db.StatusTranscoding,
+		"reason": "transcoding_started",
+	})
 
 	w.running.Add(1)
 	defer w.running.Add(-1)
@@ -282,7 +286,12 @@ func (w *Worker) resetInterruptedArchive(archiveID uuid.UUID) {
 	defer cancel()
 	if err := w.store.MarkArchiveRecordedForRetry(resetCtx, archiveID); err != nil {
 		w.logger.Error("failed to reset interrupted archive to recorded", "archive_id", archiveID, "err", err)
+		return
 	}
+	w.publishArchiveUpdated(archiveID, map[string]any{
+		"status": db.StatusRecorded,
+		"reason": "transcode_interrupted",
+	})
 }
 
 func (w *Worker) markArchiveFailed(archiveID uuid.UUID, jobErr error) {
@@ -291,7 +300,12 @@ func (w *Worker) markArchiveFailed(archiveID uuid.UUID, jobErr error) {
 	msg := truncateError(jobErr.Error(), maxErrorMessageLen)
 	if err := w.store.MarkArchiveFailed(failCtx, archiveID, msg); err != nil {
 		w.logger.Error("failed to mark archive failed after transcode error", "archive_id", archiveID, "err", err)
+		return
 	}
+	w.publishArchiveUpdated(archiveID, map[string]any{
+		"status": db.StatusFailed,
+		"reason": "transcode_failed",
+	})
 }
 
 func classifyTranscodeError(err error) error {
