@@ -80,10 +80,18 @@ type Config struct {
 	EmoteRefreshIntervalMin int
 	JustLogBaseURL          string
 
-	// Post-Stream Processing (WebP Sprites & Chapter-Adaptive SVT-AV1)
+	// Post-Stream Processing (WebP Sprites & Chapter-Adaptive AV1)
 	TranscodeEnabled        bool
+	TranscodeEncoder        string // "nvenc" (Ada multi-head av1_nvenc) | "svtav1" (CPU libsvtav1)
 	TranscodeWorkers        int
 	TranscodeChunkTargetSec int
+	NVENCSlots              []int  // e.g. [0, 0, 1] = 2 heads on RTX 4090 + 1 head on RTX 4060 Ti
+	NVENCPreset             string // e.g. p6
+	NVENCTune               string // e.g. hq
+	NVENCMultipass          string // e.g. qres
+	NVENCCQReact            int
+	NVENCCQGame2D           int
+	NVENCCQGame3D           int
 	SVTAV1Preset            int
 	SVTAV1LP                int
 	SVTAV1CRFReact          int
@@ -145,8 +153,16 @@ func Defaults() Config {
 		EmoteRefreshIntervalMin: 30,
 		JustLogBaseURL:          "https://logs.ivr.fi",
 		TranscodeEnabled:        true,
+		TranscodeEncoder:        "nvenc",
 		TranscodeWorkers:        12,
 		TranscodeChunkTargetSec: 90,
+		NVENCSlots:              []int{0, 0, 1},
+		NVENCPreset:             "p6",
+		NVENCTune:               "hq",
+		NVENCMultipass:          "qres",
+		NVENCCQReact:            40,
+		NVENCCQGame2D:           40,
+		NVENCCQGame3D:           40,
 		SVTAV1Preset:            5,
 		SVTAV1LP:                2,
 		SVTAV1CRFReact:          29,
@@ -346,8 +362,16 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 
 	// Post-Stream Processing
 	getBool("TRANSCODE_ENABLED", &cfg.TranscodeEnabled)
+	getStr("TRANSCODE_ENCODER", &cfg.TranscodeEncoder)
 	getInt("TRANSCODE_WORKERS", &cfg.TranscodeWorkers)
 	getInt("TRANSCODE_CHUNK_TARGET_SEC", &cfg.TranscodeChunkTargetSec)
+	getIntSlice("NVENC_SLOTS", &cfg.NVENCSlots)
+	getStr("NVENC_PRESET", &cfg.NVENCPreset)
+	getStr("NVENC_TUNE", &cfg.NVENCTune)
+	getStr("NVENC_MULTIPASS", &cfg.NVENCMultipass)
+	getInt("NVENC_CQ_REACT", &cfg.NVENCCQReact)
+	getInt("NVENC_CQ_GAME_2D", &cfg.NVENCCQGame2D)
+	getInt("NVENC_CQ_GAME_3D", &cfg.NVENCCQGame3D)
 	getInt("SVTAV1_PRESET", &cfg.SVTAV1Preset)
 	getInt("SVTAV1_LP", &cfg.SVTAV1LP)
 	getInt("SVTAV1_CRF_REACT", &cfg.SVTAV1CRFReact)
@@ -524,6 +548,30 @@ func (c Config) Validate(mode Mode) error {
 
 	validateTranscode := func() {
 		validateSVTAV1()
+		switch strings.ToLower(strings.TrimSpace(c.TranscodeEncoder)) {
+		case "nvenc", "svtav1":
+		default:
+			errs = append(errs, fmt.Sprintf("TRANSCODE_ENCODER must be 'nvenc' or 'svtav1', got %q", c.TranscodeEncoder))
+		}
+		if strings.EqualFold(strings.TrimSpace(c.TranscodeEncoder), "nvenc") {
+			if len(c.NVENCSlots) == 0 {
+				errs = append(errs, "NVENC_SLOTS must contain at least one GPU index when TRANSCODE_ENCODER=nvenc")
+			}
+			for _, g := range c.NVENCSlots {
+				if g < 0 {
+					errs = append(errs, fmt.Sprintf("NVENC_SLOTS contains negative GPU index %d", g))
+				}
+			}
+			for name, cq := range map[string]int{
+				"NVENC_CQ_REACT":   c.NVENCCQReact,
+				"NVENC_CQ_GAME_2D": c.NVENCCQGame2D,
+				"NVENC_CQ_GAME_3D": c.NVENCCQGame3D,
+			} {
+				if cq < 1 || cq > 63 {
+					errs = append(errs, fmt.Sprintf("%s must be in 1..63, got %d", name, cq))
+				}
+			}
+		}
 		if c.TranscodeWorkers < 1 {
 			errs = append(errs, fmt.Sprintf("TRANSCODE_WORKERS must be >= 1, got %d", c.TranscodeWorkers))
 		}

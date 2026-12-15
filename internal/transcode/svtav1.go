@@ -270,7 +270,16 @@ func (w *Worker) encodeChunksParallel(
 	preset int,
 	fps float64,
 ) ([]string, error) {
+	useNVENC := strings.EqualFold(strings.TrimSpace(w.cfg.TranscodeEncoder), "nvenc")
 	workerCount := w.cfg.TranscodeWorkers
+	var gpuSlots []int
+	if useNVENC {
+		gpuSlots = w.cfg.NVENCSlots
+		if len(gpuSlots) == 0 {
+			gpuSlots = []int{0}
+		}
+		workerCount = len(gpuSlots)
+	}
 	if workerCount < 1 {
 		workerCount = 1
 	}
@@ -301,14 +310,18 @@ func (w *Worker) encodeChunksParallel(
 
 	for workerIdx := 0; workerIdx < workerCount; workerIdx++ {
 		wg.Add(1)
-		go func() {
+		slotGPU := -1
+		if useNVENC && workerIdx < len(gpuSlots) {
+			slotGPU = gpuSlots[workerIdx]
+		}
+		go func(gpuIdx int) {
 			defer wg.Done()
 			for ch := range workCh {
 				if poolCtx.Err() != nil {
 					return
 				}
 
-				if err := w.encodeSingleChunk(poolCtx, ch, jobDir, outputs[ch.Index], isFMP4Source, sourceInitPath, preset, fps); err != nil {
+				if err := w.encodeSingleChunk(poolCtx, ch, jobDir, outputs[ch.Index], isFMP4Source, sourceInitPath, preset, fps, gpuIdx); err != nil {
 					errOnce.Do(func() {
 						firstErr = fmt.Errorf("transcode: chunk %d (profile=%s): %w", ch.Index, ch.Profile.Name, err)
 						poolCancel()
@@ -325,7 +338,7 @@ func (w *Worker) encodeChunksParallel(
 					w.logger.Warn("failed to update chunk progress", "job_id", job.ID, "chunks_done", done, "err", err)
 				}
 			}
-		}()
+		}(slotGPU)
 	}
 
 	wg.Wait()
@@ -347,6 +360,7 @@ func (w *Worker) encodeSingleChunk(
 	sourceInitPath string,
 	preset int,
 	fps float64,
+	nvencGPU int,
 ) error {
 	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
 		return fmt.Errorf("scratch quota check: %w", err)
@@ -382,11 +396,97 @@ func (w *Worker) encodeSingleChunk(
 		}
 	}
 
+	if nvencGPU >= 0 {
+		args := buildNVENCAV1ChunkArgs(inputPath, outMP4, isFMP4Source, ch.Profile, fps, w.cfg)
+		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args, fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", nvencGPU)); err != nil {
+			return fmt.Errorf("ffmpeg av1_nvenc(gpu=%d) encode: %w", nvencGPU, err)
+		}
+		return nil
+	}
+
 	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, ch.Profile, preset, fps, w.cfg)
 	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args); err != nil {
 		return fmt.Errorf("ffmpeg libsvtav1 encode: %w", err)
 	}
 	return nil
+}
+
+// buildNVENCAV1ChunkArgs constructs the exact FFmpeg command line for a single Ada Lovelace
+// av1_nvenc archival chunk. It applies ZERO scaling filters, locks identical 10-bit p010le
+// BT.709 colorimetry and closed GOP keyint across every chunk for shared init.mp4 compatibility,
+// and copies AAC-LC audio untouched.
+func buildNVENCAV1ChunkArgs(
+	inputPath string,
+	outMP4 string,
+	isFMP4Source bool,
+	prof Profile,
+	fps float64,
+	cfg config.Config,
+) []string {
+	if fps <= 0 {
+		fps = 60.0
+	}
+	gopSec := cfg.SVTAV1GOPSeconds
+	if gopSec <= 0 {
+		gopSec = 4
+	}
+	roundedFPS := int(math.Round(fps))
+	if roundedFPS < 1 {
+		roundedFPS = 60
+	}
+	keyint := roundedFPS * gopSec
+
+	nvPreset := strings.TrimSpace(cfg.NVENCPreset)
+	if nvPreset == "" {
+		nvPreset = "p6"
+	}
+	nvTune := strings.TrimSpace(cfg.NVENCTune)
+	if nvTune == "" {
+		nvTune = "hq"
+	}
+	nvMultipass := strings.TrimSpace(cfg.NVENCMultipass)
+	if nvMultipass == "" {
+		nvMultipass = "qres"
+	}
+	cq := prof.NVENCCQ
+	if cq <= 0 {
+		cq = 40
+	}
+
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda"}
+	if isFMP4Source {
+		args = append(args, "-i", inputPath)
+	} else {
+		args = append(args, "-f", "concat", "-safe", "0", "-i", inputPath)
+	}
+
+	args = append(args,
+		"-map", "0:v:0",
+		"-map", "0:a:0",
+		"-c:v", "av1_nvenc",
+		"-preset", nvPreset,
+		"-tune", nvTune,
+		"-multipass", nvMultipass,
+		"-rc", "vbr",
+		"-cq", strconv.Itoa(cq),
+		"-b:v", "0",
+		"-spatial-aq", "1",
+		"-temporal-aq", "1",
+		"-rc-lookahead", "32",
+		"-b_ref_mode", "middle",
+		"-g", strconv.Itoa(keyint),
+		"-forced-idr", "1",
+		"-pix_fmt", "p010le",
+		"-color_primaries", "bt709",
+		"-color_trc", "bt709",
+		"-colorspace", "bt709",
+		"-c:a", "copy",
+	)
+	if !isFMP4Source {
+		args = append(args, "-bsf:a", "aac_adtstoasc")
+	}
+	args = append(args, "-movflags", "+faststart", outMP4)
+	return args
 }
 
 // buildSVTAV1ChunkArgs constructs the exact FFmpeg command line for a single archival SVT-AV1 chunk.

@@ -16,11 +16,12 @@ const (
 	ProfileNameGame3D = "game_3d"
 )
 
-// Profile defines the SVT-AV1 Screen Content Mode (SCM) and CRF tuning for a chunk.
+// Profile defines the chapter-adaptive AV1 tuning for both SVT-AV1 (SCM/CRF) and Ada av1_nvenc (CQ).
 type Profile struct {
-	Name string
-	SCM  int
-	CRF  int
+	Name    string
+	SCM     int
+	CRF     int
+	NVENCCQ int
 }
 
 // ChunkPlan describes one contiguous transcode work unit split strictly on segment boundaries.
@@ -135,25 +136,41 @@ func SelectProfileForChapter(gameName string, cfg config.Config) Profile {
 		crfGame3D = 25
 	}
 
+	cqReact := cfg.NVENCCQReact
+	if cqReact <= 0 {
+		cqReact = 40
+	}
+	cqGame2D := cfg.NVENCCQGame2D
+	if cqGame2D <= 0 {
+		cqGame2D = 40
+	}
+	cqGame3D := cfg.NVENCCQGame3D
+	if cqGame3D <= 0 {
+		cqGame3D = 40
+	}
+
 	norm := strings.ToLower(strings.TrimSpace(gameName))
 	if _, ok := reactCategories[norm]; ok {
 		return Profile{
-			Name: ProfileNameReact,
-			SCM:  1,
-			CRF:  crfReact,
+			Name:    ProfileNameReact,
+			SCM:     1,
+			CRF:     crfReact,
+			NVENCCQ: cqReact,
 		}
 	}
 	if _, ok := game2DCategories[norm]; ok {
 		return Profile{
-			Name: ProfileNameGame2D,
-			SCM:  2,
-			CRF:  crfGame2D,
+			Name:    ProfileNameGame2D,
+			SCM:     2,
+			CRF:     crfGame2D,
+			NVENCCQ: cqGame2D,
 		}
 	}
 	return Profile{
-		Name: ProfileNameGame3D,
-		SCM:  2,
-		CRF:  crfGame3D,
+		Name:    ProfileNameGame3D,
+		SCM:     2,
+		CRF:     crfGame3D,
+		NVENCCQ: cqGame3D,
 	}
 }
 
