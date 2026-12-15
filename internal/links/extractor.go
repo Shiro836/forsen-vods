@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"math"
@@ -40,6 +42,8 @@ const (
 
 	frameDiffThreshold        = 2.5
 	periodicOCRIntervalFrames = 15 // 15 * 2s = 30s static sanity check
+	ocrUpscaleFactor          = 3
+	maxOCRWarnsPerChunk       = 5
 	maxScanChunkDurationMS    = 30 * 60 * 1000
 	defaultNoChapterLimitMS   = 90 * 60 * 1000
 	minWarningJustChattingMS  = 10 * 60 * 1000
@@ -167,6 +171,24 @@ func scaledCropRect(frameW, frameH, x, y, w, h int) cropRect {
 		rh = max(1, frameH-ry)
 	}
 	return cropRect{X: rx, Y: ry, W: rw, H: rh}
+}
+
+func computeStripRect(frameW, frameH int, urlRect, tabRect cropRect) cropRect {
+	stripW := max(urlRect.X+urlRect.W, tabRect.X+tabRect.W)
+	stripH := max(urlRect.Y+urlRect.H, tabRect.Y+tabRect.H)
+	if frameW > 0 && stripW > frameW {
+		stripW = frameW
+	}
+	if frameH > 0 && stripH > frameH {
+		stripH = frameH
+	}
+	if stripW < 1 {
+		stripW = 1
+	}
+	if stripH < 1 {
+		stripH = 1
+	}
+	return cropRect{X: 0, Y: 0, W: stripW, H: stripH}
 }
 
 func computeScanWindows(durationMS int64, chapters []db.ArchiveChapter, fullVOD bool) ([]scanWindow, int64) {
@@ -523,6 +545,7 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 		"-an", "-sn", "-dn",
 		"-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",
 		"-q:v", "3",
+		"-update", "1",
 		outJPG,
 	}
 	if err := runFFmpegCommand(ctx, e.ffmpegBin(), args); err != nil {
@@ -641,8 +664,8 @@ func splitWindowsIntoChunks(windows []scanWindow, maxChunkMS int64) []scanWindow
 
 type ocrSamplePoint struct {
 	frameIdx int
-	relSec   float64
 	offsetMS int64
+	stripBuf []byte
 }
 
 type ocrFrameResult struct {
@@ -689,8 +712,22 @@ func (e *Extractor) scanChunk(
 	leadSec := float64(leadMS) / 1000.0
 	durSec := float64(durMS) / 1000.0
 
-	// Pass 1: Stream 0.5 fps keyframe-only gray URL crops to detect transitions via L1 pixel diff.
-	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=gray", urlRect.W, urlRect.H, urlRect.X, urlRect.Y)
+	stripRect := computeStripRect(segIdx.Width, segIdx.Height, urlRect, tabRect)
+	relURLRect := cropRect{
+		X: urlRect.X - stripRect.X,
+		Y: urlRect.Y - stripRect.Y,
+		W: urlRect.W,
+		H: urlRect.H,
+	}
+	relTabRect := cropRect{
+		X: tabRect.X - stripRect.X,
+		Y: tabRect.Y - stripRect.Y,
+		W: tabRect.W,
+		H: tabRect.H,
+	}
+
+	// Single FFmpeg pass: stream 0.5 fps keyframe-only gray top-chrome strip covering both URL bar and tab title.
+	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=gray", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
 	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error",
 		"-skip_frame", "nokey",
@@ -717,7 +754,7 @@ func (e *Extractor) scanChunk(
 		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
 	}
 
-	frameSize := urlRect.W * urlRect.H
+	frameSize := stripRect.W * stripRect.H
 	curBuf := make([]byte, frameSize)
 	prevBuf := make([]byte, frameSize)
 
@@ -738,16 +775,18 @@ func (e *Extractor) scanChunk(
 			return nil, 0, 0, fmt.Errorf("links: read raw gray frame %d: %w", totalFrames, readErr)
 		}
 
-		isChanged := totalFrames == 0 || meanAbsDiff(prevBuf, curBuf) > frameDiffThreshold
+		isChanged := totalFrames == 0 || meanAbsDiffRect(prevBuf, curBuf, stripRect.W, stripRect.H, relURLRect) > frameDiffThreshold
 		isPeriodic := totalFrames-lastOCRFrame >= periodicOCRIntervalFrames
 		if isChanged || isPeriodic {
 			if isChanged {
 				changedFrames++
 			}
+			stripCopy := make([]byte, len(curBuf))
+			copy(stripCopy, curBuf)
 			points = append(points, ocrSamplePoint{
 				frameIdx: totalFrames,
-				relSec:   leadSec + float64(totalFrames)*2.0,
 				offsetMS: chunk.StartMS + int64(totalFrames)*defaultSampleStepMS,
+				stripBuf: stripCopy,
 			})
 			lastOCRFrame = totalFrames
 		}
@@ -764,61 +803,79 @@ func (e *Extractor) scanChunk(
 		return nil, 0, 0, nil
 	}
 
-	// Pass 2: Extract 3x bicubic upscaled PNG crops and run OCR ONLY on transition / periodic frames.
+	// Upscale buffered transition / periodic strip crops 3x in pure Go and run OCR without re-seeking FFmpeg.
 	urlPNG := filepath.Join(chunkDir, "ocr_url.png")
 	tabPNG := filepath.Join(chunkDir, "ocr_tab.png")
-	filterComplex := fmt.Sprintf(
-		"[0:v]crop=%d:%d:%d:%d,scale=%d:%d:flags=bicubic,format=gray[url];[0:v]crop=%d:%d:%d:%d,scale=%d:%d:flags=bicubic,format=gray[tab]",
-		urlRect.W, urlRect.H, urlRect.X, urlRect.Y, urlRect.W*3, urlRect.H*3,
-		tabRect.W, tabRect.H, tabRect.X, tabRect.Y, tabRect.W*3, tabRect.H*3,
-	)
+
+	var ocrErrCount int
+	logOCRWarn := func(msg string, offsetMS int64, err error) {
+		ocrErrCount++
+		if ocrErrCount <= maxOCRWarnsPerChunk {
+			e.logger.Warn(msg,
+				"chunk", chunkIdx,
+				"offset_ms", offsetMS,
+				"error", err,
+			)
+		}
+	}
 
 	pointResults := make([]ocrFrameResult, len(points))
-	for i, pt := range points {
+	for i := range points {
+		pt := &points[i]
 		if err := ctx.Err(); err != nil {
 			return nil, 0, 0, err
 		}
-		cropArgs := []string{
-			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-			"-ss", fmt.Sprintf("%.3f", pt.relSec),
-			"-allowed_extensions", "ALL",
-			"-i", playlistPath,
-			"-frames:v", "1",
-			"-an", "-sn", "-dn",
-			"-filter_complex", filterComplex,
-			"-map", "[url]", urlPNG,
-			"-map", "[tab]", tabPNG,
+
+		urlImg, err := upscaleGrayRectBicubic(pt.stripBuf, stripRect.W, stripRect.H, relURLRect, ocrUpscaleFactor)
+		if err != nil {
+			logOCRWarn("links url upscale failed", pt.offsetMS, err)
+			pt.stripBuf = nil
+			continue
 		}
-		if err := runFFmpegCommand(ctx, e.ffmpegBin(), cropArgs); err != nil {
-			e.logger.Debug("links crop extraction failed at transition frame",
-				"chunk", chunkIdx,
-				"offset_ms", pt.offsetMS,
-				"error", err,
-			)
+		if err := writeGrayPNG(urlPNG, urlImg); err != nil {
+			logOCRWarn("links url png write failed", pt.offsetMS, err)
+			pt.stripBuf = nil
 			continue
 		}
 
 		urlText, err := e.OCRFunc(ctx, urlPNG)
 		if err != nil {
-			e.logger.Debug("links url ocr failed", "offset_ms", pt.offsetMS, "error", err)
+			logOCRWarn("links url ocr failed", pt.offsetMS, err)
+			pt.stripBuf = nil
 			continue
 		}
 
 		ytID, ytStartSec, ok := ParseYouTubeURL(urlText)
 		if !ok {
+			pt.stripBuf = nil
 			continue
 		}
 
 		var tabHint string
-		if tabText, tabErr := e.OCRFunc(ctx, tabPNG); tabErr == nil {
+		if tabImg, tabScaleErr := upscaleGrayRectBicubic(pt.stripBuf, stripRect.W, stripRect.H, relTabRect, ocrUpscaleFactor); tabScaleErr != nil {
+			logOCRWarn("links tab upscale failed", pt.offsetMS, tabScaleErr)
+		} else if tabWriteErr := writeGrayPNG(tabPNG, tabImg); tabWriteErr != nil {
+			logOCRWarn("links tab png write failed", pt.offsetMS, tabWriteErr)
+		} else if tabText, tabErr := e.OCRFunc(ctx, tabPNG); tabErr != nil {
+			logOCRWarn("links tab ocr failed", pt.offsetMS, tabErr)
+		} else {
 			tabHint = strings.TrimSpace(tabText)
 		}
 
+		pt.stripBuf = nil
 		pointResults[i] = ocrFrameResult{
 			youtubeID:    ytID,
 			ytStartSec:   ytStartSec,
 			tabTitleHint: tabHint,
 		}
+	}
+
+	if ocrErrCount > maxOCRWarnsPerChunk {
+		e.logger.Warn("links ocr errors suppressed in chunk",
+			"chunk", chunkIdx,
+			"total_errors", ocrErrCount,
+			"suppressed", ocrErrCount-maxOCRWarnsPerChunk,
+		)
 	}
 
 	// Expand cached OCR results across all consecutive static frames between transitions.
@@ -1024,19 +1081,156 @@ func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbUR
 	return key, nil
 }
 
-func meanAbsDiff(a, b []byte) float64 {
-	if len(a) != len(b) || len(a) == 0 {
+// meanAbsDiffRect computes the mean L1 grayscale difference strictly over rect
+// inside two strideW×strideH grayscale frame buffers.
+func meanAbsDiffRect(a, b []byte, strideW, strideH int, rect cropRect) float64 {
+	if strideW <= 0 || strideH <= 0 || len(a) != len(b) || len(a) < strideW*strideH {
 		return 255.0
 	}
-	var sum int64
-	for i := range a {
-		d := int(a[i]) - int(b[i])
-		if d < 0 {
-			d = -d
-		}
-		sum += int64(d)
+	x0 := max(0, rect.X)
+	y0 := max(0, rect.Y)
+	x1 := min(strideW, rect.X+rect.W)
+	y1 := min(strideH, rect.Y+rect.H)
+	if x1 <= x0 || y1 <= y0 {
+		return 255.0
 	}
-	return float64(sum) / float64(len(a))
+
+	var sum int64
+	for y := y0; y < y1; y++ {
+		rowOff := y * strideW
+		aRow := a[rowOff+x0 : rowOff+x1]
+		bRow := b[rowOff+x0 : rowOff+x1]
+		for x := range aRow {
+			d := int(aRow[x]) - int(bRow[x])
+			if d < 0 {
+				d = -d
+			}
+			sum += int64(d)
+		}
+	}
+	return float64(sum) / float64(int64(x1-x0)*int64(y1-y0))
+}
+
+type bicubicTap struct {
+	i0, i1, i2, i3 int
+	w0, w1, w2, w3 float64
+}
+
+func catmullRomWeights(f float64) (w0, w1, w2, w3 float64) {
+	f2 := f * f
+	f3 := f2 * f
+	w0 = -0.5*f3 + f2 - 0.5*f
+	w1 = 1.5*f3 - 2.5*f2 + 1.0
+	w2 = -1.5*f3 + 2.0*f2 + 0.5*f
+	w3 = 0.5*f3 - 0.5*f2
+	return
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// upscaleGrayRectBicubic extracts rect from a strideW×strideH grayscale strip buffer
+// and upscales it by scale using separable Catmull-Rom bicubic interpolation.
+func upscaleGrayRectBicubic(strip []byte, stripW, stripH int, rect cropRect, scale int) (*image.Gray, error) {
+	if scale < 1 {
+		return nil, fmt.Errorf("links: invalid upscale factor %d", scale)
+	}
+	if stripW <= 0 || stripH <= 0 || len(strip) < stripW*stripH {
+		return nil, fmt.Errorf("links: invalid strip buffer (%dx%d, len=%d)", stripW, stripH, len(strip))
+	}
+	x0 := max(0, rect.X)
+	y0 := max(0, rect.Y)
+	x1 := min(stripW, rect.X+rect.W)
+	y1 := min(stripH, rect.Y+rect.H)
+	srcW := x1 - x0
+	srcH := y1 - y0
+	if srcW <= 0 || srcH <= 0 {
+		return nil, fmt.Errorf("links: empty crop rect %+v inside %dx%d strip", rect, stripW, stripH)
+	}
+
+	dstW := srcW * scale
+	dstH := srcH * scale
+	invScale := 1.0 / float64(scale)
+
+	xTaps := make([]bicubicTap, dstW)
+	for dx := 0; dx < dstW; dx++ {
+		srcX := (float64(dx)+0.5)*invScale - 0.5
+		ix := int(math.Floor(srcX))
+		fx := srcX - float64(ix)
+		w0, w1, w2, w3 := catmullRomWeights(fx)
+		xTaps[dx] = bicubicTap{
+			i0: x0 + clampInt(ix-1, 0, srcW-1),
+			i1: x0 + clampInt(ix, 0, srcW-1),
+			i2: x0 + clampInt(ix+1, 0, srcW-1),
+			i3: x0 + clampInt(ix+2, 0, srcW-1),
+			w0: w0,
+			w1: w1,
+			w2: w2,
+			w3: w3,
+		}
+	}
+
+	// Horizontal pass into float64 intermediate buffer (srcH × dstW).
+	tmp := make([]float64, srcH*dstW)
+	for sy := 0; sy < srcH; sy++ {
+		srcRow := strip[(y0+sy)*stripW:]
+		tmpRow := tmp[sy*dstW : (sy+1)*dstW]
+		for dx := 0; dx < dstW; dx++ {
+			t := xTaps[dx]
+			tmpRow[dx] = float64(srcRow[t.i0])*t.w0 +
+				float64(srcRow[t.i1])*t.w1 +
+				float64(srcRow[t.i2])*t.w2 +
+				float64(srcRow[t.i3])*t.w3
+		}
+	}
+
+	// Vertical pass into final *image.Gray (dstW × dstH).
+	out := image.NewGray(image.Rect(0, 0, dstW, dstH))
+	for dy := 0; dy < dstH; dy++ {
+		srcY := (float64(dy)+0.5)*invScale - 0.5
+		iy := int(math.Floor(srcY))
+		fy := srcY - float64(iy)
+		w0, w1, w2, w3 := catmullRomWeights(fy)
+
+		r0 := tmp[clampInt(iy-1, 0, srcH-1)*dstW:]
+		r1 := tmp[clampInt(iy, 0, srcH-1)*dstW:]
+		r2 := tmp[clampInt(iy+1, 0, srcH-1)*dstW:]
+		r3 := tmp[clampInt(iy+2, 0, srcH-1)*dstW:]
+		outRow := out.Pix[dy*out.Stride : dy*out.Stride+dstW]
+
+		for dx := 0; dx < dstW; dx++ {
+			v := r0[dx]*w0 + r1[dx]*w1 + r2[dx]*w2 + r3[dx]*w3
+			if v <= 0 {
+				outRow[dx] = 0
+			} else if v >= 255 {
+				outRow[dx] = 255
+			} else {
+				outRow[dx] = uint8(math.Round(v))
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func writeGrayPNG(path string, img *image.Gray) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(f, img); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func runFFmpegCommand(ctx context.Context, ffmpegBin string, args []string) error {

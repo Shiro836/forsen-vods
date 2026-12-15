@@ -3,8 +3,12 @@ package links
 import (
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -561,5 +565,301 @@ func TestRunTesseractRealURLImage(t *testing.T) {
 	}
 	if startSec != 90 {
 		t.Errorf("OCR parsed startSec = %d (raw=%q), want 90", startSec, ocrText)
+	}
+}
+
+func TestComputeStripRect(t *testing.T) {
+	url1080 := scaledCropRect(1920, 1080, urlCropX, urlCropY, urlCropW, urlCropH)
+	tab1080 := scaledCropRect(1920, 1080, tabCropX, tabCropY, tabCropW, tabCropH)
+	strip1080 := computeStripRect(1920, 1080, url1080, tab1080)
+	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 72}) {
+		t.Fatalf("1080p strip = %+v, want {0 0 740 72}", strip1080)
+	}
+
+	// Verify clamping when frame dimensions are smaller than rects.
+	clamped := computeStripRect(400, 50, url1080, tab1080)
+	if clamped != (cropRect{X: 0, Y: 0, W: 400, H: 50}) {
+		t.Fatalf("clamped strip = %+v, want {0 0 400 50}", clamped)
+	}
+}
+
+func TestMeanAbsDiffRect(t *testing.T) {
+	const (
+		stripW = 740
+		stripH = 72
+	)
+	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
+	tabRect := cropRect{X: tabCropX, Y: tabCropY, W: tabCropW, H: tabCropH}
+
+	makeFilled := func(v byte) []byte {
+		buf := make([]byte, stripW*stripH)
+		for i := range buf {
+			buf[i] = v
+		}
+		return buf
+	}
+
+	t.Run("identical buffers return 0", func(t *testing.T) {
+		a := makeFilled(120)
+		b := makeFilled(120)
+		if got := meanAbsDiffRect(a, b, stripW, stripH, urlRect); got != 0 {
+			t.Fatalf("meanAbsDiffRect(identical) = %v, want 0", got)
+		}
+	})
+
+	t.Run("ignores changes outside urlRect including tabRect and margins", func(t *testing.T) {
+		a := makeFilled(200)
+		b := makeFilled(200)
+
+		// Flip every pixel in tabRect from 200 to 0.
+		for y := tabRect.Y; y < tabRect.Y+tabRect.H; y++ {
+			for x := tabRect.X; x < tabRect.X+tabRect.W; x++ {
+				b[y*stripW+x] = 0
+			}
+		}
+		// Flip left margin (x < urlRect.X) and top strip rows (y < urlRect.Y) to 10.
+		for y := 0; y < stripH; y++ {
+			for x := 0; x < urlRect.X; x++ {
+				b[y*stripW+x] = 10
+			}
+		}
+		for y := 0; y < urlRect.Y; y++ {
+			for x := 0; x < stripW; x++ {
+				b[y*stripW+x] = 15
+			}
+		}
+
+		if got := meanAbsDiffRect(a, b, stripW, stripH, urlRect); got != 0 {
+			t.Fatalf("meanAbsDiffRect(outside changes only) = %v, want 0", got)
+		}
+	})
+
+	t.Run("accurately detects changes inside urlRect", func(t *testing.T) {
+		a := makeFilled(100)
+		b := makeFilled(100)
+
+		// Change outside urlRect massively (must not affect result).
+		for y := tabRect.Y; y < tabRect.Y+tabRect.H; y++ {
+			for x := tabRect.X; x < tabRect.X+tabRect.W; x++ {
+				b[y*stripW+x] = 255
+			}
+		}
+		// Shift every pixel inside urlRect by +20.
+		for y := urlRect.Y; y < urlRect.Y+urlRect.H; y++ {
+			for x := urlRect.X; x < urlRect.X+urlRect.W; x++ {
+				b[y*stripW+x] = 120
+			}
+		}
+
+		got := meanAbsDiffRect(a, b, stripW, stripH, urlRect)
+		if math.Abs(got-20.0) > 1e-9 {
+			t.Fatalf("meanAbsDiffRect(inside +20) = %v, want 20.0", got)
+		}
+		if got <= frameDiffThreshold {
+			t.Errorf("expected diff %v > frameDiffThreshold %v", got, frameDiffThreshold)
+		}
+	})
+
+	t.Run("invalid inputs return 255 without panicking", func(t *testing.T) {
+		if got := meanAbsDiffRect(nil, nil, stripW, stripH, urlRect); got != 255.0 {
+			t.Errorf("nil buffers = %v, want 255", got)
+		}
+		a := make([]byte, 10)
+		b := make([]byte, 10)
+		if got := meanAbsDiffRect(a, b, stripW, stripH, urlRect); got != 255.0 {
+			t.Errorf("short buffers = %v, want 255", got)
+		}
+		full := makeFilled(50)
+		if got := meanAbsDiffRect(full, full, stripW, stripH, cropRect{X: stripW + 5, Y: 0, W: 10, H: 10}); got != 255.0 {
+			t.Errorf("out-of-bounds rect = %v, want 255", got)
+		}
+	})
+}
+
+func TestUpscaleGrayRectBicubicAndPNG(t *testing.T) {
+	const (
+		stripW = 80
+		stripH = 40
+	)
+	rect := cropRect{X: 12, Y: 10, W: 32, H: 14}
+
+	t.Run("uniform gray field reproduces exact value and 3x dimensions", func(t *testing.T) {
+		strip := make([]byte, stripW*stripH)
+		// Fill outside rect with 0, inside rect with 180.
+		for y := rect.Y; y < rect.Y+rect.H; y++ {
+			for x := rect.X; x < rect.X+rect.W; x++ {
+				strip[y*stripW+x] = 180
+			}
+		}
+
+		img, err := upscaleGrayRectBicubic(strip, stripW, stripH, rect, ocrUpscaleFactor)
+		if err != nil {
+			t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
+		}
+		if img.Bounds().Dx() != rect.W*ocrUpscaleFactor || img.Bounds().Dy() != rect.H*ocrUpscaleFactor {
+			t.Fatalf("upscaled size = %dx%d, want %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), rect.W*ocrUpscaleFactor, rect.H*ocrUpscaleFactor)
+		}
+		for y := 0; y < img.Bounds().Dy(); y++ {
+			for x := 0; x < img.Bounds().Dx(); x++ {
+				if got := img.GrayAt(x, y).Y; got != 180 {
+					t.Fatalf("pixel(%d,%d) = %d, want 180 (outside pixels must not bleed in)", x, y, got)
+				}
+			}
+		}
+	})
+
+	t.Run("preserves non-blank pattern and round-trips losslessly through PNG", func(t *testing.T) {
+		strip := make([]byte, stripW*stripH)
+		// Fill outside rect with dark pixels; inside rect with light background (240) and dark glyph strokes (20).
+		for i := range strip {
+			strip[i] = 5
+		}
+		for y := rect.Y; y < rect.Y+rect.H; y++ {
+			for x := rect.X; x < rect.X+rect.W; x++ {
+				strip[y*stripW+x] = 240
+			}
+		}
+		// Draw a 2px-wide vertical bar and a 2px-tall horizontal bar inside rect.
+		for sy := 3; sy < rect.H-3; sy++ {
+			strip[(rect.Y+sy)*stripW+(rect.X+8)] = 20
+			strip[(rect.Y+sy)*stripW+(rect.X+9)] = 20
+		}
+		for sx := 14; sx < rect.W-4; sx++ {
+			strip[(rect.Y+6)*stripW+(rect.X+sx)] = 20
+			strip[(rect.Y+7)*stripW+(rect.X+sx)] = 20
+		}
+
+		img, err := upscaleGrayRectBicubic(strip, stripW, stripH, rect, ocrUpscaleFactor)
+		if err != nil {
+			t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
+		}
+
+		outPath := filepath.Join(t.TempDir(), "upscaled_url.png")
+		if err := writeGrayPNG(outPath, img); err != nil {
+			t.Fatalf("writeGrayPNG failed: %v", err)
+		}
+
+		f, err := os.Open(outPath)
+		if err != nil {
+			t.Fatalf("open png failed: %v", err)
+		}
+		defer f.Close()
+
+		decoded, err := png.Decode(f)
+		if err != nil {
+			t.Fatalf("png.Decode failed: %v", err)
+		}
+		grayDecoded, ok := decoded.(*image.Gray)
+		if !ok {
+			t.Fatalf("decoded image type = %T, want *image.Gray", decoded)
+		}
+		if grayDecoded.Bounds().Dx() != rect.W*3 || grayDecoded.Bounds().Dy() != rect.H*3 {
+			t.Fatalf("decoded size = %dx%d, want %dx%d", grayDecoded.Bounds().Dx(), grayDecoded.Bounds().Dy(), rect.W*3, rect.H*3)
+		}
+
+		var minVal uint8 = 255
+		var maxVal uint8 = 0
+		darkPixels := 0
+		for y := 0; y < grayDecoded.Bounds().Dy(); y++ {
+			for x := 0; x < grayDecoded.Bounds().Dx(); x++ {
+				got := grayDecoded.GrayAt(x, y).Y
+				if got != img.GrayAt(x, y).Y {
+					t.Fatalf("PNG round-trip mismatch at (%d,%d): decoded=%d, orig=%d", x, y, got, img.GrayAt(x, y).Y)
+				}
+				if got < minVal {
+					minVal = got
+				}
+				if got > maxVal {
+					maxVal = got
+				}
+				if got < 50 {
+					darkPixels++
+				}
+			}
+		}
+		if minVal > 30 || maxVal < 230 {
+			t.Errorf("unexpected dynamic range after 3x bicubic upscale: min=%d, max=%d", minVal, maxVal)
+		}
+		if darkPixels == 0 {
+			t.Errorf("expected non-blank dark stroke pixels to be preserved after 3x upscale")
+		}
+		// At pixel-center sample (sx*3+1, sy*3+1), Catmull-Rom has fx=0, fy=0 and reproduces source pixel exactly.
+		if got := grayDecoded.GrayAt(8*3+1, 5*3+1).Y; got != 20 {
+			t.Errorf("center sample of dark stroke = %d, want 20", got)
+		}
+		if got := grayDecoded.GrayAt(2*3+1, 2*3+1).Y; got != 240 {
+			t.Errorf("center sample of light background = %d, want 240", got)
+		}
+	})
+
+	t.Run("invalid arguments return errors", func(t *testing.T) {
+		buf := make([]byte, stripW*stripH)
+		if _, err := upscaleGrayRectBicubic(buf, stripW, stripH, rect, 0); err == nil {
+			t.Errorf("expected error for scale=0")
+		}
+		if _, err := upscaleGrayRectBicubic(buf[:10], stripW, stripH, rect, 3); err == nil {
+			t.Errorf("expected error for truncated strip buffer")
+		}
+		if _, err := upscaleGrayRectBicubic(buf, stripW, stripH, cropRect{X: stripW, Y: 0, W: 5, H: 5}, 3); err == nil {
+			t.Errorf("expected error for empty/out-of-bounds rect")
+		}
+	})
+}
+
+func TestUpscaleGrayRectBicubicWithTesseract(t *testing.T) {
+	tesseractPath, err := exec.LookPath("tesseract")
+	if err != nil {
+		t.Skip("tesseract not found in PATH")
+	}
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	const (
+		stripW = 740
+		stripH = 72
+	)
+	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
+
+	// Render a 1x 740x72 grayscale strip with a YouTube URL placed inside urlRect.
+	cmd := exec.Command(
+		ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi",
+		"-i", "color=c=white:s=740x72:d=1",
+		"-vf", "drawtext=text='youtube.com/watch?v=dQw4w9WgXcQ&t=90s':fontcolor=black:fontsize=16:x=162:y=50,format=gray",
+		"-frames:v", "1",
+		"-f", "rawvideo",
+		"-pix_fmt", "gray",
+		"pipe:1",
+	)
+	rawStrip, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ffmpeg generate raw gray strip failed: %v", err)
+	}
+	if len(rawStrip) != stripW*stripH {
+		t.Fatalf("raw strip len = %d, want %d", len(rawStrip), stripW*stripH)
+	}
+
+	upscaled, err := upscaleGrayRectBicubic(rawStrip, stripW, stripH, urlRect, ocrUpscaleFactor)
+	if err != nil {
+		t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
+	}
+	imgPath := filepath.Join(t.TempDir(), "strip_url_3x.png")
+	if err := writeGrayPNG(imgPath, upscaled); err != nil {
+		t.Fatalf("writeGrayPNG failed: %v", err)
+	}
+
+	ocrText, err := RunTesseract(context.Background(), tesseractPath, imgPath)
+	if err != nil {
+		t.Fatalf("RunTesseract failed: %v", err)
+	}
+	id, startSec, ok := ParseYouTubeURL(ocrText)
+	if !ok {
+		t.Fatalf("ParseYouTubeURL(%q) failed on 3x pure-Go bicubic PNG", ocrText)
+	}
+	if id != "dQw4w9WgXcQ" || startSec != 90 {
+		t.Errorf("OCR parsed id=%q startSec=%d (raw=%q), want dQw4w9WgXcQ startSec=90", id, startSec, ocrText)
 	}
 }
