@@ -1,0 +1,59 @@
+{{define "base"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>{{block "title" .}}forsen-vods{{end}}</title>
+  <link rel="stylesheet" href="/static/style.css?v={{.AssetVersion}}">
+  <script defer src="/static/vendor/htmx.min.js?v={{.AssetVersion}}"></script>
+  {{block "head_extra" .}}{{end}}
+</head>
+<body class="{{block "body_class" .}}{{end}}">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/" aria-label="forsen-vods home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+            <path d="M4 3h16v11l-4 4h-4l-3 3v-3H4V3zm14 10V5H6v10h4v2l2-2h3l3-2zM14 7h2v5h-2V7zm-5 0h2v5H9V7z"/>
+          </svg>
+        </span>
+        <span class="brand-text">forsen<span class="brand-accent">vods</span></span>
+        <span class="brand-tag">1080p60 Archive</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <ul class="nav-list">
+          <li><a class="nav-link{{if eq .ActiveNav "vods"}} is-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a></li>
+          <li><a class="nav-link{{if eq .ActiveNav "clips"}} is-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a></li>
+          <li><a class="nav-link{{if eq .ActiveNav "admin"}} is-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <div id="live-banner-slot"
+       hx-get="/partials/live-banner"
+       hx-trigger="load, every 30s"
+       hx-swap="innerHTML"
+       aria-live="polite">
+    {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
+  </div>
+
+  <main id="main-content" class="site-main">
+    {{block "content" .}}{{end}}
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <p class="footer-copy">forsen-vods &middot; Ad-free 1080p60 source archive with SVT-AV1 &amp; synced chat replay</p>
+      <p class="footer-meta"><a href="/api/health">System Health</a></p>
+    </div>
+  </footer>
+
+  {{block "scripts_extra" .}}{{end}}
+</body>
+</html>
+{{end}}

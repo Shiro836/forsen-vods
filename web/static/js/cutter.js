@@ -1,0 +1,320 @@
+// Interactive A/B VOD Cutter synchronized bidirectionally with timeline handles,
+// keyboard hotkeys ([ / ]), HH:MM:SS inputs, and the HTMX /clips export form.
+
+function readConfig() {
+  const el = document.getElementById('vod-config');
+  if (!el) return null;
+  try {
+    return JSON.parse(el.textContent || '{}');
+  } catch {
+    return null;
+  }
+}
+
+function formatHMS(ms) {
+  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function formatCompactDuration(ms) {
+  const totalSec = Math.max(0, Math.round((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+function parseTimeToMS(raw) {
+  const s = (raw || '').trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    return Math.round(Number(s) * 1000);
+  }
+  const parts = s.split(':');
+  if (parts.length < 2 || parts.length > 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 3) {
+    return Math.round((nums[0] * 3600 + nums[1] * 60 + nums[2]) * 1000);
+  }
+  return Math.round((nums[0] * 60 + nums[1]) * 1000);
+}
+
+function initCutter() {
+  const cfg = readConfig();
+  const form = document.getElementById('clip-form');
+  const video = document.getElementById('vod-video');
+  if (!cfg || !form || !video) return;
+
+  const startInput = document.getElementById('clip-start-input');
+  const endInput = document.getElementById('clip-end-input');
+  const startMsHidden = document.getElementById('clip-start-ms');
+  const endMsHidden = document.getElementById('clip-end-ms');
+  const btnSetStart = document.getElementById('btn-set-start');
+  const btnSetEnd = document.getElementById('btn-set-end');
+  const btnToggleClip = document.getElementById('btn-toggle-clip');
+  const btnPreviewRange = document.getElementById('btn-preview-range');
+  const btnSubmit = document.getElementById('btn-submit-clip');
+  const durationReadout = document.getElementById('clip-duration-readout');
+  const rangeSummary = document.getElementById('clip-range-summary');
+  const validationError = document.getElementById('clip-validation-error');
+
+  const scrubContainer = document.getElementById('scrub-container');
+  const clipRangeEl = document.getElementById('scrub-clip-range');
+  const handleIn = document.getElementById('clip-handle-in');
+  const handleOut = document.getElementById('clip-handle-out');
+  const modeRadios = Array.from(form.querySelectorAll('input[name="mode"]'));
+
+  let durationMs = Math.max(0, cfg.durationMs || 0);
+  let startMs = Number(startMsHidden?.value || 0);
+  let endMs = Number(endMsHidden?.value || Math.min(30000, durationMs));
+  let clipOverlayVisible = false;
+
+  const maxCopyMs = (cfg.maxCopySec || 3600) * 1000;
+  const maxH264Ms = (cfg.maxH264Sec || 600) * 1000;
+  const gopGridMs = cfg.activeCodec === 'av1' ? 4000 : 2000;
+
+  function selectedMode() {
+    const checked = modeRadios.find((r) => r.checked);
+    return checked ? checked.value : 'copy';
+  }
+
+  function showClipOverlay(visible) {
+    clipOverlayVisible = visible;
+    if (clipRangeEl) clipRangeEl.hidden = !visible;
+    if (scrubContainer) scrubContainer.classList.toggle('is-clip-active', visible);
+    if (btnToggleClip) btnToggleClip.setAttribute('aria-pressed', String(visible));
+    syncUI();
+  }
+
+  function validateRange() {
+    if (durationMs <= 0) return 'Media duration is not available yet.';
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 'Enter valid start and end timestamps.';
+    if (startMs < 0) return 'Start time cannot be negative.';
+    if (endMs <= startMs) return 'End time must be after start time.';
+    const selMs = endMs - startMs;
+    const mode = selectedMode();
+    if (mode === 'copy' && selMs > maxCopyMs) {
+      return `Fast Copy clips are capped at ${Math.floor(maxCopyMs / 60000)} minutes.`;
+    }
+    if (mode === 'h264' && selMs > maxH264Ms) {
+      return `Exact H.264 clips are capped at ${Math.floor(maxH264Ms / 60000)} minutes.`;
+    }
+    return '';
+  }
+
+  function syncUI(skipTextInputs = false) {
+    if (durationMs > 0) {
+      startMs = Math.max(0, Math.min(durationMs, Math.round(startMs)));
+      endMs = Math.max(0, Math.min(durationMs, Math.round(endMs)));
+    }
+
+    if (startMsHidden) startMsHidden.value = String(startMs);
+    if (endMsHidden) endMsHidden.value = String(endMs);
+
+    if (!skipTextInputs) {
+      if (startInput && document.activeElement !== startInput) {
+        startInput.value = formatHMS(startMs);
+      }
+      if (endInput && document.activeElement !== endInput) {
+        endInput.value = formatHMS(endMs);
+      }
+    }
+
+    const selMs = Math.max(0, endMs - startMs);
+    if (durationReadout) {
+      durationReadout.textContent = formatCompactDuration(selMs);
+    }
+
+    if (rangeSummary) {
+      if (selectedMode() === 'copy' && selMs > 0) {
+        const snapStart = Math.floor(startMs / gopGridMs) * gopGridMs;
+        const snapEnd = Math.min(durationMs || endMs, Math.ceil(endMs / gopGridMs) * gopGridMs);
+        rangeSummary.textContent = `Est. snap: ${formatHMS(snapStart)} – ${formatHMS(snapEnd)}`;
+      } else if (selMs > 0) {
+        rangeSummary.textContent = `Exact frame cut (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
+      } else {
+        rangeSummary.textContent = '';
+      }
+    }
+
+    if (scrubContainer && durationMs > 0) {
+      const startPct = Math.max(0, Math.min(100, (startMs / durationMs) * 100));
+      const endPct = Math.max(startPct, Math.min(100, (endMs / durationMs) * 100));
+      scrubContainer.style.setProperty('--clip-start-pct', `${startPct}%`);
+      scrubContainer.style.setProperty('--clip-end-pct', `${endPct}%`);
+    }
+
+    const errMsg = validateRange();
+    if (validationError) {
+      validationError.textContent = errMsg;
+      validationError.hidden = errMsg === '';
+    }
+    if (btnSubmit && cfg.hasSegmentIndex) {
+      btnSubmit.disabled = errMsg !== '';
+    }
+  }
+
+  function setStartFromMs(ms) {
+    startMs = Math.max(0, Math.round(ms));
+    if (endMs <= startMs) {
+      const fallbackEnd = startMs + 30000;
+      endMs = durationMs > 0 ? Math.min(durationMs, fallbackEnd) : fallbackEnd;
+    }
+    showClipOverlay(true);
+  }
+
+  function setEndFromMs(ms) {
+    endMs = Math.max(0, Math.round(ms));
+    if (endMs <= startMs) {
+      startMs = Math.max(0, endMs - 30000);
+    }
+    showClipOverlay(true);
+  }
+
+  btnSetStart?.addEventListener('click', () => {
+    setStartFromMs((video.currentTime || 0) * 1000);
+  });
+
+  btnSetEnd?.addEventListener('click', () => {
+    setEndFromMs((video.currentTime || 0) * 1000);
+  });
+
+  btnToggleClip?.addEventListener('click', () => {
+    const next = !clipOverlayVisible;
+    if (next && durationMs > 0 && endMs <= startMs) {
+      const curMs = Math.floor((video.currentTime || 0) * 1000);
+      startMs = curMs;
+      endMs = Math.min(durationMs, curMs + 30000);
+    }
+    showClipOverlay(next);
+    if (next) {
+      document.getElementById('cutter-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
+
+  btnPreviewRange?.addEventListener('click', () => {
+    window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+    video.play().catch(() => {});
+  });
+
+  startInput?.addEventListener('change', () => {
+    const parsed = parseTimeToMS(startInput.value);
+    if (parsed !== null) {
+      startMs = parsed;
+      showClipOverlay(true);
+    } else {
+      syncUI();
+    }
+  });
+
+  endInput?.addEventListener('change', () => {
+    const parsed = parseTimeToMS(endInput.value);
+    if (parsed !== null) {
+      endMs = parsed;
+      showClipOverlay(true);
+    } else {
+      syncUI();
+    }
+  });
+
+  modeRadios.forEach((radio) => {
+    radio.addEventListener('change', () => syncUI(true));
+  });
+
+  window.addEventListener('vod:cliphotkey', (evt) => {
+    const { which, timeMs } = evt.detail || {};
+    if (!Number.isFinite(timeMs)) return;
+    if (which === 'start') setStartFromMs(timeMs);
+    if (which === 'end') setEndFromMs(timeMs);
+  });
+
+  window.addEventListener('vod:durationchange', (evt) => {
+    const nextDur = evt.detail?.durationMs;
+    if (Number.isFinite(nextDur) && nextDur > 0) {
+      durationMs = nextDur;
+      if (endMs === 0 || endMs > durationMs) {
+        endMs = Math.min(durationMs, startMs + 30000);
+      }
+      syncUI();
+    }
+  });
+
+  // Draggable timeline A/B handles with pointer capture.
+  function attachHandleDrag(handleEl, which) {
+    if (!handleEl || !scrubContainer) return;
+    let dragging = false;
+
+    const updateFromClientX = (clientX) => {
+      const rect = scrubContainer.getBoundingClientRect();
+      if (rect.width <= 0 || durationMs <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const ms = Math.round(ratio * durationMs);
+      if (which === 'in') {
+        startMs = Math.min(ms, Math.max(0, endMs - 1000));
+      } else {
+        endMs = Math.max(ms, Math.min(durationMs, startMs + 1000));
+      }
+      syncUI();
+    };
+
+    handleEl.addEventListener('pointerdown', (evt) => {
+      evt.stopPropagation();
+      dragging = true;
+      handleEl.setPointerCapture(evt.pointerId);
+      updateFromClientX(evt.clientX);
+    });
+
+    handleEl.addEventListener('pointermove', (evt) => {
+      if (!dragging) return;
+      evt.stopPropagation();
+      updateFromClientX(evt.clientX);
+    });
+
+    const endDrag = (evt) => {
+      if (!dragging) return;
+      evt.stopPropagation();
+      dragging = false;
+      if (handleEl.hasPointerCapture(evt.pointerId)) {
+        handleEl.releasePointerCapture(evt.pointerId);
+      }
+    };
+
+    handleEl.addEventListener('pointerup', endDrag);
+    handleEl.addEventListener('pointercancel', endDrag);
+  }
+
+  attachHandleDrag(handleIn, 'in');
+  attachHandleDrag(handleOut, 'out');
+
+  // Ensure text edits are flushed and validated right before HTMX submits.
+  form.addEventListener('htmx:configRequest', (evt) => {
+    const sParsed = parseTimeToMS(startInput?.value);
+    const eParsed = parseTimeToMS(endInput?.value);
+    if (sParsed !== null) startMs = sParsed;
+    if (eParsed !== null) endMs = eParsed;
+    syncUI(true);
+
+    const err = validateRange();
+    if (err) {
+      evt.preventDefault();
+      return;
+    }
+    evt.detail.parameters.start_ms = String(startMs);
+    evt.detail.parameters.end_ms = String(endMs);
+  });
+
+  syncUI();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initCutter);
+} else {
+  initCutter();
+}

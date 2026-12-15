@@ -1,0 +1,66 @@
+{{define "clip_status"}}
+{{- if .Error -}}
+<div id="clip-status-card" class="clip-status-card is-error" role="alert">
+  <div class="clip-status-header">
+    <span class="badge badge-danger">Error</span>
+    <span class="clip-status-title">Could not create clip</span>
+  </div>
+  <p class="clip-status-msg">{{.Error}}</p>
+</div>
+{{- else if .Job -}}
+<div id="clip-status-card"
+     class="clip-status-card is-{{.Job.Status}}"
+     {{- if or (eq .Job.Status "queued") (eq .Job.Status "running") }}
+     hx-get="/clips/{{.Job.ID}}"
+     hx-trigger="every 1s"
+     hx-swap="outerHTML"
+     {{- end }}
+     role="status"
+     aria-live="polite">
+  <div class="clip-status-header">
+    {{- if eq .Job.Status "queued" -}}
+    <span class="badge badge-info"><span class="spinner" aria-hidden="true"></span> Queued</span>
+    <span class="clip-status-title">Waiting for worker&hellip;</span>
+    {{- else if eq .Job.Status "running" -}}
+    <span class="badge badge-accent"><span class="spinner" aria-hidden="true"></span> Rendering</span>
+    <span class="clip-status-title">
+      {{if eq .Job.Mode "h264"}}Encoding frame-accurate 1080p H.264 MP4&hellip;{{else}}Remuxing instant stream copy&hellip;{{end}}
+    </span>
+    {{- else if eq .Job.Status "ready" -}}
+    <span class="badge badge-success">Ready</span>
+    <span class="clip-status-title">Clip ready for download</span>
+    {{- else -}}
+    <span class="badge badge-danger">Failed</span>
+    <span class="clip-status-title">Clip export failed</span>
+    {{- end -}}
+    <span class="badge {{if eq .Job.Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">
+      {{if eq .Job.Mode "h264"}}Exact H.264{{else}}Fast Copy{{end}}
+    </span>
+  </div>
+
+  <div class="clip-status-details tabular-nums">
+    <span>Requested: {{formatTimeHMS .Job.StartMS}} &ndash; {{formatTimeHMS .Job.EndMS}} ({{formatDuration (sub64 .Job.EndMS .Job.StartMS)}})</span>
+    {{- if and .Job.SnappedStartMS .Job.SnappedEndMS -}}
+    <span>Snapped keyframes: {{formatTimeHMS (derefInt64 .Job.SnappedStartMS)}} &ndash; {{formatTimeHMS (derefInt64 .Job.SnappedEndMS)}}</span>
+    {{- end -}}
+    {{- if gt .Job.FileSizeBytes 0 -}}
+    <span>Size: {{formatBytes .Job.FileSizeBytes}}</span>
+    {{- end -}}
+  </div>
+
+  {{- if eq .Job.Status "ready" -}}
+  <div class="clip-status-actions">
+    <a class="btn btn-primary" href="/clips/{{.Job.ID}}/download" download>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+      </svg>
+      Download MP4 ({{formatBytes .Job.FileSizeBytes}})
+    </a>
+    <span class="clip-expiry">Expires {{formatDateTime .Job.ExpiresAt}}</span>
+  </div>
+  {{- else if and (eq .Job.Status "failed") .Job.ErrorMessage -}}
+  <p class="clip-status-msg">{{.Job.ErrorMessage}}</p>
+  {{- end -}}
+</div>
+{{- end -}}
+{{end}}

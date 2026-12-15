@@ -1,0 +1,65 @@
+{{define "title"}}VOD Archive &middot; forsen-vods{{end}}
+{{define "body_class"}}page-index{{end}}
+
+{{define "content"}}
+<div class="container">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">VOD Archive</h1>
+      <p class="page-subtitle">Full 1080p60 ad-free broadcasts with chapter navigation, synced chat replay, and instant clip export.</p>
+    </div>
+  </div>
+
+  <search class="filter-bar">
+    <form class="filter-form"
+          action="/vods"
+          method="GET"
+          hx-get="/vods"
+          hx-target="#vod-grid-partial"
+          hx-swap="outerHTML"
+          hx-push-url="true"
+          hx-trigger="submit, change from:select">
+      <div class="filter-field filter-search">
+        <label class="sr-only" for="filter-q">Search VOD titles or games</label>
+        <input id="filter-q"
+               class="input"
+               type="search"
+               name="q"
+               value="{{.FilterQuery}}"
+               placeholder="Search stream titles or games..."
+               hx-get="/vods"
+               hx-trigger="input changed delay:250ms, search"
+               hx-include="closest form"
+               hx-target="#vod-grid-partial"
+               hx-swap="outerHTML"
+               hx-push-url="true">
+      </div>
+
+      <div class="filter-field">
+        <label class="sr-only" for="filter-game">Filter by game</label>
+        <select id="filter-game" class="select" name="game">
+          <option value="">All Games</option>
+          {{range .Games}}
+          <option value="{{.GameName}}"{{if eq $.FilterGame .GameName}} selected{{end}}>
+            {{.GameName}} ({{.ArchiveCount}})
+          </option>
+          {{end}}
+        </select>
+      </div>
+
+      <div class="filter-field">
+        <label class="sr-only" for="filter-codec">Filter by codec</label>
+        <select id="filter-codec" class="select" name="codec">
+          <option value="all"{{if or (eq .FilterCodec "") (eq .FilterCodec "all")}} selected{{end}}>All Codecs</option>
+          <option value="av1"{{if eq .FilterCodec "av1"}} selected{{end}}>AV1 (Archived)</option>
+          <option value="h264"{{if eq .FilterCodec "h264"}} selected{{end}}>H.264 (Source)</option>
+        </select>
+      </div>
+
+      <button type="submit" class="btn btn-primary">Filter</button>
+    </form>
+  </search>
+
+  {{template "vod_grid" .}}
+</div>
+{{end}}

@@ -1,0 +1,177 @@
+{{define "title"}}Admin &middot; forsen-vods{{end}}
+{{define "body_class"}}page-admin{{end}}
+
+{{define "content"}}
+<div class="container">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">System Administration</h1>
+      <p class="page-subtitle">Live recorder telemetry, tmpfs scratch headroom, VOD backfill controls, and SVT-AV1 transcode queue.</p>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/api/health">Health JSON</a>
+  </div>
+
+  <section class="metrics-grid" aria-label="System metrics">
+    <div class="metric-card">
+      <span class="metric-label">Live Recorder</span>
+      <strong class="metric-value">
+        {{- if eq .Live.State "recording" -}}
+        <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> RECORDING</span>
+        {{- else if eq .Live.State "grace_period" -}}
+        <span class="badge badge-warn">GRACE PERIOD</span>
+        {{- else -}}
+        <span class="badge badge-neutral">IDLE</span>
+        {{- end -}}
+      </strong>
+      <span class="metric-sub tabular-nums">
+        {{if ne .Live.State "idle"}}{{.Live.GameName}} &middot; {{formatDuration .Live.DurationMS}}{{else}}Waiting for broadcast{{end}}
+      </span>
+    </div>
+
+    <div class="metric-card">
+      <span class="metric-label">Scratch Space ({{.TmpDir}})</span>
+      <strong class="metric-value tabular-nums {{if .TmpLow}}text-danger{{end}}">
+        {{if .TmpErr}}Unavailable{{else}}{{printf "%.1f" .TmpFreeGiB}} GiB{{end}}
+      </strong>
+      <span class="metric-sub tabular-nums">Safety floor: {{.TmpMinFreeGiB}} GiB</span>
+    </div>
+
+    <div class="metric-card">
+      <span class="metric-label">Active Transcodes</span>
+      <strong class="metric-value tabular-nums">{{.TranscodeRunning}}</strong>
+      <span class="metric-sub">DB running: {{.DBTranscodeRunning}}</span>
+    </div>
+
+    <div class="metric-card">
+      <span class="metric-label">Active Clip Exports</span>
+      <strong class="metric-value tabular-nums">{{.ClipsRunning}}</strong>
+      <span class="metric-sub">DB running: {{.DBClipsRunning}}</span>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="backfill-heading">
+    <h2 id="backfill-heading" class="panel-title">Trigger Twitch VOD Backfill</h2>
+    <p class="panel-copy">Backfill recent Twitch archive VODs or target a specific Twitch VOD ID. Existing VODs are skipped automatically.</p>
+
+    <form class="admin-form"
+          hx-post="/admin/backfill"
+          hx-target="#admin-backfill-result"
+          hx-swap="innerHTML">
+      <div class="form-row">
+        <div class="form-group">
+          <label class="label" for="backfill-vod-id">Specific Twitch VOD ID (optional)</label>
+          <input id="backfill-vod-id" class="input" type="text" name="vod_id" placeholder="e.g. 2345678901">
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="backfill-limit">Max VODs</label>
+          <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="50">
+        </div>
+        <div class="form-group form-group-btn">
+          <button type="submit" class="btn btn-primary">Start Backfill</button>
+        </div>
+      </div>
+    </form>
+    <div id="admin-backfill-result"></div>
+  </section>
+
+  {{if gt (len .FailedArchives) 0}}
+  <section class="panel" aria-labelledby="failed-heading">
+    <h2 id="failed-heading" class="panel-title">Failed Archives</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Archive</th>
+            <th scope="col">Started</th>
+            <th scope="col">Error</th>
+            <th scope="col">Retry</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .FailedArchives}}
+          <tr>
+            <td class="cell-title"><a href="/vod/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}}</a></td>
+            <td class="tabular-nums">{{formatDateTime .StartedAt}}</td>
+            <td class="text-danger">{{truncate .ErrorMessage 120}}</td>
+            <td>
+              <button type="button"
+                      class="btn btn-secondary btn-sm"
+                      hx-post="/admin/transcode/{{.ID}}/retry"
+                      hx-target="#retry-status-{{.ID}}"
+                      hx-swap="innerHTML">
+                Retry Transcode
+              </button>
+              <div id="retry-status-{{.ID}}"></div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
+
+  <section class="panel" aria-labelledby="jobs-heading">
+    <h2 id="jobs-heading" class="panel-title">Recent Transcode Jobs</h2>
+    {{if eq (len .TranscodeJobs) 0}}
+    <p class="panel-copy">No transcode jobs recorded yet.</p>
+    {{else}}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Status</th>
+            <th scope="col">Archive</th>
+            <th scope="col">Progress</th>
+            <th scope="col">Size</th>
+            <th scope="col">VMAF</th>
+            <th scope="col">Created</th>
+            <th scope="col">Error</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .TranscodeJobs}}
+          <tr>
+            <td>
+              {{- if eq .Status "completed" -}}
+              <span class="badge badge-success">Completed</span>
+              {{- else if eq .Status "running" -}}
+              <span class="badge badge-accent">Running</span>
+              {{- else if eq .Status "queued" -}}
+              <span class="badge badge-info">Queued</span>
+              {{- else -}}
+              <span class="badge badge-danger">Failed</span>
+              {{- end -}}
+            </td>
+            <td class="cell-mono"><a href="/vod/{{.ArchiveID}}">{{truncate .ArchiveID.String 8}}</a></td>
+            <td>
+              <div class="progress-cell">
+                <progress class="job-progress" value="{{.ProgressPct}}" max="100"></progress>
+                <span class="tabular-nums">{{.ProgressPct}}% ({{.ChunksDone}}/{{.ChunksTotal}})</span>
+              </div>
+            </td>
+            <td class="tabular-nums">
+              {{if gt .OutputBytes 0}}
+                {{formatBytes .OutputBytes}}
+                {{$saved := pctSaved .InputBytes .OutputBytes}}
+                {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
+              {{else if gt .InputBytes 0}}
+                {{formatBytes .InputBytes}} in
+              {{else}}
+                &mdash;
+              {{end}}
+            </td>
+            <td class="tabular-nums">
+              {{if .AvgVMAF}}{{printf "%.2f" (derefFloat32 .AvgVMAF)}}{{else}}&mdash;{{end}}
+            </td>
+            <td class="tabular-nums">{{formatDateTime .CreatedAt}}</td>
+            <td class="text-danger">{{if .ErrorMessage}}{{truncate .ErrorMessage 80}}{{else}}&mdash;{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{end}}
+  </section>
+</div>
+{{end}}

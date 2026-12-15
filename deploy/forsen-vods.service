@@ -1,0 +1,21 @@
+[Unit]
+Description=forsen-vods Twitch Live DVR, AV1 Archive & Clip Cutter
+After=network-online.target minio.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=forsen
+Group=forsen
+EnvironmentFile=/etc/forsen-vods/env
+WorkingDirectory=/tmp
+ExecStart=/usr/local/bin/forsen-vods serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

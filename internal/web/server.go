@@ -1,0 +1,696 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/minio/minio-go/v7"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+	webassets "github.com/Shiro836/forsen-vods/web"
+)
+
+// LiveState represents the live ingest recorder snapshot shown in the UI and /api/health.
+type LiveState struct {
+	State       string `json:"state"` // "idle" | "recording" | "grace_period"
+	ArchiveID   string `json:"archive_id"`
+	Title       string `json:"title"`
+	GameName    string `json:"game_name"`
+	ViewerCount int    `json:"viewer_count"`
+	DurationMS  int64  `json:"duration_ms"`
+	HasAdWarn   bool   `json:"has_ad_warning"`
+}
+
+// IngestController decouples internal/web from internal/ingest.
+type IngestController interface {
+	LiveState() LiveState
+	TriggerBackfill(ctx context.Context, vodID string, limit int) error
+}
+
+// TranscodeController decouples internal/web from internal/transcode.
+type TranscodeController interface {
+	RunningCount() int
+	Notify()
+}
+
+// Narrow internal interfaces satisfied by *db.Store, *storage.Client,
+// *storage.QuotaGuard, and *cutter.Service for clean unit testing.
+type archiveDB interface {
+	Ping(ctx context.Context) error
+	ListArchives(ctx context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error)
+	ListDistinctGames(ctx context.Context) ([]db.GameOption, error)
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
+	ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]db.ViewerSample, error)
+	ListRecentClips(ctx context.Context, limit int) ([]db.ClipJob, error)
+	GetClipJob(ctx context.Context, id uuid.UUID) (*db.ClipJob, error)
+	ListRecentTranscodeJobs(ctx context.Context, limit int) ([]db.TranscodeJob, error)
+	CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error)
+	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
+	EnqueueTranscodeJob(ctx context.Context, archiveID uuid.UUID, codec string, preset int, inputBytes int64) (*db.TranscodeJob, error)
+}
+
+type objectStore interface {
+	EnsureBucket(ctx context.Context) error
+	PresignGetURI(ctx context.Context, key string, ttl time.Duration, downloadFilename string) (string, error)
+	GetStream(ctx context.Context, key string) (io.ReadCloser, minio.ObjectInfo, error)
+}
+
+type scratchQuota interface {
+	FreeGiB() (float64, error)
+	MinFreeGiB() int
+	BaseDir() string
+}
+
+type clipController interface {
+	SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, mode string) (*db.ClipJob, error)
+	RunningCount() int
+	DownloadFilename(archive *db.Archive, job *db.ClipJob) string
+}
+
+var (
+	_ archiveDB      = (*db.Store)(nil)
+	_ objectStore    = (*storage.Client)(nil)
+	_ scratchQuota   = (*storage.QuotaGuard)(nil)
+	_ clipController = (*cutter.Service)(nil)
+)
+
+type noopIngestController struct{}
+
+func (noopIngestController) LiveState() LiveState {
+	return LiveState{State: "idle"}
+}
+
+func (noopIngestController) TriggerBackfill(_ context.Context, _ string, _ int) error {
+	return fmt.Errorf("ingest controller is not configured")
+}
+
+type noopTranscodeController struct{}
+
+func (noopTranscodeController) RunningCount() int { return 0 }
+func (noopTranscodeController) Notify()           {}
+
+// Server serves the SSR HTML UI, HTMX partials, media presign/X-Accel-Redirect
+// endpoints, health check JSON, and HTTP Basic Auth protected admin endpoints.
+type Server struct {
+	cfg       config.Config
+	db        archiveDB
+	store     objectStore
+	quota     scratchQuota
+	cutter    clipController
+	ingest    IngestController
+	transcode TranscodeController
+	logger    *slog.Logger
+
+	pages        map[string]*template.Template
+	partials     map[string]*template.Template
+	assetVersion string
+	handler      http.Handler
+}
+
+// NewServer constructs a fully wired HTTP Server using concrete application dependencies.
+func NewServer(
+	cfg config.Config,
+	database *db.Store,
+	store *storage.Client,
+	quota *storage.QuotaGuard,
+	clipSvc *cutter.Service,
+	ingest IngestController,
+	transcode TranscodeController,
+	logger *slog.Logger,
+) (*Server, error) {
+	var dbDep archiveDB
+	if database != nil {
+		dbDep = database
+	}
+	var storeDep objectStore
+	if store != nil {
+		storeDep = store
+	}
+	var quotaDep scratchQuota
+	if quota != nil {
+		quotaDep = quota
+	}
+	var clipDep clipController
+	if clipSvc != nil {
+		clipDep = clipSvc
+	}
+	return newServerWithDeps(cfg, dbDep, storeDep, quotaDep, clipDep, ingest, transcode, logger)
+}
+
+func newServerWithDeps(
+	cfg config.Config,
+	database archiveDB,
+	store objectStore,
+	quota scratchQuota,
+	clipSvc clipController,
+	ingest IngestController,
+	transcode TranscodeController,
+	logger *slog.Logger,
+) (*Server, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if ingest == nil {
+		ingest = noopIngestController{}
+	}
+	if transcode == nil {
+		transcode = noopTranscodeController{}
+	}
+
+	pages, partials, err := parseTemplates(webassets.TemplatesFS)
+	if err != nil {
+		return nil, fmt.Errorf("web: parse templates: %w", err)
+	}
+
+	assetVersion, err := computeAssetVersion(webassets.StaticFS)
+	if err != nil {
+		return nil, fmt.Errorf("web: compute asset version: %w", err)
+	}
+
+	s := &Server{
+		cfg:          cfg,
+		db:           database,
+		store:        store,
+		quota:        quota,
+		cutter:       clipSvc,
+		ingest:       ingest,
+		transcode:    transcode,
+		logger:       logger.With("component", "web"),
+		pages:        pages,
+		partials:     partials,
+		assetVersion: assetVersion,
+	}
+
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+// Handler returns the root http.Handler wrapped with recovery, logging, and security headers.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// ServeHTTP allows *Server to be passed directly as http.Server.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+func (s *Server) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Pages & HTMX VOD catalog
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /vods", s.handleIndex)
+	mux.HandleFunc("GET /vod/{id}", s.handleVODWatch)
+
+	// Media presign + X-Accel-Redirect
+	mux.HandleFunc("GET /media/{key...}", s.handleMedia)
+	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", s.handleVODChatChunk)
+
+	// Clips
+	mux.HandleFunc("POST /clips", s.handleCreateClip)
+	mux.HandleFunc("GET /clips", s.handleListClips)
+	mux.HandleFunc("GET /clips/{id}", s.handleClipStatus)
+	mux.HandleFunc("GET /clips/{id}/download", s.handleClipDownload)
+
+	// HTMX partials & health API
+	mux.HandleFunc("GET /partials/live-banner", s.handleLiveBanner)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Admin endpoints (constant-time HTTP Basic Auth)
+	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
+	mux.Handle("POST /admin/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBackfill)))
+	mux.Handle("POST /admin/transcode/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminTranscodeRetry)))
+
+	// Embedded static assets
+	staticSub, err := fs.Sub(webassets.StaticFS, "static")
+	if err != nil {
+		panic(fmt.Sprintf("web: static fs.Sub failed: %v", err))
+	}
+	fileSrv := http.StripPrefix("/static/", http.FileServerFS(staticSub))
+	mux.Handle("GET /static/{path...}", s.staticCacheMiddleware(fileSrv))
+
+	return s.recoverMiddleware(s.loggingMiddleware(s.securityHeadersMiddleware(mux)))
+}
+
+func (s *Server) staticCacheMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/static/vendor/") || r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	if sr.status == 0 {
+		sr.status = http.StatusOK
+	}
+	n, err := sr.ResponseWriter.Write(p)
+	sr.bytes += n
+	return n, err
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		dur := time.Since(start)
+		lvl := slog.LevelInfo
+		if strings.HasPrefix(r.URL.Path, "/static/") || strings.HasPrefix(r.URL.Path, "/media/") || r.URL.Path == "/api/health" {
+			lvl = slog.LevelDebug
+		}
+		if rec.status >= 500 {
+			lvl = slog.LevelError
+		} else if rec.status >= 400 {
+			lvl = slog.LevelWarn
+		}
+
+		s.logger.Log(r.Context(), lvl, "http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"bytes", rec.bytes,
+			"duration_ms", dur.Milliseconds(),
+			"remote", r.RemoteAddr,
+		)
+	})
+}
+
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("http handler panic recovered",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"panic", rec,
+					"stack", string(debug.Stack()),
+				)
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminUsername == "" || s.cfg.AdminPassword == "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="forsen-vods admin", charset="UTF-8"`)
+			http.Error(w, "Admin credentials not configured", http.StatusUnauthorized)
+			return
+		}
+
+		user, pass, ok := r.BasicAuth()
+		// Evaluate both constant-time comparisons unconditionally to avoid timing leaks.
+		userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(s.cfg.AdminUsername)) == 1
+		passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.AdminPassword)) == 1
+		if !ok || !userMatch || !passMatch {
+			w.Header().Set("WWW-Authenticate", `Basic realm="forsen-vods admin", charset="UTF-8"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) renderPage(w http.ResponseWriter, name string, status int, data any) {
+	tmpl, ok := s.pages[name]
+	if !ok {
+		s.logger.Error("unknown page template", "template", name)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "base", data); err != nil {
+		s.logger.Error("render page template failed", "template", name, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) renderPartial(w http.ResponseWriter, name string, status int, data any) {
+	tmpl, ok := s.partials[name]
+	if !ok {
+		s.logger.Error("unknown partial template", "template", name)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+		s.logger.Error("render partial template failed", "template", name, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials map[string]*template.Template, err error) {
+	funcs := templateFuncs()
+
+	pageSpecs := map[string][]string{
+		"index": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/vod_grid.html",
+			"templates/index.html",
+		},
+		"vod": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/clip_status.html",
+			"templates/vod.html",
+		},
+		"clips": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/clips.html",
+		},
+		"admin": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/admin.html",
+		},
+	}
+
+	pages = make(map[string]*template.Template, len(pageSpecs))
+	for name, files := range pageSpecs {
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("page %s: %w", name, parseErr)
+		}
+		pages[name] = t
+	}
+
+	partialSpecs := map[string]string{
+		"vod_grid":     "templates/partials/vod_grid.html",
+		"live_banner":  "templates/partials/live_banner.html",
+		"clip_status":  "templates/partials/clip_status.html",
+		"admin_notice": "templates/partials/admin_notice.html",
+	}
+
+	partials = make(map[string]*template.Template, len(partialSpecs))
+	for name, file := range partialSpecs {
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, file)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("partial %s: %w", name, parseErr)
+		}
+		partials[name] = t
+	}
+
+	return pages, partials, nil
+}
+
+func computeAssetVersion(fsys fs.FS) (string, error) {
+	h := sha256.New()
+	err := fs.WalkDir(fsys, "static", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		_, _ = io.WriteString(h, path)
+		_, _ = h.Write(data)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil))[:10], nil
+}
+
+func templateFuncs() template.FuncMap {
+	return template.FuncMap{
+		"formatDuration": formatDuration,
+		"formatBytes":    formatBytes,
+		"formatDate":     formatDate,
+		"formatDateTime": formatDateTime,
+		"formatTimeHMS":  formatTimeHMS,
+		"formatFPS":      formatFPS,
+		"formatCount":    formatCount,
+		"boxArtURL":      boxArtURL,
+		"pctSaved":       pctSaved,
+		"toJSON":         toJSON,
+		"add":            func(a, b int) int { return a + b },
+		"sub":            func(a, b int) int { return a - b },
+		"sub64":          func(a, b int64) int64 { return a - b },
+		"div": func(a, b int) int {
+			if b == 0 {
+				return 0
+			}
+			return a / b
+		},
+		"div64": func(a, b int64) int64 {
+			if b == 0 {
+				return 0
+			}
+			return a / b
+		},
+		"upper":    strings.ToUpper,
+		"urlQuery": url.QueryEscape,
+		"pageURL":  buildVODPageURL,
+		"truncate": truncateRunes,
+		"derefInt64": func(p *int64) int64 {
+			if p == nil {
+				return 0
+			}
+			return *p
+		},
+		"derefFloat32": func(p *float32) float32 {
+			if p == nil {
+				return 0
+			}
+			return *p
+		},
+	}
+}
+
+func formatDuration(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%dh %02dm", h, m)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%dm %02ds", m, s)
+	}
+	return fmt.Sprintf("%ds", s)
+}
+
+func formatBytes(b int64) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	const (
+		kib = 1024.0
+		mib = 1024.0 * kib
+		gib = 1024.0 * mib
+		tib = 1024.0 * gib
+	)
+	fb := float64(b)
+	switch {
+	case fb >= tib:
+		return fmt.Sprintf("%.2f TiB", fb/tib)
+	case fb >= gib:
+		return fmt.Sprintf("%.2f GiB", fb/gib)
+	case fb >= mib:
+		return fmt.Sprintf("%.1f MiB", fb/mib)
+	case fb >= kib:
+		return fmt.Sprintf("%.1f KiB", fb/kib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.UTC().Format("Jan 2, 2006")
+}
+
+func formatDateTime(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
+func formatTimeHMS(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
+func formatFPS(fps float64) string {
+	if fps <= 0 {
+		return "60"
+	}
+	return strconv.Itoa(int(math.Round(fps)))
+}
+
+func formatCount(n int) string {
+	if n < 0 {
+		return "0"
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
+	}
+	var out strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+		if len(s) > rem {
+			out.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
+}
+
+func boxArtURL(tmpl string, w, h int) string {
+	if tmpl == "" {
+		return ""
+	}
+	ws := strconv.Itoa(w)
+	hs := strconv.Itoa(h)
+	r := strings.NewReplacer(
+		"{width}", ws,
+		"{height}", hs,
+		"%7Bwidth%7D", ws,
+		"%7Bheight%7D", hs,
+	)
+	return r.Replace(tmpl)
+}
+
+func pctSaved(src, arch int64) int {
+	if src <= 0 || arch <= 0 || arch >= src {
+		return 0
+	}
+	return int(math.Round((1.0 - float64(arch)/float64(src)) * 100.0))
+}
+
+func toJSON(v any) template.JS {
+	// encoding/json escapes <, >, &, U+2028, U+2029 by default, making the
+	// output safe inside <script type="application/json">.
+	b, err := json.Marshal(v)
+	if err != nil {
+		return template.JS("{}")
+	}
+	return template.JS(b)
+}
+
+func buildVODPageURL(q, game, codec string, page int) string {
+	vals := url.Values{}
+	if q != "" {
+		vals.Set("q", q)
+	}
+	if game != "" {
+		vals.Set("game", game)
+	}
+	if codec != "" && codec != "all" {
+		vals.Set("codec", codec)
+	}
+	if page > 1 {
+		vals.Set("page", strconv.Itoa(page))
+	}
+	enc := vals.Encode()
+	if enc == "" {
+		return "/vods"
+	}
+	return "/vods?" + enc
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen]) + "…"
+}

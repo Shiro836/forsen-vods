@@ -1,0 +1,35 @@
+{{define "live_banner"}}
+{{- if and . (ne .State "idle") -}}
+<div class="live-banner" role="region" aria-label="Live broadcast">
+  <div class="live-banner-inner">
+    <div class="live-banner-status">
+      <span class="badge badge-live">
+        <span class="live-dot" aria-hidden="true"></span>
+        {{if eq .State "grace_period"}}RECONNECTING{{else}}LIVE{{end}}
+      </span>
+      {{if .HasAdWarn}}
+      <span class="badge badge-warn" title="Ad-free Turbo check warning">AD WARN</span>
+      {{end}}
+      <span class="live-banner-title">{{if .Title}}{{.Title}}{{else}}Live Broadcast{{end}}</span>
+    </div>
+
+    <div class="live-banner-meta">
+      {{if .GameName}}
+      <span class="live-meta-item">{{.GameName}}</span>
+      {{end}}
+      {{if gt .ViewerCount 0}}
+      <span class="live-meta-item tabular-nums">{{formatCount .ViewerCount}} viewers</span>
+      {{end}}
+      {{if gt .DurationMS 0}}
+      <span class="live-meta-item tabular-nums">{{formatDuration .DurationMS}}</span>
+      {{end}}
+      {{if .ArchiveID}}
+      <a class="btn btn-live btn-sm" href="/vod/{{.ArchiveID}}">Watch Live DVR</a>
+      {{end}}
+    </div>
+  </div>
+</div>
+{{- else -}}
+<div class="live-banner-empty" hidden></div>
+{{- end -}}
+{{end}}

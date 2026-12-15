@@ -1,0 +1,5 @@
+{{define "admin_notice"}}
+<div class="admin-notice {{if .IsError}}is-error{{else}}is-success{{end}}" role="status" aria-live="polite">
+  <strong>{{if .IsError}}Error:{{else}}Success:{{end}}</strong> {{.Message}}
+</div>
+{{end}}

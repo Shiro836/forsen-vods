@@ -1,0 +1,417 @@
+{{define "title"}}{{if .Archive.Title}}{{.Archive.Title}}{{else}}VOD{{end}} &middot; forsen-vods{{end}}
+{{define "body_class"}}page-vod{{end}}
+
+{{define "head_extra"}}
+<script defer src="/static/vendor/hls.min.js?v={{.AssetVersion}}"></script>
+{{end}}
+
+{{define "content"}}
+<div id="vod-app" class="watch-shell">
+  <div class="watch-primary">
+    <section class="player-stage" aria-label="Video player">
+      <div id="player-container" class="player-container" tabindex="0">
+        <video id="vod-video"
+               class="vod-video"
+               width="{{if gt .Archive.Width 0}}{{.Archive.Width}}{{else}}1920{{end}}"
+               height="{{if gt .Archive.Height 0}}{{.Archive.Height}}{{else}}1080{{end}}"
+               playsinline
+               preload="metadata"
+               {{if .ActiveHLSURL}}data-hls-url="{{.ActiveHLSURL}}"{{end}}>
+        </video>
+
+        <div id="player-status-overlay" class="player-status-overlay" hidden role="status" aria-live="polite"></div>
+
+        <button id="player-center-play" type="button" class="player-center-play" aria-label="Play video">
+          <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" aria-hidden="true">
+            <path d="M8 5v14l11-7z"/>
+          </svg>
+        </button>
+
+        <div id="player-controls" class="player-controls">
+          <div id="scrub-container"
+               class="scrub-container"
+               role="slider"
+               tabindex="0"
+               aria-label="Seek timeline"
+               aria-valuemin="0"
+               aria-valuemax="{{div64 .Archive.DurationMS 1000}}"
+               aria-valuenow="0"
+               aria-valuetext="00:00">
+            <div id="scrub-tooltip" class="scrub-tooltip" hidden aria-hidden="true">
+              <div id="scrub-sprite" class="scrub-sprite" hidden></div>
+              <div class="scrub-tooltip-meta">
+                <span id="scrub-tooltip-time" class="tabular-nums">00:00</span>
+                <span id="scrub-tooltip-chapter" class="scrub-tooltip-chapter"></span>
+              </div>
+            </div>
+
+            <div class="scrub-track">
+              <div id="scrub-buffered" class="scrub-buffered"></div>
+              <div id="scrub-chapters" class="scrub-chapters"></div>
+              <div id="scrub-muted" class="scrub-muted"></div>
+              <div id="scrub-played" class="scrub-played"></div>
+              <div id="scrub-clip-range" class="scrub-clip-range" hidden>
+                <button id="clip-handle-in" type="button" class="clip-handle clip-handle-in" aria-label="Clip start handle" title="Drag clip start"></button>
+                <button id="clip-handle-out" type="button" class="clip-handle clip-handle-out" aria-label="Clip end handle" title="Drag clip end"></button>
+              </div>
+              <div id="scrub-thumb" class="scrub-thumb"></div>
+            </div>
+          </div>
+
+          <div class="controls-row">
+            <div class="controls-group">
+              <button id="btn-play" type="button" class="ctrl-btn" aria-label="Play" title="Play / Pause (Space / K)">
+                <svg class="icon-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                <svg class="icon-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" hidden><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+              </button>
+
+              <button id="btn-back-10" type="button" class="ctrl-btn ctrl-btn-text tabular-nums" aria-label="Rewind 10 seconds" title="Rewind 10s (J)">-10s</button>
+              <button id="btn-fwd-10" type="button" class="ctrl-btn ctrl-btn-text tabular-nums" aria-label="Forward 10 seconds" title="Forward 10s (L)">+10s</button>
+
+              <div class="volume-control">
+                <button id="btn-mute" type="button" class="ctrl-btn" aria-label="Mute" title="Mute / Unmute (M)">
+                  <svg class="icon-vol-on" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                  <svg class="icon-vol-off" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" hidden><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>
+                </button>
+                <input id="volume-slider" class="volume-slider" type="range" min="0" max="1" step="0.02" value="1" aria-label="Volume">
+              </div>
+
+              <div class="time-readout tabular-nums" aria-live="off">
+                <span id="time-current">00:00</span>
+                <span class="time-sep">/</span>
+                <span id="time-total">{{formatTimeHMS .Archive.DurationMS}}</span>
+              </div>
+
+              {{if eq .Archive.Status "recording"}}
+              <button id="btn-live-edge" type="button" class="btn-live-pill is-at-live" title="Jump to live edge">
+                <span class="live-dot" aria-hidden="true"></span> LIVE
+              </button>
+              {{end}}
+
+              <span id="current-chapter-pill" class="chapter-pill" hidden></span>
+            </div>
+
+            <div class="controls-group">
+              <button id="btn-share-ts" type="button" class="ctrl-btn ctrl-btn-text" title="Copy timestamp link">Share</button>
+
+              <label class="sr-only" for="playback-speed">Playback speed</label>
+              <select id="playback-speed" class="ctrl-select tabular-nums" title="Playback speed (< / >)">
+                <option value="0.5">0.5x</option>
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2x</option>
+              </select>
+
+              <button id="btn-toggle-clip" type="button" class="ctrl-btn ctrl-btn-accent" aria-pressed="false" title="Toggle clip range selector on timeline">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+                  <path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>
+                </svg>
+                <span>Cut Clip</span>
+              </button>
+
+              <button id="btn-shortcuts" type="button" class="ctrl-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+
+              <button id="btn-toggle-chat" type="button" class="ctrl-btn" aria-expanded="true" aria-controls="chat-sidebar" aria-label="Toggle chat panel" title="Toggle chat panel">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                </svg>
+              </button>
+
+              <button id="btn-fullscreen" type="button" class="ctrl-btn" aria-label="Fullscreen" title="Fullscreen (F)">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="watch-details">
+      <header class="vod-header">
+        <div class="vod-header-main">
+          <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
+          <div class="vod-meta-row">
+            <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDateTime .Archive.StartedAt}}</time>
+            <span aria-hidden="true">&middot;</span>
+            <span class="tabular-nums">{{formatDuration .Archive.DurationMS}}</span>
+            <span aria-hidden="true">&middot;</span>
+            <span class="badge badge-quality tabular-nums">{{.Archive.Width}}&times;{{.Archive.Height}} @ {{formatFPS .Archive.FPS}}fps</span>
+            {{if eq .Archive.ActiveCodec "av1"}}
+            <span class="badge badge-av1">AV1</span>
+            {{else}}
+            <span class="badge badge-h264">H.264</span>
+            {{end}}
+            {{if eq .Archive.Status "recording"}}
+            <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE DVR</span>
+            {{else if eq .Archive.Status "transcoding"}}
+            <span class="badge badge-info">Transcoding to AV1</span>
+            {{end}}
+            {{if .Archive.HasAdWarning}}
+            <span class="badge badge-warn">Ad-Free Check Warning</span>
+            {{end}}
+            {{if gt (len .Archive.MutedSegments) 0}}
+            <span class="badge badge-muted">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
+            {{end}}
+          </div>
+        </div>
+
+        <div class="vod-stats-row tabular-nums">
+          {{if gt .PeakViewers 0}}
+          <div class="stat-chip">
+            <span class="stat-label">Peak</span>
+            <strong>{{formatCount .PeakViewers}}</strong>
+          </div>
+          {{end}}
+          {{if gt .AvgViewers 0}}
+          <div class="stat-chip">
+            <span class="stat-label">Avg</span>
+            <strong>{{formatCount .AvgViewers}}</strong>
+          </div>
+          {{end}}
+          {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
+          <div class="stat-chip">
+            <span class="stat-label">Archived</span>
+            <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
+            {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
+            {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
+          </div>
+          {{else if gt .Archive.SourceSizeBytes 0}}
+          <div class="stat-chip">
+            <span class="stat-label">Source</span>
+            <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong>
+          </div>
+          {{end}}
+        </div>
+      </header>
+
+      {{if gt (len .Chapters) 0}}
+      <section class="chapters-section" aria-labelledby="chapters-heading">
+        <h2 id="chapters-heading" class="section-heading">Chapters ({{len .Chapters}})</h2>
+        <div class="chapters-strip" role="list">
+          {{range $i, $ch := .Chapters}}
+          <button type="button"
+                  class="chapter-card"
+                  role="listitem"
+                  data-chapter-index="{{$i}}"
+                  data-offset-ms="{{$ch.OffsetMS}}"
+                  data-duration-ms="{{$ch.DurationMS}}">
+            {{if $ch.BoxArtURL}}
+            <img class="chapter-art"
+                 src="{{boxArtURL $ch.BoxArtURL 80 106}}"
+                 alt=""
+                 width="40"
+                 height="53"
+                 loading="lazy"
+                 decoding="async">
+            {{else}}
+            <span class="chapter-art chapter-art-empty" aria-hidden="true"></span>
+            {{end}}
+            <span class="chapter-info">
+              <span class="chapter-game">{{if $ch.GameName}}{{$ch.GameName}}{{else}}Chapter {{add $i 1}}{{end}}</span>
+              <span class="chapter-times tabular-nums">
+                {{formatTimeHMS $ch.OffsetMS}}{{if gt $ch.DurationMS 0}} &middot; {{formatDuration $ch.DurationMS}}{{end}}
+              </span>
+            </span>
+          </button>
+          {{end}}
+        </div>
+      </section>
+      {{end}}
+
+      <section id="cutter-panel" class="panel cutter-panel" aria-labelledby="cutter-heading">
+        <div class="panel-head-row">
+          <div>
+            <h2 id="cutter-heading" class="panel-title">VOD Cutter</h2>
+            <p class="panel-copy">Cut any range directly to MP4. Use <kbd>[</kbd> and <kbd>]</kbd> while watching or drag handles on the timeline.</p>
+          </div>
+          <button id="btn-preview-range" type="button" class="btn btn-secondary btn-sm">Jump to Start</button>
+        </div>
+
+        <form id="clip-form"
+              class="cutter-form"
+              action="/clips"
+              method="POST"
+              hx-post="/clips"
+              hx-target="#clip-result"
+              hx-swap="innerHTML">
+          <input type="hidden" name="archive_id" value="{{.Archive.ID}}">
+          <input id="clip-start-ms" type="hidden" name="start_ms" value="0">
+          <input id="clip-end-ms" type="hidden" name="end_ms" value="{{if gt .Archive.DurationMS 30000}}30000{{else}}{{.Archive.DurationMS}}{{end}}">
+
+          <div class="cutter-bounds-grid">
+            <div class="bound-group">
+              <label class="label" for="clip-start-input">Start Time</label>
+              <div class="bound-input-row">
+                <input id="clip-start-input"
+                       class="input tabular-nums"
+                       type="text"
+                       name="start_time"
+                       value="00:00:00"
+                       placeholder="HH:MM:SS"
+                       inputmode="numeric"
+                       aria-describedby="clip-range-summary">
+                <button id="btn-set-start" type="button" class="btn btn-secondary btn-sm" title="Set start to current playback time ([)">Set Start [</button>
+              </div>
+            </div>
+
+            <div class="bound-group">
+              <label class="label" for="clip-end-input">End Time</label>
+              <div class="bound-input-row">
+                <input id="clip-end-input"
+                       class="input tabular-nums"
+                       type="text"
+                       name="end_time"
+                       value="{{if gt .Archive.DurationMS 30000}}00:00:30{{else}}{{formatTimeHMS .Archive.DurationMS}}{{end}}"
+                       placeholder="HH:MM:SS"
+                       inputmode="numeric"
+                       aria-describedby="clip-range-summary">
+                <button id="btn-set-end" type="button" class="btn btn-secondary btn-sm" title="Set end to current playback time (])">Set End ]</button>
+              </div>
+            </div>
+
+            <div class="bound-summary">
+              <span class="label">Selection</span>
+              <strong id="clip-duration-readout" class="clip-duration-readout tabular-nums">0:30</strong>
+              <span id="clip-range-summary" class="clip-snap-hint tabular-nums"></span>
+            </div>
+          </div>
+
+          <fieldset class="mode-fieldset">
+            <legend class="label">Export Mode</legend>
+            <div class="mode-grid">
+              <label class="mode-option">
+                <input type="radio" name="mode" value="copy" checked>
+                <span class="mode-body">
+                  <span class="mode-title">
+                    Fast Copy
+                    <span class="badge badge-av1">Instant</span>
+                  </span>
+                  <span class="mode-desc">Keyframe-snapped stream copy ({{upper .Archive.ActiveCodec}} + AAC). Up to {{div .MaxCopySec 60}} min, zero re-encode.</span>
+                </span>
+              </label>
+
+              <label class="mode-option">
+                <input type="radio" name="mode" value="h264">
+                <span class="mode-body">
+                  <span class="mode-title">
+                    Exact H.264 MP4
+                    <span class="badge badge-h264">Frame-Accurate</span>
+                  </span>
+                  <span class="mode-desc">Full 1080p NVENC H.264 + AAC 192k. Up to {{div .MaxH264Sec 60}} min, 100% Discord / iOS / editor compatible.</span>
+                </span>
+              </label>
+            </div>
+          </fieldset>
+
+          <p id="clip-validation-error" class="form-error" hidden role="alert"></p>
+
+          <div class="cutter-submit-row">
+            <button id="btn-submit-clip" type="submit" class="btn btn-primary" {{if eq .Archive.SegmentIndexKey ""}}disabled{{end}}>
+              Export Clip
+            </button>
+            {{if eq .Archive.SegmentIndexKey ""}}
+            <span class="text-muted">Waiting for media segments to be indexed&hellip;</span>
+            {{end}}
+          </div>
+        </form>
+
+        <div id="clip-result" class="clip-result-slot"></div>
+
+        {{if gt (len .RecentClips) 0}}
+        <details class="recent-vod-clips">
+          <summary>Recent clips from this VOD ({{len .RecentClips}})</summary>
+          <ul class="mini-clips-list">
+            {{range .RecentClips}}
+            <li class="mini-clip-item">
+              <span class="tabular-nums">{{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}</span>
+              <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{.Mode}}</span>
+              {{if eq .Status "ready"}}
+              <a class="btn btn-secondary btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
+              {{else}}
+              <span class="badge badge-neutral">{{.Status}}</span>
+              {{end}}
+            </li>
+            {{end}}
+          </ul>
+        </details>
+        {{end}}
+      </section>
+
+      {{if gt (len .ViewerSamples) 1}}
+      <section class="panel viewer-chart-panel" aria-labelledby="viewers-heading">
+        <h2 id="viewers-heading" class="panel-title">Viewer Timeline</h2>
+        <div class="viewer-sparkline-wrap">
+          <svg class="viewer-sparkline" viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Viewer count over broadcast duration">
+            <defs>
+              <linearGradient id="viewer-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#9147ff" stop-opacity="0.45"/>
+                <stop offset="100%" stop-color="#9147ff" stop-opacity="0.02"/>
+              </linearGradient>
+            </defs>
+            <polygon points="{{.ViewerAreaPoints}}" fill="url(#viewer-grad)"/>
+            <polyline points="{{.ViewerLinePoints}}" fill="none" stroke="#a970ff" stroke-width="2" vector-effect="non-scaling-stroke"/>
+          </svg>
+        </div>
+      </section>
+      {{end}}
+    </div>
+  </div>
+
+  <aside id="chat-sidebar" class="chat-sidebar" aria-label="Chat replay">
+    <div class="chat-header">
+      <h2 class="chat-heading">Chat Replay</h2>
+      <div class="chat-header-actions">
+        <span id="chat-status-badge" class="chat-status-text">
+          {{if .ChatManifestURL}}Syncing&hellip;{{else}}Unavailable{{end}}
+        </span>
+        <button id="btn-close-chat" type="button" class="ctrl-btn ctrl-btn-xs" aria-label="Collapse chat">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="chat-viewport" class="chat-viewport" tabindex="0" role="log" aria-live="off" aria-label="Chat messages">
+      <div id="chat-messages" class="chat-messages"></div>
+    </div>
+
+    <button id="btn-chat-resume" type="button" class="chat-resume-pill" hidden>
+      Resume auto-scroll
+    </button>
+  </aside>
+</div>
+
+<dialog id="shortcuts-dialog" class="shortcuts-dialog" closedby="any" aria-labelledby="shortcuts-title">
+  <div class="dialog-head">
+    <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
+    <form method="dialog">
+      <button type="submit" class="ctrl-btn" aria-label="Close shortcuts dialog">&times;</button>
+    </form>
+  </div>
+  <dl class="shortcuts-list">
+    <div class="shortcut-row"><dt><kbd>Space</kbd> / <kbd>K</kbd></dt><dd>Play / Pause</dd></div>
+    <div class="shortcut-row"><dt><kbd>J</kbd> / <kbd>L</kbd></dt><dd>Seek &minus;10s / +10s</dd></div>
+    <div class="shortcut-row"><dt><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Seek &minus;5s / +5s</dd></div>
+    <div class="shortcut-row"><dt><kbd>Shift</kbd> + <kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Seek &minus;30s / +30s</dd></div>
+    <div class="shortcut-row"><dt><kbd>0</kbd>&ndash;<kbd>9</kbd></dt><dd>Seek to 0%&ndash;90%</dd></div>
+    <div class="shortcut-row"><dt><kbd>&lt;</kbd> / <kbd>&gt;</kbd></dt><dd>Decrease / Increase speed</dd></div>
+    <div class="shortcut-row"><dt><kbd>M</kbd></dt><dd>Mute / Unmute</dd></div>
+    <div class="shortcut-row"><dt><kbd>F</kbd></dt><dd>Toggle Fullscreen</dd></div>
+    <div class="shortcut-row"><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Set Clip Start / End</dd></div>
+  </dl>
+</dialog>
+
+<script id="vod-config" type="application/json">{{toJSON .PlayerConfig}}</script>
+{{end}}
+
+{{define "scripts_extra"}}
+<script type="module" src="/static/js/player.js?v={{.AssetVersion}}"></script>
+<script type="module" src="/static/js/cutter.js?v={{.AssetVersion}}"></script>
+<script type="module" src="/static/js/chat.js?v={{.AssetVersion}}"></script>
+{{end}}

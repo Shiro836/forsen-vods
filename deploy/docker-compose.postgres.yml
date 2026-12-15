@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: forsen-vods-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5440:5432"
+    environment:
+      POSTGRES_USER: forsen_vods
+      POSTGRES_DB: forsen_vods
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - max_connections=100
+      - -c
+      - wal_compression=lz4
+    volumes:
+      - forsen_vods_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forsen_vods -d forsen_vods"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  forsen_vods_pgdata:
+    name: forsen_vods_pgdata
