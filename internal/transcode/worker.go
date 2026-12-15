@@ -194,7 +194,13 @@ func (w *Worker) executeJob(ctx context.Context, job *db.TranscodeJob) error {
 
 	// Stage 1: Generate hover-scrubbing WebP sprites & thumbs.vtt if not yet generated.
 	if archive.ThumbsVTTKey == "" {
-		vttKey, err := w.GenerateSprites(ctx, archive, segIdx)
+		vttKey, err := w.GenerateSprites(ctx, archive, segIdx, func(done, total int) {
+			pct := int16(1)
+			if total > 0 {
+				pct = int16(1 + (done*9)/total)
+			}
+			_ = w.store.UpdateTranscodeProgress(ctx, job.ID, total, done, pct)
+		})
 		if err != nil {
 			return fmt.Errorf("stage 1 sprites: %w", err)
 		}

@@ -330,9 +330,9 @@ func (w *Worker) encodeChunksParallel(
 				}
 
 				done := int(doneCounter.Add(1))
-				pct := int16((done * 90) / len(chunks))
-				if pct > 90 {
-					pct = 90
+				pct := int16(10 + (done*84)/len(chunks))
+				if pct > 94 {
+					pct = 94
 				}
 				if err := w.store.UpdateTranscodeProgress(poolCtx, job.ID, len(chunks), done, pct); err != nil && poolCtx.Err() == nil {
 					w.logger.Warn("failed to update chunk progress", "job_id", job.ID, "chunks_done", done, "err", err)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/storage"
@@ -24,12 +25,13 @@ const (
 	spriteTileHeight     = 90
 	spriteWebPQuality    = 74
 	spriteDownloadConc   = 4
+	spriteBatchWorkers   = 6
 )
 
 // GenerateSprites generates 10x10 160x90 hover-scrubbing WebP sprite sheets in
 // 25-minute batches (without staging the full VOD), uploads each sheet and
 // thumbs.vtt to MinIO, and records the VTT key in PostgreSQL.
-func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segIdx *storage.SegmentIndex) (string, error) {
+func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segIdx *storage.SegmentIndex, onProgress ...func(done, total int)) (string, error) {
 	if archive == nil {
 		return "", fmt.Errorf("transcode: generate sprites: archive is nil")
 	}
@@ -79,52 +81,109 @@ func (w *Worker) GenerateSprites(ctx context.Context, archive *db.Archive, segId
 		}
 	}
 
+	var reportProgress func(done, total int)
+	if len(onProgress) > 0 {
+		reportProgress = onProgress[0]
+	}
+	if reportProgress != nil {
+		reportProgress(0, numBatches)
+	}
+
 	w.logger.Info("starting sprite generation",
 		"archive_id", archive.ID,
 		"batches", numBatches,
+		"workers", min(spriteBatchWorkers, numBatches),
 		"interval_sec", intervalSec,
 		"nvdec_gpu", w.cfg.SpriteNVDECGPU,
 	)
 
+	poolCtx, poolCancel := context.WithCancel(ctx)
+	defer poolCancel()
+
+	batchCh := make(chan int, numBatches)
 	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
-			return "", fmt.Errorf("transcode: scratch quota check before sprite batch %d: %w", batchIdx, err)
-		}
+		batchCh <- batchIdx
+	}
+	close(batchCh)
 
-		batchStartMS := int64(batchIdx) * batchDurationMS
-		batchEndMS := batchStartMS + batchDurationMS
-		if batchEndMS > totalDurationMS {
-			batchEndMS = totalDurationMS
-		}
+	workers := spriteBatchWorkers
+	if w.cfg.SpriteNVDECGPU >= 0 && workers > 2 {
+		workers = 2 // Avoid saturating a single GPU NVDEC engine when CUDA decode is enabled
+	}
+	if workers > numBatches {
+		workers = numBatches
+	}
 
-		firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(batchStartMS, batchEndMS)
-		if !ok {
-			w.logger.Warn("sprite batch has no overlapping segments, skipping",
-				"archive_id", archive.ID,
-				"batch", batchIdx,
-				"start_ms", batchStartMS,
-				"end_ms", batchEndMS,
-			)
-			continue
-		}
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+		doneCnt  atomic.Int64
+	)
 
-		if err := w.generateSpriteBatch(
-			ctx,
-			archive.ID.String(),
-			thumbsBaseDir,
-			batchIdx,
-			batchStartMS,
-			batchEndMS,
-			intervalSec,
-			isFMP4,
-			initPath,
-			segIdx.Segments[firstIdx:lastIdx+1],
-		); err != nil {
-			return "", fmt.Errorf("transcode: sprite batch %d for archive %s: %w", batchIdx, archive.ID, err)
-		}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for batchIdx := range batchCh {
+				if poolCtx.Err() != nil {
+					return
+				}
+				if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("transcode: scratch quota check before sprite batch %d: %w", batchIdx, err)
+						poolCancel()
+					})
+					return
+				}
+
+				batchStartMS := int64(batchIdx) * batchDurationMS
+				batchEndMS := batchStartMS + batchDurationMS
+				if batchEndMS > totalDurationMS {
+					batchEndMS = totalDurationMS
+				}
+
+				firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(batchStartMS, batchEndMS)
+				if !ok {
+					w.logger.Warn("sprite batch has no overlapping segments, skipping",
+						"archive_id", archive.ID,
+						"batch", batchIdx,
+						"start_ms", batchStartMS,
+						"end_ms", batchEndMS,
+					)
+				} else if err := w.generateSpriteBatch(
+					poolCtx,
+					archive.ID.String(),
+					thumbsBaseDir,
+					batchIdx,
+					batchStartMS,
+					batchEndMS,
+					intervalSec,
+					isFMP4,
+					initPath,
+					segIdx.Segments[firstIdx:lastIdx+1],
+				); err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("transcode: sprite batch %d for archive %s: %w", batchIdx, archive.ID, err)
+						poolCancel()
+					})
+					return
+				}
+
+				done := int(doneCnt.Add(1))
+				if reportProgress != nil {
+					reportProgress(done, numBatches)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return "", firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	vttContent := buildVTT(archive.ID.String(), totalDurationMS, intervalSec)
@@ -219,12 +278,14 @@ func buildSpriteFFmpegArgs(
 	leadMS int64,
 	durMS int64,
 ) []string {
-	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y"}
 
-	// Explicit decode hardware selection from config (no silent GPU->CPU fallback).
+	// Explicit decode hardware selection from config (-1 = fast CPU keyframe-only decode).
 	if nvdecGPU >= 0 {
 		args = append(args, "-hwaccel", "cuda", "-hwaccel_device", strconv.Itoa(nvdecGPU))
 	}
+	// Twitch streams have 2s IDR keyframes; skipping non-keyframes decodes ~120x fewer frames.
+	args = append(args, "-skip_frame", "nokey")
 
 	if isFMP4 {
 		args = append(args, "-i", inputPath)

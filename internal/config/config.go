@@ -596,8 +596,8 @@ func (c Config) Validate(mode Mode) error {
 		if c.SpriteIntervalSec < 1 {
 			errs = append(errs, fmt.Sprintf("SPRITE_INTERVAL_SEC must be >= 1, got %d", c.SpriteIntervalSec))
 		}
-		if c.SpriteNVDECGPU < 0 {
-			errs = append(errs, fmt.Sprintf("SPRITE_NVDEC_GPU must be >= 0, got %d", c.SpriteNVDECGPU))
+		if c.SpriteNVDECGPU < -1 {
+			errs = append(errs, fmt.Sprintf("SPRITE_NVDEC_GPU must be >= -1 (-1 = CPU keyframe decode), got %d", c.SpriteNVDECGPU))
 		}
 		if c.H264RetentionHours < 0 {
 			errs = append(errs, fmt.Sprintf("H264_RETENTION_HOURS must be >= 0, got %d", c.H264RetentionHours))
