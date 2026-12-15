@@ -1,0 +1,222 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSegmentIndexRoundTrip(t *testing.T) {
+	in := &SegmentIndex{
+		ArchiveID:       "550e8400-e29b-41d4-a716-446655440000",
+		Codec:           "av1",
+		Container:       "fmp4",
+		Width:           1920,
+		Height:          1080,
+		FPS:             60.0,
+		InitKey:         "archives/550e8400-e29b-41d4-a716-446655440000/av1/init.mp4",
+		TotalDurationMS: 12000,
+		Segments: []SegmentEntry{
+			{Seq: 0, Key: "seg_000000.m4s", StartMS: 0, DurationMS: 4000, Bytes: 1000, PDT: "2026-12-15T18:00:00Z"},
+			{Seq: 1, Key: "seg_000001.m4s", StartMS: 4000, DurationMS: 4000, Bytes: 1200},
+			{Seq: 2, Key: "seg_000002.m4s", StartMS: 8000, DurationMS: 4000, Bytes: 1100, Discontinuity: true},
+		},
+	}
+
+	raw, err := MarshalSegmentIndex(in)
+	if err != nil {
+		t.Fatalf("MarshalSegmentIndex: %v", err)
+	}
+	out, err := UnmarshalSegmentIndex(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalSegmentIndex: %v", err)
+	}
+	if out.Version != SegmentIndexVersion {
+		t.Errorf("Version = %d, want %d", out.Version, SegmentIndexVersion)
+	}
+	if len(out.Segments) != 3 || !out.Segments[2].Discontinuity {
+		t.Errorf("unexpected segments after roundtrip: %+v", out.Segments)
+	}
+
+	if _, err := UnmarshalSegmentIndex([]byte(`{"version": 99}`)); err == nil {
+		t.Errorf("expected error for unsupported version")
+	}
+}
+
+func TestFindOverlappingRange(t *testing.T) {
+	multi := &SegmentIndex{
+		Version: 1,
+		Segments: []SegmentEntry{
+			{Seq: 0, StartMS: 0, DurationMS: 4000},
+			{Seq: 1, StartMS: 4000, DurationMS: 4000},
+			{Seq: 2, StartMS: 8000, DurationMS: 4000},
+			{Seq: 3, StartMS: 12000, DurationMS: 4000},
+			{Seq: 4, StartMS: 16000, DurationMS: 4000},
+		},
+	}
+
+	single := &SegmentIndex{
+		Version: 1,
+		Segments: []SegmentEntry{
+			{Seq: 0, StartMS: 0, DurationMS: 4000},
+		},
+	}
+
+	withGap := &SegmentIndex{
+		Version: 1,
+		Segments: []SegmentEntry{
+			{Seq: 0, StartMS: 2000, DurationMS: 2000},  // [2000, 4000)
+			{Seq: 1, StartMS: 10000, DurationMS: 2000}, // [10000, 12000)
+		},
+	}
+
+	cases := []struct {
+		name      string
+		idx       *SegmentIndex
+		startMS   int64
+		endMS     int64
+		wantFirst int
+		wantLast  int
+		wantOK    bool
+	}{
+		{"nil index", nil, 0, 1000, 0, 0, false},
+		{"empty index", &SegmentIndex{Version: 1}, 0, 1000, 0, 0, false},
+		{"zero duration query", multi, 4000, 4000, 0, 0, false},
+		{"inverted query", multi, 8000, 4000, 0, 0, false},
+		{"exact single middle segment", multi, 4000, 8000, 1, 1, true},
+		{"inside single segment", multi, 5000, 7500, 1, 1, true},
+		{"crosses boundary by 1ms both ends", multi, 3999, 8001, 0, 2, true},
+		{"full stream exact", multi, 0, 20000, 0, 4, true},
+		{"extends past end", multi, 15000, 99999, 3, 4, true},
+		{"starts at exact end (out of bounds)", multi, 20000, 24000, 0, 0, false},
+		{"completely past end", multi, 30000, 40000, 0, 0, false},
+		{"single segment exact", single, 0, 4000, 0, 0, true},
+		{"single segment subrange", single, 1000, 2000, 0, 0, true},
+		{"single segment past end", single, 4000, 5000, 0, 0, false},
+		{"before first segment start", withGap, 0, 2000, 0, 0, false},
+		{"inside gap between segments", withGap, 4000, 10000, 0, 0, false},
+		{"spans gap", withGap, 3000, 11000, 0, 1, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFirst, gotLast, gotOK := tc.idx.FindOverlappingRange(tc.startMS, tc.endMS)
+			if gotOK != tc.wantOK || gotFirst != tc.wantFirst || gotLast != tc.wantLast {
+				t.Fatalf("FindOverlappingRange(%d, %d) = (%d, %d, %v), want (%d, %d, %v)",
+					tc.startMS, tc.endMS, gotFirst, gotLast, gotOK, tc.wantFirst, tc.wantLast, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestQuotaGuard(t *testing.T) {
+	if _, err := NewQuotaGuard("/", 15); err == nil {
+		t.Fatalf("expected error for baseDir='/'")
+	}
+	if _, err := NewQuotaGuard("relative/tmp", 15); err == nil {
+		t.Fatalf("expected error for relative baseDir")
+	}
+	if _, err := NewQuotaGuard("/tmp/forsen-vods-test-zero", 0); err == nil {
+		t.Fatalf("expected error for minFreeGiB=0")
+	}
+
+	base := filepath.Join(t.TempDir(), "scratch")
+	q, err := NewQuotaGuard(base, 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
+
+	free, err := q.FreeGiB()
+	if err != nil {
+		t.Fatalf("FreeGiB: %v", err)
+	}
+	if free <= 0 {
+		t.Fatalf("expected positive FreeGiB, got %f", free)
+	}
+
+	// Requiring an impossibly large space must fail with ErrInsufficientScratchSpace.
+	err = q.RequireFree(1 << 20) // 1 PiB
+	if !errors.Is(err, ErrInsufficientScratchSpace) {
+		t.Fatalf("expected ErrInsufficientScratchSpace, got %v", err)
+	}
+
+	// Valid subdir creation.
+	sub, err := q.EnsureDir("cuts/clip-123")
+	if err != nil {
+		t.Fatalf("EnsureDir valid: %v", err)
+	}
+	if !strings.HasPrefix(sub, base+string(filepath.Separator)) {
+		t.Fatalf("unexpected subdir path %q", sub)
+	}
+	if st, err := os.Stat(sub); err != nil || !st.IsDir() {
+		t.Fatalf("expected created directory at %q, err=%v", sub, err)
+	}
+
+	// Path traversal & invalid subpaths must be rejected.
+	badSubpaths := []string{"", ".", "..", "../escape", "a/../../escape", "/etc/passwd", "bad\x00name", `bad\slash`}
+	for _, bad := range badSubpaths {
+		if got, err := q.EnsureDir(bad); err == nil {
+			t.Errorf("EnsureDir(%q) succeeded with %q, want error", bad, got)
+		}
+	}
+}
+
+func TestPresignGetURI(t *testing.T) {
+	c, err := NewWithParams("127.0.0.1:9000", "minioadmin", "minioadminsecret", "forsen-vods", "us-east-1", false)
+	if err != nil {
+		t.Fatalf("NewWithParams: %v", err)
+	}
+
+	ctx := context.Background()
+	key := "archives/550e8400-e29b-41d4-a716-446655440000/av1/seg_000000.m4s"
+	uri, err := c.PresignGetURI(ctx, key, 60*time.Second, "")
+	if err != nil {
+		t.Fatalf("PresignGetURI: %v", err)
+	}
+
+	if !strings.HasPrefix(uri, "/forsen-vods/"+key+"?") {
+		t.Fatalf("unexpected presign URI prefix: %q", uri)
+	}
+	if strings.Contains(uri, "http://") || strings.Contains(uri, "https://") || strings.Contains(uri, "127.0.0.1") {
+		t.Fatalf("presign URI must not contain scheme or host: %q", uri)
+	}
+
+	parsed, err := url.ParseRequestURI(uri)
+	if err != nil {
+		t.Fatalf("ParseRequestURI(%q): %v", uri, err)
+	}
+	q := parsed.Query()
+	if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" {
+		t.Errorf("X-Amz-Algorithm = %q, want AWS4-HMAC-SHA256", q.Get("X-Amz-Algorithm"))
+	}
+	if q.Get("X-Amz-Signature") == "" {
+		t.Errorf("missing X-Amz-Signature in %q", uri)
+	}
+	if q.Get("X-Amz-Expires") != "60" {
+		t.Errorf("X-Amz-Expires = %q, want 60", q.Get("X-Amz-Expires"))
+	}
+
+	// With download filename -> response-content-disposition included.
+	dlURI, err := c.PresignGetURI(ctx, "archives/abc/clips/clip1.mp4", 60*time.Second, `forsen_2026-12-15_01-02_h264.mp4`)
+	if err != nil {
+		t.Fatalf("PresignGetURI with filename: %v", err)
+	}
+	dlParsed, err := url.ParseRequestURI(dlURI)
+	if err != nil {
+		t.Fatalf("ParseRequestURI(%q): %v", dlURI, err)
+	}
+	disp := dlParsed.Query().Get("response-content-disposition")
+	if disp != `attachment; filename="forsen_2026-12-15_01-02_h264.mp4"` {
+		t.Errorf("response-content-disposition = %q, want attachment header", disp)
+	}
+
+	// Empty key rejected.
+	if _, err := c.PresignGetURI(ctx, "", 60*time.Second, ""); err == nil {
+		t.Errorf("expected error for empty key")
+	}
+}
