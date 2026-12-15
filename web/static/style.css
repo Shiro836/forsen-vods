@@ -2138,6 +2138,93 @@
     color: var(--text-primary);
   }
 
+  /* Login / About Landing Page */
+  .login-hero {
+    display: flex;
+    justify-content: center;
+    padding: 2.5rem 1rem 3.5rem;
+  }
+
+  .login-card {
+    inline-size: 100%;
+    max-inline-size: 52rem;
+    padding: clamp(1.5rem, 3vw, 2.5rem);
+    border-radius: var(--radius-lg);
+    background: linear-gradient(160deg, var(--surface-1) 0%, var(--surface-0) 100%);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 20px 50px rgb(0 0 0 / 0.45);
+  }
+
+  .login-badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-block-end: 1rem;
+  }
+
+  .login-title {
+    font-size: clamp(2rem, 4vw, 2.75rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin-block-end: 0.75rem;
+  }
+
+  .login-lead {
+    font-size: 1.05rem;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    max-inline-size: 44rem;
+    margin-block-end: 1.75rem;
+  }
+
+  .login-cta-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.75rem;
+    margin-block-end: 2rem;
+    padding-block-end: 2rem;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+
+  .btn-twitch-lg {
+    padding: 0.75rem 1.35rem;
+    font-size: 1rem;
+    gap: 0.6rem;
+    box-shadow: 0 8px 24px rgb(145 71 255 / 0.35);
+  }
+
+  .login-note {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+
+  .login-features {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 1rem;
+  }
+
+  .login-feature {
+    padding: 1rem 1.1rem;
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .login-feature h2 {
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-block-end: 0.35rem;
+  }
+
+  .login-feature p {
+    font-size: 0.86rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .live-dot,
     .spinner {

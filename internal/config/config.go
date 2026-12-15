@@ -180,9 +180,9 @@ func Defaults() Config {
 		CutMaxConcurrentCopy:    4,
 		CutMaxConcurrentNVENC:   2,
 		CutNVENCGPUs:            []int{0, 1},
-		CutMaxDurationCopySec:   3600,
-		CutMaxDurationH264Sec:   600,
-		CutTimeoutSec:           300,
+		CutMaxDurationCopySec:   0,
+		CutMaxDurationH264Sec:   0,
+		CutTimeoutSec:           1800,
 		ClipRetentionHours:      24,
 		FFmpegBin:               "ffmpeg",
 		FFprobeBin:              "ffprobe",
@@ -619,11 +619,11 @@ func (c Config) Validate(mode Mode) error {
 				errs = append(errs, fmt.Sprintf("CUT_NVENC_GPUS contains negative GPU index %d", gpu))
 			}
 		}
-		if c.CutMaxDurationCopySec < 1 {
-			errs = append(errs, fmt.Sprintf("CUT_MAX_DURATION_COPY_SEC must be >= 1, got %d", c.CutMaxDurationCopySec))
+		if c.CutMaxDurationCopySec < 0 {
+			errs = append(errs, fmt.Sprintf("CUT_MAX_DURATION_COPY_SEC must be >= 0 (0 = unlimited), got %d", c.CutMaxDurationCopySec))
 		}
-		if c.CutMaxDurationH264Sec < 1 {
-			errs = append(errs, fmt.Sprintf("CUT_MAX_DURATION_H264_SEC must be >= 1, got %d", c.CutMaxDurationH264Sec))
+		if c.CutMaxDurationH264Sec < 0 {
+			errs = append(errs, fmt.Sprintf("CUT_MAX_DURATION_H264_SEC must be >= 0 (0 = unlimited), got %d", c.CutMaxDurationH264Sec))
 		}
 		if c.CutTimeoutSec < 10 {
 			errs = append(errs, fmt.Sprintf("CUT_TIMEOUT_SEC must be >= 10, got %d", c.CutTimeoutSec))

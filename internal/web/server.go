@@ -224,29 +224,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Pages & HTMX VOD catalog
-	mux.HandleFunc("GET /{$}", s.handleIndex)
-	mux.HandleFunc("GET /vods", s.handleIndex)
-	mux.HandleFunc("GET /vod/{id}", s.handleVODWatch)
-
-	// Media presign + X-Accel-Redirect
-	mux.HandleFunc("GET /media/{key...}", s.handleMedia)
-	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", s.handleVODChatChunk)
-
-	// Clips
-	mux.HandleFunc("POST /clips", s.handleCreateClip)
-	mux.HandleFunc("GET /clips", s.handleListClips)
-	mux.HandleFunc("GET /clips/{id}", s.handleClipStatus)
-	mux.HandleFunc("GET /clips/{id}/download", s.handleClipDownload)
-
-	// HTMX partials & health API
-	mux.HandleFunc("GET /partials/live-banner", s.handleLiveBanner)
-	mux.HandleFunc("GET /api/health", s.handleHealth)
-
-	// Twitch OAuth2 Authentication
+	// Public landing / Twitch OAuth2 login
+	mux.HandleFunc("GET /{$}", s.handleRoot)
+	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Authenticated VOD catalog, player, media, chat, clips & live banner
+	mux.Handle("GET /vods", s.requireLogin(http.HandlerFunc(s.handleIndex)))
+	mux.Handle("GET /vod/{id}", s.requireLogin(http.HandlerFunc(s.handleVODWatch)))
+	mux.Handle("GET /media/{key...}", s.requireLogin(http.HandlerFunc(s.handleMedia)))
+	mux.Handle("GET /vod/{id}/chat/{chunk}", s.requireLogin(http.HandlerFunc(s.handleVODChatChunk)))
+	mux.Handle("POST /clips", s.requireLogin(http.HandlerFunc(s.handleCreateClip)))
+	mux.Handle("GET /clips", s.requireLogin(http.HandlerFunc(s.handleListClips)))
+	mux.Handle("GET /clips/{id}", s.requireLogin(http.HandlerFunc(s.handleClipStatus)))
+	mux.Handle("GET /clips/{id}/download", s.requireLogin(http.HandlerFunc(s.handleClipDownload)))
+	mux.Handle("GET /partials/live-banner", s.requireLogin(http.HandlerFunc(s.handleLiveBanner)))
 
 	// Admin endpoints (Twitch OAuth2 session + ADMIN_TWITCH_LOGINS allowlist)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
@@ -399,6 +394,11 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 	funcs := templateFuncs()
 
 	pageSpecs := map[string][]string{
+		"login": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/login.html",
+		},
 		"index": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",

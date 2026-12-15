@@ -282,16 +282,16 @@
           </div>
 
           <fieldset class="mode-fieldset">
-            <legend class="label">Export Mode</legend>
+            <legend class="label">Output Format</legend>
             <div class="mode-grid">
               <label class="mode-option">
                 <input type="radio" name="mode" value="copy" checked>
                 <span class="mode-body">
                   <span class="mode-title">
-                    Fast Copy
-                    <span class="badge badge-av1">Instant</span>
+                    {{upper .Archive.ActiveCodec}} MP4
+                    <span class="badge badge-av1">Instant &middot; Lossless</span>
                   </span>
-                  <span class="mode-desc">Keyframe-snapped stream copy ({{upper .Archive.ActiveCodec}} + AAC). Up to {{div .MaxCopySec 60}} min, zero re-encode.</span>
+                  <span class="mode-desc">Direct stream copy with MP4 edit-list trimming (no re-encode, no length limit). Plays in Chrome, Firefox, VLC, Telegram &amp; Discord.</span>
                 </span>
               </label>
 
@@ -299,10 +299,10 @@
                 <input type="radio" name="mode" value="h264">
                 <span class="mode-body">
                   <span class="mode-title">
-                    Exact H.264 MP4
-                    <span class="badge badge-h264">Frame-Accurate</span>
+                    H.264 MP4
+                    <span class="badge badge-h264">Universal</span>
                   </span>
-                  <span class="mode-desc">Full 1080p NVENC H.264 + AAC 192k. Up to {{div .MaxH264Sec 60}} min, 100% Discord / iOS / editor compatible.</span>
+                  <span class="mode-desc">Full 1080p GPU re-encode + AAC 192k (no length limit). Zero pre-roll, guaranteed playback on older iPhones/Safari, Twitter/X &amp; video editors.</span>
                 </span>
               </label>
             </div>

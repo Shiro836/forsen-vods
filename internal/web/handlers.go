@@ -238,13 +238,7 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		bucketMS = 300_000
 	}
 	maxCopySec := s.cfg.CutMaxDurationCopySec
-	if maxCopySec <= 0 {
-		maxCopySec = 3600
-	}
 	maxH264Sec := s.cfg.CutMaxDurationH264Sec
-	if maxH264Sec <= 0 {
-		maxH264Sec = 600
-	}
 
 	muted := archive.MutedSegments
 	if muted == nil {

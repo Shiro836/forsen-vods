@@ -76,9 +76,8 @@ function initCutter() {
   let endMs = Number(endMsHidden?.value || Math.min(30000, durationMs));
   let clipOverlayVisible = false;
 
-  const maxCopyMs = (cfg.maxCopySec || 3600) * 1000;
-  const maxH264Ms = (cfg.maxH264Sec || 600) * 1000;
-  const gopGridMs = cfg.activeCodec === 'av1' ? 4000 : 2000;
+  const maxCopyMs = cfg.maxCopySec > 0 ? cfg.maxCopySec * 1000 : 0;
+  const maxH264Ms = cfg.maxH264Sec > 0 ? cfg.maxH264Sec * 1000 : 0;
 
   function selectedMode() {
     const checked = modeRadios.find((r) => r.checked);
@@ -100,11 +99,11 @@ function initCutter() {
     if (endMs <= startMs) return 'End time must be after start time.';
     const selMs = endMs - startMs;
     const mode = selectedMode();
-    if (mode === 'copy' && selMs > maxCopyMs) {
-      return `Fast Copy clips are capped at ${Math.floor(maxCopyMs / 60000)} minutes.`;
+    if (mode === 'copy' && maxCopyMs > 0 && selMs > maxCopyMs) {
+      return `Stream copy clips are capped at ${Math.floor(maxCopyMs / 60000)} minutes.`;
     }
-    if (mode === 'h264' && selMs > maxH264Ms) {
-      return `Exact H.264 clips are capped at ${Math.floor(maxH264Ms / 60000)} minutes.`;
+    if (mode === 'h264' && maxH264Ms > 0 && selMs > maxH264Ms) {
+      return `H.264 clips are capped at ${Math.floor(maxH264Ms / 60000)} minutes.`;
     }
     return '';
   }
@@ -134,11 +133,9 @@ function initCutter() {
 
     if (rangeSummary) {
       if (selectedMode() === 'copy' && selMs > 0) {
-        const snapStart = Math.floor(startMs / gopGridMs) * gopGridMs;
-        const snapEnd = Math.min(durationMs || endMs, Math.ceil(endMs / gopGridMs) * gopGridMs);
-        rangeSummary.textContent = `Est. snap: ${formatHMS(snapStart)} – ${formatHMS(snapEnd)}`;
+        rangeSummary.textContent = `MP4 edit-list trim (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
       } else if (selMs > 0) {
-        rangeSummary.textContent = `Exact frame cut (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
+        rangeSummary.textContent = `GPU H.264 exact cut (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
       } else {
         rangeSummary.textContent = '';
       }

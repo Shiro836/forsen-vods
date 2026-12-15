@@ -426,6 +426,64 @@ func (s *Server) fetchTwitchIdentity(ctx context.Context, accessToken string) (*
 	}, nil
 }
 
+type loginViewData struct {
+	baseViewData
+	Next string
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if s.currentUser(r) == nil {
+		s.handleLoginPage(w, r)
+		return
+	}
+	s.handleIndex(w, r)
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	next := sanitizeNextPath(r.URL.Query().Get("next"))
+	if s.currentUser(r) != nil {
+		if next == "" {
+			next = "/"
+		}
+		http.Redirect(w, r, next, http.StatusFound)
+		return
+	}
+	s.renderPage(w, "login", http.StatusOK, loginViewData{
+		baseViewData: baseViewData{
+			AssetVersion: s.assetVersion,
+			ActiveNav:    "login",
+		},
+		Next: next,
+	})
+}
+
+func (s *Server) requireLogin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.currentUser(r) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		loginURL := "/login"
+		if nextPath := sanitizeNextPath(r.URL.RequestURI()); nextPath != "" {
+			loginURL += "?next=" + url.QueryEscape(nextPath)
+		}
+		if r.Header.Get("HX-Request") == "true" {
+			w.Header().Set("HX-Redirect", loginURL)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		isMediaOrAsset := strings.HasPrefix(r.URL.Path, "/media/") ||
+			strings.HasPrefix(r.URL.Path, "/partials/") ||
+			strings.HasSuffix(r.URL.Path, "/download") ||
+			strings.Contains(r.URL.Path, "/chat/")
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isMediaOrAsset {
+			http.Redirect(w, r, loginURL, http.StatusFound)
+			return
+		}
+		http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
+	})
+}
+
 func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := s.currentUser(r)

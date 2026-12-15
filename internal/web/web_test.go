@@ -520,7 +520,15 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// Unauthenticated media requests must be rejected with 401.
+			unauthRec := httptest.NewRecorder()
+			srv.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if unauthRec.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated GET %s status = %d, want 401", tc.path, unauthRec.Code)
+			}
+
 			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.AddCookie(mustSessionCookie(t, srv, "viewer1"))
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 
@@ -546,6 +554,23 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 	}
 }
 
+func mustSessionCookie(t *testing.T, srv *Server, login string) *http.Cookie {
+	t.Helper()
+	if srv.cfg.SessionSecret == "" {
+		srv.cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	}
+	val, err := srv.signSession(SessionUser{
+		TwitchID:    "12345",
+		Login:       login,
+		DisplayName: login,
+		ExpiresAt:   time.Now().UTC().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("signSession: %v", err)
+	}
+	return &http.Cookie{Name: sessionCookieName, Value: val}
+}
+
 func TestDevDirectMediaProxyOnlyInDevelopment(t *testing.T) {
 	archID, _, fdb := sampleFixtures()
 	key := "archives/" + archID.String() + "/thumbs/thumbs.vtt"
@@ -554,10 +579,13 @@ func TestDevDirectMediaProxyOnlyInDevelopment(t *testing.T) {
 	// Production with empty NginxAccelCachePrefix must fail loudly (500).
 	prodCfg := config.Defaults()
 	prodCfg.AppEnv = "production"
+	prodCfg.SessionSecret = "test-session-secret-0123456789abcdef"
 	prodCfg.NginxAccelCachePrefix = ""
 	prodSrv := newTestServer(t, prodCfg, fdb, fstore, &fakeQuota{freeGiB: 50, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	req := httptest.NewRequest(http.MethodGet, "/media/"+key, nil)
+	req.AddCookie(mustSessionCookie(t, prodSrv, "viewer1"))
 	rec := httptest.NewRecorder()
-	prodSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/"+key, nil))
+	prodSrv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("prod empty accel prefix status = %d, want 500", rec.Code)
 	}
@@ -565,10 +593,13 @@ func TestDevDirectMediaProxyOnlyInDevelopment(t *testing.T) {
 	// Explicit development mode with empty prefix serves directly.
 	devCfg := config.Defaults()
 	devCfg.AppEnv = "development"
+	devCfg.SessionSecret = "test-session-secret-0123456789abcdef"
 	devCfg.NginxAccelCachePrefix = ""
 	devSrv := newTestServer(t, devCfg, fdb, fstore, &fakeQuota{freeGiB: 50, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+	req = httptest.NewRequest(http.MethodGet, "/media/"+key, nil)
+	req.AddCookie(mustSessionCookie(t, devSrv, "viewer1"))
 	rec = httptest.NewRecorder()
-	devSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/"+key, nil))
+	devSrv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "WEBVTT\n\n" {
 		t.Fatalf("dev direct proxy status=%d body=%q", rec.Code, rec.Body.String())
 	}
@@ -580,8 +611,8 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	clipFailedID := uuid.MustParse("990e8400-e29b-41d4-a716-446655440004")
 
 	cfg := config.Defaults()
-	cfg.AdminUsername = "admin"
-	cfg.AdminPassword = "super-secret-password"
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
 
 	ingest := &fakeIngest{
 		state: LiveState{
@@ -595,10 +626,28 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 72.4, minGiB: 15}, &fakeCutter{running: 1}, ingest, &fakeTranscode{running: 1})
+	userCookie := mustSessionCookie(t, srv, "viewer1")
+	authedGet := func(target string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.AddCookie(userCookie)
+		return r
+	}
 
-	// 1. Index full page
+	// 0. Unauthenticated GET / shows About + Sign in with Twitch landing page, and /vods redirects to /login.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign in with Twitch to continue") || strings.Contains(rec.Body.String(), `id="vod-grid-partial"`) {
+		t.Fatalf("unauthenticated GET / should render login/about page without VOD grid: status=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods", nil))
+	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+		t.Fatalf("unauthenticated GET /vods = %d loc=%q, want 302 /login", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 1. Authenticated Index full page
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, authedGet("/"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / status = %d, want 200", rec.Code)
 	}
@@ -611,7 +660,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 
 	// 2. HTMX partial grid request returns ONLY fragment (no <!DOCTYPE html>)
-	htmxReq := httptest.NewRequest(http.MethodGet, "/vods?codec=av1", nil)
+	htmxReq := authedGet("/vods?codec=av1")
 	htmxReq.Header.Set("HX-Request", "true")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, htmxReq)
@@ -627,7 +676,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 
 	// 3. VOD watch page + XSS JSON safety check
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vod/"+archID.String(), nil))
+	srv.ServeHTTP(rec, authedGet("/vod/"+archID.String()))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /vod/{id} status = %d, want 200", rec.Code)
 	}
@@ -661,26 +710,26 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 
 	// 4. Clips page
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/clips", nil))
+	srv.ServeHTTP(rec, authedGet("/clips"))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Recent Clips") {
 		t.Fatalf("GET /clips failed: status=%d", rec.Code)
 	}
 
 	// 5. Clip status partials: queued polls every 1s, ready stops polling & shows download
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/clips/"+clipQueuedID.String(), nil))
+	srv.ServeHTTP(rec, authedGet("/clips/"+clipQueuedID.String()))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `hx-trigger="every 1s"`) {
 		t.Errorf("queued clip partial should poll every 1s: %s", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/clips/"+clipReadyID.String(), nil))
+	srv.ServeHTTP(rec, authedGet("/clips/"+clipReadyID.String()))
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `hx-trigger="every 1s"`) || !strings.Contains(rec.Body.String(), "/clips/"+clipReadyID.String()+"/download") {
 		t.Errorf("ready clip partial should stop polling and show download link: %s", rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/clips/"+clipFailedID.String(), nil))
+	srv.ServeHTTP(rec, authedGet("/clips/"+clipFailedID.String()))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "nvenc timeout") {
 		t.Errorf("failed clip partial should render error message: %s", rec.Body.String())
 	}
@@ -695,6 +744,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	postReq := httptest.NewRequest(http.MethodPost, "/clips", strings.NewReader(form.Encode()))
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	postReq.Header.Set("HX-Request", "true")
+	postReq.AddCookie(userCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, postReq)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="clip-status-card"`) {
@@ -703,14 +753,14 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 
 	// 7. Live banner partial (live vs idle)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/partials/live-banner", nil))
+	srv.ServeHTTP(rec, authedGet("/partials/live-banner"))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Watch Live DVR") {
 		t.Errorf("live banner missing live DVR CTA: %s", rec.Body.String())
 	}
 
 	ingest.state = LiveState{State: "idle"}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/partials/live-banner", nil))
+	srv.ServeHTTP(rec, authedGet("/partials/live-banner"))
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Watch Live DVR") {
 		t.Errorf("idle live banner should not show Watch Live DVR: %s", rec.Body.String())
 	}

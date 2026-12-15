@@ -370,17 +370,28 @@ func (s *Service) processClip(ctx context.Context, job *db.ClipJob) error {
 
 	switch job.Mode {
 	case db.ClipModeCopy:
-		snappedStart := segIdx.Segments[firstIdx].StartMS
-		snappedEnd := segIdx.Segments[lastIdx].EndMS()
-		snappedStartPtr = &snappedStart
-		snappedEndPtr = &snappedEnd
+		relStartMS := job.StartMS - segIdx.Segments[firstIdx].StartMS
+		if relStartMS < 0 {
+			relStartMS = 0
+		}
+		relStartSec := float64(relStartMS) / 1000.0
+		durSec := float64(job.EndMS-job.StartMS) / 1000.0
+		if durSec <= 0 {
+			return fmt.Errorf("cutter: non-positive clip duration %.3fs", durSec)
+		}
+
+		// Record exact requested bounds (MP4 elst edit list instructs players to skip pre-roll).
+		exactStart := job.StartMS
+		exactEnd := job.EndMS
+		snappedStartPtr = &exactStart
+		snappedEndPtr = &exactEnd
 
 		inputPath, err := s.prepareInput(ctx, workDir, segIdx, firstIdx, lastIdx)
 		if err != nil {
 			return err
 		}
 
-		args, err := buildCopyFFmpegArgs(segIdx.Container, inputPath, outPath)
+		args, err := buildCopyFFmpegArgs(segIdx.Container, inputPath, outPath, relStartSec, durSec)
 		if err != nil {
 			return err
 		}
@@ -571,27 +582,42 @@ func (s *Service) downloadConcurrently(ctx context.Context, tasks []downloadTask
 	return firstErr
 }
 
-// buildCopyFFmpegArgs constructs Mode A (fast keyframe-snapped stream copy) FFmpeg arguments.
-func buildCopyFFmpegArgs(container, inputPath, outPath string) ([]string, error) {
+// buildCopyFFmpegArgs constructs lossless stream-copy FFmpeg arguments with MP4 edit-list
+// (-use_editlist 1) trimming so players skip pre-roll cleanly from the preceding keyframe
+// right to the exact requested timestamp without re-encoding.
+func buildCopyFFmpegArgs(container, inputPath, outPath string, relStartSec, durSec float64) ([]string, error) {
+	if relStartSec < 0 {
+		relStartSec = 0
+	}
+	if durSec <= 0 {
+		return nil, fmt.Errorf("cutter: duration must be positive, got %.3f", durSec)
+	}
+	ss := fmt.Sprintf("%.3f", relStartSec)
+	dur := fmt.Sprintf("%.3f", durSec)
+
 	switch container {
 	case containerFMP4:
 		return []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", ss,
 			"-i", inputPath,
+			"-t", dur,
 			"-c", "copy",
-			"-avoid_negative_ts", "make_zero",
+			"-use_editlist", "1",
 			"-movflags", "+faststart",
 			outPath,
 		}, nil
 	case containerMPEGTS:
 		return []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", ss,
 			"-f", "concat",
 			"-safe", "0",
 			"-i", inputPath,
+			"-t", dur,
 			"-c", "copy",
 			"-bsf:a", "aac_adtstoasc",
-			"-avoid_negative_ts", "make_zero",
+			"-use_editlist", "1",
 			"-movflags", "+faststart",
 			outPath,
 		}, nil

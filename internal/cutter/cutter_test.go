@@ -136,12 +136,18 @@ func TestValidateAndClampCutRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("enforces copy and h264 max duration caps", func(t *testing.T) {
+	t.Run("enforces copy and h264 max duration caps when positive and allows unlimited when zero", func(t *testing.T) {
 		if _, err := validateAndClampCutRequest(archive, 0, 601_000, db.ClipModeH264, 3600, 600); !errors.Is(err, ErrInvalidCutRequest) {
 			t.Fatalf("expected ErrInvalidCutRequest for h264 cap, got %v", err)
 		}
 		if _, err := validateAndClampCutRequest(archive, 0, 121_000, db.ClipModeCopy, 120, 600); !errors.Is(err, ErrInvalidCutRequest) {
 			t.Fatalf("expected ErrInvalidCutRequest for copy cap, got %v", err)
+		}
+		if endMS, err := validateAndClampCutRequest(archive, 0, 3_600_000, db.ClipModeH264, 0, 0); err != nil || endMS != 3_600_000 {
+			t.Fatalf("expected unlimited h264 clip when cap=0, got endMS=%d err=%v", endMS, err)
+		}
+		if endMS, err := validateAndClampCutRequest(archive, 0, 3_600_000, db.ClipModeCopy, 0, 0); err != nil || endMS != 3_600_000 {
+			t.Fatalf("expected unlimited copy clip when cap=0, got endMS=%d err=%v", endMS, err)
 		}
 	})
 
@@ -155,15 +161,17 @@ func TestValidateAndClampCutRequest(t *testing.T) {
 
 func TestBuildCopyFFmpegArgs(t *testing.T) {
 	t.Run("fmp4", func(t *testing.T) {
-		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4")
+		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 2.5, 7.0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", "2.500",
 			"-i", "/tmp/work/raw.mp4",
+			"-t", "7.000",
 			"-c", "copy",
-			"-avoid_negative_ts", "make_zero",
+			"-use_editlist", "1",
 			"-movflags", "+faststart",
 			"/tmp/work/out.mp4",
 		}
@@ -173,18 +181,20 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 	})
 
 	t.Run("mpegts", func(t *testing.T) {
-		args, err := buildCopyFFmpegArgs(containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4")
+		args, err := buildCopyFFmpegArgs(containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 1.25, 12.0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", "1.250",
 			"-f", "concat",
 			"-safe", "0",
 			"-i", "/tmp/work/list.txt",
+			"-t", "12.000",
 			"-c", "copy",
 			"-bsf:a", "aac_adtstoasc",
-			"-avoid_negative_ts", "make_zero",
+			"-use_editlist", "1",
 			"-movflags", "+faststart",
 			"/tmp/work/out.mp4",
 		}
@@ -194,7 +204,7 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 	})
 
 	t.Run("unsupported container", func(t *testing.T) {
-		if _, err := buildCopyFFmpegArgs("webm", "/tmp/in", "/tmp/out.mp4"); err == nil {
+		if _, err := buildCopyFFmpegArgs("webm", "/tmp/in", "/tmp/out.mp4", 0, 5.0); err == nil {
 			t.Fatal("expected error for unsupported container")
 		}
 	})
