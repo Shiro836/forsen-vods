@@ -28,7 +28,28 @@
         <ul class="nav-list">
           <li><a class="nav-link{{if eq .ActiveNav "vods"}} is-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a></li>
           <li><a class="nav-link{{if eq .ActiveNav "clips"}} is-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a></li>
+          {{if and .User .User.IsAdmin}}
           <li><a class="nav-link{{if eq .ActiveNav "admin"}} is-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a></li>
+          {{end}}
+          <li class="nav-auth">
+            {{if .User}}
+            <span class="user-chip">
+              {{if .User.AvatarURL}}<img class="user-avatar" src="{{.User.AvatarURL}}" alt="" width="24" height="24" decoding="async">{{end}}
+              <span class="user-name">{{.User.DisplayName}}</span>
+              {{if .User.IsAdmin}}<span class="badge badge-admin">Admin</span>{{end}}
+            </span>
+            <form method="post" action="/auth/logout" class="logout-form">
+              <button type="submit" class="btn-ghost-sm">Log out</button>
+            </form>
+            {{else}}
+            <a class="btn-twitch" href="/auth/twitch/login">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                <path d="M4 3h16v11l-4 4h-4l-3 3v-3H4V3zm14 10V5H6v10h4v2l2-2h3l3-2zM14 7h2v5h-2V7zm-5 0h2v5H9V7z"/>
+              </svg>
+              Sign in with Twitch
+            </a>
+            {{end}}
+          </li>
         </ul>
       </nav>
     </div>

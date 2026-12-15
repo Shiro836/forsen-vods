@@ -28,6 +28,7 @@ type baseViewData struct {
 	AssetVersion string
 	ActiveNav    string
 	Live         LiveState
+	User         *SessionUser
 }
 
 type indexViewData struct {
@@ -152,6 +153,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "vods",
 			Live:         s.ingest.LiveState(),
+			User:         s.currentUser(r),
 		},
 		Result:      res,
 		FilterQuery: q,
@@ -254,6 +256,7 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "vods",
 			Live:         s.ingest.LiveState(),
+			User:         s.currentUser(r),
 		},
 		Archive:          archive,
 		Chapters:         chapters,
@@ -386,6 +389,7 @@ func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "clips",
 			Live:         s.ingest.LiveState(),
+			User:         s.currentUser(r),
 		},
 		Clips:              items,
 		ClipRetentionHours: retentionHours,
@@ -511,6 +515,7 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "admin",
 			Live:         s.ingest.LiveState(),
+			User:         s.currentUser(r),
 		},
 		TmpDir:           s.cfg.TmpDir,
 		TmpMinFreeGiB:    s.cfg.TmpMinFreeGiB,

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -126,6 +125,12 @@ type Server struct {
 	partials     map[string]*template.Template
 	assetVersion string
 	handler      http.Handler
+
+	// Optional overrides for Twitch OAuth endpoints & HTTP client (used in unit tests).
+	oauthAuthURL string
+	oauthTokURL  string
+	oauthUserURL string
+	oauthHTTP    *http.Client
 }
 
 // NewServer constructs a fully wired HTTP Server using concrete application dependencies.
@@ -238,7 +243,12 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /partials/live-banner", s.handleLiveBanner)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 
-	// Admin endpoints (constant-time HTTP Basic Auth)
+	// Twitch OAuth2 Authentication
+	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
+	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
+	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+
+	// Admin endpoints (Twitch OAuth2 session + ADMIN_TWITCH_LOGINS allowlist)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
 	mux.Handle("POST /admin/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBackfill)))
 	mux.Handle("POST /admin/transcode/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminTranscodeRetry)))
@@ -339,27 +349,6 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}
 		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.AdminUsername == "" || s.cfg.AdminPassword == "" {
-			w.Header().Set("WWW-Authenticate", `Basic realm="forsen-vods admin", charset="UTF-8"`)
-			http.Error(w, "Admin credentials not configured", http.StatusUnauthorized)
-			return
-		}
-
-		user, pass, ok := r.BasicAuth()
-		// Evaluate both constant-time comparisons unconditionally to avoid timing leaks.
-		userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(s.cfg.AdminUsername)) == 1
-		passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.AdminPassword)) == 1
-		if !ok || !userMatch || !passMatch {
-			w.Header().Set("WWW-Authenticate", `Basic realm="forsen-vods admin", charset="UTF-8"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
 		next.ServeHTTP(w, r)
 	})
 }

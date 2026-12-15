@@ -32,9 +32,11 @@ type Config struct {
 	HTTPAddr      string
 	PublicBaseURL string
 	LogLevel      string
-	AutoMigrate   bool
-	AdminUsername string
-	AdminPassword string
+	AutoMigrate       bool
+	SessionSecret     string
+	AdminTwitchLogins []string
+	AdminUsername     string
+	AdminPassword     string
 
 	// PostgreSQL 17
 	DatabaseURL string
@@ -126,6 +128,7 @@ func Defaults() Config {
 		PublicBaseURL:           "https://vods.forsen.fun",
 		LogLevel:                "info",
 		AutoMigrate:             true,
+		AdminTwitchLogins:       []string{"shirogopher"},
 		AdminUsername:           "admin",
 		DBMaxConns:              20,
 		DBMinConns:              2,
@@ -313,6 +316,18 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getStr("PUBLIC_BASE_URL", &cfg.PublicBaseURL)
 	getStr("LOG_LEVEL", &cfg.LogLevel)
 	getBool("AUTO_MIGRATE", &cfg.AutoMigrate)
+	getStr("SESSION_SECRET", &cfg.SessionSecret)
+	if rawAdmins, ok := lookup("ADMIN_TWITCH_LOGINS"); ok && strings.TrimSpace(rawAdmins) != "" {
+		parts := strings.Split(rawAdmins, ",")
+		admins := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p != "" {
+				admins = append(admins, p)
+			}
+		}
+		cfg.AdminTwitchLogins = admins
+	}
 	getStr("ADMIN_USERNAME", &cfg.AdminUsername)
 	getStr("ADMIN_PASSWORD", &cfg.AdminPassword)
 
@@ -650,8 +665,10 @@ func (c Config) Validate(mode Mode) error {
 	case ModeServe:
 		requireNonEmpty("HTTP_ADDR", c.HTTPAddr)
 		requireNonEmpty("PUBLIC_BASE_URL", c.PublicBaseURL)
-		requireNonEmpty("ADMIN_USERNAME", c.AdminUsername)
-		requireNonEmpty("ADMIN_PASSWORD", c.AdminPassword)
+		requireNonEmpty("SESSION_SECRET", c.SessionSecret)
+		if len(c.AdminTwitchLogins) == 0 {
+			errs = append(errs, "ADMIN_TWITCH_LOGINS must contain at least one Twitch login")
+		}
 		validateDB()
 		validateMinIO()
 		validateTmp()

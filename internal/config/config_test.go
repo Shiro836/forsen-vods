@@ -11,6 +11,8 @@ import (
 func validServeEnv() map[string]string {
 	return map[string]string{
 		"APP_ENV":                   "production",
+		"SESSION_SECRET":            "0123456789abcdef0123456789abcdef",
+		"ADMIN_TWITCH_LOGINS":       "shirogopher",
 		"ADMIN_PASSWORD":            "super-secret-admin",
 		"DATABASE_URL":              "postgres://forsen_vods:secret@127.0.0.1:5440/forsen_vods?sslmode=disable",
 		"MINIO_ACCESS_KEY":          "minioaccess",

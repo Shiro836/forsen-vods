@@ -755,45 +755,145 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 }
 
-func TestAdminBasicAuthAndActions(t *testing.T) {
+func TestAdminTwitchOAuthAndActions(t *testing.T) {
 	archID, _, fdb := sampleFixtures()
 	cfg := config.Defaults()
-	cfg.AdminUsername = "forsen_admin"
-	cfg.AdminPassword = "correct-horse-battery-staple"
+	cfg.PublicBaseURL = "https://vods.forsen.fun"
+	cfg.TwitchClientID = "test-client-id"
+	cfg.TwitchClientSecret = "test-client-secret"
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	cfg.AdminTwitchLogins = []string{"shirogopher"}
+
+	// Mock Twitch OAuth token & Helix users endpoints.
+	mockUserLogin := "shirogopher"
+	oauthMux := http.NewServeMux()
+	oauthMux.HandleFunc("/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil || r.FormValue("code") != "good-code" {
+			http.Error(w, "bad code", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("redirect_uri") != "https://vods.forsen.fun/auth/twitch/callback" {
+			t.Errorf("redirect_uri = %q", r.FormValue("redirect_uri"))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "user-tok-123"})
+	})
+	oauthMux.HandleFunc("/helix/users", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer user-tok-123" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"id":                "82054454",
+				"login":             mockUserLogin,
+				"display_name":      mockUserLogin,
+				"profile_image_url": "https://static-cdn.jtvnw.net/avatar.png",
+			}},
+		})
+	})
+	oauthSrv := httptest.NewServer(oauthMux)
+	defer oauthSrv.Close()
 
 	ingest := &fakeIngest{state: LiveState{State: "idle"}}
 	tc := &fakeTranscode{}
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 65, minGiB: 15}, &fakeCutter{}, ingest, tc)
+	srv.oauthAuthURL = oauthSrv.URL + "/oauth2/authorize"
+	srv.oauthTokURL = oauthSrv.URL + "/oauth2/token"
+	srv.oauthUserURL = oauthSrv.URL + "/helix/users"
+	srv.oauthHTTP = oauthSrv.Client()
 
-	// No credentials -> 401
+	// 1. Unauthenticated GET /admin -> 302 redirect to /auth/twitch/login
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /admin without auth status = %d, want 401", rec.Code)
-	}
-	if rec.Header().Get("WWW-Authenticate") == "" {
-		t.Errorf("missing WWW-Authenticate header on 401")
+	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/auth/twitch/login") {
+		t.Fatalf("GET /admin without auth = %d loc=%q, want 302 to /auth/twitch/login", rec.Code, rec.Header().Get("Location"))
 	}
 
-	// Wrong password -> 401
-	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
-	req.SetBasicAuth("forsen_admin", "wrong")
+	// 2. Full OAuth flow for non-admin viewer -> signed in, but GET /admin returns 403
+	mockUserLogin = "randomviewer"
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("login status = %d", loginRec.Code)
+	}
+	authURL, _ := url.Parse(loginRec.Header().Get("Location"))
+	stateParam := authURL.Query().Get("state")
+	stateCookies := loginRec.Result().Cookies()
+
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/twitch/callback?code=good-code&state="+url.QueryEscape(stateParam), nil)
+	for _, c := range stateCookies {
+		cbReq.AddCookie(c)
+	}
+	cbRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/" {
+		t.Fatalf("non-admin callback = %d loc=%q, want 302 /", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+	var viewerCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			viewerCookie = c
+		}
+	}
+	if viewerCookie == nil {
+		t.Fatalf("missing session cookie")
+	}
+
+	adminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	adminReq.AddCookie(viewerCookie)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /admin wrong pass status = %d, want 401", rec.Code)
+	srv.ServeHTTP(rec, adminReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin as non-admin = %d, want 403", rec.Code)
 	}
 
-	// Valid credentials -> 200
-	req = httptest.NewRequest(http.MethodGet, "/admin", nil)
-	req.SetBasicAuth("forsen_admin", "correct-horse-battery-staple")
+	// 3. Full OAuth flow for admin (shirogopher) -> redirects to /admin & grants full access
+	mockUserLogin = "shirogopher"
+	loginRec = httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/twitch/login", nil))
+	authURL, _ = url.Parse(loginRec.Header().Get("Location"))
+	stateParam = authURL.Query().Get("state")
+
+	cbReq = httptest.NewRequest(http.MethodGet, "/auth/twitch/callback?code=good-code&state="+url.QueryEscape(stateParam), nil)
+	for _, c := range loginRec.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRec = httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/admin" {
+		t.Fatalf("admin callback = %d loc=%q, want 302 /admin", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+	var adminCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			adminCookie = c
+		}
+	}
+	if adminCookie == nil {
+		t.Fatalf("missing admin session cookie")
+	}
+
+	// Valid admin session -> 200
+	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /admin valid auth status = %d, want 200", rec.Code)
+		t.Fatalf("GET /admin valid session = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "System Administration") || !strings.Contains(rec.Body.String(), "Failed Backfill Stream") {
-		t.Errorf("GET /admin missing expected sections")
+	if !strings.Contains(rec.Body.String(), "System Administration") || !strings.Contains(rec.Body.String(), "shirogopher") {
+		t.Errorf("GET /admin missing expected sections or username")
+	}
+
+	// Tampered cookie -> 302 to login
+	badCookie := *adminCookie
+	badCookie.Value = badCookie.Value + "tampered"
+	req = httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.AddCookie(&badCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("tampered cookie status = %d, want 302", rec.Code)
 	}
 
 	// POST /admin/backfill without auth -> 401
@@ -803,11 +903,11 @@ func TestAdminBasicAuthAndActions(t *testing.T) {
 		t.Fatalf("POST /admin/backfill without auth status = %d, want 401", rec.Code)
 	}
 
-	// POST /admin/backfill with auth -> 200
+	// POST /admin/backfill with admin cookie -> 200
 	bfForm := url.Values{"vod_id": {"23456789"}, "limit": {"3"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.SetBasicAuth("forsen_admin", "correct-horse-battery-staple")
+	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || ingest.backfillCalls != 1 || ingest.lastVODID != "23456789" || ingest.lastLimit != 3 {
@@ -815,9 +915,9 @@ func TestAdminBasicAuthAndActions(t *testing.T) {
 			rec.Code, ingest.backfillCalls, ingest.lastVODID, ingest.lastLimit)
 	}
 
-	// POST /admin/transcode/{id}/retry with auth -> 200 & notifies worker
+	// POST /admin/transcode/{id}/retry with admin cookie -> 200 & notifies worker
 	req = httptest.NewRequest(http.MethodPost, "/admin/transcode/"+archID.String()+"/retry", nil)
-	req.SetBasicAuth("forsen_admin", "correct-horse-battery-staple")
+	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || len(fdb.retriedIDs) != 1 || len(fdb.enqueuedIDs) != 1 || tc.notified != 1 {
