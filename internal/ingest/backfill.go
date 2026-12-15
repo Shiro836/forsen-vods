@@ -257,6 +257,18 @@ func (m *Manager) backfillOneVOD(
 		return uuid.Nil, fmt.Errorf("ingest: VOD %s media playlist has 0 playable segments", video.ID)
 	}
 
+	// Hard guard against Twitch 30-second anti-bot/slate playlists: never silently import a truncated VOD.
+	var playlistDurMS int64
+	for _, seg := range segments {
+		playlistDurMS += seg.DurationMS
+	}
+	if video.DurationMS >= 60_000 && playlistDurMS < (video.DurationMS*80)/100 {
+		return uuid.Nil, fmt.Errorf(
+			"ingest: REFUSING truncated/slate VOD playlist for %s: playlist duration %dms < 80%% of Helix duration %dms (segments=%d)",
+			video.ID, playlistDurMS, video.DurationMS, len(segments),
+		)
+	}
+
 	// 3. Reconcile Helix muted_segments with playlist -muted.ts detection.
 	mergedMuted := mergeMutedSegments(video.MutedSegments, segments)
 

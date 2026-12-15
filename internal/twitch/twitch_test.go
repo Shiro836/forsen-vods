@@ -582,6 +582,9 @@ func TestGQLVODTokenChaptersAndComments(t *testing.T) {
 
 		switch req.OperationName {
 		case "PlaybackAccessToken_Template":
+			if got := r.Header.Get("X-Device-Id"); got != "" {
+				t.Errorf("GetVODPlaybackToken must omit X-Device-Id to avoid Twitch 30s anti-bot slate, got %q", got)
+			}
 			if req.Variables["isVod"] != true || req.Variables["vodID"] != "222333444" || req.Variables["isLive"] != false || req.Variables["login"] != "" {
 				t.Errorf("unexpected VOD token variables: %+v", req.Variables)
 			}

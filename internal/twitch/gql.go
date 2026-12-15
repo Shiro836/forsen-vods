@@ -168,6 +168,10 @@ type gqlEnvelope struct {
 }
 
 func (c *GQLClient) doGQL(ctx context.Context, payload gqlRequest, out any) error {
+	return c.doGQLWithOptions(ctx, payload, out, true)
+}
+
+func (c *GQLClient) doGQLWithOptions(ctx context.Context, payload gqlRequest, out any, sendDeviceID bool) error {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("twitch: marshal gql request %s: %w", payload.OperationName, err)
@@ -179,7 +183,9 @@ func (c *GQLClient) doGQL(ctx context.Context, payload gqlRequest, out any) erro
 	}
 	req.Header.Set("Client-ID", c.clientID)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Device-Id", c.deviceID)
+	if sendDeviceID && c.deviceID != "" {
+		req.Header.Set("X-Device-Id", c.deviceID)
+	}
 	if c.turboOAuthToken != "" {
 		req.Header.Set("Authorization", "OAuth "+c.turboOAuthToken)
 	}
@@ -417,8 +423,11 @@ func (c *GQLClient) GetVODPlaybackToken(ctx context.Context, vodID string) (*Pla
 		},
 	}
 
+	// Omit synthetic X-Device-Id on VOD token requests: Twitch's v1/vod router serves a
+	// 30-second anti-bot slate when a random X-Device-Id is sent without Client-Integrity,
+	// whereas omitting X-Device-Id returns the full CloudFront VOD playlist.
 	var data playbackAccessTokenData
-	if err := c.doGQL(ctx, req, &data); err != nil {
+	if err := c.doGQLWithOptions(ctx, req, &data, false); err != nil {
 		return nil, err
 	}
 
