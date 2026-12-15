@@ -646,19 +646,46 @@ function initPlayer() {
   }
 
   let appliedDeepLink = false;
+  let suppressMutePersist = false;
+
+  function tryAutoplay() {
+    const p = video.play();
+    if (!p || typeof p.catch !== 'function') return;
+    p.catch((err) => {
+      if (err && err.name === 'NotAllowedError' && !video.muted) {
+        suppressMutePersist = true;
+        video.muted = true;
+        syncVolumeUI();
+        showStatus('Autoplayed muted — press M or click volume to unmute');
+        const p2 = video.play();
+        if (p2 && typeof p2.catch === 'function') {
+          p2.catch(() => {});
+        }
+        window.setTimeout(() => { suppressMutePersist = false; }, 50);
+      }
+    });
+  }
+
   function applyDeepLinkOnce() {
     if (appliedDeepLink) return;
     appliedDeepLink = true;
     if (isZoomed()) {
       seekToSeconds(zoomStartSec);
+      tryAutoplay();
     } else if (deepLinkSec !== null) {
       seekToSeconds(deepLinkSec);
+      tryAutoplay();
     }
   }
+
+  const initialStartPos = isZoomed()
+    ? zoomStartSec
+    : (deepLinkSec !== null ? deepLinkSec : -1);
 
   if (cfg.hlsUrl) {
     if (window.Hls && window.Hls.isSupported()) {
       hls = new window.Hls({
+        startPosition: initialStartPos,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         backBufferLength: 30,
@@ -762,7 +789,9 @@ function initPlayer() {
     syncVolumeUI();
     try {
       localStorage.setItem('forsen_vods_volume', String(video.volume));
-      localStorage.setItem('forsen_vods_muted', String(video.muted));
+      if (!suppressMutePersist) {
+        localStorage.setItem('forsen_vods_muted', String(video.muted));
+      }
     } catch {
       // ignore
     }
