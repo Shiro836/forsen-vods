@@ -1,0 +1,775 @@
+package transcode
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+)
+
+const (
+	cmafUploadConcurrency = 8
+	chunkDownloadConc     = 4
+)
+
+// TranscodeArchiveAV1 executes Stage 2 & Stage 3 for an archive:
+//   - Plans chapter-adaptive chunks split strictly on segment/chapter/discontinuity boundaries
+//   - Encodes chunks in parallel with SVT-AV1 (10-bit BT.709, zero downscaling, AAC-LC copy)
+//   - Packages chunks into CMAF HLS fMP4 (init.mp4 + seg_XXXXXX.m4s + playlist.m3u8)
+//   - Runs mandatory ffprobe 1080p + codec + duration verification gate
+//   - Uploads CMAF assets & segments.json to MinIO, verifies HEAD, and promotes atomically in DB
+func (w *Worker) TranscodeArchiveAV1(
+	ctx context.Context,
+	job *db.TranscodeJob,
+	archive *db.Archive,
+	segIdx *storage.SegmentIndex,
+	chapters []db.ArchiveChapter,
+) error {
+	if job == nil {
+		return fmt.Errorf("transcode: transcode job is nil")
+	}
+	if archive == nil {
+		return fmt.Errorf("transcode: archive is nil")
+	}
+	if segIdx == nil || len(segIdx.Segments) == 0 {
+		return fmt.Errorf("transcode: archive %s has empty segment index", archive.ID)
+	}
+	if archive.Height < MinArchivalHeight {
+		return fmt.Errorf("transcode: archive %s violates 1080p source invariant (height=%d)", archive.ID, archive.Height)
+	}
+
+	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
+		return fmt.Errorf("transcode: initial scratch quota check: %w", err)
+	}
+
+	jobDir, err := w.quota.EnsureDir(filepath.Join("transcode", job.ID.String()))
+	if err != nil {
+		return fmt.Errorf("transcode: create job scratch dir: %w", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(jobDir)
+	}()
+
+	chunks := BuildChunkPlan(segIdx, chapters, w.cfg.TranscodeChunkTargetSec, w.cfg)
+	if len(chunks) == 0 {
+		return fmt.Errorf("transcode: archive %s produced zero chunks", archive.ID)
+	}
+
+	fps := archive.FPS
+	if fps <= 0 {
+		fps = segIdx.FPS
+	}
+	if fps <= 0 {
+		fps = 60.0
+	}
+
+	preset := w.cfg.SVTAV1Preset
+	if job.Preset > 0 && job.Preset <= 13 {
+		preset = job.Preset
+	}
+
+	isFMP4Source := strings.EqualFold(segIdx.Container, "fmp4")
+	var sourceInitPath string
+	if isFMP4Source {
+		if strings.TrimSpace(segIdx.InitKey) == "" {
+			return fmt.Errorf("transcode: fmp4 source archive %s missing init_key", archive.ID)
+		}
+		sourceInitPath = filepath.Join(jobDir, "source_init.mp4")
+		if _, err := w.storage.DownloadToFile(ctx, segIdx.InitKey, sourceInitPath); err != nil {
+			return fmt.Errorf("transcode: download source init.mp4: %w", err)
+		}
+	}
+
+	if err := w.store.UpdateTranscodeProgress(ctx, job.ID, len(chunks), 0, 0); err != nil {
+		w.logger.Warn("failed to initialize transcode progress", "job_id", job.ID, "err", err)
+	}
+
+	startTime := time.Now()
+	w.logger.Info("starting chapter-adaptive SVT-AV1 transcode",
+		"job_id", job.ID,
+		"archive_id", archive.ID,
+		"chunks", len(chunks),
+		"workers", w.cfg.TranscodeWorkers,
+		"preset", preset,
+		"width", archive.Width,
+		"height", archive.Height,
+		"fps", fps,
+	)
+
+	chunkOutputs, err := w.encodeChunksParallel(ctx, job, chunks, jobDir, isFMP4Source, sourceInitPath, preset, fps)
+	if err != nil {
+		return err
+	}
+
+	// Stage 2b: Concatenate ordered chunks directly into CMAF HLS fMP4.
+	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
+		return fmt.Errorf("transcode: scratch quota check before CMAF packaging: %w", err)
+	}
+
+	pkgDir := filepath.Join(jobDir, "cmaf")
+	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
+		return fmt.Errorf("transcode: create cmaf output dir: %w", err)
+	}
+
+	chunksConcatPath := filepath.Join(jobDir, "chunks_concat.txt")
+	if err := writeConcatList(chunksConcatPath, chunkOutputs); err != nil {
+		return fmt.Errorf("transcode: write chunk concat list: %w", err)
+	}
+
+	gopSec := w.cfg.SVTAV1GOPSeconds
+	if gopSec <= 0 {
+		gopSec = 4
+	}
+	playlistPath := filepath.Join(pkgDir, "playlist.m3u8")
+	segPattern := filepath.Join(pkgDir, "seg_%06d.m4s")
+
+	pkgArgs := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "concat", "-safe", "0", "-i", chunksConcatPath,
+		"-c", "copy",
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(gopSec),
+		"-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_flags", "independent_segments",
+		"-hls_segment_filename", segPattern,
+		playlistPath,
+	}
+	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, pkgArgs); err != nil {
+		return fmt.Errorf("transcode: CMAF fMP4 packaging failed: %w", err)
+	}
+
+	// Purge intermediate chunk MP4s immediately to reclaim tmpfs before upload.
+	for _, cp := range chunkOutputs {
+		_ = os.Remove(cp)
+	}
+
+	playlistBytes, err := os.ReadFile(playlistPath)
+	if err != nil {
+		return fmt.Errorf("transcode: read packaged playlist.m3u8: %w", err)
+	}
+
+	av1Index, err := ParsePackagedPlaylist(
+		playlistBytes,
+		archive.ID.String(),
+		archive.Width,
+		archive.Height,
+		fps,
+		func(filename string) (int64, error) {
+			st, statErr := os.Stat(filepath.Join(pkgDir, filename))
+			if statErr != nil {
+				return 0, statErr
+			}
+			return st.Size(), nil
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("transcode: parse packaged playlist.m3u8: %w", err)
+	}
+
+	// Mandatory Verification Gate: ffprobe init.mp4 + seg_000000.m4s (and last segment) + total duration parity.
+	expectedDurationMS := segIdx.TotalDurationMS
+	if expectedDurationMS <= 0 {
+		expectedDurationMS = archive.DurationMS
+	}
+	if err := w.verifyPackagedCMAF(ctx, jobDir, pkgDir, av1Index, archive.Width, archive.Height, expectedDurationMS); err != nil {
+		return fmt.Errorf("transcode: mandatory AV1 verification gate failed: %w", err)
+	}
+
+	_ = w.store.UpdateTranscodeProgress(ctx, job.ID, len(chunks), len(chunks), 94)
+
+	var avgVMAF *float32
+	if w.cfg.TranscodeSampleVMAF {
+		if score, vErr := w.samplePackagedVMAF(ctx, jobDir, pkgDir, av1Index, segIdx, isFMP4Source, sourceInitPath); vErr != nil {
+			w.logger.Warn("sampled VMAF verification failed (non-fatal)", "job_id", job.ID, "err", vErr)
+		} else if score > 0 {
+			s32 := float32(score)
+			avgVMAF = &s32
+		}
+	}
+
+	// Upload CMAF fMP4 assets to MinIO under archives/{id}/av1/.
+	av1Prefix := fmt.Sprintf("archives/%s/av1", archive.ID)
+	initKey := av1Prefix + "/init.mp4"
+	playlistKey := av1Prefix + "/playlist.m3u8"
+	segIndexKey := av1Prefix + "/segments.json"
+
+	initLocalPath := filepath.Join(pkgDir, "init.mp4")
+	initSize, err := w.storage.PutFile(ctx, initKey, initLocalPath, "video/mp4")
+	if err != nil {
+		return fmt.Errorf("transcode: upload init.mp4: %w", err)
+	}
+
+	segsSize, err := w.uploadSegmentsConcurrent(ctx, pkgDir, av1Index.Segments, cmafUploadConcurrency)
+	if err != nil {
+		return fmt.Errorf("transcode: upload CMAF segments: %w", err)
+	}
+
+	playlistSize, err := w.storage.PutFile(ctx, playlistKey, playlistPath, "application/vnd.apple.mpegurl")
+	if err != nil {
+		return fmt.Errorf("transcode: upload playlist.m3u8: %w", err)
+	}
+
+	if err := w.storage.PutSegmentIndex(ctx, segIndexKey, av1Index); err != nil {
+		return fmt.Errorf("transcode: upload av1 segments.json: %w", err)
+	}
+
+	// Stage 3: Verify HEAD on playlist.m3u8 and segments.json before atomic DB promotion.
+	if _, err := w.storage.Head(ctx, playlistKey); err != nil {
+		return fmt.Errorf("transcode: HEAD verification failed for %q: %w", playlistKey, err)
+	}
+	segIndexInfo, err := w.storage.Head(ctx, segIndexKey)
+	if err != nil {
+		return fmt.Errorf("transcode: HEAD verification failed for %q: %w", segIndexKey, err)
+	}
+
+	archivedSizeBytes := initSize + segsSize + playlistSize + segIndexInfo.Size
+
+	if err := w.store.PromoteAV1(ctx, db.PromoteAV1Params{
+		ArchiveID:         archive.ID,
+		JobID:             job.ID,
+		HLSAV1Key:         playlistKey,
+		SegmentIndexKey:   segIndexKey,
+		ArchivedSizeBytes: archivedSizeBytes,
+		AvgVMAF:           avgVMAF,
+	}); err != nil {
+		return fmt.Errorf("transcode: atomic DB promotion to AV1 failed: %w", err)
+	}
+
+	w.logger.Info("promoted archive to AV1",
+		"job_id", job.ID,
+		"archive_id", archive.ID,
+		"segments", len(av1Index.Segments),
+		"archived_bytes", archivedSizeBytes,
+		"source_bytes", archive.SourceSizeBytes,
+		"elapsed", time.Since(startTime).Round(time.Second),
+	)
+	return nil
+}
+
+func (w *Worker) encodeChunksParallel(
+	ctx context.Context,
+	job *db.TranscodeJob,
+	chunks []ChunkPlan,
+	jobDir string,
+	isFMP4Source bool,
+	sourceInitPath string,
+	preset int,
+	fps float64,
+) ([]string, error) {
+	workerCount := w.cfg.TranscodeWorkers
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	if workerCount > len(chunks) {
+		workerCount = len(chunks)
+	}
+
+	outputs := make([]string, len(chunks))
+	for i := range chunks {
+		outputs[i] = filepath.Join(jobDir, fmt.Sprintf("chunk_%05d.mp4", i))
+	}
+
+	poolCtx, poolCancel := context.WithCancel(ctx)
+	defer poolCancel()
+
+	workCh := make(chan ChunkPlan, len(chunks))
+	for _, ch := range chunks {
+		workCh <- ch
+	}
+	close(workCh)
+
+	var (
+		wg          sync.WaitGroup
+		errOnce     sync.Once
+		firstErr    error
+		doneCounter atomic.Int64
+	)
+
+	for workerIdx := 0; workerIdx < workerCount; workerIdx++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ch := range workCh {
+				if poolCtx.Err() != nil {
+					return
+				}
+
+				if err := w.encodeSingleChunk(poolCtx, ch, jobDir, outputs[ch.Index], isFMP4Source, sourceInitPath, preset, fps); err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("transcode: chunk %d (profile=%s): %w", ch.Index, ch.Profile.Name, err)
+						poolCancel()
+					})
+					return
+				}
+
+				done := int(doneCounter.Add(1))
+				pct := int16((done * 90) / len(chunks))
+				if pct > 90 {
+					pct = 90
+				}
+				if err := w.store.UpdateTranscodeProgress(poolCtx, job.ID, len(chunks), done, pct); err != nil && poolCtx.Err() == nil {
+					w.logger.Warn("failed to update chunk progress", "job_id", job.ID, "chunks_done", done, "err", err)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return outputs, nil
+}
+
+func (w *Worker) encodeSingleChunk(
+	ctx context.Context,
+	ch ChunkPlan,
+	jobDir string,
+	outMP4 string,
+	isFMP4Source bool,
+	sourceInitPath string,
+	preset int,
+	fps float64,
+) error {
+	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
+		return fmt.Errorf("scratch quota check: %w", err)
+	}
+
+	chunkDir := filepath.Join(jobDir, fmt.Sprintf("c_%05d", ch.Index))
+	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+		return fmt.Errorf("mkdir chunk scratch %q: %w", chunkDir, err)
+	}
+	// Always delete source segment scratch immediately once this chunk finishes or fails.
+	defer func() {
+		_ = os.RemoveAll(chunkDir)
+	}()
+
+	localSegs, err := downloadSegmentsConcurrent(ctx, w.storage, ch.Segments, chunkDir, chunkDownloadConc)
+	if err != nil {
+		return fmt.Errorf("download chunk segments: %w", err)
+	}
+
+	var inputPath string
+	if isFMP4Source {
+		inputPath = filepath.Join(chunkDir, "input.mp4")
+		sources := make([]string, 0, len(localSegs)+1)
+		sources = append(sources, sourceInitPath)
+		sources = append(sources, localSegs...)
+		if err := concatFilesBinary(inputPath, sources...); err != nil {
+			return fmt.Errorf("concat fmp4 chunk input: %w", err)
+		}
+	} else {
+		inputPath = filepath.Join(chunkDir, "list.txt")
+		if err := writeConcatList(inputPath, localSegs); err != nil {
+			return fmt.Errorf("write chunk concat list: %w", err)
+		}
+	}
+
+	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, ch.Profile, preset, fps, w.cfg)
+	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args); err != nil {
+		return fmt.Errorf("ffmpeg libsvtav1 encode: %w", err)
+	}
+	return nil
+}
+
+// buildSVTAV1ChunkArgs constructs the exact FFmpeg command line for a single archival SVT-AV1 chunk.
+// It applies ZERO scaling filters, locks identical 10-bit BT.709 colorimetry and closed GOP keyint
+// across every chunk for shared init.mp4 compatibility, and copies AAC-LC audio untouched.
+func buildSVTAV1ChunkArgs(
+	inputPath string,
+	outMP4 string,
+	isFMP4Source bool,
+	prof Profile,
+	preset int,
+	fps float64,
+	cfg config.Config,
+) []string {
+	if fps <= 0 {
+		fps = 60.0
+	}
+	gopSec := cfg.SVTAV1GOPSeconds
+	if gopSec <= 0 {
+		gopSec = 4
+	}
+	roundedFPS := int(math.Round(fps))
+	if roundedFPS < 1 {
+		roundedFPS = 60
+	}
+	keyint := roundedFPS * gopSec
+
+	lp := cfg.SVTAV1LP
+	if lp < 0 {
+		lp = 2
+	}
+
+	svtParams := fmt.Sprintf(
+		"tune=0:scm=%d:fast-decode=1:film-grain=0:keyint=%d:irefresh-type=2:scd=1:lp=%d:pin=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=tv",
+		prof.SCM,
+		keyint,
+		lp,
+	)
+
+	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
+	if isFMP4Source {
+		args = append(args, "-i", inputPath)
+	} else {
+		args = append(args, "-f", "concat", "-safe", "0", "-i", inputPath)
+	}
+
+	args = append(args,
+		"-map", "0:v:0",
+		"-map", "0:a:0",
+		"-pix_fmt", "yuv420p10le",
+		"-c:v", "libsvtav1",
+		"-preset", strconv.Itoa(preset),
+		"-crf", strconv.Itoa(prof.CRF),
+		"-svtav1-params", svtParams,
+		"-c:a", "copy",
+	)
+
+	if !isFMP4Source {
+		args = append(args, "-bsf:a", "aac_adtstoasc")
+	}
+
+	args = append(args, "-movflags", "+faststart", outMP4)
+	return args
+}
+
+func (w *Worker) verifyPackagedCMAF(
+	ctx context.Context,
+	jobDir string,
+	pkgDir string,
+	av1Index *storage.SegmentIndex,
+	expectedWidth int,
+	expectedHeight int,
+	expectedTotalDurationMS int64,
+) error {
+	if av1Index == nil || len(av1Index.Segments) == 0 {
+		return fmt.Errorf("packaged CMAF index has no segments")
+	}
+
+	initPath := filepath.Join(pkgDir, "init.mp4")
+	initInfo, err := os.Stat(initPath)
+	if err != nil {
+		return fmt.Errorf("missing init.mp4: %w", err)
+	}
+	if initInfo.Size() == 0 {
+		return fmt.Errorf("init.mp4 is empty")
+	}
+
+	firstSegFile := filepath.Base(av1Index.Segments[0].Key)
+	verifyFirstPath := filepath.Join(jobDir, "verify_first.mp4")
+	defer func() { _ = os.Remove(verifyFirstPath) }()
+
+	if err := concatFilesBinary(verifyFirstPath, initPath, filepath.Join(pkgDir, firstSegFile)); err != nil {
+		return fmt.Errorf("assemble first probe sample: %w", err)
+	}
+
+	if _, err := VerifyAV1Output(
+		ctx,
+		w.cfg.FFprobeBin,
+		verifyFirstPath,
+		expectedWidth,
+		expectedHeight,
+		av1Index.Segments[0].DurationMS,
+	); err != nil {
+		return fmt.Errorf("first segment probe: %w", err)
+	}
+
+	// Also verify the final segment when there are multiple segments to catch mid-stream drift.
+	if len(av1Index.Segments) > 1 {
+		lastSeg := av1Index.Segments[len(av1Index.Segments)-1]
+		lastSegFile := filepath.Base(lastSeg.Key)
+		verifyLastPath := filepath.Join(jobDir, "verify_last.mp4")
+		defer func() { _ = os.Remove(verifyLastPath) }()
+
+		if err := concatFilesBinary(verifyLastPath, initPath, filepath.Join(pkgDir, lastSegFile)); err != nil {
+			return fmt.Errorf("assemble final probe sample: %w", err)
+		}
+		if _, err := VerifyAV1Output(ctx, w.cfg.FFprobeBin, verifyLastPath, expectedWidth, expectedHeight, 0); err != nil {
+			return fmt.Errorf("final segment probe: %w", err)
+		}
+	}
+
+	// Verify total packaged duration against expected archive duration.
+	if err := ValidateDurationParity(av1Index.TotalDurationMS, expectedTotalDurationMS); err != nil {
+		return fmt.Errorf("packaged playlist total duration: %w", err)
+	}
+
+	return nil
+}
+
+func (w *Worker) uploadSegmentsConcurrent(
+	ctx context.Context,
+	pkgDir string,
+	segs []storage.SegmentEntry,
+	concurrency int,
+) (int64, error) {
+	if len(segs) == 0 {
+		return 0, nil
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(segs) {
+		concurrency = len(segs)
+	}
+
+	upCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan storage.SegmentEntry, len(segs))
+	for _, s := range segs {
+		jobs <- s
+	}
+	close(jobs)
+
+	var (
+		wg         sync.WaitGroup
+		errOnce    sync.Once
+		firstErr   error
+		totalBytes atomic.Int64
+	)
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for seg := range jobs {
+				if upCtx.Err() != nil {
+					return
+				}
+				localPath := filepath.Join(pkgDir, filepath.Base(seg.Key))
+				n, err := w.storage.PutFile(upCtx, seg.Key, localPath, "video/iso.segment")
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("upload %q: %w", seg.Key, err)
+						cancel()
+					})
+					return
+				}
+				totalBytes.Add(n)
+			}
+		}()
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return totalBytes.Load(), nil
+}
+
+// samplePackagedVMAF measures sampled VMAF on the first packaged CMAF segment against
+// the corresponding source slice when TranscodeSampleVMAF is enabled.
+func (w *Worker) samplePackagedVMAF(
+	ctx context.Context,
+	jobDir string,
+	pkgDir string,
+	av1Index *storage.SegmentIndex,
+	srcIdx *storage.SegmentIndex,
+	isFMP4Source bool,
+	sourceInitPath string,
+) (float64, error) {
+	if len(av1Index.Segments) == 0 || len(srcIdx.Segments) == 0 {
+		return 0, fmt.Errorf("empty segment list")
+	}
+
+	sampleDir := filepath.Join(jobDir, "vmaf_sample")
+	if err := os.MkdirAll(sampleDir, 0o750); err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.RemoveAll(sampleDir) }()
+
+	// Compare the first segment (typically 4s) for a lightweight post-encode quality sanity score.
+	seg := av1Index.Segments[0]
+	distPath := filepath.Join(sampleDir, "dist.mp4")
+	if err := concatFilesBinary(distPath, filepath.Join(pkgDir, "init.mp4"), filepath.Join(pkgDir, filepath.Base(seg.Key))); err != nil {
+		return 0, err
+	}
+
+	firstIdx, lastIdx, ok := srcIdx.FindOverlappingRange(0, seg.DurationMS+1000)
+	if !ok {
+		return 0, fmt.Errorf("no source segments overlapping sample window")
+	}
+	srcFiles, err := downloadSegmentsConcurrent(ctx, w.storage, srcIdx.Segments[firstIdx:lastIdx+1], sampleDir, 2)
+	if err != nil {
+		return 0, err
+	}
+
+	var refInput string
+	if isFMP4Source {
+		refInput = filepath.Join(sampleDir, "ref.mp4")
+		sources := append([]string{sourceInitPath}, srcFiles...)
+		if err := concatFilesBinary(refInput, sources...); err != nil {
+			return 0, err
+		}
+	} else {
+		refList := filepath.Join(sampleDir, "ref.txt")
+		if err := writeConcatList(refList, srcFiles); err != nil {
+			return 0, err
+		}
+		refInput = filepath.Join(sampleDir, "ref.mp4")
+		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, []string{
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-f", "concat", "-safe", "0", "-i", refList,
+			"-t", formatSecondsArg(seg.DurationMS),
+			"-c", "copy", "-bsf:a", "aac_adtstoasc",
+			refInput,
+		}); err != nil {
+			return 0, err
+		}
+	}
+
+	vmafJSONPath := filepath.Join(sampleDir, "vmaf.json")
+	stats, err := computeVMAF(ctx, w.cfg.FFmpegBin, distPath, refInput, vmafJSONPath, 4)
+	if err != nil {
+		return 0, err
+	}
+	return stats.Mean, nil
+}
+
+// ParsePackagedPlaylist parses a generated CMAF fMP4 HLS playlist.m3u8 into a storage.SegmentIndex.
+// sizeLookup may be nil (leaving SegmentEntry.Bytes as 0) or return the local file byte size for each filename.
+func ParsePackagedPlaylist(
+	playlistData []byte,
+	archiveID string,
+	width, height int,
+	fps float64,
+	sizeLookup func(filename string) (int64, error),
+) (*storage.SegmentIndex, error) {
+	if strings.TrimSpace(archiveID) == "" {
+		return nil, fmt.Errorf("archiveID is required")
+	}
+
+	prefix := fmt.Sprintf("archives/%s/av1/", archiveID)
+	var (
+		initURI        string
+		segments       []storage.SegmentEntry
+		pendingDurSec  float64
+		hasPendingDur  bool
+		pendingDiscont bool
+		cumSec         float64
+		prevEndMS      int64
+	)
+
+	scanner := bufio.NewScanner(bytes.NewReader(playlistData))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			switch {
+			case strings.HasPrefix(line, "#EXT-X-MAP:"):
+				uri := extractQuotedAttr(line, "URI")
+				if uri != "" {
+					initURI = uri
+				}
+			case strings.HasPrefix(line, "#EXTINF:"):
+				rest := strings.TrimPrefix(line, "#EXTINF:")
+				durPart, _, _ := strings.Cut(rest, ",")
+				durSec, err := strconv.ParseFloat(strings.TrimSpace(durPart), 64)
+				if err != nil || durSec < 0 || math.IsNaN(durSec) || math.IsInf(durSec, 0) {
+					return nil, fmt.Errorf("invalid #EXTINF duration in line %q", line)
+				}
+				pendingDurSec = durSec
+				hasPendingDur = true
+			case line == "#EXT-X-DISCONTINUITY":
+				pendingDiscont = true
+			}
+			continue
+		}
+
+		if !hasPendingDur {
+			return nil, fmt.Errorf("segment URI %q without preceding #EXTINF", line)
+		}
+
+		filename := filepath.Base(line)
+		var sizeBytes int64
+		if sizeLookup != nil {
+			sz, err := sizeLookup(filename)
+			if err != nil {
+				return nil, fmt.Errorf("stat segment %q: %w", filename, err)
+			}
+			sizeBytes = sz
+		}
+
+		cumSec += pendingDurSec
+		nextEndMS := int64(math.Round(cumSec * 1000))
+		durMS := nextEndMS - prevEndMS
+		if durMS < 0 {
+			durMS = 0
+		}
+
+		segments = append(segments, storage.SegmentEntry{
+			Seq:           len(segments),
+			Key:           prefix + filename,
+			StartMS:       prevEndMS,
+			DurationMS:    durMS,
+			Bytes:         sizeBytes,
+			Discontinuity: pendingDiscont,
+		})
+
+		prevEndMS = nextEndMS
+		hasPendingDur = false
+		pendingDiscont = false
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan playlist: %w", err)
+	}
+
+	if initURI == "" {
+		return nil, fmt.Errorf("packaged playlist missing #EXT-X-MAP init URI")
+	}
+	if len(segments) == 0 {
+		return nil, fmt.Errorf("packaged playlist contains zero segments")
+	}
+
+	return &storage.SegmentIndex{
+		Version:         storage.SegmentIndexVersion,
+		ArchiveID:       archiveID,
+		Codec:           db.CodecAV1,
+		Container:       "fmp4",
+		Width:           width,
+		Height:          height,
+		FPS:             fps,
+		InitKey:         prefix + filepath.Base(initURI),
+		TotalDurationMS: prevEndMS,
+		Segments:        segments,
+	}, nil
+}
+
+func extractQuotedAttr(line, attr string) string {
+	needle := attr + `="`
+	idx := strings.Index(line, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := line[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
