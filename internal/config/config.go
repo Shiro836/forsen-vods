@@ -159,7 +159,7 @@ func Defaults() Config {
 		TranscodeEncoder:        "nvenc",
 		TranscodeWorkers:        12,
 		TranscodeChunkTargetSec: 90,
-		NVENCSlots:              []int{0, 0, 1},
+		NVENCSlots:              []int{0, 0, 0, 0, 1, 1},
 		NVENCPreset:             "p6",
 		NVENCTune:               "hq",
 		NVENCMultipass:          "qres",
