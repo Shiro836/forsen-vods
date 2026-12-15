@@ -171,6 +171,32 @@ func (s *Store) CreateArchiveLink(ctx context.Context, link ArchiveLink) (*Archi
 	return out, nil
 }
 
+// UpdateArchiveLinkSpan extends an existing archive link's end_ms/watched_ms (and optionally yt_start_sec)
+// when a live viewer returns to the same video within the hide/return merge window.
+func (s *Store) UpdateArchiveLinkSpan(ctx context.Context, id uuid.UUID, endMS, watchedMS int64, ytStartSec int) (*ArchiveLink, error) {
+	if endMS < 0 {
+		endMS = 0
+	}
+	if watchedMS < 0 {
+		watchedMS = 0
+	}
+	if ytStartSec < 0 {
+		ytStartSec = 0
+	}
+	query := `
+		UPDATE archive_links
+		SET end_ms = GREATEST(end_ms, $2),
+		    watched_ms = GREATEST(watched_ms, $3),
+		    yt_start_sec = CASE WHEN yt_start_sec = 0 AND $4 > 0 THEN $4 ELSE yt_start_sec END
+		WHERE id = $1
+		RETURNING ` + archiveLinkSelectColumns
+	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query, id, endMS, watchedMS, ytStartSec))
+	if err != nil {
+		return nil, fmt.Errorf("db: update archive link span %s: %w", id, err)
+	}
+	return out, nil
+}
+
 // GetArchiveLinkByID fetches a single archive link by UUID.
 func (s *Store) GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*ArchiveLink, error) {
 	query := `SELECT ` + archiveLinkSelectColumns + ` FROM archive_links WHERE id = $1`

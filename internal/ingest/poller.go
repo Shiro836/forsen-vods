@@ -68,6 +68,9 @@ type Manager struct {
 	eventBus atomic.Pointer[events.Bus]
 	jobSvc   atomic.Pointer[jobs.Service]
 
+	liveLinkObsMu sync.RWMutex
+	liveLinkObs   LiveLinkObserver
+
 	backfillRunning atomic.Bool
 }
 
@@ -118,6 +121,20 @@ func (m *Manager) SetEventBus(bus *events.Bus) {
 // stitch, and transcode batches.
 func (m *Manager) SetJobService(svc *jobs.Service) {
 	m.jobSvc.Store(svc)
+}
+
+// SetLiveLinkObserver wires an optional real-time link extractor invoked during live broadcasts.
+func (m *Manager) SetLiveLinkObserver(obs LiveLinkObserver) {
+	m.liveLinkObsMu.Lock()
+	m.liveLinkObs = obs
+	m.liveLinkObsMu.Unlock()
+}
+
+func (m *Manager) getLiveLinkObserver() LiveLinkObserver {
+	m.liveLinkObsMu.RLock()
+	obs := m.liveLinkObs
+	m.liveLinkObsMu.RUnlock()
+	return obs
 }
 
 func (m *Manager) publishLiveEvent(eventType string, snap LiveSnapshot) {
@@ -473,6 +490,22 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 		return fmt.Errorf("ingest: init live chat recorder: %w", err)
 	}
 
+	if stream != nil {
+		liveRec.SetCurrentGameName(stream.GameName)
+	}
+	if m.cfg.LinksExtractEnabled {
+		if obs := m.getLiveLinkObserver(); obs != nil {
+			if linkSess, lErr := obs.StartLiveSession(archive.ID, archive.Width, archive.Height); lErr != nil {
+				m.logger.Warn("failed to start live link tracker session",
+					"archive_id", archive.ID,
+					"err", lErr,
+				)
+			} else if linkSess != nil {
+				liveRec.SetLiveLinkSession(linkSess)
+			}
+		}
+	}
+
 	// Chat recorder uses its own lifecycle context so LiveRecorder can finish an in-flight
 	// segment on SIGTERM and stop/seal chat in strict order.
 	chatCtx, cancelChat := context.WithCancel(context.Background())
@@ -635,6 +668,7 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 
 func (m *Manager) recordLiveTelemetry(ctx context.Context, sess *activeSession, stream *twitch.Stream) {
 	offsetMS := sess.liveRec.CurrentOffsetMS()
+	sess.liveRec.SetCurrentGameName(stream.GameName)
 
 	m.activeMu.Lock()
 	changed := !sess.hasChapter || stream.GameID != sess.lastGameID || stream.Title != sess.lastTitle

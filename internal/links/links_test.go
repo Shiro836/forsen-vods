@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +14,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 )
 
 func TestParseYouTubeURL(t *testing.T) {
@@ -861,5 +869,298 @@ func TestUpscaleGrayRectBicubicWithTesseract(t *testing.T) {
 	}
 	if id != "dQw4w9WgXcQ" || startSec != 90 {
 		t.Errorf("OCR parsed id=%q startSec=%d (raw=%q), want dQw4w9WgXcQ startSec=90", id, startSec, ocrText)
+	}
+}
+
+func TestSpanCoalescerStreaming(t *testing.T) {
+	c := NewSpanCoalescer(4000, 300_000)
+
+	// Video A visible, then hidden for 30s, then reopened -> must stay open (nothing emitted yet).
+	for _, obs := range []Observation{
+		{OffsetMS: 0, YouTubeID: "videoAAAAAA"},
+		{OffsetMS: 2000, YouTubeID: "videoAAAAAA"},
+		{OffsetMS: 4000, YouTubeID: ""},
+		{OffsetMS: 30000, YouTubeID: ""},
+		{OffsetMS: 34000, YouTubeID: "videoAAAAAA"},
+		{OffsetMS: 36000, YouTubeID: "videoAAAAAA"},
+	} {
+		if seg := c.Push(obs); seg != nil {
+			t.Fatalf("unexpected early emission at %dms: %+v", obs.OffsetMS, seg)
+		}
+	}
+
+	// Switch to Video B -> Video A MUST be emitted immediately with full coalesced span [0..38000].
+	emittedA := c.Push(Observation{OffsetMS: 40000, YouTubeID: "videoBBBBBB"})
+	if emittedA == nil {
+		t.Fatal("expected Video A to emit immediately on switch to Video B")
+	}
+	if emittedA.YouTubeID != "videoAAAAAA" || emittedA.StartMS != 0 || emittedA.EndMS != 38000 || emittedA.WatchedMS != 38000 {
+		t.Fatalf("emittedA = %+v, want videoAAAAAA [0..38000]", emittedA)
+	}
+
+	// Video B visible for 6s, then hidden past hideMergeWindowMS (300s) -> emits automatically on empty frame.
+	if seg := c.Push(Observation{OffsetMS: 42000, YouTubeID: "videoBBBBBB"}); seg != nil {
+		t.Fatalf("unexpected emission: %+v", seg)
+	}
+	if seg := c.Push(Observation{OffsetMS: 44000, YouTubeID: "videoBBBBBB"}); seg != nil {
+		t.Fatalf("unexpected emission: %+v", seg)
+	}
+	if seg := c.Push(Observation{OffsetMS: 100000, YouTubeID: ""}); seg != nil {
+		t.Fatalf("unexpected emission inside hide window: %+v", seg)
+	}
+	emittedB := c.Push(Observation{OffsetMS: 400000, YouTubeID: ""})
+	if emittedB == nil {
+		t.Fatal("expected Video B to emit after empty frames exceeded hideMergeWindowMS")
+	}
+	if emittedB.YouTubeID != "videoBBBBBB" || emittedB.StartMS != 40000 || emittedB.EndMS != 46000 {
+		t.Fatalf("emittedB = %+v, want videoBBBBBB [40000..46000]", emittedB)
+	}
+
+	// Flash <4s followed by Flush must be discarded.
+	if seg := c.Push(Observation{OffsetMS: 410000, YouTubeID: "flash111111"}); seg != nil {
+		t.Fatalf("unexpected emission: %+v", seg)
+	}
+	if seg := c.Flush(); seg != nil {
+		t.Fatalf("expected <4s flash to be discarded on Flush, got %+v", seg)
+	}
+}
+
+type fakeLiveLinkStore struct {
+	mu      sync.Mutex
+	links   []db.ArchiveLink
+	updates int
+}
+
+func (f *fakeLiveLinkStore) ListArchiveLinks(_ context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []db.ArchiveLink
+	for _, l := range f.links {
+		if l.ArchiveID == archiveID {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeLiveLinkStore) CreateArchiveLink(_ context.Context, link db.ArchiveLink) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	link.ID = uuid.New()
+	f.links = append(f.links, link)
+	cp := link
+	return &cp, nil
+}
+
+func (f *fakeLiveLinkStore) UpdateArchiveLinkSpan(_ context.Context, id uuid.UUID, endMS, watchedMS int64, ytStartSec int) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.links {
+		if f.links[i].ID == id {
+			if endMS > f.links[i].EndMS {
+				f.links[i].EndMS = endMS
+			}
+			if watchedMS > f.links[i].WatchedMS {
+				f.links[i].WatchedMS = watchedMS
+			}
+			if f.links[i].YTStartSec == 0 && ytStartSec > 0 {
+				f.links[i].YTStartSec = ytStartSec
+			}
+			f.updates++
+			cp := f.links[i]
+			return &cp, nil
+		}
+	}
+	return nil, db.ErrNotFound
+}
+
+func TestLiveSessionSwitchHideReopenAndCategoryExit(t *testing.T) {
+	// Mock YouTube Data API v3 server returning metadata for Video A (r-OLXiI9y8s) and Video B (dQw4w9WgXcQ).
+	ytSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ids := strings.Split(r.URL.Query().Get("id"), ",")
+		type item struct {
+			ID      string `json:"id"`
+			Snippet struct {
+				Title        string `json:"title"`
+				ChannelTitle string `json:"channelTitle"`
+				ChannelID    string `json:"channelId"`
+			} `json:"snippet"`
+			ContentDetails struct {
+				Duration string `json:"duration"`
+			} `json:"contentDetails"`
+		}
+		var resp struct {
+			Items []item `json:"items"`
+		}
+		for _, id := range ids {
+			switch id {
+			case "r-OLXiI9y8s":
+				var it item
+				it.ID = id
+				it.Snippet.Title = "Video Alpha"
+				it.Snippet.ChannelTitle = "AlphaChannel"
+				it.Snippet.ChannelID = "UC_ALPHA"
+				it.ContentDetails.Duration = "PT1M8S"
+				resp.Items = append(resp.Items, it)
+			case "dQw4w9WgXcQ":
+				var it item
+				it.ID = id
+				it.Snippet.Title = "Video Beta"
+				it.Snippet.ChannelTitle = "BetaChannel"
+				it.Snippet.ChannelID = "UC_BETA"
+				it.ContentDetails.Duration = "PT3M33S"
+				resp.Items = append(resp.Items, it)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer ytSrv.Close()
+
+	cfg := config.Defaults()
+	cfg.TmpDir = t.TempDir()
+	cfg.YouTubeAPIKey = "test-key"
+	cfg.LinksMinPresenceSec = 4
+	cfg.LinksHideMergeWindowSec = 300
+
+	bus := events.NewBus()
+	defer bus.Close()
+	linkEvCh := bus.Subscribe(context.Background(), events.TopicLinks)
+
+	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ext.SetEventBus(bus)
+	ext.Resolver.apiBaseURL = ytSrv.URL + "/videos"
+
+	// Encode the synthetic OCR text in the first byte of each strip frame so StripTracker
+	// detects pixel changes cleanly and returns deterministic URLs without invoking Tesseract.
+	var (
+		ocrMu     sync.Mutex
+		nextLabel = map[byte]string{
+			10: "youtube.com/watch?v=r-OLXiI9y8s",
+			20: "", // hidden
+			30: "youtube.com/watch?v=r-OLXil9y8s", // homoglyph l instead of I
+			40: "youtube.com/watch?v=dQw4w9WgXcQ",
+		}
+		currentTag byte
+	)
+	ext.OCRFunc = func(_ context.Context, imagePath string) (string, error) {
+		if strings.HasSuffix(imagePath, "ocr_tab.png") {
+			return "Video", nil
+		}
+		ocrMu.Lock()
+		tag := currentTag
+		ocrMu.Unlock()
+		return nextLabel[tag], nil
+	}
+
+	fakeStore := &fakeLiveLinkStore{}
+	archiveID := uuid.New()
+	extractStrip := func(_ context.Context, tsBytes []byte, layout StripLayout) ([]byte, error) {
+		tag := tsBytes[0]
+		ocrMu.Lock()
+		currentTag = tag
+		ocrMu.Unlock()
+		buf := make([]byte, layout.FrameBytes())
+		for i := range buf {
+			buf[i] = tag
+		}
+		return buf, nil
+	}
+
+	sess, err := ext.startLiveSessionWithStore(archiveID, 1920, 1080, fakeStore, extractStrip)
+	if err != nil {
+		t.Fatalf("startLiveSessionWithStore failed: %v", err)
+	}
+
+	// 1. Video A visible -> hidden -> reopened -> still open, 0 links persisted yet.
+	sess.OnSegment(0, 2000, []byte{10}, "Just Chatting")
+	sess.OnSegment(2000, 2000, []byte{10}, "Just Chatting")
+	sess.OnSegment(4000, 2000, []byte{20}, "Just Chatting")
+	sess.OnSegment(20000, 2000, []byte{10}, "Just Chatting")
+	sess.OnSegment(22000, 2000, []byte{10}, "Just Chatting")
+
+	// Give worker a moment to process and confirm nothing emitted yet.
+	time.Sleep(60 * time.Millisecond)
+	fakeStore.mu.Lock()
+	countBeforeSwitch := len(fakeStore.links)
+	fakeStore.mu.Unlock()
+	if countBeforeSwitch != 0 {
+		t.Fatalf("expected 0 links before switch (hidden+reopened), got %d", countBeforeSwitch)
+	}
+
+	// 2. Switch to Video B -> Video A MUST appear immediately & emit SSE links.updated.
+	sess.OnSegment(26000, 2000, []byte{40}, "Just Chatting")
+	sess.OnSegment(28000, 2000, []byte{40}, "Just Chatting")
+
+	select {
+	case evt := <-linkEvCh:
+		if evt.Type != events.LinksUpdated {
+			t.Fatalf("SSE event type = %q, want %q", evt.Type, events.LinksUpdated)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE links.updated on link switch")
+	}
+
+	fakeStore.mu.Lock()
+	if len(fakeStore.links) != 1 || fakeStore.links[0].YouTubeID != "r-OLXiI9y8s" || fakeStore.links[0].WatchedMS != 24000 {
+		t.Fatalf("after switch: links = %+v, want 1 link r-OLXiI9y8s watched=24000", fakeStore.links)
+	}
+	fakeStore.mu.Unlock()
+
+	// 3. Switch game category out of Just Chatting -> Video B MUST flush immediately!
+	sess.OnSegment(32000, 2000, []byte{40}, "League of Legends")
+	select {
+	case evt := <-linkEvCh:
+		if evt.Type != events.LinksUpdated {
+			t.Fatalf("SSE event type = %q, want %q", evt.Type, events.LinksUpdated)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE links.updated on leaving Just Chatting")
+	}
+
+	// 4. Re-enter Just Chatting later with homoglyph I/l variant of Video B -> wait, test homoglyph on Video A:
+	// First verify we have both Video A and Video B cleanly persisted.
+	sess.Close(true)
+
+	fakeStore.mu.Lock()
+	defer fakeStore.mu.Unlock()
+	if len(fakeStore.links) != 2 {
+		t.Fatalf("final links count = %d, want 2: %+v", len(fakeStore.links), fakeStore.links)
+	}
+	if fakeStore.links[1].YouTubeID != "dQw4w9WgXcQ" || fakeStore.links[1].StartMS != 26000 || fakeStore.links[1].EndMS != 30000 {
+		t.Fatalf("second link = %+v, want dQw4w9WgXcQ [26000..30000]", fakeStore.links[1])
+	}
+}
+
+func TestExtractSingleKeyframeStripFFmpeg(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	// Generate a 2-second 1920x1080 MPEG-TS segment in memory.
+	genCmd := exec.Command(
+		ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi",
+		"-i", "color=c=0x808080:s=1920x1080:r=30:d=1",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+		"-f", "mpegts", "pipe:1",
+	)
+	tsBytes, err := genCmd.Output()
+	if err != nil {
+		t.Fatalf("ffmpeg generate synthetic ts failed: %v", err)
+	}
+	if len(tsBytes) == 0 {
+		t.Fatal("generated empty ts segment")
+	}
+
+	layout := NewStripLayout(1920, 1080)
+	strip, err := ExtractSingleKeyframeStrip(context.Background(), ffmpegPath, tsBytes, layout)
+	if err != nil {
+		t.Fatalf("ExtractSingleKeyframeStrip failed: %v", err)
+	}
+	if len(strip) != layout.FrameBytes() {
+		t.Fatalf("strip len = %d, want %d", len(strip), layout.FrameBytes())
 	}
 }

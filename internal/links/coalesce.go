@@ -30,129 +30,171 @@ type RawSegment struct {
 	TabTitleHint string
 }
 
-// CoalesceObservations walks time-sorted keyframe observations and coalesces them
-// into clean viewing spans:
-//   - If the same YouTubeID disappears (empty observations) and reappears within
-//     hideMergeWindowMS with no different YouTubeID in between, both appearances
-//     coalesce seamlessly into ONE span [first_seen .. last_seen + step].
-//   - If a different YouTubeID appears, the previous span is closed cleanly and
-//     a new span begins.
-//   - Each finalized span extends EndMS by one sample step (2000ms) from its last
-//     visible observation (clamped so it never overlaps the next video's StartMS),
-//     and spans with WatchedMS < minPresenceMS are filtered out.
-func CoalesceObservations(obs []Observation, minPresenceMS, hideMergeWindowMS int64) []RawSegment {
-	if len(obs) == 0 {
-		return nil
-	}
+type activeSpan struct {
+	youtubeID     string
+	startMS       int64
+	lastVisibleMS int64
+	ytStartSec    int
+	tabTitleHint  string
+}
+
+// SpanCoalescer is a streaming state machine that coalesces time-ordered keyframe
+// Observations into finalized RawSegments. It is shared by both offline VOD scanning
+// (CoalesceObservations) and live stream link tracking (LiveSession).
+//
+// Finalization rules (preventing premature duplicates when a video is temporarily hidden
+// and reopened):
+//   - While the same YouTubeID stays visible or reappears within hideMergeWindowMS
+//     with no different YouTubeID in between, the span remains open and extends.
+//   - When a different YouTubeID appears, the previous span is finalized and emitted
+//     immediately, and a new span opens.
+//   - When empty observations advance past hideMergeWindowMS since the last visible
+//     frame of the open span, the open span is finalized and emitted.
+//   - Flush finalizes and emits any remaining open span (e.g. leaving Just Chatting
+//     or stream end).
+type SpanCoalescer struct {
+	minPresenceMS     int64
+	hideMergeWindowMS int64
+	cur               *activeSpan
+}
+
+// NewSpanCoalescer constructs a streaming SpanCoalescer with the given debounce
+// minimum presence duration and hide/return merge window.
+func NewSpanCoalescer(minPresenceMS, hideMergeWindowMS int64) *SpanCoalescer {
 	if minPresenceMS <= 0 {
 		minPresenceMS = 4000
 	}
 	if hideMergeWindowMS < 0 {
 		hideMergeWindowMS = 0
 	}
+	return &SpanCoalescer{
+		minPresenceMS:     minPresenceMS,
+		hideMergeWindowMS: hideMergeWindowMS,
+	}
+}
 
-	sorted := make([]Observation, len(obs))
-	copy(sorted, obs)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].OffsetMS < sorted[j].OffsetMS
-	})
+func (c *SpanCoalescer) closeCurrent(nextVideoStartMS int64) *RawSegment {
+	if c.cur == nil {
+		return nil
+	}
+	cur := c.cur
+	c.cur = nil
 
-	type activeSpan struct {
-		youtubeID     string
-		startMS       int64
-		lastVisibleMS int64
-		ytStartSec    int
-		tabTitleHint  string
+	endMS := cur.lastVisibleMS + defaultSampleStepMS
+	if nextVideoStartMS >= 0 && endMS > nextVideoStartMS {
+		endMS = nextVideoStartMS
+	}
+	if endMS < cur.startMS {
+		endMS = cur.startMS
+	}
+	watchedMS := endMS - cur.startMS
+	if watchedMS < c.minPresenceMS {
+		return nil
+	}
+	return &RawSegment{
+		YouTubeID:    cur.youtubeID,
+		StartMS:      cur.startMS,
+		EndMS:        endMS,
+		WatchedMS:    watchedMS,
+		YTStartSec:   cur.ytStartSec,
+		TabTitleHint: cur.tabTitleHint,
+	}
+}
+
+// Push feeds a single chronologically-ordered Observation into the coalescer and
+// returns a finalized RawSegment if this observation closed the previous span.
+func (c *SpanCoalescer) Push(o Observation) *RawSegment {
+	id := strings.TrimSpace(o.YouTubeID)
+	if id == "" {
+		// Hidden / fullscreen / non-YouTube frame; keep cur open while within
+		// hideMergeWindowMS so returning to the same video merges seamlessly.
+		if c.cur != nil {
+			curEndMS := c.cur.lastVisibleMS + defaultSampleStepMS
+			if o.OffsetMS-curEndMS > c.hideMergeWindowMS {
+				return c.closeCurrent(-1)
+			}
+		}
+		return nil
 	}
 
-	var (
-		cur *activeSpan
-		out []RawSegment
-	)
-
-	flush := func(nextVideoStartMS int64) {
-		if cur == nil {
-			return
-		}
-		endMS := cur.lastVisibleMS + defaultSampleStepMS
-		if nextVideoStartMS >= 0 && endMS > nextVideoStartMS {
-			endMS = nextVideoStartMS
-		}
-		if endMS < cur.startMS {
-			endMS = cur.startMS
-		}
-		watchedMS := endMS - cur.startMS
-		if watchedMS >= minPresenceMS {
-			out = append(out, RawSegment{
-				YouTubeID:    cur.youtubeID,
-				StartMS:      cur.startMS,
-				EndMS:        endMS,
-				WatchedMS:    watchedMS,
-				YTStartSec:   cur.ytStartSec,
-				TabTitleHint: cur.tabTitleHint,
-			})
-		}
-		cur = nil
-	}
-
-	for _, o := range sorted {
-		id := strings.TrimSpace(o.YouTubeID)
-		if id == "" {
-			// Hidden / fullscreen / non-YouTube frame; keep cur open in case the same video returns.
-			continue
-		}
-
-		if cur == nil {
-			cur = &activeSpan{
-				youtubeID:     id,
-				startMS:       o.OffsetMS,
-				lastVisibleMS: o.OffsetMS,
-				ytStartSec:    o.YTStartSec,
-				tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
-			}
-			continue
-		}
-
-		if id == cur.youtubeID {
-			curEndMS := cur.lastVisibleMS + defaultSampleStepMS
-			gapMS := o.OffsetMS - curEndMS
-			if gapMS <= hideMergeWindowMS {
-				// Same video stayed visible or returned from hide/fullscreen within merge window.
-				if o.OffsetMS > cur.lastVisibleMS {
-					cur.lastVisibleMS = o.OffsetMS
-				}
-				if hint := strings.TrimSpace(o.TabTitleHint); len(hint) > len(cur.tabTitleHint) {
-					cur.tabTitleHint = hint
-				}
-				if cur.ytStartSec == 0 && o.YTStartSec > 0 {
-					cur.ytStartSec = o.YTStartSec
-				}
-				continue
-			}
-			// Gap exceeded hideMergeWindowMS: finalize previous span and start a fresh one.
-			flush(o.OffsetMS)
-			cur = &activeSpan{
-				youtubeID:     id,
-				startMS:       o.OffsetMS,
-				lastVisibleMS: o.OffsetMS,
-				ytStartSec:    o.YTStartSec,
-				tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
-			}
-			continue
-		}
-
-		// Different video ID appeared: close previous span cleanly and open new span.
-		flush(o.OffsetMS)
-		cur = &activeSpan{
+	if c.cur == nil {
+		c.cur = &activeSpan{
 			youtubeID:     id,
 			startMS:       o.OffsetMS,
 			lastVisibleMS: o.OffsetMS,
 			ytStartSec:    o.YTStartSec,
 			tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
 		}
+		return nil
 	}
 
-	flush(-1)
+	if id == c.cur.youtubeID {
+		curEndMS := c.cur.lastVisibleMS + defaultSampleStepMS
+		gapMS := o.OffsetMS - curEndMS
+		if gapMS <= c.hideMergeWindowMS {
+			// Same video stayed visible or returned from hide/fullscreen within merge window.
+			if o.OffsetMS > c.cur.lastVisibleMS {
+				c.cur.lastVisibleMS = o.OffsetMS
+			}
+			if hint := strings.TrimSpace(o.TabTitleHint); len(hint) > len(c.cur.tabTitleHint) {
+				c.cur.tabTitleHint = hint
+			}
+			if c.cur.ytStartSec == 0 && o.YTStartSec > 0 {
+				c.cur.ytStartSec = o.YTStartSec
+			}
+			return nil
+		}
+		// Gap exceeded hideMergeWindowMS: finalize previous span and start a fresh one.
+		emitted := c.closeCurrent(o.OffsetMS)
+		c.cur = &activeSpan{
+			youtubeID:     id,
+			startMS:       o.OffsetMS,
+			lastVisibleMS: o.OffsetMS,
+			ytStartSec:    o.YTStartSec,
+			tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
+		}
+		return emitted
+	}
+
+	// Different video ID appeared: close previous span cleanly and open new span.
+	emitted := c.closeCurrent(o.OffsetMS)
+	c.cur = &activeSpan{
+		youtubeID:     id,
+		startMS:       o.OffsetMS,
+		lastVisibleMS: o.OffsetMS,
+		ytStartSec:    o.YTStartSec,
+		tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
+	}
+	return emitted
+}
+
+// Flush finalizes and returns any open span (or nil if none meets minPresenceMS).
+func (c *SpanCoalescer) Flush() *RawSegment {
+	return c.closeCurrent(-1)
+}
+
+// CoalesceObservations walks time-sorted keyframe observations and coalesces them
+// into clean viewing spans using SpanCoalescer.
+func CoalesceObservations(obs []Observation, minPresenceMS, hideMergeWindowMS int64) []RawSegment {
+	if len(obs) == 0 {
+		return nil
+	}
+	sorted := make([]Observation, len(obs))
+	copy(sorted, obs)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].OffsetMS < sorted[j].OffsetMS
+	})
+
+	c := NewSpanCoalescer(minPresenceMS, hideMergeWindowMS)
+	var out []RawSegment
+	for _, o := range sorted {
+		if seg := c.Push(o); seg != nil {
+			out = append(out, *seg)
+		}
+	}
+	if seg := c.Flush(); seg != nil {
+		out = append(out, *seg)
+	}
 	return out
 }
 

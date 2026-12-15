@@ -248,6 +248,14 @@ func (a *ingestWebAdapter) TriggerExtractLinksBatch(ctx context.Context, archive
 	return a.mgr.EnqueueExtractLinksBatch(ctx, archiveID, fullVOD, createdBy)
 }
 
+type liveLinkObserverAdapter struct {
+	ext *links.Extractor
+}
+
+func (a liveLinkObserverAdapter) StartLiveSession(archiveID uuid.UUID, width, height int) (ingest.LiveLinkSession, error) {
+	return a.ext.StartLiveSession(archiveID, width, height)
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -379,6 +387,7 @@ func runServe(args []string) error {
 	ingestMgr.SetJobService(jobSvc)
 	ingestMgr.RegisterJobHandlers(jobPool, transcodeWorker)
 	ingestMgr.RegisterLinkExtractorHandler(jobPool, linkExtractor)
+	ingestMgr.SetLiveLinkObserver(liveLinkObserverAdapter{ext: linkExtractor})
 
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	defer cancelDaemon()

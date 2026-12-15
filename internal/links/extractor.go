@@ -364,8 +364,7 @@ func (e *Extractor) ExtractArchiveLinks(
 		}
 	}()
 
-	urlRect := scaledCropRect(segIdx.Width, segIdx.Height, urlCropX, urlCropY, urlCropW, urlCropH)
-	tabRect := scaledCropRect(segIdx.Width, segIdx.Height, tabCropX, tabCropY, tabCropW, tabCropH)
+	layout := NewStripLayout(segIdx.Width, segIdx.Height)
 
 	var (
 		allObs           []Observation
@@ -384,7 +383,7 @@ func (e *Extractor) ExtractArchiveLinks(
 			}
 		}
 
-		chunkObs, kf, chg, err := e.scanChunk(ctx, workDir, chunkIdx, segIdx, chunk, urlRect, tabRect)
+		chunkObs, kf, chg, err := e.scanChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
 		if err != nil {
 			_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
 			return nil, err
@@ -398,15 +397,7 @@ func (e *Extractor) ExtractArchiveLinks(
 		}
 	}
 
-	minPresenceMS := int64(e.cfg.LinksMinPresenceSec) * 1000
-	if minPresenceMS <= 0 {
-		minPresenceMS = 4000
-	}
-	hideMergeWindowMS := int64(e.cfg.LinksHideMergeWindowSec) * 1000
-	if hideMergeWindowMS < 0 {
-		hideMergeWindowMS = 0
-	}
-
+	minPresenceMS, hideMergeWindowMS := e.coalesceParams()
 	rawSegments := CoalesceObservations(allObs, minPresenceMS, hideMergeWindowMS)
 
 	// Resolve each coalesced segment against YouTube Data API v3 / oEmbed (with homoglyph expansion).
@@ -416,50 +407,11 @@ func (e *Extractor) ExtractArchiveLinks(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cacheKey := seg.YouTubeID + "\x00" + seg.TabTitleHint
-		meta, cached := metaCache[cacheKey]
-		if !cached {
-			var resolveErr error
-			meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, seg.YouTubeID, seg.TabTitleHint)
-			if resolveErr != nil {
-				e.logger.Warn("links youtube resolve failed",
-					"archive_id", archiveID,
-					"raw_id", seg.YouTubeID,
-					"error", resolveErr,
-				)
-				continue
-			}
-			metaCache[cacheKey] = meta
-		}
-		if meta == nil {
+		resolved, ok := e.resolveAndMirrorSegment(ctx, archiveID, seg, metaCache)
+		if !ok {
 			continue
 		}
-
-		thumbKey, thumbErr := e.mirrorYouTubeThumbnail(ctx, meta.ID, meta.ThumbnailURL)
-		if thumbErr != nil {
-			e.logger.Warn("links failed to mirror youtube thumbnail",
-				"archive_id", archiveID,
-				"youtube_id", meta.ID,
-				"error", thumbErr,
-			)
-		}
-
-		resolvedLinks = append(resolvedLinks, db.ArchiveLink{
-			ArchiveID:    archiveID,
-			Kind:         db.LinkKindYouTube,
-			Source:       db.LinkSourceAuto,
-			YouTubeID:    meta.ID,
-			URL:          "https://www.youtube.com/watch?v=" + meta.ID,
-			Title:        meta.Title,
-			ChannelName:  meta.ChannelName,
-			ChannelURL:   meta.ChannelURL,
-			ThumbnailKey: thumbKey,
-			StartMS:      seg.StartMS,
-			EndMS:        seg.EndMS,
-			WatchedMS:    seg.WatchedMS,
-			YTDurationMS: meta.DurationMS,
-			YTStartSec:   seg.YTStartSec,
-		})
+		resolvedLinks = append(resolvedLinks, resolved)
 	}
 
 	// Deduplicate adjacent segments that resolved to the exact same verified YouTube ID
@@ -708,14 +660,89 @@ type ocrFrameResult struct {
 	tabTitleHint string
 }
 
+func (e *Extractor) coalesceParams() (minPresenceMS, hideMergeWindowMS int64) {
+	minPresenceMS = int64(e.cfg.LinksMinPresenceSec) * 1000
+	if minPresenceMS <= 0 {
+		minPresenceMS = 4000
+	}
+	hideMergeWindowMS = int64(e.cfg.LinksHideMergeWindowSec) * 1000
+	if hideMergeWindowMS < 0 {
+		hideMergeWindowMS = 0
+	}
+	return minPresenceMS, hideMergeWindowMS
+}
+
+// resolveAndMirrorSegment resolves a coalesced RawSegment via YouTubeResolver (using metaCache),
+// mirrors its thumbnail to MinIO, and builds a ready-to-persist db.ArchiveLink.
+// Shared cleanly by both offline ExtractArchiveLinks and live LiveSession.
+func (e *Extractor) resolveAndMirrorSegment(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	seg RawSegment,
+	metaCache map[string]*VideoMeta,
+) (db.ArchiveLink, bool) {
+	if e.Resolver == nil {
+		return db.ArchiveLink{}, false
+	}
+	cacheKey := seg.YouTubeID + "\x00" + seg.TabTitleHint
+	meta, cached := metaCache[cacheKey]
+	if !cached {
+		var resolveErr error
+		meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, seg.YouTubeID, seg.TabTitleHint)
+		if resolveErr != nil {
+			e.logger.Warn("links youtube resolve failed",
+				"archive_id", archiveID,
+				"raw_id", seg.YouTubeID,
+				"error", resolveErr,
+			)
+			return db.ArchiveLink{}, false
+		}
+		if metaCache != nil {
+			metaCache[cacheKey] = meta
+		}
+	}
+	if meta == nil {
+		return db.ArchiveLink{}, false
+	}
+
+	var thumbKey string
+	if e.storage != nil {
+		var thumbErr error
+		thumbKey, thumbErr = e.mirrorYouTubeThumbnail(ctx, meta.ID, meta.ThumbnailURL)
+		if thumbErr != nil {
+			e.logger.Warn("links failed to mirror youtube thumbnail",
+				"archive_id", archiveID,
+				"youtube_id", meta.ID,
+				"error", thumbErr,
+			)
+		}
+	}
+
+	return db.ArchiveLink{
+		ArchiveID:    archiveID,
+		Kind:         db.LinkKindYouTube,
+		Source:       db.LinkSourceAuto,
+		YouTubeID:    meta.ID,
+		URL:          "https://www.youtube.com/watch?v=" + meta.ID,
+		Title:        meta.Title,
+		ChannelName:  meta.ChannelName,
+		ChannelURL:   meta.ChannelURL,
+		ThumbnailKey: thumbKey,
+		StartMS:      seg.StartMS,
+		EndMS:        seg.EndMS,
+		WatchedMS:    seg.WatchedMS,
+		YTDurationMS: meta.DurationMS,
+		YTStartSec:   seg.YTStartSec,
+	}, true
+}
+
 func (e *Extractor) scanChunk(
 	ctx context.Context,
 	workDir string,
 	chunkIdx int,
 	segIdx *storage.SegmentIndex,
 	chunk scanWindow,
-	urlRect cropRect,
-	tabRect cropRect,
+	layout StripLayout,
 ) ([]Observation, int, int, error) {
 	firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(chunk.StartMS, chunk.EndMS)
 	if !ok {
@@ -746,19 +773,8 @@ func (e *Extractor) scanChunk(
 	leadSec := float64(leadMS) / 1000.0
 	durSec := float64(durMS) / 1000.0
 
-	stripRect := computeStripRect(segIdx.Width, segIdx.Height, urlRect, tabRect)
-	relURLRect := cropRect{
-		X: urlRect.X - stripRect.X,
-		Y: urlRect.Y - stripRect.Y,
-		W: urlRect.W,
-		H: urlRect.H,
-	}
-	relTabRect := cropRect{
-		X: tabRect.X - stripRect.X,
-		Y: tabRect.Y - stripRect.Y,
-		W: tabRect.W,
-		H: tabRect.H,
-	}
+	stripRect := layout.StripRect
+	relURLRect := layout.RelURLRect
 
 	// Single FFmpeg pass: stream 0.5 fps keyframe-only gray top-chrome strip covering both URL bar and tab title.
 	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=gray", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
@@ -859,49 +875,10 @@ func (e *Extractor) scanChunk(
 		if err := ctx.Err(); err != nil {
 			return nil, 0, 0, err
 		}
-
-		urlImg, err := upscaleGrayRectBicubic(pt.stripBuf, stripRect.W, stripRect.H, relURLRect, ocrUpscaleFactor)
-		if err != nil {
-			logOCRWarn("links url upscale failed", pt.offsetMS, err)
-			pt.stripBuf = nil
-			continue
-		}
-		if err := writeGrayPNG(urlPNG, urlImg); err != nil {
-			logOCRWarn("links url png write failed", pt.offsetMS, err)
-			pt.stripBuf = nil
-			continue
-		}
-
-		urlText, err := e.OCRFunc(ctx, urlPNG)
-		if err != nil {
-			logOCRWarn("links url ocr failed", pt.offsetMS, err)
-			pt.stripBuf = nil
-			continue
-		}
-
-		ytID, ytStartSec, ok := ParseYouTubeURL(urlText)
-		if !ok {
-			pt.stripBuf = nil
-			continue
-		}
-
-		var tabHint string
-		if tabImg, tabScaleErr := upscaleGrayRectBicubic(pt.stripBuf, stripRect.W, stripRect.H, relTabRect, ocrUpscaleFactor); tabScaleErr != nil {
-			logOCRWarn("links tab upscale failed", pt.offsetMS, tabScaleErr)
-		} else if tabWriteErr := writeGrayPNG(tabPNG, tabImg); tabWriteErr != nil {
-			logOCRWarn("links tab png write failed", pt.offsetMS, tabWriteErr)
-		} else if tabText, tabErr := e.OCRFunc(ctx, tabPNG); tabErr != nil {
-			logOCRWarn("links tab ocr failed", pt.offsetMS, tabErr)
-		} else {
-			tabHint = strings.TrimSpace(tabText)
-		}
-
+		pointResults[i] = ocrStripFrame(ctx, pt.stripBuf, layout, urlPNG, tabPNG, e.OCRFunc, func(msg string, err error) {
+			logOCRWarn(msg, pt.offsetMS, err)
+		})
 		pt.stripBuf = nil
-		pointResults[i] = ocrFrameResult{
-			youtubeID:    ytID,
-			ytStartSec:   ytStartSec,
-			tabTitleHint: tabHint,
-		}
 	}
 
 	if ocrErrCount > maxOCRWarnsPerChunk {

@@ -55,6 +55,18 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("ingest: http %d (%s) for %s", e.StatusCode, e.Status, e.URL)
 }
 
+// LiveLinkSession receives committed live MPEG-TS segments asynchronously for
+// real-time YouTube reaction link extraction during Just Chatting.
+type LiveLinkSession interface {
+	OnSegment(offsetMS int64, durationMS int64, tsBytes []byte, gameName string)
+	Close(finalize bool)
+}
+
+// LiveLinkObserver creates a LiveLinkSession when a live recording archive starts.
+type LiveLinkObserver interface {
+	StartLiveSession(archiveID uuid.UUID, width, height int) (LiveLinkSession, error)
+}
+
 // LiveRecorderConfig configures a LiveRecorder instance.
 type LiveRecorderConfig struct {
 	Config              config.Config
@@ -103,6 +115,10 @@ type LiveRecorder struct {
 	stateMu       sync.RWMutex
 	state         string
 	onStateChange func(string)
+	gameMu        sync.RWMutex
+	currentGame   string
+	liveLinkMu    sync.Mutex
+	liveLinks     LiveLinkSession
 
 	// Recording session state (owned by Prepare/Run goroutine after Prepare returns).
 	archive                *db.Archive
@@ -174,6 +190,43 @@ func (r *LiveRecorder) SetOnStateChange(fn func(string)) {
 	r.stateMu.Lock()
 	r.onStateChange = fn
 	r.stateMu.Unlock()
+}
+
+// SetCurrentGameName updates the current Twitch game category for live link tracking.
+func (r *LiveRecorder) SetCurrentGameName(game string) {
+	r.gameMu.Lock()
+	r.currentGame = game
+	r.gameMu.Unlock()
+}
+
+// CurrentGameName returns the most recently observed Twitch game category.
+func (r *LiveRecorder) CurrentGameName() string {
+	r.gameMu.RLock()
+	g := r.currentGame
+	r.gameMu.RUnlock()
+	return g
+}
+
+// SetLiveLinkSession attaches an optional real-time link tracker to this live recorder.
+func (r *LiveRecorder) SetLiveLinkSession(sess LiveLinkSession) {
+	r.liveLinkMu.Lock()
+	r.liveLinks = sess
+	r.liveLinkMu.Unlock()
+}
+
+func (r *LiveRecorder) getLiveLinkSession() LiveLinkSession {
+	r.liveLinkMu.Lock()
+	s := r.liveLinks
+	r.liveLinkMu.Unlock()
+	return s
+}
+
+func (r *LiveRecorder) takeLiveLinkSession() LiveLinkSession {
+	r.liveLinkMu.Lock()
+	s := r.liveLinks
+	r.liveLinks = nil
+	r.liveLinkMu.Unlock()
+	return s
 }
 
 func (r *LiveRecorder) setState(st string) {
@@ -832,6 +885,9 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 		r.sourceSizeBytes += int64(len(data))
 		r.nextSeq++
 		r.recordedMS.Store(r.segIdx.TotalDurationMS)
+		if sess := r.getLiveLinkSession(); sess != nil {
+			sess.OnSegment(startMS, durMS, data, r.CurrentGameName())
+		}
 		committed++
 	}
 
@@ -1007,6 +1063,9 @@ func (r *LiveRecorder) flagAdWarningForID(archiveID uuid.UUID) {
 
 func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 	defer r.setState(StateOffline)
+	if sess := r.takeLiveLinkSession(); sess != nil {
+		sess.Close(true)
+	}
 
 	finCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	defer cancel()
@@ -1077,6 +1136,9 @@ func (r *LiveRecorder) finalizeStreamEnd() (LiveRunResult, error) {
 
 func (r *LiveRecorder) checkpointShutdown() (LiveRunResult, error) {
 	defer r.setState(StateOffline)
+	if sess := r.takeLiveLinkSession(); sess != nil {
+		sess.Close(false)
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), gracefulShutdownTimeout)
 	defer cancel()
