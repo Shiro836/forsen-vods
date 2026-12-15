@@ -470,8 +470,8 @@ function initPlayer() {
     const playing = !video.paused && !video.ended;
     container.classList.toggle('is-playing', playing);
     if (iconPlay && iconPause && playBtn) {
-      iconPlay.hidden = playing;
-      iconPause.hidden = !playing;
+      iconPlay.toggleAttribute('hidden', playing);
+      iconPause.toggleAttribute('hidden', !playing);
       playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     }
   }
@@ -479,8 +479,8 @@ function initPlayer() {
   function syncVolumeUI() {
     const muted = video.muted || video.volume === 0;
     if (iconVolOn && iconVolOff && muteBtn) {
-      iconVolOn.hidden = muted;
-      iconVolOff.hidden = !muted;
+      iconVolOn.toggleAttribute('hidden', muted);
+      iconVolOff.toggleAttribute('hidden', !muted);
       muteBtn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
     }
     if (volumeSlider) {
