@@ -59,18 +59,26 @@ func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (Backfi
 	}
 
 	vodID = strings.TrimSpace(vodID)
+	maxImports := limit
 	var videos []twitch.Video
 	if vodID != "" {
+		maxImports = 1
 		v, err := m.helix.GetVideoByID(ctx, vodID)
 		if err != nil {
 			return BackfillReport{}, fmt.Errorf("ingest: fetch twitch video %q: %w", vodID, err)
 		}
 		videos = []twitch.Video{*v}
 	} else {
-		if limit <= 0 {
-			limit = defaultBackfillLimit
+		if maxImports <= 0 {
+			maxImports = defaultBackfillLimit
 		}
-		fetched, err := m.helix.GetArchiveVideos(ctx, broadcasterID, limit)
+		// Fetch full recent Twitch archive list (Partner VODs are retained ~60 days)
+		// so skipping already-imported VODs still imports up to maxImports NEW VODs.
+		fetchLimit := 100
+		if maxImports*2 > fetchLimit {
+			fetchLimit = maxImports * 2
+		}
+		fetched, err := m.helix.GetArchiveVideos(ctx, broadcasterID, fetchLimit)
 		if err != nil {
 			return BackfillReport{}, fmt.Errorf("ingest: list archive videos: %w", err)
 		}
@@ -156,6 +164,9 @@ func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (Backfi
 
 		report.Imported++
 		report.ImportedIDs = append(report.ImportedIDs, archiveID)
+		if report.Imported >= maxImports {
+			break
+		}
 	}
 
 	m.logger.Info("backfill run complete",
