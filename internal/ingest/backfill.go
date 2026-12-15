@@ -363,16 +363,18 @@ func (m *Manager) backfillOneVOD(
 		)
 	}
 
-	// 8. Import historical VOD chat replay.
+	// 8. Import historical VOD chat replay via JustLog (raw IRCv3 logs with full tags).
+	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	chatChunks := 0
 	importer := chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
-	if _, chunks, chatErr := importer.ImportVODChat(ctx, archive.ID, video.ID, broadcasterID, m.gql); chatErr != nil {
+	if _, chunks, chatErr := importer.ImportFromJustLog(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, startedAt, endedAt, m.cfg.JustLogBaseURL); chatErr != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
 		}
-		m.logger.Warn("backfill: VOD chat import failed; finalizing video without chat replay",
+		m.logger.Warn("backfill: JustLog VOD chat import failed; finalizing video without chat replay",
 			"archive_id", archive.ID,
 			"twitch_vod_id", video.ID,
+			"justlog_url", m.cfg.JustLogBaseURL,
 			"err", chatErr,
 		)
 	} else {
@@ -380,7 +382,6 @@ func (m *Manager) backfillOneVOD(
 	}
 
 	// 9. Atomically transition archive to status='recorded' and enqueue transcode job when enabled.
-	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	if _, err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,

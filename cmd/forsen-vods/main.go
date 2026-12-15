@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -60,6 +61,8 @@ func run(args []string) int {
 		return exitOnErr(runMigrate(args[1:]))
 	case "backfill":
 		return exitOnErr(runBackfill(args[1:]))
+	case "import-chat":
+		return exitOnErr(runImportChat(args[1:]))
 	case "transcode":
 		return exitOnErr(runTranscode(args[1:]))
 	case "bench":
@@ -94,6 +97,7 @@ Commands:
   serve       Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
   migrate     Apply pending embedded PostgreSQL migrations and exit
   backfill    Import past Twitch archive VODs (1080p source, chapters, chat replay)
+  import-chat Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   transcode   Manually run sprite generation and SVT-AV1 transcode for one archive
   bench       Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
   reap        One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
@@ -121,6 +125,32 @@ func newLogger(levelStr string) *slog.Logger {
 
 func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+}
+
+func newTwitchHTTPClient(proxyRaw string) (*http.Client, error) {
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if p := strings.TrimSpace(proxyRaw); p != "" {
+		u, err := url.Parse(p)
+		if err != nil {
+			return nil, fmt.Errorf("parse TWITCH_PROXY_URL: %w", err)
+		}
+		transport.Proxy = http.ProxyURL(u)
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   45 * time.Second,
+	}, nil
 }
 
 // ingestWebAdapter bridges *ingest.Manager to web.IngestController, translating
@@ -293,9 +323,15 @@ func runServe(args []string) error {
 		logger.Warn("startup scratch cleanup reported errors", "err", err)
 	}
 
+	twitchHTTP, err := newTwitchHTTPClient(cfg.TwitchProxyURL)
+	if err != nil {
+		return fmt.Errorf("serve: init twitch http client: %w", err)
+	}
+
 	helixClient, err := twitch.NewHelixClient(twitch.HelixConfig{
 		ClientID:     cfg.TwitchClientID,
 		ClientSecret: cfg.TwitchClientSecret,
+		HTTPClient:   twitchHTTP,
 	})
 	if err != nil {
 		return fmt.Errorf("serve: init twitch helix client: %w", err)
@@ -305,6 +341,7 @@ func runServe(args []string) error {
 		ClientID:          cfg.TwitchGQLClientID,
 		TurboOAuthToken:   cfg.TwitchTurboOAuthToken,
 		AssertTurboAdFree: cfg.TwitchAssertTurboAdFree,
+		HTTPClient:        twitchHTTP,
 	})
 	if err != nil {
 		return fmt.Errorf("serve: init twitch gql client: %w", err)
@@ -327,6 +364,7 @@ func runServe(args []string) error {
 			transcodeWorker.Notify()
 		},
 	)
+	ingestMgr.SetHTTPClient(twitchHTTP)
 
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	defer cancelDaemon()
@@ -484,9 +522,15 @@ func runBackfill(args []string) error {
 		return fmt.Errorf("backfill: ensure minio bucket: %w", err)
 	}
 
+	twitchHTTP, err := newTwitchHTTPClient(cfg.TwitchProxyURL)
+	if err != nil {
+		return fmt.Errorf("backfill: init twitch http client: %w", err)
+	}
+
 	helixClient, err := twitch.NewHelixClient(twitch.HelixConfig{
 		ClientID:     cfg.TwitchClientID,
 		ClientSecret: cfg.TwitchClientSecret,
+		HTTPClient:   twitchHTTP,
 	})
 	if err != nil {
 		return fmt.Errorf("backfill: init twitch helix client: %w", err)
@@ -496,6 +540,7 @@ func runBackfill(args []string) error {
 		ClientID:          cfg.TwitchGQLClientID,
 		TurboOAuthToken:   cfg.TwitchTurboOAuthToken,
 		AssertTurboAdFree: false,
+		HTTPClient:        twitchHTTP,
 	})
 	if err != nil {
 		return fmt.Errorf("backfill: init twitch gql client: %w", err)
@@ -503,6 +548,7 @@ func runBackfill(args []string) error {
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	ingestMgr := ingest.NewManager(cfg, store, minioClient, helixClient, gqlClient, emoteMirror, logger, nil)
+	ingestMgr.SetHTTPClient(twitchHTTP)
 
 	report, err := ingestMgr.Backfill(ctx, *vodID, *limit)
 	enc := json.NewEncoder(os.Stdout)
@@ -521,6 +567,78 @@ func runBackfill(args []string) error {
 	if err != nil {
 		return fmt.Errorf("backfill: %w", err)
 	}
+	return nil
+}
+
+func runImportChat(args []string) error {
+	fs := flag.NewFlagSet("import-chat", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Archive UUID to import JustLog chat for (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	archiveID, err := uuid.Parse(strings.TrimSpace(*archiveIDStr))
+	if err != nil {
+		return fmt.Errorf("import-chat: invalid --archive-id: %w", err)
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns)
+	if err != nil {
+		return fmt.Errorf("import-chat: open database: %w", err)
+	}
+	defer store.Close()
+
+	minioClient, err := storage.New(cfg)
+	if err != nil {
+		return fmt.Errorf("import-chat: init minio: %w", err)
+	}
+
+	archive, err := store.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		return fmt.Errorf("import-chat: load archive %s: %w", archiveID, err)
+	}
+	endedAt := archive.StartedAt.Add(time.Duration(archive.DurationMS) * time.Millisecond)
+	if archive.EndedAt != nil && archive.EndedAt.After(archive.StartedAt) {
+		endedAt = *archive.EndedAt
+	}
+
+	twitchHTTP, err := newTwitchHTTPClient(cfg.TwitchProxyURL)
+	if err != nil {
+		return fmt.Errorf("import-chat: init twitch http client: %w", err)
+	}
+	helixClient, err := twitch.NewHelixClient(twitch.HelixConfig{
+		ClientID:     cfg.TwitchClientID,
+		ClientSecret: cfg.TwitchClientSecret,
+		HTTPClient:   twitchHTTP,
+	})
+	if err != nil {
+		return fmt.Errorf("import-chat: init helix client: %w", err)
+	}
+
+	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
+	importer := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
+	manifestKey, chunks, err := importer.ImportFromJustLog(
+		ctx,
+		archive.ID,
+		cfg.TwitchChannelLogin,
+		cfg.TwitchBroadcasterID,
+		archive.StartedAt,
+		endedAt,
+		cfg.JustLogBaseURL,
+	)
+	if err != nil {
+		return err
+	}
+	logger.Info("import-chat complete", "archive_id", archive.ID, "manifest_key", manifestKey, "chunks", chunks)
 	return nil
 }
 

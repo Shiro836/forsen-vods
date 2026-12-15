@@ -1,0 +1,277 @@
+package chat
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	DefaultJustLogBaseURL = "https://logs.ivr.fi"
+	justLogMaxLineBytes   = 1024 * 1024 // 1 MiB per IRC line
+)
+
+// ImportFromJustLog downloads raw IRCv3 channel logs from a JustLog instance (e.g. https://logs.ivr.fi)
+// covering [startedAt, endedAt] across UTC day boundaries, slices messages strictly to the VOD window,
+// snapshots 7TV/BTTV/FFZ/Twitch emotes & badges, writes 5-minute gzipped chunks + manifest.json to MinIO,
+// and updates archives.emote_manifest_key and chat_chunk_count in PostgreSQL.
+func (v *VODImporter) ImportFromJustLog(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	channel, broadcasterID string,
+	startedAt, endedAt time.Time,
+	baseURL string,
+) (manifestKey string, chunkCount int, err error) {
+	if archiveID == uuid.Nil {
+		return "", 0, errors.New("chat: archiveID is required")
+	}
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	if channel == "" {
+		return "", 0, errors.New("chat: channel is required")
+	}
+	if startedAt.IsZero() || endedAt.IsZero() || !endedAt.After(startedAt) {
+		return "", 0, fmt.Errorf("chat: invalid VOD window [%s, %s]", startedAt, endedAt)
+	}
+
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = DefaultJustLogBaseURL
+	}
+
+	bucketMS := v.bucketMS
+	if bucketMS <= 0 {
+		bucketMS = DefaultBucketMS
+	}
+
+	// 1. Snapshot channel/global emotes & Twitch badges.
+	manifest := NewManifest(bucketMS)
+	if v.mirror != nil {
+		snap, snapErr := v.mirror.SnapshotChannel(ctx, broadcasterID)
+		if snapErr != nil {
+			if ctx.Err() != nil {
+				return "", 0, ctx.Err()
+			}
+			v.logger.Warn("chat: justlog emote snapshot failed, continuing with empty manifest",
+				"archive_id", archiveID,
+				"broadcaster_id", broadcasterID,
+				"err", snapErr,
+			)
+		} else if snap != nil {
+			manifest.Merge(snap)
+		}
+	}
+
+	// 2. Iterate UTC calendar days covering [startedAt, endedAt].
+	startUTC := startedAt.UTC()
+	endUTC := endedAt.UTC()
+	startEpochMS := startUTC.UnixMilli()
+	endEpochMS := endUTC.UnixMilli()
+
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	if v.mirror != nil && v.mirror.httpClient != nil {
+		httpClient = v.mirror.httpClient
+	}
+
+	chunks := make(map[int][]Message)
+	seenTwitchEmotes := make(map[string]string) // emoteID -> emote code
+	maxChunkIdx := -1
+	totalMessages := 0
+
+	dayCursor := time.Date(startUTC.Year(), startUTC.Month(), startUTC.Day(), 0, 0, 0, 0, time.UTC)
+	lastDay := time.Date(endUTC.Year(), endUTC.Month(), endUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	for !dayCursor.After(lastDay) {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+
+		dayURL := fmt.Sprintf(
+			"%s/channel/%s/%04d/%02d/%02d?raw=1",
+			baseURL,
+			url.PathEscape(channel),
+			dayCursor.Year(),
+			int(dayCursor.Month()),
+			dayCursor.Day(),
+		)
+
+		dayCount, fetchErr := v.consumeJustLogDay(
+			ctx,
+			httpClient,
+			dayURL,
+			startEpochMS,
+			endEpochMS,
+			bucketMS,
+			chunks,
+			seenTwitchEmotes,
+			&maxChunkIdx,
+		)
+		if fetchErr != nil {
+			return "", 0, fmt.Errorf("chat: fetch justlog %s: %w", dayURL, fetchErr)
+		}
+		totalMessages += dayCount
+		dayCursor = dayCursor.AddDate(0, 0, 1)
+	}
+
+	// 3. Mirror any native Twitch emotes observed in logs.
+	v.mirrorSeenTwitchEmotes(ctx, seenTwitchEmotes, manifest)
+
+	// 4. Write all 5-minute gzipped chunks to MinIO (including empty gap chunks for O(1) seek).
+	if maxChunkIdx >= 0 {
+		chunkCount = maxChunkIdx + 1
+		for idx := 0; idx < chunkCount; idx++ {
+			msgs := chunks[idx]
+			if len(msgs) > 1 {
+				sort.SliceStable(msgs, func(i, j int) bool {
+					return msgs[i].OffsetMS < msgs[j].OffsetMS
+				})
+			}
+			if msgs == nil {
+				msgs = []Message{}
+			}
+			chunk := Chunk{
+				ChunkIndex: idx,
+				StartMS:    int64(idx) * bucketMS,
+				EndMS:      int64(idx+1) * bucketMS,
+				Messages:   msgs,
+			}
+			gz, encErr := EncodeChunkGzip(chunk)
+			if encErr != nil {
+				return "", 0, fmt.Errorf("chat: encode justlog chunk %d: %w", idx, encErr)
+			}
+			if v.store != nil {
+				key := ChunkKey(archiveID, idx)
+				if putErr := v.store.PutBytes(ctx, key, gz, "application/json", "gzip"); putErr != nil {
+					return "", 0, fmt.Errorf("chat: upload justlog chunk %s: %w", key, putErr)
+				}
+			}
+		}
+	}
+
+	// 5. Upload manifest.json and update archive metadata.
+	manifest.ChunkCount = chunkCount
+	manifest.BucketMS = bucketMS
+	manifestKey = ManifestKey(archiveID)
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return "", 0, fmt.Errorf("chat: marshal justlog manifest: %w", err)
+	}
+	if v.store != nil {
+		if err := v.store.PutBytes(ctx, manifestKey, manifestBytes, "application/json", ""); err != nil {
+			return "", 0, fmt.Errorf("chat: upload justlog manifest %s: %w", manifestKey, err)
+		}
+	}
+	if v.db != nil {
+		if err := v.db.UpdateArchiveEmoteManifest(ctx, archiveID, manifestKey, chunkCount); err != nil {
+			return "", 0, fmt.Errorf("chat: update archive emote manifest: %w", err)
+		}
+	}
+
+	v.logger.Info("chat: justlog VOD chat import completed",
+		"archive_id", archiveID,
+		"channel", channel,
+		"base_url", baseURL,
+		"messages", totalMessages,
+		"chunks", chunkCount,
+		"emotes", len(manifest.Emotes),
+		"badges", len(manifest.Badges),
+	)
+	return manifestKey, chunkCount, nil
+}
+
+func (v *VODImporter) consumeJustLogDay(
+	ctx context.Context,
+	httpClient *http.Client,
+	dayURL string,
+	startEpochMS, endEpochMS, bucketMS int64,
+	chunks map[int][]Message,
+	seenTwitchEmotes map[string]string,
+	maxChunkIdx *int,
+) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dayURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "forsen-vods/1.0")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), justLogMaxLineBytes)
+
+	count := 0
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		ircMsg := ParseIRCLine(line)
+		if ircMsg == nil {
+			continue
+		}
+		if ircMsg.Command != "PRIVMSG" && ircMsg.Command != "USERNOTICE" {
+			continue
+		}
+		tsRaw := strings.TrimSpace(ircMsg.Tags["tmi-sent-ts"])
+		if tsRaw == "" {
+			continue
+		}
+		tsMS, parseErr := strconv.ParseInt(tsRaw, 10, 64)
+		if parseErr != nil {
+			continue
+		}
+		if tsMS < startEpochMS || tsMS > endEpochMS {
+			continue
+		}
+
+		offsetMS := tsMS - startEpochMS
+		msg, ok := IRCMessageToChatMessage(ircMsg, offsetMS)
+		if !ok {
+			continue
+		}
+
+		idx := ChunkIndexForOffset(offsetMS, bucketMS)
+		chunks[idx] = append(chunks[idx], msg)
+		if idx > *maxChunkIdx {
+			*maxChunkIdx = idx
+		}
+		for _, te := range msg.TwitchEmotes {
+			if _, exists := seenTwitchEmotes[te.ID]; !exists {
+				code := ExtractEmoteCode(msg.Text, te.Start, te.End)
+				if code != "" {
+					seenTwitchEmotes[te.ID] = code
+				}
+			}
+		}
+		count++
+	}
+	if err := scanner.Err(); err != nil {
+		return count, fmt.Errorf("scan lines: %w", err)
+	}
+	return count, nil
+}

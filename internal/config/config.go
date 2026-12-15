@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -64,6 +65,7 @@ type Config struct {
 	TwitchTurboOAuthToken   string
 	TwitchAssertTurboAdFree bool
 	TwitchMinSourceHeight   int
+	TwitchProxyURL          string
 
 	// Live Capture & VOD Backfill
 	PollerIntervalSec   int
@@ -76,6 +78,7 @@ type Config struct {
 	ChatChunkDurationMS     int64
 	ChatTailFlushSec        int
 	EmoteRefreshIntervalMin int
+	JustLogBaseURL          string
 
 	// Post-Stream Processing (WebP Sprites & Chapter-Adaptive SVT-AV1)
 	TranscodeEnabled        bool
@@ -140,6 +143,7 @@ func Defaults() Config {
 		ChatChunkDurationMS:     300000,
 		ChatTailFlushSec:        20,
 		EmoteRefreshIntervalMin: 30,
+		JustLogBaseURL:          "https://logs.ivr.fi",
 		TranscodeEnabled:        true,
 		TranscodeWorkers:        12,
 		TranscodeChunkTargetSec: 90,
@@ -325,6 +329,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getStr("TWITCH_TURBO_OAUTH_TOKEN", &cfg.TwitchTurboOAuthToken)
 	getBool("TWITCH_ASSERT_TURBO_AD_FREE", &cfg.TwitchAssertTurboAdFree)
 	getInt("TWITCH_MIN_SOURCE_HEIGHT", &cfg.TwitchMinSourceHeight)
+	getStr("TWITCH_PROXY_URL", &cfg.TwitchProxyURL)
 
 	// Live Capture & Backfill
 	getInt("POLLER_INTERVAL_SEC", &cfg.PollerIntervalSec)
@@ -337,6 +342,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getInt64("CHAT_CHUNK_DURATION_MS", &cfg.ChatChunkDurationMS)
 	getInt("CHAT_TAIL_FLUSH_SEC", &cfg.ChatTailFlushSec)
 	getInt("EMOTE_REFRESH_INTERVAL_MIN", &cfg.EmoteRefreshIntervalMin)
+	getStr("JUSTLOG_BASE_URL", &cfg.JustLogBaseURL)
 
 	// Post-Stream Processing
 	getBool("TRANSCODE_ENABLED", &cfg.TranscodeEnabled)
@@ -465,6 +471,18 @@ func (c Config) Validate(mode Mode) error {
 		requireNonEmpty("TWITCH_CLIENT_ID", c.TwitchClientID)
 		requireNonEmpty("TWITCH_CLIENT_SECRET", c.TwitchClientSecret)
 		requireNonEmpty("TWITCH_GQL_CLIENT_ID", c.TwitchGQLClientID)
+		if p := strings.TrimSpace(c.TwitchProxyURL); p != "" {
+			u, err := url.Parse(p)
+			if err != nil || u.Host == "" {
+				errs = append(errs, fmt.Sprintf("TWITCH_PROXY_URL must be a valid proxy URL (e.g. http://host:port or socks5://host:port), got %q", p))
+			} else {
+				switch strings.ToLower(u.Scheme) {
+				case "http", "https", "socks5", "socks5h":
+				default:
+					errs = append(errs, fmt.Sprintf("TWITCH_PROXY_URL scheme must be http, https, socks5, or socks5h, got %q", u.Scheme))
+				}
+			}
+		}
 		if requireTurboToken {
 			if isProd && !c.TwitchAssertTurboAdFree {
 				errs = append(errs, "TWITCH_ASSERT_TURBO_AD_FREE must be true in production")

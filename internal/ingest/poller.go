@@ -105,6 +105,14 @@ func NewManager(
 	}
 }
 
+// SetHTTPClient overrides the HTTP client used for Usher/HLS requests (e.g. to route Twitch
+// traffic through TWITCH_PROXY_URL). Must be called before Run or Backfill.
+func (m *Manager) SetHTTPClient(c *http.Client) {
+	if c != nil {
+		m.httpClient = c
+	}
+}
+
 // LiveSnapshot returns a thread-safe snapshot of the current live recording state.
 func (m *Manager) LiveSnapshot() LiveSnapshot {
 	m.snapMu.RLock()
