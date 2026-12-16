@@ -3297,3 +3297,27 @@ func TestPaginationDisinheritAndScrollPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestVODWatchTopbarInsidePrimaryColumn(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{}, &fakeTranscode{})
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vod/"+archID.String(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vod/{id} status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	primaryIdx := strings.Index(body, `<div class="watch-primary">`)
+	topbarIdx := strings.Index(body, `<div class="watch-topbar">`)
+	playerIdx := strings.Index(body, `<section class="player-stage"`)
+	chatIdx := strings.Index(body, `<aside id="chat-sidebar"`)
+	if primaryIdx < 0 || topbarIdx < 0 || playerIdx < 0 || chatIdx < 0 {
+		t.Fatalf("missing expected watch layout containers: primary=%d topbar=%d player=%d chat=%d", primaryIdx, topbarIdx, playerIdx, chatIdx)
+	}
+	if !(primaryIdx < topbarIdx && topbarIdx < playerIdx && playerIdx < chatIdx) {
+		t.Errorf("watch-topbar must live inside watch-primary above player-stage so chat-sidebar aligns flush with viewport bottom (primary=%d topbar=%d player=%d chat=%d)", primaryIdx, topbarIdx, playerIdx, chatIdx)
+	}
+}

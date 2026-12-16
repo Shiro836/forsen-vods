@@ -35,20 +35,6 @@
 
 {{define "shell"}}
 <main id="main-content" class="watch-page-shell">
-  <div class="watch-topbar">
-    <nav class="watch-breadcrumb" aria-label="Breadcrumb">
-      <a class="watch-back-link" href="/vods">&larr; Back to VODs</a>
-    </nav>
-    <div class="watch-topbar-links">
-      <a class="watch-nav-link" href="/links">Links</a>
-      {{if and .User .User.IsMod}}
-      <a class="watch-nav-link" href="/mod">Mod Page</a>
-      {{end}}
-      {{if and .User .User.IsAdmin}}
-      <a class="watch-nav-link" href="/admin">Admin Page</a>
-      {{end}}
-    </div>
-  </div>
   {{block "content" .}}{{end}}
 </main>
 {{end}}
@@ -60,6 +46,20 @@
      hx-ext="sse"
      sse-connect="{{if eq .Archive.Status "recording"}}/sse?topic=archives,links,clips,chat&amp;archive_id={{.Archive.ID}}{{else}}/sse?topic=archives,links,clips&amp;archive_id={{.Archive.ID}}{{end}}">
   <div class="watch-primary">
+    <div class="watch-topbar">
+      <nav class="watch-breadcrumb" aria-label="Breadcrumb">
+        <a class="watch-back-link" href="/vods">&larr; Back to VODs</a>
+      </nav>
+      <div class="watch-topbar-links">
+        <a class="watch-nav-link" href="/links">Links</a>
+        {{if and .User .User.IsMod}}
+        <a class="watch-nav-link" href="/mod">Mod Page</a>
+        {{end}}
+        {{if and .User .User.IsAdmin}}
+        <a class="watch-nav-link" href="/admin">Admin Page</a>
+        {{end}}
+      </div>
+    </div>
     <section class="player-stage" aria-label="Video player">
       <div id="player-container" class="player-container" tabindex="0">
         <video id="vod-video"
