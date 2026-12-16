@@ -468,3 +468,109 @@ func TestPlanSpriteRuns(t *testing.T) {
 	}
 	_ = fmt.Sprint(plans)
 }
+
+func TestFilterVideoRunsSkipsTrailingAudioOnlyLiveSegment(t *testing.T) {
+	sig := "0f:0100,1b:0101,15:0102"
+	infos := map[string]mpegtsSegmentInfo{
+		"s0.ts": {Signature: sig, HasVideoPTS: true, FirstVideoPTS: 90000, HasAudioPTS: true, FirstAudioPTS: 90000},
+		"s1.ts": {Signature: sig, HasVideoPTS: true, FirstVideoPTS: 270000, HasAudioPTS: true, FirstAudioPTS: 270000},
+		// Trailing Twitch stream-end segment: valid PMT declaring H.264+AAC, 47 AAC packets, 0 H.264 packets.
+		"s2_audio_only.ts": {Signature: sig, HasVideoPTS: false, HasAudioPTS: true, FirstAudioPTS: 450000},
+		// Unparseable segment keeps NoVideo=false so it is never silently discarded as audio-only.
+		"s3_corrupt.ts": {Signature: ""},
+	}
+	inspect := func(p string) mpegtsSegmentInfo { return infos[p] }
+
+	runs := groupSegmentsForConcat([]string{"s0.ts", "s1.ts", "s2_audio_only.ts", "s3_corrupt.ts"}, []int64{2000, 2000, 1000, 2000}, inspect)
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 runs before filter, got %d: %+v", len(runs), runs)
+	}
+	if runs[0].NoVideo || !runs[1].NoVideo || runs[2].NoVideo {
+		t.Fatalf("unexpected NoVideo flags: run0=%v run1=%v run2=%v", runs[0].NoVideo, runs[1].NoVideo, runs[2].NoVideo)
+	}
+
+	valid, skipped := filterVideoRuns(runs)
+	if skipped != 1 || len(valid) != 2 {
+		t.Fatalf("filterVideoRuns = (%d valid, %d skipped), want (2, 1)", len(valid), skipped)
+	}
+	if len(valid[0].Paths) != 2 || valid[0].Paths[0] != "s0.ts" || valid[0].Paths[1] != "s1.ts" {
+		t.Fatalf("unexpected valid[0] paths: %v", valid[0].Paths)
+	}
+	if len(valid[1].Paths) != 1 || valid[1].Paths[0] != "s3_corrupt.ts" {
+		t.Fatalf("unexpected valid[1] paths: %v", valid[1].Paths)
+	}
+}
+
+func TestFFmpeg_EncodeLocalMPEGTSSegments_SkipsAudioOnlyTrailingSegment(t *testing.T) {
+	ffmpegPath, err1 := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err1 != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	goodSeg := filepath.Join(dir, "seg_good.ts")
+	audioOnlySeg := filepath.Join(dir, "seg_audio_only.ts")
+
+	if out, err := exec.CommandContext(ctx, ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+		"-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=2",
+		"-map", "0:a:0", "-map", "1:v:0",
+		"-c:a", "aac", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-shortest", "-f", "mpegts", goodSeg,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate good seg: %v (%s)", err, string(out))
+	}
+
+	// Audio-only trailing TS segment (valid PAT/PMT, AAC audio, zero video packets).
+	if out, err := exec.CommandContext(ctx, ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+		"-map", "0:a:0",
+		"-c:a", "aac", "-f", "mpegts", audioOnlySeg,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate audio-only seg: %v (%s)", err, string(out))
+	}
+
+	info := inspectMPEGTSSegment(audioOnlySeg)
+	if info.Signature == "" || info.HasVideoPTS || !info.HasAudioPTS {
+		t.Fatalf("expected valid audio-only TS info, got %+v", info)
+	}
+
+	cfg := config.Defaults()
+	cfg.FFmpegBin = ffmpegPath
+	cfg.FFprobeBin = ffprobePath
+	worker := &Worker{cfg: cfg}
+
+	chunkDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	outMP4 := filepath.Join(dir, "out.mp4")
+	prof := Profile{Name: ProfileNameReact, SCM: 1, CRF: 35}
+
+	// Trailing audio-only segment must be skipped cleanly instead of failing with EOF on 0:v:0.
+	if err := worker.encodeLocalMPEGTSSegments(ctx, 200, chunkDir, []string{goodSeg, audioOnlySeg}, []int64{2000, 1000}, outMP4, prof, 12, 30.0, -1); err != nil {
+		t.Fatalf("encodeLocalMPEGTSSegments failed with trailing audio-only segment: %v", err)
+	}
+
+	probe, err := ProbeFile(ctx, ffprobePath, outMP4)
+	if err != nil {
+		t.Fatalf("ProbeFile(out.mp4): %v", err)
+	}
+	if probe.VideoCodec != "av1" || probe.PixFmt != "yuv420p" || probe.AudioCodec != "aac" {
+		t.Fatalf("unexpected probe result: %+v", probe)
+	}
+
+	// Chunk consisting ONLY of audio-only segment(s) returns errChunkNoVideo cleanly.
+	onlyAudioDir := filepath.Join(dir, "work_only_audio")
+	if err := os.MkdirAll(onlyAudioDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	err = worker.encodeLocalMPEGTSSegments(ctx, 201, onlyAudioDir, []string{audioOnlySeg}, []int64{1000}, filepath.Join(dir, "unused.mp4"), prof, 12, 30.0, -1)
+	if err != errChunkNoVideo {
+		t.Fatalf("expected errChunkNoVideo for audio-only chunk, got %v", err)
+	}
+}

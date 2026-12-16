@@ -58,9 +58,19 @@ func (w *Worker) renderSpriteBatchLocal(
 		durationsMS[i] = seg.DurationMS
 	}
 
-	// Inspect PAT/PMT layout and PTS continuity so mixed-PID or PTS-reset boundaries
-	// inside a 25-minute sprite window never crash ffmpeg -f concat.
-	runs := groupSegmentsForConcat(localSegs, durationsMS, inspectMPEGTSSegment)
+	// Inspect PAT/PMT layout and PTS continuity so mixed-PID, PTS-reset, or audio-only
+	// trailing segments inside a 25-minute sprite window never crash ffmpeg -f concat.
+	runs, skippedNoVideo := filterVideoRuns(groupSegmentsForConcat(localSegs, durationsMS, inspectMPEGTSSegment))
+	if skippedNoVideo > 0 && w.logger != nil {
+		w.logger.Warn("sprite batch skipped MPEG-TS segment(s) with no video packets",
+			"batch", batchIdx,
+			"skipped_segments", skippedNoVideo,
+			"remaining_runs", len(runs),
+		)
+	}
+	if len(runs) == 0 {
+		return fmt.Errorf("sprite batch %d has no MPEG-TS segments with video packets", batchIdx)
+	}
 	if len(runs) == 1 {
 		if len(runs[0].Paths) == 1 {
 			args := buildSpriteFFmpegArgs(runs[0].Paths[0], outWebP, true, w.cfg.SpriteNVDECGPU, intervalSec, leadMS, durMS)

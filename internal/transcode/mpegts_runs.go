@@ -2,10 +2,31 @@ package transcode
 
 // segmentRun represents a contiguous slice of segments that share an identical
 // MPEG-TS stream layout and monotonic timestamps, safe for a single FFmpeg concat.
+// NoVideo is true when every segment in the run had a valid parsed PMT but zero
+// video PES PTS packets (e.g. Twitch audio-only trailing segment at live stream end).
 type segmentRun struct {
 	StartIdx int // inclusive index in the input slice
 	EndIdx   int // exclusive index in the input slice
 	Paths    []string
+	NoVideo  bool
+}
+
+// filterVideoRuns drops runs marked NoVideo (valid PMT, zero video PES packets)
+// and returns the remaining runs plus the count of skipped segments.
+func filterVideoRuns(runs []segmentRun) ([]segmentRun, int) {
+	if len(runs) == 0 {
+		return nil, 0
+	}
+	valid := make([]segmentRun, 0, len(runs))
+	skipped := 0
+	for _, r := range runs {
+		if r.NoVideo {
+			skipped += len(r.Paths)
+			continue
+		}
+		valid = append(valid, r)
+	}
+	return valid, skipped
 }
 
 func isPTSDiscontinuous(prevPTS, curPTS int64, prevDurMS int64) bool {
@@ -93,6 +114,7 @@ func groupSegmentsForConcat(
 				StartIdx: i,
 				EndIdx:   i + 1,
 				Paths:    []string{p},
+				NoVideo:  !info.HasVideoPTS,
 			}
 			prevInfo = info
 			prevDurMS = segDurMS
@@ -105,6 +127,7 @@ func groupSegmentsForConcat(
 				StartIdx: i,
 				EndIdx:   i + 1,
 				Paths:    []string{p},
+				NoVideo:  !info.HasVideoPTS,
 			}
 			prevInfo = info
 			prevDurMS = segDurMS

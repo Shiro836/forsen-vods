@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
+
+var errChunkNoVideo = errors.New("chunk contains no video packets")
 
 func (w *Worker) encodeChunksParallel(
 	ctx context.Context,
@@ -77,11 +80,21 @@ func (w *Worker) encodeChunksParallel(
 				}
 
 				if err := w.encodeSingleChunk(poolCtx, ch, jobDir, outputs[ch.Index], isFMP4Source, sourceInitPath, preset, fps, gpuIdx); err != nil {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("transcode: chunk %d (profile=%s): %w", ch.Index, ch.Profile.Name, err)
-						poolCancel()
-					})
-					return
+					if errors.Is(err, errChunkNoVideo) {
+						outputs[ch.Index] = ""
+						if w.logger != nil {
+							w.logger.Warn("skipping AV1 chunk with no video packets",
+								"chunk_index", ch.Index,
+								"segments", len(ch.Segments),
+							)
+						}
+					} else {
+						errOnce.Do(func() {
+							firstErr = fmt.Errorf("transcode: chunk %d (profile=%s): %w", ch.Index, ch.Profile.Name, err)
+							poolCancel()
+						})
+						return
+					}
 				}
 
 				done := int(doneCounter.Add(1))
@@ -100,7 +113,16 @@ func (w *Worker) encodeChunksParallel(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return outputs, nil
+	validOutputs := make([]string, 0, len(outputs))
+	for _, out := range outputs {
+		if out != "" {
+			validOutputs = append(validOutputs, out)
+		}
+	}
+	if len(validOutputs) == 0 {
+		return nil, fmt.Errorf("transcode: all %d chunks contained no video packets", len(chunks))
+	}
+	return validOutputs, nil
 }
 
 func (w *Worker) encodeSingleChunk(
@@ -166,7 +188,17 @@ func (w *Worker) encodeLocalMPEGTSSegments(
 	// Group MPEG-TS segments by PAT/PMT stream layout (including 0x15 timed_id3) and
 	// monotonic PES PTS so mixed-PID, stream-count, or PTS-reset boundaries never collide
 	// inside a single ffmpeg -f concat invocation.
-	runs := groupSegmentsForConcat(localSegs, durationsMS, inspectMPEGTSSegment)
+	runs, skippedNoVideo := filterVideoRuns(groupSegmentsForConcat(localSegs, durationsMS, inspectMPEGTSSegment))
+	if skippedNoVideo > 0 && w.logger != nil {
+		w.logger.Warn("skipping MPEG-TS segment(s) with no video packets",
+			"chunk_index", chunkIndex,
+			"skipped_segments", skippedNoVideo,
+			"remaining_runs", len(runs),
+		)
+	}
+	if len(runs) == 0 {
+		return errChunkNoVideo
+	}
 	if len(runs) == 1 {
 		if len(runs[0].Paths) == 1 {
 			return w.encodeChunkInput(ctx, runs[0].Paths[0], outMP4, false, false, prof, preset, fps, nvencGPU)
