@@ -56,13 +56,21 @@ export function createHlsController({
     dispatchAction({ type: 'LOAD_START' });
 
     if (window.Hls && window.Hls.isSupported()) {
-      hls = new window.Hls({
+      const hlsConfig = {
         startPosition,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         backBufferLength: 30,
         lowLatencyMode: false,
-      });
+      };
+      if (cfg.isLive) {
+        hlsConfig.xhrSetup = (xhr, url) => {
+          if (typeof url === 'string' && url.includes('.m3u8')) {
+            xhr.setRequestHeader('Cache-Control', 'no-cache');
+          }
+        };
+      }
+      hls = new window.Hls(hlsConfig);
       hls.loadSource(hlsUrl);
       hls.attachMedia(video);
 

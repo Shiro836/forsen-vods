@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -80,18 +81,35 @@ func hasRawTraversal(r *http.Request) bool {
 		strings.ContainsRune(raw, '\\')
 }
 
-func (s *Server) isMutableMediaKey(key string) (mutable bool, cacheControl string) {
+func (s *Server) isMutableMediaKey(ctx context.Context, key string) (mutable bool, cacheControl string) {
 	live := s.ingest.LiveState()
 	isLiveArchive := func(archiveID string) bool {
-		return live.State != "idle" && live.ArchiveID != "" && live.ArchiveID == archiveID
+		if live.State != "idle" && live.ArchiveID != "" {
+			return live.ArchiveID == archiveID
+		}
+		// During the brief startup window before live recovery attaches live_hls,
+		// consult Postgres so an active 'recording' archive never gets cached.
+		if s.db != nil {
+			if id, err := uuid.Parse(archiveID); err == nil {
+				if arch, err := s.db.GetArchiveByID(ctx, id); err == nil && arch != nil {
+					return arch.Status == db.StatusRecording
+				}
+			}
+		}
+		return false
 	}
 
 	if m := mediaArchiveStreamRe.FindStringSubmatch(key); m != nil {
 		archiveID := m[1]
+		codec := m[2]
 		filename := m[3]
 		if strings.HasSuffix(filename, ".m3u8") {
 			if isLiveArchive(archiveID) {
 				return true, "no-store"
+			}
+			// H.264 playlists remain mutable across restarts/stitching; always revalidate.
+			if codec == "h264" {
+				return true, "no-cache"
 			}
 			// Route through nocache prefix so post-stream AV1 switches are immediate.
 			return true, "public, max-age=3600"
@@ -135,7 +153,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mutable, cacheControl := s.isMutableMediaKey(key)
+	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
 	s.serveMinIOObject(w, r, key, mutable, cacheControl, "")
 }
 
@@ -153,7 +171,7 @@ func (s *Server) handleVODChatChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := fmt.Sprintf("archives/%s/chat/chunk_%04d.json.gz", archiveID.String(), chunkIdx)
-	mutable, cacheControl := s.isMutableMediaKey(key)
+	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
 	s.serveMinIOObject(w, r, key, mutable, cacheControl, "")
 }
 

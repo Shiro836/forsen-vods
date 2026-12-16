@@ -1027,6 +1027,60 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 	}
 }
 
+func TestMediaLiveCacheSafetyDuringStartupRecovery(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	recordingID := uuid.New()
+	offlineID := uuid.New()
+
+	fdb := &fakeDB{
+		archives: map[uuid.UUID]*db.Archive{
+			recordingID: {ID: recordingID, Status: db.StatusRecording, ActiveCodec: db.CodecH264},
+			offlineID:   {ID: offlineID, Status: db.StatusRecorded, ActiveCodec: db.CodecH264},
+		},
+	}
+	// Simulate the brief startup window before live_hls recovery attaches: LiveState is still idle.
+	ingest := &fakeIngest{state: LiveState{State: "idle"}}
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, ingest, &fakeTranscode{})
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		wantCache string
+	}{
+		{
+			name:      "recording h264 playlist stays no-store even when live state is idle",
+			path:      "/media/archives/" + recordingID.String() + "/h264/playlist.m3u8",
+			wantCache: "no-store",
+		},
+		{
+			name:      "recording chat chunk stays no-store even when live state is idle",
+			path:      "/vod/" + recordingID.String() + "/chat/0",
+			wantCache: "no-store",
+		},
+		{
+			name:      "offline h264 playlist uses no-cache revalidation",
+			path:      "/media/archives/" + offlineID.String() + "/h264/playlist.m3u8",
+			wantCache: "no-cache",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Errorf("GET %s Cache-Control = %q, want %q", tc.path, got, tc.wantCache)
+			}
+			if accel := rec.Header().Get("X-Accel-Redirect"); !strings.HasPrefix(accel, "/_minio_nocache/") {
+				t.Errorf("GET %s X-Accel-Redirect = %q, want /_minio_nocache/", tc.path, accel)
+			}
+		})
+	}
+}
+
 func testTwitchIDFor(login string) string {
 	return "tw-" + strings.ToLower(strings.TrimSpace(login))
 }
