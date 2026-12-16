@@ -397,31 +397,83 @@ func (w *Worker) encodeSingleChunk(
 		return fmt.Errorf("download chunk segments: %w", err)
 	}
 
-	var inputPath string
 	if isFMP4Source {
-		inputPath = filepath.Join(chunkDir, "input.mp4")
+		inputPath := filepath.Join(chunkDir, "input.mp4")
 		sources := make([]string, 0, len(localSegs)+1)
 		sources = append(sources, sourceInitPath)
 		sources = append(sources, localSegs...)
 		if err := concatFilesBinary(inputPath, sources...); err != nil {
 			return fmt.Errorf("concat fmp4 chunk input: %w", err)
 		}
-	} else {
-		inputPath = filepath.Join(chunkDir, "list.txt")
+		return w.encodeChunkInput(ctx, inputPath, outMP4, true, ch.Profile, preset, fps, nvencGPU)
+	}
+
+	// Group MPEG-TS segments by PAT/PMT stream signature so mixed-PID boundaries
+	// (e.g. a stream-copied stitch segment adjacent to raw Twitch TS) never collide
+	// inside a single ffmpeg -f concat invocation.
+	runs := groupSegmentsBySignature(localSegs, detectMPEGTSStreamSignature)
+	if len(runs) <= 1 {
+		inputPath := filepath.Join(chunkDir, "list.txt")
 		if err := writeConcatList(inputPath, localSegs); err != nil {
 			return fmt.Errorf("write chunk concat list: %w", err)
 		}
+		return w.encodeChunkInput(ctx, inputPath, outMP4, false, ch.Profile, preset, fps, nvencGPU)
 	}
 
+	w.logger.Info("chunk contains mixed MPEG-TS stream layouts; encoding uniform runs separately",
+		"chunk_index", ch.Index,
+		"runs", len(runs),
+		"segments", len(localSegs),
+	)
+	partMP4s := make([]string, len(runs))
+	for i, run := range runs {
+		listPath := filepath.Join(chunkDir, fmt.Sprintf("list_part_%03d.txt", i))
+		if err := writeConcatList(listPath, run); err != nil {
+			return fmt.Errorf("write chunk part %d concat list: %w", i, err)
+		}
+		partMP4 := filepath.Join(chunkDir, fmt.Sprintf("part_%03d.mp4", i))
+		if err := w.encodeChunkInput(ctx, listPath, partMP4, false, ch.Profile, preset, fps, nvencGPU); err != nil {
+			return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
+		}
+		partMP4s[i] = partMP4
+	}
+
+	partsListPath := filepath.Join(chunkDir, "parts_concat.txt")
+	if err := writeConcatList(partsListPath, partMP4s); err != nil {
+		return fmt.Errorf("write chunk parts concat list: %w", err)
+	}
+	concatArgs := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "concat", "-safe", "0", "-i", partsListPath,
+		"-c", "copy",
+		"-movflags", "+faststart",
+		outMP4,
+	}
+	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, concatArgs); err != nil {
+		return fmt.Errorf("concat encoded chunk parts: %w", err)
+	}
+	return nil
+}
+
+func (w *Worker) encodeChunkInput(
+	ctx context.Context,
+	inputPath string,
+	outMP4 string,
+	isFMP4Source bool,
+	prof Profile,
+	preset int,
+	fps float64,
+	nvencGPU int,
+) error {
 	if nvencGPU >= 0 {
-		args := buildNVENCAV1ChunkArgs(inputPath, outMP4, isFMP4Source, ch.Profile, fps, w.cfg)
+		args := buildNVENCAV1ChunkArgs(inputPath, outMP4, isFMP4Source, prof, fps, w.cfg)
 		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args, fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", nvencGPU)); err != nil {
 			return fmt.Errorf("ffmpeg av1_nvenc(gpu=%d) encode: %w", nvencGPU, err)
 		}
 		return nil
 	}
 
-	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, ch.Profile, preset, fps, w.cfg)
+	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, prof, preset, fps, w.cfg)
 	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args); err != nil {
 		return fmt.Errorf("ffmpeg libsvtav1 encode: %w", err)
 	}
@@ -429,9 +481,10 @@ func (w *Worker) encodeSingleChunk(
 }
 
 // buildNVENCAV1ChunkArgs constructs the exact FFmpeg command line for a single Ada Lovelace
-// av1_nvenc archival chunk. It applies ZERO scaling filters, locks identical 10-bit p010le
-// BT.709 colorimetry and closed GOP keyint across every chunk for shared init.mp4 compatibility,
-// and copies AAC-LC audio untouched.
+// av1_nvenc archival chunk using a zero-copy CUDA decode -> scale_cuda=format=p010le -> av1_nvenc
+// pipeline (eliminating PCIe frame round-trips and CPU swscale), locking identical 10-bit BT.709
+// colorimetry and closed GOP keyint across every chunk for shared init.mp4 compatibility, and
+// copying AAC-LC audio untouched.
 func buildNVENCAV1ChunkArgs(
 	inputPath string,
 	outMP4 string,
@@ -455,7 +508,7 @@ func buildNVENCAV1ChunkArgs(
 
 	nvPreset := strings.TrimSpace(cfg.NVENCPreset)
 	if nvPreset == "" {
-		nvPreset = "p6"
+		nvPreset = "p5"
 	}
 	nvTune := strings.TrimSpace(cfg.NVENCTune)
 	if nvTune == "" {
@@ -463,14 +516,18 @@ func buildNVENCAV1ChunkArgs(
 	}
 	nvMultipass := strings.TrimSpace(cfg.NVENCMultipass)
 	if nvMultipass == "" {
-		nvMultipass = "qres"
+		nvMultipass = "disabled"
 	}
 	cq := prof.NVENCCQ
 	if cq <= 0 {
 		cq = 40
 	}
 
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda"}
+	args := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-hwaccel", "cuda",
+		"-hwaccel_output_format", "cuda",
+	}
 	if isFMP4Source {
 		args = append(args, "-i", inputPath)
 	} else {
@@ -480,6 +537,7 @@ func buildNVENCAV1ChunkArgs(
 	args = append(args,
 		"-map", "0:v:0",
 		"-map", "0:a:0",
+		"-vf", "scale_cuda=format=p010le",
 		"-c:v", "av1_nvenc",
 		"-preset", nvPreset,
 		"-tune", nvTune,
@@ -493,7 +551,6 @@ func buildNVENCAV1ChunkArgs(
 		"-b_ref_mode", "middle",
 		"-g", strconv.Itoa(keyint),
 		"-forced-idr", "1",
-		"-pix_fmt", "p010le",
 		"-color_primaries", "bt709",
 		"-color_trc", "bt709",
 		"-colorspace", "bt709",

@@ -90,9 +90,9 @@ type Config struct {
 	TranscodeWorkers        int
 	TranscodeChunkTargetSec int
 	NVENCSlots              []int  // e.g. [0, 0, 1] = 2 heads on RTX 4090 + 1 head on RTX 4060 Ti
-	NVENCPreset             string // e.g. p6
+	NVENCPreset             string // e.g. p5
 	NVENCTune               string // e.g. hq
-	NVENCMultipass          string // e.g. qres
+	NVENCMultipass          string // e.g. disabled
 	NVENCCQReact            int
 	NVENCCQGame2D           int
 	NVENCCQGame3D           int
@@ -171,9 +171,9 @@ func Defaults() Config {
 		TranscodeWorkers:        12,
 		TranscodeChunkTargetSec: 90,
 		NVENCSlots:              []int{0, 0, 0, 0, 1, 1},
-		NVENCPreset:             "p6",
+		NVENCPreset:             "p5",
 		NVENCTune:               "hq",
-		NVENCMultipass:          "qres",
+		NVENCMultipass:          "disabled",
 		NVENCCQReact:            40,
 		NVENCCQGame2D:           40,
 		NVENCCQGame3D:           40,

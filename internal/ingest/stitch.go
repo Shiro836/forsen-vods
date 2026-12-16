@@ -267,7 +267,10 @@ func TrimMPEGTSStreamCopy(
 	if effectiveDur > 0 {
 		args = append(args, "-t", fmt.Sprintf("%.6f", effectiveDur))
 	}
-	args = append(args, "-c", "copy", "-mpegts_copyts", "0", "-f", "mpegts", outputPath)
+	// Map all input streams in original input order (excluding timed_id3/data) so
+	// trimmed MPEG-TS segments preserve the exact source PID/stream ordering (e.g.
+	// Twitch's 0x100=aac, 0x101=h264) when concatenated with untrimmed segments.
+	args = append(args, "-map", "0", "-dn", "-c", "copy", "-mpegts_copyts", "0", "-f", "mpegts", outputPath)
 
 	trimCtx, cancel := context.WithTimeout(ctx, ffmpegTrimTimeout)
 	defer cancel()

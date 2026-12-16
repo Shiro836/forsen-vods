@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -466,5 +467,77 @@ func TestParseVMAFReportAndFormatMarkdown(t *testing.T) {
 	})
 	if !strings.Contains(md, "| react.mp4 | libsvtav1 | 5 | 29 | 1 |") {
 		t.Errorf("unexpected bench markdown output:\n%s", md)
+	}
+}
+
+func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
+	cfg := config.Defaults()
+	args := buildNVENCAV1ChunkArgs("/tmp/list.txt", "/tmp/out.mp4", false, Profile{Name: "game_3d", NVENCCQ: 40}, 60, cfg)
+	joined := strings.Join(args, " ")
+
+	for _, want := range []string{
+		"-hwaccel cuda",
+		"-hwaccel_output_format cuda",
+		"-vf scale_cuda=format=p010le",
+		"-c:v av1_nvenc",
+		"-preset p5",
+		"-multipass disabled",
+		"-bsf:a aac_adtstoasc",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("buildNVENCAV1ChunkArgs missing %q in: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "-pix_fmt p010le") {
+		t.Errorf("buildNVENCAV1ChunkArgs must not use CPU -pix_fmt p010le (breaks zero-copy CUDA): %s", joined)
+	}
+}
+
+func TestDetectMPEGTSStreamSignatureAndGrouping(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	dir := t.TempDir()
+	vidFirst := filepath.Join(dir, "vid_first.ts")
+	audFirst := filepath.Join(dir, "aud_first.ts")
+
+	// Generate video-first TS (stream 0 = h264 0x100, stream 1 = aac 0x101)
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=0.5",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.5",
+		"-map", "0:v:0", "-map", "1:a:0",
+		"-c:v", "libx264", "-preset", "ultrafast",
+		"-c:a", "aac", "-shortest", "-f", "mpegts", vidFirst,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate vidFirst ts: %v (%s)", err, string(out))
+	}
+
+	// Generate audio-first TS (stream 0 = aac 0x100, stream 1 = h264 0x101, matching Twitch)
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.5",
+		"-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=0.5",
+		"-map", "0:a:0", "-map", "1:v:0",
+		"-c:a", "aac",
+		"-c:v", "libx264", "-preset", "ultrafast", "-shortest", "-f", "mpegts", audFirst,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate audFirst ts: %v (%s)", err, string(out))
+	}
+
+	sigV := detectMPEGTSStreamSignature(vidFirst)
+	sigA := detectMPEGTSStreamSignature(audFirst)
+	if sigV == "" || sigA == "" {
+		t.Fatalf("expected non-empty signatures: sigV=%q sigA=%q", sigV, sigA)
+	}
+	if sigV == sigA {
+		t.Fatalf("expected different signatures for video-first vs audio-first TS, both got %q", sigV)
+	}
+
+	runs := groupSegmentsBySignature([]string{vidFirst, audFirst, audFirst, vidFirst}, detectMPEGTSStreamSignature)
+	if len(runs) != 3 || len(runs[0]) != 1 || len(runs[1]) != 2 || len(runs[2]) != 1 {
+		t.Fatalf("unexpected runs grouping: %v", runs)
 	}
 }
