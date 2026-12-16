@@ -858,6 +858,75 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 			t.Fatal("expected error when ALL vision strip batches fail")
 		}
 	})
+
+	t.Run("preserves active video across obstructed frames in offline batch and live tracker", func(t *testing.T) {
+		vision := &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, _ []byte, rowCount int) ([]VisionStripRow, error) {
+				if rowCount == 1 {
+					return nil, errors.New("unexpected single-row call")
+				}
+				return []VisionStripRow{
+					{Idx: 0, IsYouTube: true, YouTubeID: "O7STvvqdvdA", TabTitle: "Can Jane Doe"},
+					{Idx: 1, IsYouTube: false, Obstructed: true},
+					{Idx: 2, IsYouTube: false, Obstructed: false},
+					{Idx: 3, IsYouTube: true, YouTubeID: "3OlO57sdHoE", TabTitle: "Kiara"},
+				}, nil
+			},
+		}
+
+		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(vision)
+
+		pts := make([]visionSamplePoint, 4)
+		for i := range pts {
+			pts[i] = visionSamplePoint{
+				frameIdx: i,
+				offsetMS: int64(i) * defaultSampleStepMS,
+				stripBuf: makeTaggedStrip(byte(i * 10)),
+			}
+		}
+
+		obs, err := ext.evaluateStripPoints(context.Background(), 0, 2396000, 4, pts, layout)
+		if err != nil {
+			t.Fatalf("evaluateStripPoints failed: %v", err)
+		}
+		// Frame 1 is obstructed -> preserves O7STvvqdvdA; frame 2 is genuinely non-YouTube -> clears.
+		wantIDs := []string{"O7STvvqdvdA", "O7STvvqdvdA", "", "3OlO57sdHoE"}
+		for i, want := range wantIDs {
+			if obs[i].YouTubeID != want {
+				t.Errorf("obs[%d].YouTubeID = %q, want %q", i, obs[i].YouTubeID, want)
+			}
+		}
+
+		// Live StripTracker must also preserve active video on obstructed frames.
+		var callIdx int
+		liveVision := &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, _ []byte, _ int) ([]VisionStripRow, error) {
+				callIdx++
+				switch callIdx {
+				case 1:
+					return []VisionStripRow{{Idx: 0, IsYouTube: true, YouTubeID: "O7STvvqdvdA", TabTitle: "Can Jane Doe"}}, nil
+				case 2:
+					return []VisionStripRow{{Idx: 0, IsYouTube: false, Obstructed: true}}, nil
+				default:
+					return []VisionStripRow{{Idx: 0, IsYouTube: false, Obstructed: false}}, nil
+				}
+			},
+		}
+		tracker := NewStripTracker(layout, liveVision, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		o1, _, err := tracker.ObserveStrip(context.Background(), 0, makeTaggedStrip(10))
+		if err != nil || o1.YouTubeID != "O7STvvqdvdA" {
+			t.Fatalf("o1 = %+v, err = %v", o1, err)
+		}
+		o2, _, err := tracker.ObserveStrip(context.Background(), 2000, makeTaggedStrip(90))
+		if err != nil || o2.YouTubeID != "O7STvvqdvdA" {
+			t.Fatalf("obstructed live frame should preserve active video: o2 = %+v, err = %v", o2, err)
+		}
+		o3, _, err := tracker.ObserveStrip(context.Background(), 4000, makeTaggedStrip(180))
+		if err != nil || o3.YouTubeID != "" {
+			t.Fatalf("non-YouTube live frame should clear active video: o3 = %+v, err = %v", o3, err)
+		}
+	})
 }
 
 func TestExtractorFailsLoudWithoutVision(t *testing.T) {
@@ -1198,6 +1267,19 @@ func TestExpandSecondaryOCRVariantsAndResolution(t *testing.T) {
 		if len(capped) > 50 {
 			t.Fatalf("len(capped) = %d, want <= 50", len(capped))
 		}
+
+		// Uppercase L -> lowercase l case-flip recovery (e.g. xmzLOYwzqmg -> xmzlOYwzqmg).
+		lVariants := ExpandSecondaryOCRVariants("xmzLOYwzqmg", 50)
+		foundL := false
+		for _, v := range lVariants {
+			if v == "xmzlOYwzqmg" {
+				foundL = true
+				break
+			}
+		}
+		if !foundL {
+			t.Errorf("expected xmzlOYwzqmg in secondary variants for xmzLOYwzqmg, got %v", lVariants)
+		}
 	})
 
 	t.Run("API v3 stage 1 recovers Q->0 in 1 call and stage 2 recovers u->U and P->p in 2 calls", func(t *testing.T) {
@@ -1431,9 +1513,10 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		if got.ThumbnailKey != "" {
 			t.Errorf("ThumbnailKey = %q, want empty on capture error", got.ThumbnailKey)
 		}
-		// Short span=6000 samples near the end (span-1000=5000 -> 15000) so playlist SPA title updates finish.
-		if capturedOffset != 15000 {
-			t.Errorf("capture offset = %d, want 15000", capturedOffset)
+		// Short span=6000 (lastVisibleMS=14000) samples at lastVisibleMS (EndMS-2000=14000)
+		// so playlist SPA title updates finish without overshooting past browser close.
+		if capturedOffset != 14000 {
+			t.Errorf("capture offset = %d, want 14000", capturedOffset)
 		}
 	})
 
@@ -1645,11 +1728,11 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 		}
 		ext.SetVisionExtractor(vision)
 
-		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
-		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" {
-			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, VisionChannel)", vid, title, ch)
+		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" || notYT {
+			t.Fatalf("got (%q, %q, %q, %v), want (\"\", Creeping Out the Cheesecake Factory, VisionChannel, false)", vid, title, ch, notYT)
 		}
 		if vision.calls != 1 {
 			t.Errorf("vision calls = %d, want 1", vision.calls)
@@ -1662,11 +1745,25 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 			meta: &VisionFrameMeta{YouTubeID: "cUupEFjmHA0", TitlePresent: false},
 		})
 
-		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
-		if vid != "cUupEFjmHA0" || title != "" || ch != "" {
-			t.Fatalf("got (%q, %q, %q), want (cUupEFjmHA0, \"\", \"\")", vid, title, ch)
+		if vid != "cUupEFjmHA0" || title != "" || ch != "" || notYT {
+			t.Fatalf("got (%q, %q, %q, %v), want (cUupEFjmHA0, \"\", \"\", false)", vid, title, ch, notYT)
+		}
+	})
+
+	t.Run("Vision returns NotYouTubePage=true -> signals drop for unverified fallback", func(t *testing.T) {
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(&fakeVisionExtractor{
+			meta: &VisionFrameMeta{NotYouTubePage: true},
+		})
+
+		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
+			context.Background(), archiveID, 1680000, sampleJPEG, "Old Man Assembles Chair",
+		)
+		if vid != "" || title != "" || ch != "" || !notYT {
+			t.Fatalf("got (%q, %q, %q, %v), want empty + notYT=true", vid, title, ch, notYT)
 		}
 	})
 
@@ -1676,11 +1773,11 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 			err: io.ErrUnexpectedEOF,
 		})
 
-		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
-		if vid != "" || title != "" || ch != "" {
-			t.Fatalf("got (%q, %q, %q), want empty", vid, title, ch)
+		if vid != "" || title != "" || ch != "" || notYT {
+			t.Fatalf("got (%q, %q, %q, %v), want empty", vid, title, ch, notYT)
 		}
 	})
 

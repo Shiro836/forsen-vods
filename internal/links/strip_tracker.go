@@ -12,6 +12,9 @@ import (
 
 func stripResultFromRow(row VisionStripRow) stripFrameResult {
 	norm := normalizeVisionStripRow(row)
+	if norm.Obstructed {
+		return stripFrameResult{obstructed: true}
+	}
 	if !norm.IsYouTube || norm.YouTubeID == "" {
 		return stripFrameResult{}
 	}
@@ -83,7 +86,10 @@ func (t *StripTracker) ObserveStrip(ctx context.Context, offsetMS int64, stripBu
 				t.logger.Warn("links vision strip extraction failed", "offset_ms", offsetMS, "error", err)
 				t.lastResult = stripFrameResult{}
 			} else {
-				t.lastResult = stripResultForIndex(rows, 0)
+				res := stripResultForIndex(rows, 0)
+				if !res.obstructed {
+					t.lastResult = res
+				}
 			}
 		}
 		t.lastVisionFrame = t.frameCount

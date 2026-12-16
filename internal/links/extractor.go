@@ -20,6 +20,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -43,6 +44,7 @@ type Extractor struct {
 	cfg        config.Config
 	store      *db.Store
 	storage    *storage.Client
+	downloader mediautil.FileDownloader
 	quota      *storage.QuotaGuard
 	logger     *slog.Logger
 	httpClient *http.Client
@@ -50,6 +52,13 @@ type Extractor struct {
 
 	Resolver *YouTubeResolver
 	Vision   VisionExtractor
+}
+
+func (e *Extractor) fileDownloader() mediautil.FileDownloader {
+	if e.downloader != nil {
+		return e.downloader
+	}
+	return storageFileDownloader{c: e.storage}
 }
 
 // SetVisionExtractor configures the Vision LLM extractor used for top-chrome strip
@@ -203,19 +212,68 @@ func (e *Extractor) ExtractArchiveLinks(
 		durationMS = segIdx.Segments[len(segIdx.Segments)-1].EndMS()
 	}
 
+	outcome, err := e.extractLinksFromIndex(ctx, archiveID, durationMS, chapters, segIdx, fullVOD, progressFn)
+	if err != nil {
+		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		return nil, err
+	}
+
+	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, outcome.Links); err != nil {
+		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		return nil, fmt.Errorf("links: persist auto links for archive %s: %w", archiveID, err)
+	}
+
+	scanStatus := db.LinksScanOK
+	scanWarning := ""
+	if outcome.ChaptersScanned > 0 && len(outcome.Links) == 0 && outcome.JustChattingMS >= minWarningJustChattingMS {
+		mins := max(1, int(math.Round(float64(outcome.JustChattingMS)/60000.0)))
+		scanStatus = db.LinksScanWarning
+		scanWarning = fmt.Sprintf(
+			"0 YouTube links detected in %dm Just Chatting segment (may be a non-links intro, game showcase, or different browser layout)",
+			mins,
+		)
+	}
+
+	if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, scanStatus, scanWarning); err != nil {
+		return nil, fmt.Errorf("links: update scan status for archive %s: %w", archiveID, err)
+	}
+	e.publishLinksUpdated(archiveID, scanStatus, len(outcome.Links))
+
+	return &ExtractResult{
+		ArchiveID:        archiveID,
+		LinksFound:       len(outcome.Links),
+		ChaptersScanned:  outcome.ChaptersScanned,
+		KeyframesScanned: outcome.KeyframesScanned,
+		ChangedFrames:    outcome.ChangedFrames,
+		ScanStatus:       scanStatus,
+		ScanWarning:      scanWarning,
+	}, nil
+}
+
+type indexExtractOutcome struct {
+	Links            []db.ArchiveLink
+	JustChattingMS   int64
+	ChaptersScanned  int
+	KeyframesScanned int
+	ChangedFrames    int
+}
+
+func (e *Extractor) extractLinksFromIndex(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	durationMS int64,
+	chapters []db.ArchiveChapter,
+	segIdx *storage.SegmentIndex,
+	fullVOD bool,
+	progressFn func(cur, total int, msg string),
+) (indexExtractOutcome, error) {
+	if e.Vision == nil {
+		return indexExtractOutcome{}, jobs.NewPermanentError(ErrVisionNotConfigured)
+	}
+
 	windows, justChattingMS := computeScanWindows(durationMS, chapters, fullVOD)
 	if len(windows) == 0 {
-		if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, nil); err != nil {
-			return nil, err
-		}
-		if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanOK, ""); err != nil {
-			return nil, err
-		}
-		e.publishLinksUpdated(archiveID, db.LinksScanOK, 0)
-		return &ExtractResult{
-			ArchiveID:  archiveID,
-			ScanStatus: db.LinksScanOK,
-		}, nil
+		return indexExtractOutcome{JustChattingMS: justChattingMS}, nil
 	}
 
 	// Split scan windows into bounded 30-minute chunks to cap peak tmpfs usage.
@@ -226,8 +284,7 @@ func (e *Extractor) ExtractArchiveLinks(
 
 	workDir, err := e.ensureWorkDir(filepath.Join("links", archiveID.String()))
 	if err != nil {
-		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
-		return nil, err
+		return indexExtractOutcome{}, err
 	}
 	defer func() {
 		if rmErr := os.RemoveAll(workDir); rmErr != nil {
@@ -245,19 +302,17 @@ func (e *Extractor) ExtractArchiveLinks(
 
 	for chunkIdx, chunk := range chunks {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return indexExtractOutcome{}, err
 		}
 		if e.quota != nil {
 			if err := e.quota.RequireFree(e.cfg.TmpMinFreeGiB); err != nil {
-				_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
-				return nil, fmt.Errorf("links: scratch quota check failed: %w", err)
+				return indexExtractOutcome{}, fmt.Errorf("links: scratch quota check failed: %w", err)
 			}
 		}
 
 		chunkObs, kf, chg, err := e.scanChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
 		if err != nil {
-			_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
-			return nil, err
+			return indexExtractOutcome{}, err
 		}
 		allObs = append(allObs, chunkObs...)
 		keyframesScanned += kf
@@ -282,7 +337,7 @@ func (e *Extractor) ExtractArchiveLinks(
 	metaCache := make(map[string]*VideoMeta)
 	for _, seg := range rawSegments {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return indexExtractOutcome{}, err
 		}
 		resolved, ok := e.resolveAndMirrorSegment(ctx, archiveID, seg, metaCache, fallbackCapture)
 		if !ok {
@@ -293,35 +348,12 @@ func (e *Extractor) ExtractArchiveLinks(
 
 	resolvedLinks = MergeAdjacentResolvedLinks(resolvedLinks, hideMergeWindowMS)
 
-	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, resolvedLinks); err != nil {
-		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
-		return nil, fmt.Errorf("links: persist auto links for archive %s: %w", archiveID, err)
-	}
-
-	scanStatus := db.LinksScanOK
-	scanWarning := ""
-	if len(resolvedLinks) == 0 && justChattingMS >= minWarningJustChattingMS {
-		mins := max(1, int(math.Round(float64(justChattingMS)/60000.0)))
-		scanStatus = db.LinksScanWarning
-		scanWarning = fmt.Sprintf(
-			"0 YouTube links detected in %dm Just Chatting segment (may be a non-links intro, game showcase, or different browser layout)",
-			mins,
-		)
-	}
-
-	if err := e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, scanStatus, scanWarning); err != nil {
-		return nil, fmt.Errorf("links: update scan status for archive %s: %w", archiveID, err)
-	}
-	e.publishLinksUpdated(archiveID, scanStatus, len(resolvedLinks))
-
-	return &ExtractResult{
-		ArchiveID:        archiveID,
-		LinksFound:       len(resolvedLinks),
+	return indexExtractOutcome{
+		Links:            resolvedLinks,
+		JustChattingMS:   justChattingMS,
 		ChaptersScanned:  len(windows),
 		KeyframesScanned: keyframesScanned,
 		ChangedFrames:    changedFrames,
-		ScanStatus:       scanStatus,
-		ScanWarning:      scanWarning,
 	}, nil
 }
 
@@ -455,11 +487,12 @@ func (e *Extractor) resolveAndMirrorSegment(
 		resolvedID := rawID
 		var thumbKey string
 		if fallbackCapture != nil {
-			spanMS := max(int64(0), seg.EndMS-seg.StartMS)
-			// Sample near the latter half of short segments so playlist SPA title/UI updates finish.
-			offsetWithin := spanMS / 2
-			if spanMS >= 2000 && spanMS <= 10000 {
-				offsetWithin = spanMS - 1000
+			// Keep captureOffsetMS within [StartMS, lastVisibleMS] (EndMS - defaultSampleStepMS)
+			// so short segments never sample after the browser was already closed.
+			visibleSpanMS := max(int64(0), seg.EndMS-seg.StartMS-defaultSampleStepMS)
+			offsetWithin := visibleSpanMS / 2
+			if visibleSpanMS > 0 && visibleSpanMS <= 10000 {
+				offsetWithin = visibleSpanMS
 			} else if offsetWithin > 5000 {
 				offsetWithin = 5000
 			}
@@ -473,6 +506,14 @@ func (e *Extractor) resolveAndMirrorSegment(
 					"error", capErr,
 				)
 			} else {
+				if captured.NotYouTubePage {
+					e.logger.Info("dropped unverified link after full-frame Vision confirmed no YouTube page",
+						"archive_id", archiveID,
+						"youtube_id", rawID,
+						"offset_ms", captureOffsetMS,
+					)
+					return db.ArchiveLink{}, false
+				}
 				// If full-frame Vision read a different valid 11-char video ID from the address bar,
 				// re-resolve it against YouTube first.
 				if IsValidYouTubeID(captured.YouTubeID) && captured.YouTubeID != rawID {

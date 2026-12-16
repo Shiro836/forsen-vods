@@ -278,6 +278,7 @@ function initPlayer(core) {
     const nextLinkId = controller.getState().activeLink?.id || '';
     if (prevLinkId !== nextLinkId) {
       segments?.syncSegmentModeUI();
+      syncProgressUI(false);
     }
     syncControlsVisibilityUI();
     return result;
@@ -384,7 +385,7 @@ function initPlayer(core) {
   // Video lifecycle events.
   video.addEventListener('play', () => {
     controls.syncPlayState();
-    dispatchAction({ type: 'VIDEO_PLAY' });
+    dispatchAction({ type: 'VIDEO_PLAY', currentTimeSec: video.currentTime || 0 });
   });
   video.addEventListener('pause', () => {
     controls.syncPlayState();

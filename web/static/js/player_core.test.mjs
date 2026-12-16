@@ -590,7 +590,7 @@ describe('Single Authoritative vod:seeked Emission (No Double-Abort Bug)', () =>
 });
 
 describe('Segment Focus Mode (Option C) & Live-Edge State Machine', () => {
-  it('runs complete segment focus flow: enter -> play -> auto-pause once -> resume past end -> next/prev -> exit', () => {
+  it('runs complete segment focus flow: enter -> play -> auto-pause -> play advances to next or exits on last -> prev -> exit', () => {
     const ctrl = createPlayerController({ durationSec: 1200, links: SAMPLE_LINKS });
 
     // Enter first link.
@@ -614,29 +614,62 @@ describe('Segment Focus Mode (Option C) & Live-Edge State Machine', () => {
     assert.equal(ctrl.getState().currentTimeSec, 95);
 
     // Play and reach zoomEndSec -> auto-pauses ONCE with Next highlight.
-    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    ctrl.dispatch({ type: 'VIDEO_PLAY', currentTimeSec: 95 });
     const endHit = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 170.1, paused: false });
     assert.equal(ctrl.getState().segmentAutoPaused, true);
     assert.equal(ctrl.getState().segmentNextReady, true);
     assert.equal(endHit.effects.some((e) => e.type === 'pause_video'), true);
     assert.equal(endHit.effects.some((e) => e.type === 'show_status' && e.message.includes('Next')), true);
 
-    // User clicks Play / presses Space to continue past end -> does NOT auto-pause again!
-    ctrl.dispatch({ type: 'VIDEO_PLAY' });
-    const pastEnd = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 175, paused: false });
-    assert.equal(pastEnd.effects.some((e) => e.type === 'pause_video'), false);
-
-    // Seeking back below zoomEndSec - 0.5 resets auto-pause flag.
-    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 160, paused: false });
+    // Seeking back below zoomEndSec - 0.5 resets auto-pause flag and lets Play resume current link.
+    ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 160 });
     assert.equal(ctrl.getState().segmentAutoPaused, false);
     assert.equal(ctrl.getState().segmentNextReady, false);
+    const resumeMid = ctrl.dispatch({ type: 'REQUEST_TOGGLE_PLAY', paused: true, currentTimeSec: 160 });
+    assert.equal(ctrl.getState().activeLink.id, 'link-1');
+    assert.deepEqual(resumeMid.effects, [{ type: 'play_video' }]);
 
-    // Next segment moves to link-2; Prev moves back to link-1.
-    ctrl.dispatch({ type: 'NEXT_SEGMENT' });
+    // Hit segment end again, then press Play -> advances to next link (link-2) instead of playing past zoomEndSec.
+    ctrl.dispatch({ type: 'VIDEO_PLAY', currentTimeSec: 160 });
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 170.1, paused: false });
+    assert.equal(ctrl.getState().segmentAutoPaused, true);
+
+    const playNext = ctrl.dispatch({ type: 'REQUEST_TOGGLE_PLAY', paused: true, currentTimeSec: 170.1 });
     assert.equal(ctrl.getState().activeLink.id, 'link-2');
     assert.equal(ctrl.getState().zoomStartSec, 295);
     assert.equal(ctrl.getState().zoomEndSec, 400);
+    assert.equal(ctrl.getState().segmentAutoPaused, false);
+    assert.equal(playNext.effects.some((e) => e.type === 'seek_video' && e.seconds === 295), true);
+    assert.equal(playNext.effects.some((e) => e.type === 'play_video'), true);
+    assert.equal(playNext.effects.some((e) => e.type === 'sync_url' && e.linkId === 'link-2'), true);
 
+    // Pausing while playing emits pause_video without changing segment.
+    const pauseMid = ctrl.dispatch({ type: 'REQUEST_TOGGLE_PLAY', paused: false, currentTimeSec: 310 });
+    assert.equal(ctrl.getState().activeLink.id, 'link-2');
+    assert.deepEqual(pauseMid.effects, [{ type: 'pause_video' }]);
+
+    // Native VIDEO_PLAY (e.g. PiP / media key) at segment end also advances cleanly to next link.
+    ctrl.dispatch({ type: 'VIDEO_PLAY', currentTimeSec: 310 });
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 400.2, paused: false });
+    assert.equal(ctrl.getState().segmentAutoPaused, true);
+    const nativePlayNext = ctrl.dispatch({ type: 'VIDEO_PLAY', currentTimeSec: 400.2 });
+    assert.equal(ctrl.getState().activeLink.id, 'link-3');
+    assert.equal(ctrl.getState().zoomStartSec, 595);
+    assert.equal(ctrl.getState().zoomEndSec, 660);
+    assert.equal(nativePlayNext.effects.some((e) => e.type === 'seek_video' && e.seconds === 595), true);
+
+    // Pressing Play after the LAST link finishes exits segment focus cleanly into Full VOD so seekbar never breaks.
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 660.1, paused: false });
+    assert.equal(ctrl.getState().segmentAutoPaused, true);
+    assert.equal(ctrl.getState().segmentNextReady, false);
+    const playAfterLast = ctrl.dispatch({ type: 'REQUEST_TOGGLE_PLAY', paused: true, currentTimeSec: 660.1 });
+    assert.equal(ctrl.getState().mode, 'full');
+    assert.equal(ctrl.getState().activeLink, null);
+    assert.equal(playAfterLast.effects.some((e) => e.type === 'sync_url' && e.mode === 'full' && e.timeSec === 660), true);
+    assert.equal(playAfterLast.effects.some((e) => e.type === 'play_video'), true);
+
+    // Re-enter link-2 and verify Prev moves back to link-1.
+    ctrl.dispatch({ type: 'ENTER_SEGMENT_FOCUS', linkId: 'link-2', seekNow: true, play: true });
     ctrl.dispatch({ type: 'PREV_SEGMENT' });
     assert.equal(ctrl.getState().activeLink.id, 'link-1');
 

@@ -91,12 +91,26 @@ func ParseYouTubeURL(raw string) (videoID string, ytStartSec int, ok bool) {
 	return "", 0, false
 }
 
-// normalizeYouTubeCandidateID validates an 11-char YouTube ID and recovers common
+// normalizeYouTubeCandidateID validates an 11-char YouTube ID, strips stray internal
+// whitespace inserted by Vision LLM / OCR (e.g. "O7STvvqdv dA"), and recovers common
 // 1-char -> 2-char OCR glyph splits ("m" -> "rn", "w" -> "vv", "W" -> "VV")
 // when OCR stretches an 11-char ID into 12 characters.
 func normalizeYouTubeCandidateID(id string) (string, bool) {
 	if IsValidYouTubeID(id) {
 		return id, true
+	}
+	if strings.IndexFunc(id, unicode.IsSpace) >= 0 {
+		var b strings.Builder
+		b.Grow(len(id))
+		for _, r := range id {
+			if !unicode.IsSpace(r) {
+				b.WriteRune(r)
+			}
+		}
+		id = b.String()
+		if IsValidYouTubeID(id) {
+			return id, true
+		}
 	}
 	if len(id) == 12 {
 		for _, pair := range [][2]string{

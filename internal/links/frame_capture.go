@@ -16,10 +16,11 @@ import (
 )
 
 type unavailableFallbackCapture struct {
-	ThumbnailKey string
-	YouTubeID    string
-	FullTitle    string
-	ChannelName  string
+	ThumbnailKey   string
+	YouTubeID      string
+	FullTitle      string
+	ChannelName    string
+	NotYouTubePage bool
 }
 
 type unavailableFallbackFunc func(ctx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error)
@@ -44,7 +45,7 @@ func (e *Extractor) captureFrameFromIndex(
 	tabTitleHint string,
 	extractMetadata bool,
 ) (unavailableFallbackCapture, error) {
-	if e.storage == nil {
+	if e.storage == nil && e.downloader == nil {
 		return unavailableFallbackCapture{}, fmt.Errorf("%w: storage client is nil", ErrMissingDependency)
 	}
 	if segIdx == nil || len(segIdx.Segments) == 0 {
@@ -113,9 +114,12 @@ func (e *Extractor) captureFrameFromIndex(
 		return unavailableFallbackCapture{}, fmt.Errorf("links: capture frame thumbnail ffmpeg failed: %w", err)
 	}
 
-	key := fmt.Sprintf("archives/%s/links/custom_%s.jpg", archiveID.String(), thumbID.String())
-	if _, err := e.storage.PutFile(ctx, key, outJPG, "image/jpeg"); err != nil {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
+	var key string
+	if e.storage != nil {
+		key = fmt.Sprintf("archives/%s/links/custom_%s.jpg", archiveID.String(), thumbID.String())
+		if _, err := e.storage.PutFile(ctx, key, outJPG, "image/jpeg"); err != nil {
+			return unavailableFallbackCapture{}, fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
+		}
 	}
 
 	res := unavailableFallbackCapture{ThumbnailKey: key}
@@ -159,11 +163,12 @@ func (e *Extractor) captureFrameFromIndex(
 		}
 	}
 
-	visionID, fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, tabTitleHint)
+	visionID, fullTitle, channelName, notYouTube := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, tabTitleHint)
 
 	res.YouTubeID = visionID
 	res.FullTitle = fullTitle
 	res.ChannelName = channelName
+	res.NotYouTubePage = notYouTube
 	return res, nil
 }
 
@@ -175,9 +180,9 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 	offsetMS int64,
 	visionFrameJPEG []byte,
 	tabTitleHint string,
-) (visionYouTubeID string, fullTitle string, channelName string) {
+) (visionYouTubeID string, fullTitle string, channelName string, notYouTubePage bool) {
 	if e.Vision == nil || len(visionFrameJPEG) == 0 {
-		return "", "", ""
+		return "", "", "", false
 	}
 	vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
 	if err != nil {
@@ -186,10 +191,10 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 			"offset_ms", offsetMS,
 			"error", err,
 		)
-		return "", "", ""
+		return "", "", "", false
 	}
 	if vMeta == nil {
-		return "", "", ""
+		return "", "", "", false
 	}
 	e.logger.Info("links vision metadata extracted",
 		"archive_id", archiveID,
@@ -198,14 +203,18 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 		"title_present", vMeta.TitlePresent,
 		"title", vMeta.Title,
 		"channel_name", vMeta.ChannelName,
+		"not_youtube_page", vMeta.NotYouTubePage,
 	)
+	if vMeta.NotYouTubePage {
+		return "", "", "", true
+	}
 	if vid := strings.TrimSpace(vMeta.YouTubeID); IsValidYouTubeID(vid) {
 		visionYouTubeID = vid
 	}
 	if vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
-		return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
+		return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName), false
 	}
-	return visionYouTubeID, "", ""
+	return visionYouTubeID, "", "", false
 }
 
 func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (*storage.SegmentIndex, error) {
@@ -286,7 +295,7 @@ func (e *Extractor) prepareLocalPlaylist(
 		}
 	}
 
-	if err := mediautil.DownloadFiles(ctx, storageFileDownloader{c: e.storage}, tasks, downloadConcurrency); err != nil {
+	if err := mediautil.DownloadFiles(ctx, e.fileDownloader(), tasks, downloadConcurrency); err != nil {
 		return "", err
 	}
 

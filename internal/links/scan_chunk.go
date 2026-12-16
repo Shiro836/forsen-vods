@@ -162,6 +162,7 @@ type stripFrameResult struct {
 	youtubeID    string
 	ytStartSec   int
 	tabTitleHint string
+	obstructed   bool
 }
 
 type stripBatchRange struct {
@@ -505,10 +506,14 @@ func (e *Extractor) evaluateStripPoints(
 						strips[k] = points[b.startIndex+k].stripBuf
 					}
 					sheetPNG, composeErr := composeContactSheetPNG(strips, layout.StripRect.W, layout.StripRect.H)
-					for k := 0; k < rowCount; k++ {
-						points[b.startIndex+k].stripBuf = nil
+					releaseStrips := func() {
+						for k := 0; k < rowCount; k++ {
+							points[b.startIndex+k].stripBuf = nil
+							strips[k] = nil
+						}
 					}
 					if composeErr != nil {
+						releaseStrips()
 						errMu.Lock()
 						failedBatches++
 						errMu.Unlock()
@@ -517,7 +522,12 @@ func (e *Extractor) evaluateStripPoints(
 					}
 
 					rows, visionErr := e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
+					if visionErr != nil && ctx.Err() == nil {
+						// Retry transient Vision batch failures once before dropping the batch.
+						rows, visionErr = e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
+					}
 					if visionErr != nil {
+						releaseStrips()
 						if ctx.Err() != nil {
 							return
 						}
@@ -528,12 +538,45 @@ func (e *Extractor) evaluateStripPoints(
 						continue
 					}
 
+					retryRow := make([]bool, rowCount)
 					for _, row := range rows {
 						if row.Idx < 0 || row.Idx >= rowCount {
 							continue
 						}
-						pointResults[b.startIndex+row.Idx] = stripResultFromRow(row)
+						norm := normalizeVisionStripRow(row)
+						if norm.invalidID {
+							retryRow[row.Idx] = true
+						}
+						pointResults[b.startIndex+row.Idx] = stripResultFromRow(norm)
 					}
+
+					// When a multi-row sheet reports is_youtube=true with a truncated/malformed ID,
+					// re-read only that single strip at full 1-row resolution.
+					if rowCount > 1 {
+						for k := 0; k < rowCount; k++ {
+							if !retryRow[k] {
+								continue
+							}
+							if ctx.Err() != nil {
+								releaseStrips()
+								return
+							}
+							singlePNG, err := composeContactSheetPNG([][]byte{strips[k]}, layout.StripRect.W, layout.StripRect.H)
+							if err != nil {
+								continue
+							}
+							singleRows, err := e.Vision.ExtractYouTubeStrips(ctx, singlePNG, 1)
+							if err != nil {
+								if ctx.Err() != nil {
+									releaseStrips()
+									return
+								}
+								continue
+							}
+							pointResults[b.startIndex+k] = stripResultForIndex(singleRows, 0)
+						}
+					}
+					releaseStrips()
 				}
 			}()
 		}
@@ -556,12 +599,17 @@ func (e *Extractor) evaluateStripPoints(
 	}
 
 	// Expand evaluated transition/periodic results across all consecutive static frames.
+	// Obstructed frames (e.g. tooltip, notification, or partial window drag covering the
+	// address bar) preserve the prior active observation rather than falsely ending a span.
 	obs := make([]Observation, totalFrames)
 	ptCursor := 0
 	var active stripFrameResult
 	for f := 0; f < totalFrames; f++ {
 		if ptCursor < len(points) && points[ptCursor].frameIdx == f {
-			active = pointResults[ptCursor]
+			res := pointResults[ptCursor]
+			if !res.obstructed {
+				active = res
+			}
 			ptCursor++
 		}
 		obs[f] = Observation{

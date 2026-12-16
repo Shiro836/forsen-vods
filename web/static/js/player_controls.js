@@ -79,11 +79,11 @@ export function createControlsController({
   }
 
   function togglePlay() {
-    if (video.paused || video.ended) {
-      video.play().catch(() => {});
-    } else {
-      video.pause();
-    }
+    dispatchAction({
+      type: 'REQUEST_TOGGLE_PLAY',
+      paused: video.paused || video.ended,
+      currentTimeSec: video.currentTime || 0,
+    });
   }
 
   function toggleFullscreen() {

@@ -102,6 +102,12 @@ export function isZoomedState(state) {
   return Boolean(state && state.mode === 'segment' && state.activeLink && state.zoomEndSec > state.zoomStartSec);
 }
 
+export function isAtSegmentEnd(state, currentTimeSec = state?.currentTimeSec) {
+  if (!isZoomedState(state)) return false;
+  const cur = Number.isFinite(currentTimeSec) ? currentTimeSec : state.currentTimeSec;
+  return Boolean(state.segmentAutoPaused || cur >= state.zoomEndSec);
+}
+
 export function isPlayingState(state) {
   return Boolean(
     state &&
@@ -647,8 +653,44 @@ export function reducePlayerState(state, action) {
       return { state: nextState, effects };
     }
 
+    case 'REQUEST_TOGGLE_PLAY': {
+      const isPaused = action.paused !== undefined ? Boolean(action.paused) : !isPlayingState(state);
+      if (!isPaused) {
+        effects.push({ type: 'pause_video' });
+        return { state, effects };
+      }
+      const curSec = Number.isFinite(action.currentTimeSec) ? action.currentTimeSec : state.currentTimeSec;
+      if (isAtSegmentEnd(state, curSec)) {
+        const hasNext =
+          state.activeLinkIndex >= 0 && state.activeLinkIndex < state.links.length - 1;
+        if (hasNext) {
+          return reducePlayerState(state, { type: 'NEXT_SEGMENT' });
+        }
+        const exited = reducePlayerState(state, {
+          type: 'EXIT_SEGMENT_FOCUS',
+          currentTimeSec: curSec,
+        });
+        exited.effects.push({ type: 'play_video' });
+        return exited;
+      }
+      effects.push({ type: 'play_video' });
+      return { state, effects };
+    }
+
     case 'VIDEO_PLAY': {
       const playbackState = state.policyMuted ? 'playing_muted_fallback' : 'playing';
+      const curSec = Number.isFinite(action.currentTimeSec) ? action.currentTimeSec : state.currentTimeSec;
+      if (isAtSegmentEnd(state, curSec)) {
+        const hasNext =
+          state.activeLinkIndex >= 0 && state.activeLinkIndex < state.links.length - 1;
+        const transitioned = hasNext
+          ? reducePlayerState(state, { type: 'NEXT_SEGMENT' })
+          : reducePlayerState(state, { type: 'EXIT_SEGMENT_FOCUS', currentTimeSec: curSec });
+        const nextEffects = transitioned.effects.slice();
+        let nextState = { ...transitioned.state, playbackState };
+        nextState = updateControlsTimer(nextState, nextEffects);
+        return { state: nextState, effects: nextEffects };
+      }
       let nextState = { ...state, playbackState };
       nextState = updateControlsTimer(nextState, effects);
       return { state: nextState, effects };
@@ -911,8 +953,8 @@ export function reducePlayerState(state, action) {
             effects.push({
               type: 'show_status',
               message: hasNext
-                ? 'Segment finished — click Next or Full VOD'
-                : 'Segment finished — click Full VOD to continue',
+                ? 'Segment finished — press Play or Next for next link'
+                : 'Segment finished — press Play to continue Full VOD',
               persist: false,
             });
           }
@@ -1164,6 +1206,7 @@ export const VodPlayerCore = Object.freeze({
   parseDeepLinkSeconds,
   computeZoomBounds,
   isZoomedState,
+  isAtSegmentEnd,
   isPlayingState,
   canAutoHideControls,
   computeInitialSeekTarget,

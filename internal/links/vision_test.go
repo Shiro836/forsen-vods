@@ -191,6 +191,21 @@ func TestVisionClientExtractYouTubeStrips(t *testing.T) {
 		if rf["type"] != "json_schema" || js["name"] != "batch_youtube_strips" || js["strict"] != true {
 			t.Fatalf("unexpected response_format: %v", rf)
 		}
+		schema, _ := js["schema"].(map[string]any)
+		props, _ := schema["properties"].(map[string]any)
+		rowsSchema, _ := props["rows"].(map[string]any)
+		if rowsSchema["minItems"] != float64(1) || rowsSchema["maxItems"] != float64(1) {
+			t.Errorf("rows minItems/maxItems = %v/%v, want 1/1", rowsSchema["minItems"], rowsSchema["maxItems"])
+		}
+		itemProps, _ := rowsSchema["items"].(map[string]any)["properties"].(map[string]any)
+		ytIDSchema, _ := itemProps["youtube_id_chars"].(map[string]any)
+		ytIDItems, _ := ytIDSchema["items"].(map[string]any)
+		if ytIDSchema["type"] != "array" || ytIDSchema["maxItems"] != float64(11) || ytIDItems["pattern"] != youtubeIDCharSchemaPattern {
+			t.Errorf("youtube_id_chars schema = %v, want array maxItems=11 pattern=%q", ytIDSchema, youtubeIDCharSchemaPattern)
+		}
+		if _, ok := itemProps["obstructed"]; !ok {
+			t.Errorf("expected obstructed boolean property in batch_youtube_strips schema")
+		}
 
 		msgs, _ := rawPayload["messages"].([]any)
 		content, _ := msgs[0].(map[string]any)["content"].([]any)
@@ -269,6 +284,44 @@ func TestVisionClientExtractYouTubeStrips(t *testing.T) {
 		}
 		if !rows[7].IsYouTube || rows[7].YouTubeID != "abcdefghijk" {
 			t.Errorf("row[7] = %+v, want shorts parsed id=abcdefghijk", rows[7])
+		}
+	})
+
+	t.Run("joins youtube_id_chars, recovers stray internal whitespace, and normalizes obstructed rows", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{"rows":[
+								{"idx":0,"is_youtube":true,"obstructed":false,"youtube_id_chars":["O","2","h","e","G","G","E","B","t","K","A"],"start_sec":0,"tab_title":"Mbappe"},
+								{"idx":1,"is_youtube":true,"obstructed":false,"youtube_id":"O7STvvqdv dA","start_sec":0,"tab_title":"Can Jane Doe Stroke You W"},
+								{"idx":2,"is_youtube":true,"obstructed":true,"youtube_id_chars":["d","Q","w","4","w","9","W","g","X","c","Q"],"start_sec":10,"tab_title":"Covered"}
+							]}`,
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewVisionClient(VisionClientConfig{BaseURL: srv.URL, Model: "qwen36-hauhau", HTTPClient: srv.Client()})
+		rows, err := client.ExtractYouTubeStrips(context.Background(), samplePNG, 3)
+		if err != nil {
+			t.Fatalf("ExtractYouTubeStrips failed: %v", err)
+		}
+		if len(rows) != 3 {
+			t.Fatalf("len(rows) = %d, want 3", len(rows))
+		}
+		if !rows[0].IsYouTube || rows[0].Obstructed || rows[0].YouTubeID != "O2heGGEBtKA" {
+			t.Errorf("row[0] = %+v, want joined youtube_id_chars O2heGGEBtKA", rows[0])
+		}
+		if !rows[1].IsYouTube || rows[1].Obstructed || rows[1].YouTubeID != "O7STvvqdvdA" {
+			t.Errorf("row[1] = %+v, want recovered id O7STvvqdvdA", rows[1])
+		}
+		if rows[2].IsYouTube || !rows[2].Obstructed || rows[2].YouTubeID != "" || rows[2].StartSec != 0 || rows[2].TabTitle != "" {
+			t.Errorf("row[2] = %+v, want obstructed=true with cleared youtube fields", rows[2])
 		}
 	})
 
@@ -386,7 +439,7 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing schema.properties: %v", schema)
 		}
-		for _, field := range []string{"youtube_id", "title_present", "title", "channel_name"} {
+		for _, field := range []string{"is_youtube_page", "youtube_id_chars", "title_present", "title", "channel_name"} {
 			if _, exists := props[field]; !exists {
 				t.Errorf("schema.properties missing %q", field)
 			}

@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "default_tolerance_ms": 6000,
+  "vods": [
+    {
+      "archive_id": "a20b2fbd-46d9-4bcf-a980-eb67056fbc04",
+      "day": "2026-12-08",
+      "notes": "Includes O7STvvqdvdA hover/whitespace regression (2396s..2474s), 4s k_5rskLigm4 skip, and unavailable video k1B5xAtfig8.",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 4858000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "O7STvvqdvdA", "start_ms": 2396000, "end_ms": 2474000, "title_contains": "Can Jane Doe" },
+        { "youtube_id": "k_5rskLigm4", "start_ms": 2474000, "end_ms": 2478000, "title_contains": "Belle, Bounce" },
+        { "youtube_id": "3OlO57sdHoE", "start_ms": 2482000, "end_ms": 2588000, "title_contains": "Kiara" },
+        { "youtube_id": "Y1tYeoXA_UI", "start_ms": 2588000, "end_ms": 2626000, "title_contains": "Lucy" },
+        { "youtube_id": "k1B5xATfig8", "start_ms": 2626000, "end_ms": 2650000, "title_contains": "Priestess", "unavailable": true },
+        { "youtube_id": "fWFn2xyFVG4", "start_ms": 2658000, "end_ms": 2732000, "title_contains": "Kamen Rider" },
+        { "youtube_id": "JUR2Fo-hv8A", "start_ms": 2744000, "end_ms": 3284000, "yt_start_sec": 1675, "title_contains": "First Boss" },
+        { "youtube_id": "F9urjA_xdfc", "start_ms": 3296000, "end_ms": 3500000, "yt_start_sec": 239, "title_contains": "Grotesco" },
+        { "youtube_id": "RfKR8yPUPIo", "start_ms": 3508000, "end_ms": 3718000, "yt_start_sec": 218, "title_contains": "Theo Reacts" },
+        { "youtube_id": "FVaM9rCkqHk", "start_ms": 3724000, "end_ms": 3906000, "title_contains": "Flyers" },
+        { "youtube_id": "HEi0wlQl4w4", "start_ms": 3910000, "end_ms": 4152000, "yt_start_sec": 33, "title_contains": "Looney Tunes" },
+        { "youtube_id": "K4OAqNzWoX0", "start_ms": 4168000, "end_ms": 4442000, "yt_start_sec": 120, "title_contains": "Rabbi Mizrachi" },
+        { "youtube_id": "DfxnMCYc-X8", "start_ms": 4450000, "end_ms": 4588000, "title_contains": "Lalo Salamanca" },
+        { "youtube_id": "6CrsiDgLp7g", "start_ms": 4610000, "end_ms": 4622000, "title_contains": "water" },
+        { "youtube_id": "7GI0GEKVbb0", "start_ms": 4634000, "end_ms": 4786000, "title_contains": "GET THE FUCK DOWN" }
+      ]
+    },
+    {
+      "archive_id": "a7050bcb-f86a-4c59-bd02-3eb624267264",
+      "day": "2026-12-15",
+      "notes": "Live-captured + stitched VOD with rapid 4s skips, Korean/Hebrew/Unicode titles, and Chrome window drag.",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 1230000, "game_name": "Just Chatting" },
+        { "offset_ms": 1230000, "duration_ms": 1542000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "cUupEFjmHA0", "start_ms": 1230000, "end_ms": 1474000, "title_contains": "Cheesecake Factory" },
+        { "youtube_id": "xu9Yc6uIyLg", "start_ms": 1482000, "end_ms": 1670000, "title_contains": "Sopranos" },
+        { "youtube_id": "hC8rLup9l7s", "start_ms": 1678000, "end_ms": 1756000, "title_contains": "Lapwing" },
+        { "youtube_id": "z4OKm6yvSnI", "start_ms": 1764000, "end_ms": 1830000, "title_contains": "Ultraman" },
+        { "youtube_id": "X_mdv3PQmJ8", "start_ms": 1838000, "end_ms": 1880000, "title_contains": "Mita Miside" },
+        { "youtube_id": "GJffSWuo-8c", "start_ms": 1880000, "end_ms": 1884000 },
+        { "youtube_id": "HOWjHEr3j_w", "start_ms": 1896000, "end_ms": 1940000, "title_contains": "single drop" },
+        { "youtube_id": "tE6EiUN6YmQ", "start_ms": 1940000, "end_ms": 1944000 },
+        { "youtube_id": "ey97_TDAZ3E", "start_ms": 1950000, "end_ms": 2076000, "title_contains": "Yandere Tea Party" },
+        { "youtube_id": "D8xIxIHJ15c", "start_ms": 2084000, "end_ms": 2202000, "title_contains": "Astrae Oratio" },
+        { "youtube_id": "Wx5FKb3U9es", "start_ms": 2202000, "end_ms": 2206000 },
+        { "youtube_id": "Ef1rZBHXkF4", "start_ms": 2244000, "end_ms": 2456000, "title_contains": "Wreck-It Ralph" },
+        { "youtube_id": "Iyp74WiSM-c", "start_ms": 2460000, "end_ms": 2574000, "yt_start_sec": 3367 },
+        { "youtube_id": "HMCnnLJ2Xgg", "start_ms": 2584000, "end_ms": 2632000, "title_contains": "Black Person" }
+      ]
+    },
+    {
+      "archive_id": "1dee910c-b9da-4253-b793-36bafbb398f0",
+      "day": "2026-12-14",
+      "notes": "Includes repeated video (l1QF4zDyx6Y watched twice separated by another video), yt_start_sec timestamps, and Japanese title.",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 4307000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "r-OLXiI9y8s", "start_ms": 1166000, "end_ms": 1222000, "title_contains": "Girl farting" },
+        { "youtube_id": "yHCDQt6OhiM", "start_ms": 1226000, "end_ms": 1358000, "yt_start_sec": 45, "title_contains": "Viva Project" },
+        { "youtube_id": "IhAh5bT5MdM", "start_ms": 1366000, "end_ms": 1574000, "title_contains": "Sopranos" },
+        { "youtube_id": "l1QF4zDyx6Y", "start_ms": 1582000, "end_ms": 1906000, "yt_start_sec": 1679, "title_contains": "Goatis" },
+        { "youtube_id": "b3ZZ6nnTtWw", "start_ms": 1914000, "end_ms": 2114000, "yt_start_sec": 519, "title_contains": "Sonic '06" },
+        { "youtube_id": "MQq3HZY6ruY", "start_ms": 2118000, "end_ms": 2266000, "title_contains": "Home Alone 2" },
+        { "youtube_id": "l1QF4zDyx6Y", "start_ms": 2274000, "end_ms": 2560000, "yt_start_sec": 1859, "title_contains": "Goatis" },
+        { "youtube_id": "xmzlOYwzqmg", "start_ms": 2568000, "end_ms": 2778000, "yt_start_sec": 111, "title_contains": "Assembles Chair" },
+        { "youtube_id": "xIOACvHIYLw", "start_ms": 2794000, "end_ms": 2998000, "title_contains": "Shrek" },
+        { "youtube_id": "-oSWzrtjJ6E", "start_ms": 3006000, "end_ms": 3116000, "title_contains": "Chinese" },
+        { "youtube_id": "O2heGGEBtKA", "start_ms": 3132000, "end_ms": 3300000, "title_contains": "Mbappe" },
+        { "youtube_id": "tvXTjHfbU_w", "start_ms": 3308000, "end_ms": 3504000, "title_contains": "SINGH BOND" },
+        { "youtube_id": "3ZCWF-5At4I", "start_ms": 3508000, "end_ms": 3750000, "title_contains": "Height-Mogged" },
+        { "youtube_id": "sOTJA_XfWUA", "start_ms": 3758000, "end_ms": 4140000, "title_contains": "xQc" }
+      ]
+    },
+    {
+      "archive_id": "1b24a73b-efd5-40db-b5d8-7743a6f607c4",
+      "day": "2026-12-12",
+      "notes": "High-density intro (18 links) including unavailable video 4O0YII0Cmpk.",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 4412000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "6lTb5TrS2yA", "start_ms": 1168000, "end_ms": 1268000, "title_contains": "Umineko" },
+        { "youtube_id": "nEthu8FaiX8", "start_ms": 1276000, "end_ms": 1636000, "yt_start_sec": 211, "title_contains": "Sonic '06" },
+        { "youtube_id": "UWTBVBGEukA", "start_ms": 1642000, "end_ms": 1674000, "title_contains": "Yogurt" },
+        { "youtube_id": "40OYlI0Cmpk", "start_ms": 1682000, "end_ms": 1714000, "title_contains": "Columbina", "unavailable": true },
+        { "youtube_id": "1-7ru7pIMMA", "start_ms": 1714000, "end_ms": 1832000, "title_contains": "Jelly" },
+        { "youtube_id": "6gJ0G--QGb4", "start_ms": 1836000, "end_ms": 2020000, "title_contains": "Sopranos" },
+        { "youtube_id": "EmHzUSftUzA", "start_ms": 2024000, "end_ms": 2220000, "yt_start_sec": 887, "title_contains": "White Girls" },
+        { "youtube_id": "1IZiIYfVIjA", "start_ms": 2232000, "end_ms": 2548000, "title_contains": "Motorcyclist" },
+        { "youtube_id": "ML42mGxPz9A", "start_ms": 2556000, "end_ms": 2690000, "title_contains": "iShowSpeed" },
+        { "youtube_id": "g1vDd3On-JE", "start_ms": 2698000, "end_ms": 2822000, "yt_start_sec": 36, "title_contains": "Sylvie" },
+        { "youtube_id": "iaBlQXs3PwI", "start_ms": 2830000, "end_ms": 3084000, "yt_start_sec": 227, "title_contains": "DSP" },
+        { "youtube_id": "jtKlDhK9jng", "start_ms": 3092000, "end_ms": 3218000, "title_contains": "over memes" },
+        { "youtube_id": "Kpot49C98AQ", "start_ms": 3226000, "end_ms": 3472000, "yt_start_sec": 1121, "title_contains": "DSP CRIES" },
+        { "youtube_id": "xqve9ssgxWU", "start_ms": 3480000, "end_ms": 3672000, "title_contains": "bub games" },
+        { "youtube_id": "o7uYm3FtJ04", "start_ms": 3678000, "end_ms": 3856000, "title_contains": "Black and Asian" },
+        { "youtube_id": "c7A8Y5IzgLk", "start_ms": 3860000, "end_ms": 3942000, "title_contains": "gabagool" },
+        { "youtube_id": "gZg-xR-wB-I", "start_ms": 3954000, "end_ms": 4176000, "title_contains": "Girlbosses" },
+        { "youtube_id": "4dGOfFbzvq4", "start_ms": 4192000, "end_ms": 4270000, "title_contains": "Home Alone" }
+      ]
+    },
+    {
+      "archive_id": "bfc541ed-f04b-462f-89f3-03d42abcaa7a",
+      "day": "2026-12-09",
+      "notes": "Medium intro (8 links) with Japanese/Korean/Polish titles and a 4s skip (CHuxh2H-7Oo).",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 2257000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "NV1uCKOkEBg", "start_ms": 1264000, "end_ms": 1456000, "title_contains": "Bicepsy" },
+        { "youtube_id": "bDjliNKz6Qk", "start_ms": 1464000, "end_ms": 1496000 },
+        { "youtube_id": "CHuxh2H-7Oo", "start_ms": 1496000, "end_ms": 1500000, "title_contains": "Dialyn" },
+        { "youtube_id": "r795CW-59zU", "start_ms": 1506000, "end_ms": 1558000, "title_contains": "Blue Archive" },
+        { "youtube_id": "fJXhfYW2MY4", "start_ms": 1566000, "end_ms": 1656000, "title_contains": "Japanese girl" },
+        { "youtube_id": "JWobsbpSYAI", "start_ms": 1662000, "end_ms": 1762000, "title_contains": "Non Non Biyori" },
+        { "youtube_id": "bqmEPekMJII", "start_ms": 1770000, "end_ms": 2056000, "title_contains": "Kvarteret Skatan" },
+        { "youtube_id": "H2a6ThUoInY", "start_ms": 2064000, "end_ms": 2150000, "title_contains": "Night of Fire" }
+      ]
+    },
+    {
+      "archive_id": "736d1e25-5f64-4386-8b75-86cc4f57b0b9",
+      "day": "2026-12-05",
+      "notes": "Older intro (15 links) with multiple yt_start_sec timestamps and an 8s skip at end (BYNe9J07SFQ).",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 3467000, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "Adq8oHOM1uI", "start_ms": 1062000, "end_ms": 1218000, "yt_start_sec": 349, "title_contains": "Pippa" },
+        { "youtube_id": "f3lpETLQQlQ", "start_ms": 1226000, "end_ms": 1422000, "yt_start_sec": 381, "title_contains": "Family Guy" },
+        { "youtube_id": "6zWf39lEkng", "start_ms": 1430000, "end_ms": 1538000, "title_contains": "Tsuriko" },
+        { "youtube_id": "Di57FZih9eE", "start_ms": 1546000, "end_ms": 1718000, "yt_start_sec": 1195, "title_contains": "Sonic '06" },
+        { "youtube_id": "EmHzUSftUzA", "start_ms": 1722000, "end_ms": 1902000, "yt_start_sec": 511, "title_contains": "White Girls" },
+        { "youtube_id": "46v9f7GeHIo", "start_ms": 1910000, "end_ms": 2180000, "title_contains": "Indomie" },
+        { "youtube_id": "gVdqaIvD_mQ", "start_ms": 2188000, "end_ms": 2360000, "title_contains": "The Killer" },
+        { "youtube_id": "fsvikjIug60", "start_ms": 2368000, "end_ms": 2434000, "title_contains": "Liquid Death" },
+        { "youtube_id": "jMzJt6x5a_Q", "start_ms": 2438000, "end_ms": 2650000, "title_contains": "Dirt Rally" },
+        { "youtube_id": "Uz_W6BOgEXg", "start_ms": 2666000, "end_ms": 2818000, "title_contains": "Dikekike" },
+        { "youtube_id": "moAcYvn-i6Q", "start_ms": 2834000, "end_ms": 2884000, "title_contains": "Femboy" },
+        { "youtube_id": "Iyp74WiSM-c", "start_ms": 2888000, "end_ms": 2998000, "yt_start_sec": 777 },
+        { "youtube_id": "SQVJVYJ3haM", "start_ms": 3006000, "end_ms": 3202000, "yt_start_sec": 4, "title_contains": "Family Guy" },
+        { "youtube_id": "1uvyKpKpyBw", "start_ms": 3210000, "end_ms": 3244000, "title_contains": "HOW BOUT DAT" },
+        { "youtube_id": "BYNe9J07SFQ", "start_ms": 3264000, "end_ms": 3272000, "yt_start_sec": 26, "title_contains": "Bossmanjack" }
+      ]
+    },
+    {
+      "archive_id": "04c4cbb4-676a-4970-98c0-c53a10e75d5d",
+      "day": "2026-12-13",
+      "notes": "Negative control: Just Chatting with 0 YouTube links.",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 1149000, "game_name": "Just Chatting" }
+      ],
+      "links": []
+    }
+  ]
+}

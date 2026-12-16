@@ -213,7 +213,11 @@ func secondaryOCRAlternatives(c byte) []byte {
 		return []byte{'j'}
 	case 'i':
 		return []byte{'l', 'I', '1'}
-	case 'l', 'I', '1':
+	case 'l':
+		return []byte{'i', 'L'}
+	case 'L':
+		return []byte{'l', 'I', '1'}
+	case 'I', '1':
 		return []byte{'i'}
 	case '8':
 		return []byte{'B'}
