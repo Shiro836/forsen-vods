@@ -2,7 +2,7 @@
 
 Forsen's Twitch live DVR, 1080p60 AV1 VOD archive, synced chat replay, YouTube reaction links tracker, and clip cutter powering [vods.forsen.fun](https://vods.forsen.fun).
 
-Live streams are recorded at 1080p60 with live IRC chat, gap-stitched against published Twitch VODs when needed, transcoded to 10-bit AV1 CMAF with hover sprites, and scanned for reacted YouTube videos. Viewing is public; creating clips requires Twitch login, and mod/admin roles are stored in PostgreSQL.
+Live streams are recorded at 1080p60 with live IRC chat, gap-stitched against published Twitch VODs when needed, transcoded to 8-bit AV1 CMAF with hover sprites, and scanned for reacted YouTube videos. Viewing is public; creating clips requires Twitch login, and mod/admin roles are stored in PostgreSQL.
 
 ## Stack
 

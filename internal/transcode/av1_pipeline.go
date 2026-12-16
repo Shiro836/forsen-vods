@@ -24,7 +24,7 @@ const (
 
 // TranscodeArchiveAV1 executes Stage 2 & Stage 3 for an archive:
 //   - Plans chapter-adaptive chunks split strictly on segment/chapter/discontinuity boundaries
-//   - Encodes chunks in parallel with NVENC or SVT-AV1 (10-bit BT.709, zero downscaling, AAC-LC copy)
+//   - Encodes chunks in parallel with NVENC or SVT-AV1 (8-bit BT.709, zero downscaling, AAC-LC copy)
 //   - Packages chunks into CMAF HLS fMP4 (init.mp4 + seg_XXXXXX.m4s + playlist.m3u8)
 //   - Runs mandatory ffprobe 1080p + codec + duration verification gate
 //   - Cleans stale archives/{id}/av1/ prefix, uploads CMAF assets & segments.json, verifies HEAD,

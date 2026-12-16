@@ -174,7 +174,30 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 		}
 	}
 
-	t.Run("fmp4 file faststart", func(t *testing.T) {
+	t.Run("fmp4 file faststart omits -ss when keyframe-snapped (relStartSec == 0)", func(t *testing.T) {
+		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 0, 7.0, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if slices.Contains(args, "-ss") {
+			t.Fatalf("keyframe-snapped copy should omit -ss, got %v", args)
+		}
+		want := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
+			"-t", "7.000",
+			"-c", "copy",
+			"-use_editlist", "1",
+			"-movflags", "+faststart",
+			"/tmp/work/out.mp4",
+		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("fmp4 copy snapped file args mismatch:\ngot:  %v\nwant: %v", args, want)
+		}
+	})
+
+	t.Run("fmp4 file faststart with explicit relStartSec puts -ss after -i", func(t *testing.T) {
 		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 2.5, 7.0, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -276,11 +299,11 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 }
 
 func TestBuildH264FFmpegArgs(t *testing.T) {
-	assertNoScalingAndSSAfterInput := func(t *testing.T, args []string) {
+	assertNoResizeAndSSAfterInput := func(t *testing.T, args []string) {
 		t.Helper()
 		for _, arg := range args {
-			if arg == "-vf" || arg == "-filter:v" || arg == "-s" || strings.Contains(arg, "scale") {
-				t.Fatalf("Mode B args must not contain scaling filters, found %q in %v", arg, args)
+			if arg == "-s" || strings.Contains(arg, "scale=") || strings.Contains(arg, "w=") || strings.Contains(arg, "h=") {
+				t.Fatalf("Mode B args must not resize frames, found %q in %v", arg, args)
 			}
 		}
 		iIdx := slices.Index(args, "-i")
@@ -290,32 +313,37 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		}
 	}
 
-	t.Run("nvenc file faststart puts -ss after -i cut.m3u8", func(t *testing.T) {
+	t.Run("nvenc file faststart uses zero-copy cuda nv12 and puts -ss after -i cut.m3u8", func(t *testing.T) {
 		args, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 4.25, 30.5, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingAndSSAfterInput(t, args)
+		assertNoResizeAndSSAfterInput(t, args)
 
 		want := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-hwaccel", "cuda",
+			"-hwaccel_output_format", "cuda",
 			"-protocol_whitelist", "file,http,tcp",
 			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "4.250",
 			"-t", "30.500",
+			"-vf", "scale_cuda=format=nv12",
 			"-c:v", "h264_nvenc",
-			"-preset", "p6",
+			"-preset", "p5",
 			"-tune", "hq",
 			"-rc", "vbr",
 			"-cq", "20",
 			"-b:v", "0",
 			"-maxrate", "12M",
 			"-bufsize", "24M",
-			"-pix_fmt", "yuv420p",
+			"-color_primaries", "bt709",
+			"-color_trc", "bt709",
+			"-colorspace", "bt709",
+			"-color_range", "tv",
 			"-c:a", "aac",
 			"-b:a", "192k",
-			"-movflags", "+faststart",
+			"-movflags", "+faststart+write_colr",
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(args, want) {
@@ -328,24 +356,29 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingAndSSAfterInput(t, args)
+		assertNoResizeAndSSAfterInput(t, args)
 
 		want := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-hwaccel", "cuda",
+			"-hwaccel_output_format", "cuda",
 			"-protocol_whitelist", "file,http,tcp",
 			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "2.125",
 			"-t", "1800.000",
+			"-vf", "scale_cuda=format=nv12",
 			"-c:v", "h264_nvenc",
-			"-preset", "p6",
+			"-preset", "p5",
 			"-tune", "hq",
 			"-rc", "vbr",
 			"-cq", "20",
 			"-b:v", "0",
 			"-maxrate", "12M",
 			"-bufsize", "24M",
-			"-pix_fmt", "yuv420p",
+			"-color_primaries", "bt709",
+			"-color_trc", "bt709",
+			"-colorspace", "bt709",
+			"-color_range", "tv",
 			"-c:a", "aac",
 			"-b:a", "192k",
 			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
@@ -362,7 +395,7 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingAndSSAfterInput(t, argsFile)
+		assertNoResizeAndSSAfterInput(t, argsFile)
 		if slices.Contains(argsFile, "-hwaccel") {
 			t.Fatalf("libx264 must not pass -hwaccel: %v", argsFile)
 		}
@@ -376,9 +409,13 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"-preset", "medium",
 			"-crf", "20",
 			"-pix_fmt", "yuv420p",
+			"-color_primaries", "bt709",
+			"-color_trc", "bt709",
+			"-colorspace", "bt709",
+			"-color_range", "tv",
 			"-c:a", "aac",
 			"-b:a", "192k",
-			"-movflags", "+faststart",
+			"-movflags", "+faststart+write_colr",
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(argsFile, wantFile) {
@@ -389,7 +426,7 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingAndSSAfterInput(t, argsStream)
+		assertNoResizeAndSSAfterInput(t, argsStream)
 		wantStream := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-protocol_whitelist", "file,http,tcp",
@@ -400,6 +437,10 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"-preset", "medium",
 			"-crf", "20",
 			"-pix_fmt", "yuv420p",
+			"-color_primaries", "bt709",
+			"-color_trc", "bt709",
+			"-colorspace", "bt709",
+			"-color_range", "tv",
 			"-c:a", "aac",
 			"-b:a", "192k",
 			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
@@ -599,5 +640,142 @@ func TestStorageNotFoundHelper(t *testing.T) {
 	}
 	if storage.IsNotFound(errors.New("access denied")) {
 		t.Fatal("unrelated error should not be treated as NotFound")
+	}
+}
+
+func TestPlanH264CutChunks(t *testing.T) {
+	makeIdx := func(count int, segDurMS int64) *storage.SegmentIndex {
+		segs := make([]storage.SegmentEntry, count)
+		for i := range segs {
+			segs[i] = storage.SegmentEntry{
+				Seq:        i,
+				Key:        fmt.Sprintf("av1/seg_%06d.m4s", i),
+				StartMS:    int64(i) * segDurMS,
+				DurationMS: segDurMS,
+			}
+		}
+		return &storage.SegmentIndex{
+			Version:         1,
+			Container:       containerFMP4,
+			InitKey:         "av1/init.mp4",
+			TotalDurationMS: int64(count) * segDurMS,
+			Segments:        segs,
+		}
+	}
+
+	t.Run("short clip or single slot stays on single-process path", func(t *testing.T) {
+		idx := makeIdx(10, 4000)
+		if got := planH264CutChunks(idx, 1, 3, 5000, 15000, 6); got != nil {
+			t.Fatalf("expected nil for <4 segments, got %+v", got)
+		}
+		if got := planH264CutChunks(idx, 1, 8, 5000, 35000, 1); got != nil {
+			t.Fatalf("expected nil for single slot, got %+v", got)
+		}
+	})
+
+	t.Run("6-slot partition covers exact segment boundaries with prime lead and exact end trim", func(t *testing.T) {
+		idx := makeIdx(30, 4000) // 120s of 4s AV1 segments
+		// Clip [9500ms, 105500ms) -> overlaps segments [2..26] (25 segments, 96s)
+		chunks := planH264CutChunks(idx, 2, 26, 9500, 105500, 6)
+		if len(chunks) != 6 {
+			t.Fatalf("len(chunks) = %d, want 6", len(chunks))
+		}
+
+		// Chunk 0 includes leading prime segment 1 (StartMS=4000), relStart=5500ms.
+		c0 := chunks[0]
+		if c0.PrimeStart != 1 || c0.RelStartMS != 5500 {
+			t.Fatalf("chunk 0 prime/relStart = (%d, %d), want (1, 5500)", c0.PrimeStart, c0.RelStartMS)
+		}
+		wantC0Dur := idx.Segments[c0.RangeEnd].EndMS() - 9500
+		if c0.DurationMS != wantC0Dur {
+			t.Fatalf("chunk 0 dur = %d, want %d", c0.DurationMS, wantC0Dur)
+		}
+
+		// Interior chunks are contiguous and decode full segment ranges without seek/trim.
+		prevEnd := c0.RangeEnd
+		for i := 1; i < len(chunks)-1; i++ {
+			ch := chunks[i]
+			if ch.PrimeStart != prevEnd+1 {
+				t.Fatalf("chunk %d PrimeStart=%d, want contiguous %d", i, ch.PrimeStart, prevEnd+1)
+			}
+			if ch.RelStartMS != 0 || ch.DurationMS != 0 {
+				t.Fatalf("interior chunk %d must have RelStartMS=0 DurationMS=0, got (%d, %d)", i, ch.RelStartMS, ch.DurationMS)
+			}
+			prevEnd = ch.RangeEnd
+		}
+
+		// Last chunk ends at lastIdx=26 and trims exactly to clipEndMS=105500.
+		last := chunks[len(chunks)-1]
+		if last.PrimeStart != prevEnd+1 || last.RangeEnd != 26 || last.RelStartMS != 0 {
+			t.Fatalf("last chunk = %+v, want PrimeStart=%d RangeEnd=26 RelStartMS=0", last, prevEnd+1)
+		}
+		wantLastDur := int64(105500) - idx.Segments[last.PrimeStart].StartMS
+		if last.DurationMS != wantLastDur {
+			t.Fatalf("last chunk dur = %d, want %d", last.DurationMS, wantLastDur)
+		}
+	})
+
+	t.Run("exact segment-end clip leaves last chunk DurationMS=0", func(t *testing.T) {
+		idx := makeIdx(20, 4000)
+		chunks := planH264CutChunks(idx, 0, 15, 0, 64000, 6)
+		if len(chunks) < 2 {
+			t.Fatalf("expected parallel chunks, got %d", len(chunks))
+		}
+		if last := chunks[len(chunks)-1]; last.DurationMS != 0 {
+			t.Fatalf("exact segment-end last chunk DurationMS = %d, want 0", last.DurationMS)
+		}
+	})
+}
+
+func TestBuildH264ParallelHelpers(t *testing.T) {
+	vArgs, err := buildH264VideoChunkFFmpegArgs(containerFMP4, "/tmp/c0.m3u8", "/tmp/v0.mp4", 1.5, 10.5)
+	if err != nil {
+		t.Fatalf("buildH264VideoChunkFFmpegArgs: %v", err)
+	}
+	joined := strings.Join(vArgs, " ")
+	for _, want := range []string{
+		"-hwaccel cuda -hwaccel_output_format cuda",
+		"-ss 1.500 -t 10.500",
+		"-vf scale_cuda=format=nv12",
+		"-c:v h264_nvenc -preset p5",
+		"-g 240 -forced-idr 1",
+		"-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv",
+		"-an -movflags +faststart+write_colr /tmp/v0.mp4",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("video chunk args missing %q in: %s", want, joined)
+		}
+	}
+
+	interiorArgs, err := buildH264VideoChunkFFmpegArgs(containerFMP4, "/tmp/c1.m3u8", "/tmp/v1.mp4", 0, 0)
+	if err != nil {
+		t.Fatalf("buildH264VideoChunkFFmpegArgs(interior): %v", err)
+	}
+	if slices.Contains(interiorArgs, "-ss") || slices.Contains(interiorArgs, "-t") {
+		t.Fatalf("interior video chunk must omit -ss and -t, got %v", interiorArgs)
+	}
+
+	aArgs, err := buildH264AudioOnlyFFmpegArgs("/tmp/cut.m3u8", "/tmp/audio.m4a", 1.5, 42.0)
+	if err != nil {
+		t.Fatalf("buildH264AudioOnlyFFmpegArgs: %v", err)
+	}
+	if !strings.Contains(strings.Join(aArgs, " "), "-ss 1.500 -t 42.000 -map 0:a:0 -vn -c:a aac -b:a 192k") {
+		t.Fatalf("unexpected audio args: %v", aArgs)
+	}
+
+	muxFile, err := buildH264ConcatMuxArgs("/tmp/v.txt", "/tmp/a.m4a", "/tmp/out.mp4", false)
+	if err != nil {
+		t.Fatalf("buildH264ConcatMuxArgs(file): %v", err)
+	}
+	if !strings.Contains(strings.Join(muxFile, " "), "-f concat -safe 0 -i /tmp/v.txt -i /tmp/a.m4a -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart+write_colr /tmp/out.mp4") {
+		t.Fatalf("unexpected file mux args: %v", muxFile)
+	}
+
+	muxStream, err := buildH264ConcatMuxArgs("/tmp/v.txt", "/tmp/a.m4a", "", true)
+	if err != nil {
+		t.Fatalf("buildH264ConcatMuxArgs(stream): %v", err)
+	}
+	if !strings.Contains(strings.Join(muxStream, " "), "-movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1") {
+		t.Fatalf("unexpected stream mux args: %v", muxStream)
 	}
 }

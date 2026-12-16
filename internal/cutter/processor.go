@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,9 +22,74 @@ import (
 )
 
 const (
-	streamCopyThresholdMS = 10 * 60 * 1000 // 10 min
-	streamH264ThresholdMS = 20 * 60 * 1000 // 20 min
+	streamCopyThresholdMS   = 10 * 60 * 1000 // 10 min
+	streamH264ThresholdMS   = 20 * 60 * 1000 // 20 min
+	minParallelH264Segments = 4
+	h264ChunkTargetMS       = 16 * 1000 // ~16s per chunk for balanced multi-GPU saturation
+	h264MaxChunkDurationMS  = 90 * 1000 // cap chunk size on multi-hour clips
 )
+
+type h264CutChunk struct {
+	Index      int
+	PrimeStart int
+	RangeEnd   int
+	RelStartMS int64
+	DurationMS int64 // 0 means encode entire segment range without -t
+}
+
+// planH264CutChunks partitions [firstIdx..lastIdx] on exact segment boundaries
+// so interior chunks start on native keyframes with zero seek drift and all
+// configured NVENC slots stay saturated across multi-GPU heads.
+func planH264CutChunks(segIdx *storage.SegmentIndex, firstIdx, lastIdx int, clipStartMS, clipEndMS int64, slotCount int) []h264CutChunk {
+	segCount := lastIdx - firstIdx + 1
+	if segIdx == nil || segCount <= 0 || slotCount <= 1 || segCount < minParallelH264Segments {
+		return nil
+	}
+
+	totalDurMS := clipEndMS - clipStartMS
+	targetChunks := max(slotCount, int(totalDurMS/h264ChunkTargetMS))
+	if totalDurMS/int64(targetChunks) > h264MaxChunkDurationMS {
+		targetChunks = int((totalDurMS + h264MaxChunkDurationMS - 1) / h264MaxChunkDurationMS)
+	}
+	if targetChunks > segCount {
+		targetChunks = segCount
+	}
+	if targetChunks <= 1 {
+		return nil
+	}
+
+	chunks := make([]h264CutChunk, 0, targetChunks)
+	for i := 0; i < targetChunks; i++ {
+		sIdx := firstIdx + (i*segCount)/targetChunks
+		eIdx := firstIdx + ((i+1)*segCount)/targetChunks - 1
+		if eIdx < sIdx {
+			continue
+		}
+
+		ch := h264CutChunk{
+			Index:      len(chunks),
+			PrimeStart: sIdx,
+			RangeEnd:   eIdx,
+		}
+		if len(chunks) == 0 {
+			ch.PrimeStart = max(0, sIdx-1)
+			ch.RelStartMS = max(int64(0), clipStartMS-segIdx.Segments[ch.PrimeStart].StartMS)
+			ch.DurationMS = max(int64(1), segIdx.Segments[eIdx].EndMS()-clipStartMS)
+		}
+		chunks = append(chunks, ch)
+	}
+
+	if len(chunks) <= 1 {
+		return nil
+	}
+
+	last := &chunks[len(chunks)-1]
+	lastStartMS := segIdx.Segments[last.PrimeStart].StartMS
+	if clipEndMS < segIdx.Segments[last.RangeEnd].EndMS() {
+		last.DurationMS = max(int64(1), clipEndMS-lastStartMS)
+	}
+	return chunks
+}
 
 func (s *Service) processClipJob(ctx context.Context, job *jobs.Job) error {
 	var payload ClipJobPayload
@@ -179,11 +245,14 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 	case db.ClipModeCopy:
 		startSegIdx = firstIdx
 		streamOut = durMS >= streamCopyThresholdMS
-		// Record exact requested bounds (MP4 edit list instructs players to skip pre-roll).
-		exactStart := clip.StartMS
-		exactEnd := clip.EndMS
-		snappedStartPtr = &exactStart
-		snappedEndPtr = &exactEnd
+		// Snap start to segment keyframe boundary so stream-copy never drops
+		// up to a full GOP of initial video before the next IDR frame.
+		snappedStart := segIdx.Segments[firstIdx].StartMS
+		snappedEnd := clip.EndMS
+		snappedStartPtr = &snappedStart
+		snappedEndPtr = &snappedEnd
+		durMS = max(int64(1), snappedEnd-snappedStart)
+		durSec = float64(durMS) / 1000.0
 
 	case db.ClipModeH264:
 		// Include 1 leading segment so the decoder primes cleanly before clip.StartMS.
@@ -195,6 +264,9 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 	}
 
 	relStartMS := max(int64(0), clip.StartMS-segIdx.Segments[startSegIdx].StartMS)
+	if clip.Format == db.ClipModeCopy {
+		relStartMS = 0
+	}
 	relStartSec := float64(relStartMS) / 1000.0
 
 	loopback, err := newLoopbackServer(s.store, segIdx, startSegIdx, lastIdx)
@@ -209,6 +281,29 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 	}
 
 	outPath := filepath.Join(workDir, "out.mp4")
+	clipKey := fmt.Sprintf("archives/%s/clips/%s.mp4", clip.ArchiveID.String(), clip.ID.String())
+	var uploadedSize int64
+
+	if clip.Format == db.ClipModeH264 {
+		encoder := strings.ToLower(strings.TrimSpace(s.cfg.CutEncoder))
+		if encoder == "" {
+			encoder = "nvenc"
+		}
+		if encoder == "nvenc" {
+			if chunks := planH264CutChunks(segIdx, firstIdx, lastIdx, clip.StartMS, clip.EndMS, len(s.nvencSlots)); len(chunks) > 1 {
+				uploadedSize, err = s.processH264Parallel(ctx, clip, archive, segIdx, loopback, playlistPath, workDir, outPath, clipKey, chunks, relStartSec, durSec, streamOut)
+				if err != nil {
+					return err
+				}
+				if err := s.db.CompleteClip(ctx, clip.ID, snappedStartPtr, snappedEndPtr, clipKey, uploadedSize); err != nil {
+					s.compensatingDeleteClip(clip.ID, clipKey, "CompleteClip")
+					return fmt.Errorf("cutter: mark clip %s complete: %w", clip.ID, err)
+				}
+				return nil
+			}
+		}
+	}
+
 	var (
 		args     []string
 		extraEnv []string
@@ -252,9 +347,6 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 		}
 	}
 
-	clipKey := fmt.Sprintf("archives/%s/clips/%s.mp4", clip.ArchiveID.String(), clip.ID.String())
-	var uploadedSize int64
-
 	if streamOut {
 		uploadedSize, err = s.runFFmpegToStorage(ctx, clip.ID, clipKey, args, extraEnv...)
 		if err != nil {
@@ -297,6 +389,171 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 	}
 
 	return nil
+}
+
+// processH264Parallel encodes video chunks across all configured NVENC slots
+// concurrently while encoding one continuous AAC audio track in parallel, then
+// losslessly muxes them so long Mode B exports saturate all NVENC heads at 100%
+// without audio priming seams.
+func (s *Service) processH264Parallel(
+	ctx context.Context,
+	clip *db.Clip,
+	archive *db.Archive,
+	segIdx *storage.SegmentIndex,
+	loopback *loopbackServer,
+	fullPlaylistPath string,
+	workDir string,
+	outPath string,
+	clipKey string,
+	chunks []h264CutChunk,
+	relStartSec float64,
+	durSec float64,
+	streamOut bool,
+) (int64, error) {
+	poolCtx, poolCancel := context.WithCancel(ctx)
+	defer poolCancel()
+
+	chunkOutputs := make([]string, len(chunks))
+	for i := range chunks {
+		chunkOutputs[i] = filepath.Join(workDir, fmt.Sprintf("vchunk_%05d.mp4", i))
+	}
+	audioPath := filepath.Join(workDir, "audio.m4a")
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			poolCancel()
+		})
+	}
+
+	// Continuous audio pass runs concurrently alongside the GPU video chunk pool.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		audioArgs, err := buildH264AudioOnlyFFmpegArgs(fullPlaylistPath, audioPath, relStartSec, durSec)
+		if err != nil {
+			recordErr(jobs.NewPermanentError(err))
+			return
+		}
+		if err := mediautil.RunFFmpeg(poolCtx, s.ffmpegBin(), audioArgs); err != nil {
+			recordErr(fmt.Errorf("cutter: mode h264 parallel audio encode failed: %w", err))
+		}
+	}()
+
+	workCh := make(chan h264CutChunk, len(chunks))
+	for _, ch := range chunks {
+		workCh <- ch
+	}
+	close(workCh)
+
+	workerCount := min(len(s.nvencSlots), len(chunks))
+	s.logger.Info("running parallel multi-GPU mode h264 nvenc cut",
+		"clip_id", clip.ID,
+		"chunks", len(chunks),
+		"slots", workerCount,
+		"container", segIdx.Container,
+		"dur_sec", durSec,
+		"stream_out", streamOut,
+	)
+
+	for i := 0; i < workerCount; i++ {
+		gpuIdx := s.nvencSlots[i]
+		wg.Add(1)
+		go func(gpu int) {
+			defer wg.Done()
+			for ch := range workCh {
+				if poolCtx.Err() != nil {
+					return
+				}
+				if err := s.quota.RequireFree(s.minFreeGiB()); err != nil {
+					recordErr(fmt.Errorf("cutter: scratch quota check before chunk %d: %w", ch.Index, err))
+					return
+				}
+				chunkPlaylist := filepath.Join(workDir, fmt.Sprintf("chunk_%05d.m3u8", ch.Index))
+				if err := loopback.WriteRangePlaylist(chunkPlaylist, ch.PrimeStart, ch.RangeEnd); err != nil {
+					recordErr(fmt.Errorf("cutter: write chunk %d playlist: %w", ch.Index, err))
+					return
+				}
+				args, err := buildH264VideoChunkFFmpegArgs(
+					segIdx.Container,
+					chunkPlaylist,
+					chunkOutputs[ch.Index],
+					float64(ch.RelStartMS)/1000.0,
+					float64(ch.DurationMS)/1000.0,
+				)
+				if err != nil {
+					recordErr(jobs.NewPermanentError(err))
+					return
+				}
+				if err := mediautil.RunFFmpeg(poolCtx, s.ffmpegBin(), args, "CUDA_VISIBLE_DEVICES="+strconv.Itoa(gpu)); err != nil {
+					recordErr(fmt.Errorf("cutter: mode h264 nvenc(gpu=%d) chunk %d failed: %w", gpu, ch.Index, err))
+					return
+				}
+			}
+		}(gpuIdx)
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	concatListPath := filepath.Join(workDir, "video_chunks.txt")
+	if err := mediautil.WriteConcatList(concatListPath, chunkOutputs); err != nil {
+		return 0, fmt.Errorf("cutter: write h264 chunk concat list: %w", err)
+	}
+
+	muxArgs, err := buildH264ConcatMuxArgs(concatListPath, audioPath, outPath, streamOut)
+	if err != nil {
+		return 0, jobs.NewPermanentError(err)
+	}
+
+	if streamOut {
+		uploadedSize, err := s.runFFmpegToStorage(ctx, clip.ID, clipKey, muxArgs)
+		if err != nil {
+			return 0, err
+		}
+		loopback.SetVerifyKey(clipKey)
+		if err := verifyOutputVideo(ctx, s.ffprobeBin(), loopback.VerifyURL(), archive.Height); err != nil {
+			s.compensatingDeleteClip(clip.ID, clipKey, "verifyOutputVideo")
+			return 0, err
+		}
+		return uploadedSize, nil
+	}
+
+	if err := mediautil.RunFFmpeg(ctx, s.ffmpegBin(), muxArgs); err != nil {
+		return 0, fmt.Errorf("cutter: mode h264 mux failed: %w", err)
+	}
+	for _, cp := range chunkOutputs {
+		_ = os.Remove(cp)
+	}
+	_ = os.Remove(audioPath)
+
+	if err := verifyOutputVideo(ctx, s.ffprobeBin(), outPath, archive.Height); err != nil {
+		return 0, err
+	}
+
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		return 0, fmt.Errorf("cutter: stat output clip: %w", err)
+	}
+	if fi.Size() <= 0 {
+		return 0, fmt.Errorf("cutter: output clip %q is empty", outPath)
+	}
+
+	uploadedSize, err := s.store.PutFile(ctx, clipKey, outPath, "video/mp4")
+	if err != nil {
+		return 0, fmt.Errorf("cutter: upload clip %q: %w", clipKey, err)
+	}
+	return uploadedSize, nil
 }
 
 // runFFmpegToStorage streams FFmpeg's fragmented MP4 stdout directly to object
@@ -405,6 +662,12 @@ func verifyOutputVideo(ctx context.Context, ffprobeBin, filePath string, expecte
 	info, err := mediautil.ProbeVideoStream(ctx, ffprobeBin, filePath)
 	if err != nil {
 		return fmt.Errorf("cutter: probe output video: %w", err)
+	}
+	if info.Codec != "h264" {
+		return fmt.Errorf("cutter: output video codec %q, expected \"h264\"", info.Codec)
+	}
+	if info.PixFmt != "yuv420p" {
+		return fmt.Errorf("cutter: output video pix_fmt %q, expected 8-bit \"yuv420p\"", info.PixFmt)
 	}
 	if info.Height < minOutputHeight {
 		return fmt.Errorf("cutter: output video resolution %dx%d violates >=%dp invariant",

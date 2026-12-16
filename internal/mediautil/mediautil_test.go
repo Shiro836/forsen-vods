@@ -168,7 +168,7 @@ func TestProbeVideoStreamAndVerifyMinHeight(t *testing.T) {
     "codec_name": "AV1",
     "width": 1920,
     "height": 1080,
-    "pix_fmt": "yuv420p10le",
+    "pix_fmt": "yuv420p",
     "r_frame_rate": "60000/1001",
     "avg_frame_rate": "60/1",
     "duration": "12.500"
@@ -186,8 +186,8 @@ EOF
 		if info.Width != 1920 || info.Height != 1080 {
 			t.Errorf("resolution = %dx%d, want 1920x1080", info.Width, info.Height)
 		}
-		if info.Codec != "av1" || info.PixFmt != "yuv420p10le" {
-			t.Errorf("codec/pixfmt = (%q, %q), want (av1, yuv420p10le)", info.Codec, info.PixFmt)
+		if info.Codec != "av1" || info.PixFmt != "yuv420p" {
+			t.Errorf("codec/pixfmt = (%q, %q), want (av1, yuv420p)", info.Codec, info.PixFmt)
 		}
 		if math.Abs(info.FPS-59.94005994) > 0.01 {
 			t.Errorf("FPS = %v, want ~59.94", info.FPS)

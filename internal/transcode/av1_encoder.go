@@ -246,8 +246,8 @@ func (w *Worker) encodeChunkInput(
 }
 
 // buildNVENCAV1ChunkArgs constructs the exact FFmpeg command line for a single Ada Lovelace
-// av1_nvenc archival chunk using a zero-copy CUDA decode -> scale_cuda=format=p010le -> av1_nvenc
-// pipeline (eliminating PCIe frame round-trips and CPU swscale), locking identical 10-bit BT.709
+// av1_nvenc archival chunk using a zero-copy CUDA decode -> scale_cuda=format=nv12 -> av1_nvenc
+// pipeline (eliminating PCIe frame round-trips and CPU swscale), locking identical 8-bit BT.709
 // limited-range colorimetry and closed GOP keyint across every chunk for shared init.mp4
 // compatibility, and copying AAC-LC audio untouched.
 func buildNVENCAV1ChunkArgs(
@@ -300,7 +300,7 @@ func buildNVENCAV1ChunkArgs(
 	args = append(args,
 		"-map", "0:v:0",
 		"-map", "0:a:0",
-		"-vf", "scale_cuda=format=p010le",
+		"-vf", "scale_cuda=format=nv12",
 		"-c:v", "av1_nvenc",
 		"-preset", nvPreset,
 		"-tune", nvTune,
@@ -318,17 +318,18 @@ func buildNVENCAV1ChunkArgs(
 		"-color_trc", "bt709",
 		"-colorspace", "bt709",
 		"-color_range", "tv",
+		"-bsf:v", "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv",
 		"-c:a", "copy",
 	)
 	if !isFMP4Source {
 		args = append(args, "-bsf:a", "aac_adtstoasc")
 	}
-	args = append(args, "-movflags", "+faststart", outMP4)
+	args = append(args, "-movflags", "+faststart+write_colr", outMP4)
 	return args
 }
 
 // buildSVTAV1ChunkArgs constructs the exact FFmpeg command line for a single archival SVT-AV1 chunk.
-// It applies ZERO scaling filters, locks identical 10-bit BT.709 colorimetry and closed GOP keyint
+// It applies ZERO scaling filters, locks identical 8-bit BT.709 colorimetry and closed GOP keyint
 // across every chunk for shared init.mp4 compatibility, and copies AAC-LC audio untouched.
 func buildSVTAV1ChunkArgs(
 	inputPath string,
@@ -372,7 +373,7 @@ func buildSVTAV1ChunkArgs(
 	args = append(args,
 		"-map", "0:v:0",
 		"-map", "0:a:0",
-		"-pix_fmt", "yuv420p10le",
+		"-pix_fmt", "yuv420p",
 		"-c:v", "libsvtav1",
 		"-preset", strconv.Itoa(preset),
 		"-crf", strconv.Itoa(prof.CRF),
@@ -384,6 +385,6 @@ func buildSVTAV1ChunkArgs(
 		args = append(args, "-bsf:a", "aac_adtstoasc")
 	}
 
-	args = append(args, "-movflags", "+faststart", outMP4)
+	args = append(args, "-movflags", "+faststart+write_colr", outMP4)
 	return args
 }

@@ -1,8 +1,8 @@
-// HLS.js & native HLS playback setup, clear 10-bit AV1 error reporting,
+// HLS.js & native HLS playback setup, clear AV1 error reporting,
 // live-to-offline reload handling, and clean teardown on pagehide.
 
 export const AV1_UNSUPPORTED_MSG =
-  'This browser or device cannot decode 10-bit AV1 video. Use Chrome, Firefox, Edge, or Safari on Apple Silicon / iPhone 15 Pro+.';
+  'This browser or device cannot decode AV1 video. Use Chrome, Firefox, Edge, or Safari on Apple M3+ / iPhone 15 Pro+.';
 
 function isAV1DecodeError(activeCodec, data) {
   if (activeCodec !== 'av1') return false;

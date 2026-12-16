@@ -14,10 +14,14 @@ import (
 // MinArchivalHeight is the non-negotiable minimum output vertical resolution.
 const MinArchivalHeight = 1080
 
+// ArchivalAV1PixFmt is the strictly enforced 8-bit 4:2:0 pixel format for archival AV1.
+const ArchivalAV1PixFmt = "yuv420p"
+
 // ProbeResult holds the parsed container and elementary stream metadata returned by ffprobe.
 type ProbeResult struct {
 	VideoCodec string
 	AudioCodec string
+	PixFmt     string
 	Width      int
 	Height     int
 	FPS        float64
@@ -33,6 +37,7 @@ type ffprobeOutput struct {
 type ffprobeStream struct {
 	CodecType    string `json:"codec_type"`
 	CodecName    string `json:"codec_name"`
+	PixFmt       string `json:"pix_fmt"`
 	Width        int    `json:"width"`
 	Height       int    `json:"height"`
 	RFrameRate   string `json:"r_frame_rate"`
@@ -136,6 +141,7 @@ func parseFFprobeJSON(data []byte, filePath string) (*ProbeResult, error) {
 
 	res := &ProbeResult{
 		VideoCodec: strings.ToLower(strings.TrimSpace(videoStream.CodecName)),
+		PixFmt:     strings.ToLower(strings.TrimSpace(videoStream.PixFmt)),
 		Width:      videoStream.Width,
 		Height:     videoStream.Height,
 		FPS:        fps,
@@ -151,6 +157,7 @@ func parseFFprobeJSON(data []byte, filePath string) (*ProbeResult, error) {
 
 // VerifyAV1Output probes filePath and enforces the non-negotiable archival AV1 invariants:
 //   - VideoCodec == "av1"
+//   - PixFmt == "yuv420p" (8-bit 4:2:0 only)
 //   - AudioCodec == "aac"
 //   - Width == expectedWidth (when expectedWidth > 0)
 //   - Height == expectedHeight (when expectedHeight > 0)
@@ -174,6 +181,9 @@ func ValidateAV1Probe(res *ProbeResult, expectedWidth, expectedHeight int, expec
 	}
 	if strings.ToLower(strings.TrimSpace(res.VideoCodec)) != "av1" {
 		return fmt.Errorf("expected video codec \"av1\", got %q", res.VideoCodec)
+	}
+	if strings.ToLower(strings.TrimSpace(res.PixFmt)) != ArchivalAV1PixFmt {
+		return fmt.Errorf("expected 8-bit pixel format %q, got %q", ArchivalAV1PixFmt, res.PixFmt)
 	}
 	if strings.ToLower(strings.TrimSpace(res.AudioCodec)) != "aac" {
 		return fmt.Errorf("expected audio codec \"aac\", got %q", res.AudioCodec)

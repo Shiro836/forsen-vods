@@ -39,7 +39,7 @@ func computeVMAF(ctx context.Context, ffmpegBin, distortedPath, referencePath, l
 	}
 	escapedLog := escapeFilterValue(logJSONPath)
 	filter := fmt.Sprintf(
-		"[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=log_path=%s:log_fmt=json:n_threads=%d:shortest=1",
+		"[0:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=yuv420p[dist];[1:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=yuv420p[ref];[dist][ref]libvmaf=log_path=%s:log_fmt=json:n_threads=%d:shortest=1",
 		escapedLog, threads,
 	)
 

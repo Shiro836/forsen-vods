@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -280,10 +282,10 @@ func TestVerifyAV1Output(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("valid 1080p60 AV1 + AAC passes", func(t *testing.T) {
+	t.Run("valid 8-bit 1080p60 AV1 + AAC passes", func(t *testing.T) {
 		ffprobe := makeFakeFFprobe(`{
 			"streams": [
-				{"codec_type":"video","codec_name":"av1","width":1920,"height":1080,"r_frame_rate":"60/1","avg_frame_rate":"60/1"},
+				{"codec_type":"video","codec_name":"av1","pix_fmt":"yuv420p","width":1920,"height":1080,"r_frame_rate":"60/1","avg_frame_rate":"60/1"},
 				{"codec_type":"audio","codec_name":"aac"}
 			],
 			"format": {"duration":"60.500","bit_rate":"2300000"}
@@ -292,7 +294,7 @@ func TestVerifyAV1Output(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected valid AV1 output to pass, got error: %v", err)
 		}
-		if res.VideoCodec != "av1" || res.AudioCodec != "aac" || res.Width != 1920 || res.Height != 1080 {
+		if res.VideoCodec != "av1" || res.PixFmt != "yuv420p" || res.AudioCodec != "aac" || res.Width != 1920 || res.Height != 1080 {
 			t.Errorf("unexpected probe result: %+v", res)
 		}
 		if math.Abs(res.FPS-60.0) > 0.001 {
@@ -303,10 +305,34 @@ func TestVerifyAV1Output(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects 10-bit AV1 yuv420p10le and missing pix_fmt", func(t *testing.T) {
+		tenBit := makeFakeFFprobe(`{
+			"streams": [
+				{"codec_type":"video","codec_name":"av1","pix_fmt":"yuv420p10le","width":1920,"height":1080,"r_frame_rate":"60/1"},
+				{"codec_type":"audio","codec_name":"aac"}
+			],
+			"format": {"duration":"60.000"}
+		}`)
+		if _, err := VerifyAV1Output(ctx, tenBit, dummyMedia, 1920, 1080, 60_000); err == nil {
+			t.Fatal("expected 10-bit yuv420p10le AV1 to be rejected")
+		}
+
+		missingPixFmt := makeFakeFFprobe(`{
+			"streams": [
+				{"codec_type":"video","codec_name":"av1","width":1920,"height":1080,"r_frame_rate":"60/1"},
+				{"codec_type":"audio","codec_name":"aac"}
+			],
+			"format": {"duration":"60.000"}
+		}`)
+		if _, err := VerifyAV1Output(ctx, missingPixFmt, dummyMedia, 1920, 1080, 60_000); err == nil {
+			t.Fatal("expected missing pix_fmt to be rejected")
+		}
+	})
+
 	t.Run("rejects wrong video codec h264", func(t *testing.T) {
 		ffprobe := makeFakeFFprobe(`{
 			"streams": [
-				{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"r_frame_rate":"60/1"},
+				{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","width":1920,"height":1080,"r_frame_rate":"60/1"},
 				{"codec_type":"audio","codec_name":"aac"}
 			],
 			"format": {"duration":"60.000"}
@@ -319,7 +345,7 @@ func TestVerifyAV1Output(t *testing.T) {
 	t.Run("rejects forbidden opus audio codec", func(t *testing.T) {
 		ffprobe := makeFakeFFprobe(`{
 			"streams": [
-				{"codec_type":"video","codec_name":"av1","width":1920,"height":1080,"r_frame_rate":"60/1"},
+				{"codec_type":"video","codec_name":"av1","pix_fmt":"yuv420p","width":1920,"height":1080,"r_frame_rate":"60/1"},
 				{"codec_type":"audio","codec_name":"opus"}
 			],
 			"format": {"duration":"60.000"}
@@ -332,7 +358,7 @@ func TestVerifyAV1Output(t *testing.T) {
 	t.Run("rejects downscaled 720p output even if expectedHeight is 720", func(t *testing.T) {
 		ffprobe := makeFakeFFprobe(`{
 			"streams": [
-				{"codec_type":"video","codec_name":"av1","width":1280,"height":720,"r_frame_rate":"60/1"},
+				{"codec_type":"video","codec_name":"av1","pix_fmt":"yuv420p","width":1280,"height":720,"r_frame_rate":"60/1"},
 				{"codec_type":"audio","codec_name":"aac"}
 			],
 			"format": {"duration":"60.000"}
@@ -350,7 +376,7 @@ func TestVerifyAV1Output(t *testing.T) {
 		// 55s actual -> diff 5000ms > 2000ms -> reject.
 		shortFail := makeFakeFFprobe(`{
 			"streams": [
-				{"codec_type":"video","codec_name":"av1","width":1920,"height":1080,"r_frame_rate":"60/1"},
+				{"codec_type":"video","codec_name":"av1","pix_fmt":"yuv420p","width":1920,"height":1080,"r_frame_rate":"60/1"},
 				{"codec_type":"audio","codec_name":"aac"}
 			],
 			"format": {"duration":"55.000"}
@@ -378,18 +404,22 @@ func TestBuildSVTAV1ChunkArgsInvariants(t *testing.T) {
 
 	mustContain := []string{
 		"-f concat -safe 0 -i /tmp/list.txt",
-		"-pix_fmt yuv420p10le",
+		"-pix_fmt yuv420p",
 		"-c:v libsvtav1",
 		"-preset 5",
 		"-crf 29",
 		"tune=0:scm=1:fast-decode=1:film-grain=0:keyint=240:irefresh-type=2:scd=1:lp=2:pin=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=tv",
 		"-c:a copy",
 		"-bsf:a aac_adtstoasc",
+		"-movflags +faststart+write_colr",
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(joinedTS, needle) {
 			t.Errorf("SVT-AV1 args missing %q\nfull args: %s", needle, joinedTS)
 		}
+	}
+	if strings.Contains(joinedTS, "yuv420p10le") || strings.Contains(joinedTS, "p010le") {
+		t.Errorf("SVT-AV1 args MUST be strictly 8-bit: %s", joinedTS)
 	}
 	if strings.Contains(joinedTS, "-vf") || strings.Contains(joinedTS, "scale=") {
 		t.Errorf("SVT-AV1 args MUST NOT contain any scaling filter: %s", joinedTS)
@@ -489,7 +519,7 @@ func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
 		"-hwaccel cuda",
 		"-hwaccel_output_format cuda",
 		"-f concat -safe 0 -i /tmp/list.txt",
-		"-vf scale_cuda=format=p010le",
+		"-vf scale_cuda=format=nv12",
 		"-c:v av1_nvenc",
 		"-preset p5",
 		"-multipass disabled",
@@ -497,14 +527,18 @@ func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
 		"-color_trc bt709",
 		"-colorspace bt709",
 		"-color_range tv",
+		"-bsf:v av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv",
 		"-bsf:a aac_adtstoasc",
+		"-movflags +faststart+write_colr",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("buildNVENCAV1ChunkArgs missing %q in: %s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "-pix_fmt p010le") {
-		t.Errorf("buildNVENCAV1ChunkArgs must not use CPU -pix_fmt p010le (breaks zero-copy CUDA): %s", joined)
+	for _, forbidden := range []string{"-pix_fmt", "p010le", "yuv420p10le"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("buildNVENCAV1ChunkArgs must not contain %q (strictly 8-bit zero-copy CUDA): %s", forbidden, joined)
+		}
 	}
 
 	// Single-segment MPEG-TS run passes -i seg.ts directly without -f concat.
@@ -564,4 +598,146 @@ func TestDetectMPEGTSStreamSignatureAndGrouping(t *testing.T) {
 	if len(runs) != 3 || len(runs[0]) != 1 || len(runs[1]) != 2 || len(runs[2]) != 1 {
 		t.Fatalf("unexpected runs grouping: %v", runs)
 	}
+}
+
+func TestComputeVMAFNormalizedAgainstUntaggedH264(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	dir := t.TempDir()
+	refUntagged := filepath.Join(dir, "ref_untagged.mp4")
+	distBT709 := filepath.Join(dir, "dist_bt709.mp4")
+	vmafLog := filepath.Join(dir, "vmaf.json")
+
+	// Untagged H.264 reference (no color_primaries/trc/space) vs BT.709-tagged 8-bit copy.
+	// Without setparams normalization in computeVMAF, libvmaf inserts a bogus BT.601->BT.709
+	// swscale conversion that drops VMAF by ~40 points.
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=1",
+		"-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+		refUntagged,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate untagged ref: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-i", refUntagged,
+		"-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+		"-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+		distBT709,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate bt709 dist: %v (%s)", err, string(out))
+	}
+
+	stats, err := computeVMAF(context.Background(), ffmpegPath, distBT709, refUntagged, vmafLog, 2)
+	if err != nil {
+		t.Fatalf("computeVMAF failed: %v", err)
+	}
+	if stats.Mean < 90.0 {
+		t.Fatalf("expected normalized VMAF >= 90 on untagged ref vs bt709 dist, got mean=%.2f", stats.Mean)
+	}
+}
+
+func TestRealTwitchSample8BitAV1CMAFPipeline(t *testing.T) {
+	samplePath := filepath.Join("..", "..", "testdata", "twitch_h264_sample.ts")
+	if _, err := os.Stat(samplePath); err != nil {
+		t.Skipf("real Twitch sample %q not present locally: %v", samplePath, err)
+	}
+	ffmpegPath, err1 := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err1 != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	chunkMP4 := filepath.Join(dir, "chunk_00000.mp4")
+	cfg := config.Defaults()
+	prof := SelectProfileForChapter("World of Warcraft", cfg)
+
+	// Prefer production NVENC path; fall back to SVT-AV1 only if this host lacks an NVIDIA GPU.
+	nvArgs := buildNVENCAV1ChunkArgs(samplePath, chunkMP4, false, false, prof, 60.0, cfg)
+	if err := mediautil.RunFFmpeg(ctx, ffmpegPath, nvArgs, "CUDA_VISIBLE_DEVICES=0"); err != nil {
+		t.Logf("av1_nvenc unavailable on host (%v); exercising 8-bit libsvtav1 chunk path instead", err)
+		svtArgs := buildSVTAV1ChunkArgs(samplePath, chunkMP4, false, false, prof, 8, 60.0, cfg)
+		if err := mediautil.RunFFmpeg(ctx, ffmpegPath, svtArgs); err != nil {
+			t.Fatalf("8-bit AV1 chunk encode failed: %v", err)
+		}
+	}
+
+	// Package into CMAF fMP4 HLS exactly as TranscodeArchiveAV1 does.
+	pkgDir := filepath.Join(dir, "cmaf")
+	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	playlistPath := filepath.Join(pkgDir, "playlist.m3u8")
+	pkgArgs := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-i", chunkMP4,
+		"-c", "copy",
+		"-f", "hls",
+		"-hls_time", "4",
+		"-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_flags", "independent_segments",
+		"-hls_segment_filename", filepath.Join(pkgDir, "seg_%06d.m4s"),
+		playlistPath,
+	}
+	if err := mediautil.RunFFmpeg(ctx, ffmpegPath, pkgArgs); err != nil {
+		t.Fatalf("CMAF packaging failed: %v", err)
+	}
+
+	initPath := filepath.Join(pkgDir, "init.mp4")
+	initBytes, err := os.ReadFile(initPath)
+	if err != nil {
+		t.Fatalf("read init.mp4: %v", err)
+	}
+	if !bytes.Contains(initBytes, []byte("av1C")) {
+		t.Fatalf("init.mp4 missing av1C box")
+	}
+	if !bytes.Contains(initBytes, []byte("colr")) {
+		t.Fatalf("init.mp4 missing colr box")
+	}
+
+	probeMP4 := filepath.Join(dir, "verify_first.mp4")
+	if err := mediautil.ConcatFilesBinary(probeMP4, initPath, filepath.Join(pkgDir, "seg_000000.m4s")); err != nil {
+		t.Fatalf("concat verify_first.mp4: %v", err)
+	}
+
+	res, err := VerifyAV1Output(ctx, ffprobePath, probeMP4, 1920, 1080, 0)
+	if err != nil {
+		t.Fatalf("VerifyAV1Output failed on real Twitch 8-bit AV1 CMAF: %v", err)
+	}
+	if res.VideoCodec != "av1" || res.PixFmt != "yuv420p" || res.AudioCodec != "aac" {
+		t.Fatalf("unexpected real CMAF probe: %+v", res)
+	}
+
+	// Verify full BT.709 colorimetry tags are present (never unknown).
+	out, err := exec.Command(ffprobePath,
+		"-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=color_range,color_space,color_transfer,color_primaries",
+		"-of", "default=nw=1", probeMP4,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe colorimetry failed: %v (%s)", err, string(out))
+	}
+	colorOut := string(out)
+	for _, want := range []string{"color_range=tv", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
+		if !strings.Contains(colorOut, want) {
+			t.Errorf("real 8-bit AV1 CMAF missing %q in ffprobe output:\n%s", want, colorOut)
+		}
+	}
+
+	// Verify VMAF on the real Twitch sample is healthy (not color-corrupted).
+	vmafStats, err := computeVMAF(ctx, ffmpegPath, chunkMP4, samplePath, filepath.Join(dir, "vmaf.json"), 4)
+	if err != nil {
+		t.Fatalf("computeVMAF on real Twitch sample failed: %v", err)
+	}
+	if vmafStats.Mean < 85.0 {
+		t.Fatalf("unexpectedly low VMAF on real Twitch sample: mean=%.2f p5=%.2f", vmafStats.Mean, vmafStats.P5)
+	}
+	t.Logf("Real Twitch 8-bit AV1 CMAF verified: pix_fmt=%s mean_vmaf=%.2f p5=%.2f", res.PixFmt, vmafStats.Mean, vmafStats.P5)
 }

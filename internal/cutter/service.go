@@ -73,8 +73,9 @@ type Service struct {
 	quota  *storage.QuotaGuard
 	logger *slog.Logger
 
-	nvencGPUs []int
-	gpuRR     atomic.Uint64
+	nvencGPUs  []int
+	nvencSlots []int
+	gpuRR      atomic.Uint64
 	running   atomic.Int32
 	eventBus  atomic.Pointer[events.Bus]
 
@@ -100,6 +101,12 @@ func NewService(
 		gpus = []int{0}
 	}
 
+	slots := make([]int, len(cfg.NVENCSlots))
+	copy(slots, cfg.NVENCSlots)
+	if len(slots) == 0 {
+		slots = append([]int(nil), gpus...)
+	}
+
 	var dbStore cutterDB
 	if database != nil {
 		dbStore = database
@@ -110,12 +117,13 @@ func NewService(
 	}
 
 	return &Service{
-		cfg:       cfg,
-		db:        dbStore,
-		store:     objStore,
-		quota:     quota,
-		logger:    logger,
-		nvencGPUs: gpus,
+		cfg:        cfg,
+		db:         dbStore,
+		store:      objStore,
+		quota:      quota,
+		logger:     logger,
+		nvencGPUs:  gpus,
+		nvencSlots: slots,
 	}
 }
 

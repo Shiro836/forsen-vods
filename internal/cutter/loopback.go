@@ -106,15 +106,25 @@ func (l *loopbackServer) VerifyURL() string {
 // WritePlaylist writes a local VOD HLS playlist (cut.m3u8) referencing segments
 // [startIdx..endIdx] via this loopback HTTP server.
 func (l *loopbackServer) WritePlaylist(playlistPath string) error {
+	return l.WriteRangePlaylist(playlistPath, l.startIdx, l.endIdx)
+}
+
+// WriteRangePlaylist writes a local VOD HLS playlist referencing a contiguous
+// sub-range [rangeStart..rangeEnd] within [l.startIdx..l.endIdx].
+func (l *loopbackServer) WriteRangePlaylist(playlistPath string, rangeStart, rangeEnd int) error {
 	if l.segIdx.Container != containerFMP4 && l.segIdx.Container != containerMPEGTS {
 		return fmt.Errorf("cutter: unsupported container %q for loopback playlist", l.segIdx.Container)
 	}
 	if l.segIdx.Container == containerFMP4 && strings.TrimSpace(l.segIdx.InitKey) == "" {
 		return errors.New("cutter: fmp4 loopback playlist requires init_key")
 	}
+	if rangeStart < l.startIdx || rangeEnd < rangeStart || rangeEnd > l.endIdx {
+		return fmt.Errorf("cutter: range [%d, %d] outside loopback bounds [%d, %d]",
+			rangeStart, rangeEnd, l.startIdx, l.endIdx)
+	}
 
 	maxDurMS := int64(0)
-	for i := l.startIdx; i <= l.endIdx; i++ {
+	for i := rangeStart; i <= rangeEnd; i++ {
 		if d := l.segIdx.Segments[i].DurationMS; d > maxDurMS {
 			maxDurMS = d
 		}
@@ -125,7 +135,7 @@ func (l *loopbackServer) WritePlaylist(playlistPath string) error {
 	}
 
 	baseURL := l.BaseURL()
-	segCount := l.endIdx - l.startIdx + 1
+	segCount := rangeEnd - rangeStart + 1
 
 	var b strings.Builder
 	b.Grow(256 + segCount*96)
@@ -140,20 +150,22 @@ func (l *loopbackServer) WritePlaylist(playlistPath string) error {
 	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
 	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
 
+	segExt := ".ts"
 	if l.segIdx.Container == containerFMP4 {
-		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", baseURL+"/init")
+		segExt = ".m4s"
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", baseURL+"/init.mp4")
 	}
 
-	for i := l.startIdx; i <= l.endIdx; i++ {
+	for i := rangeStart; i <= rangeEnd; i++ {
 		seg := l.segIdx.Segments[i]
-		if seg.Discontinuity && i > l.startIdx {
+		if seg.Discontinuity && i > rangeStart {
 			b.WriteString("#EXT-X-DISCONTINUITY\n")
 		}
 		durSec := float64(seg.DurationMS) / 1000.0
 		if durSec <= 0 {
 			durSec = 2.0
 		}
-		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s/seg/%d\n", durSec, baseURL, i)
+		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s/seg/%d%s\n", durSec, baseURL, i, segExt)
 	}
 	b.WriteString("#EXT-X-ENDLIST\n")
 
@@ -184,7 +196,7 @@ func (l *loopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case rest == "init":
+	case rest == "init" || rest == "init.mp4":
 		if l.segIdx.Container != containerFMP4 || strings.TrimSpace(l.segIdx.InitKey) == "" {
 			http.NotFound(w, r)
 			return
@@ -207,6 +219,7 @@ func (l *loopbackServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		idxStr = strings.TrimSuffix(strings.TrimSuffix(idxStr, ".m4s"), ".ts")
 		idx, err := strconv.Atoi(idxStr)
 		if err != nil || idx < l.startIdx || idx > l.endIdx {
 			http.NotFound(w, r)

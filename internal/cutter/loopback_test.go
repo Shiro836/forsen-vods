@@ -3,13 +3,16 @@ package cutter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,12 +23,14 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 type fakeObjectStore struct {
 	mu           sync.Mutex
 	objects      map[string][]byte
+	segIndices   map[string]*storage.SegmentIndex
 	deletedKeys  []string
 	putStreamErr error
 	onPutStart   func()
@@ -60,8 +65,15 @@ func (f *fakeObjectStore) GetStream(_ context.Context, key string) (io.ReadClose
 	}, nil
 }
 
-func (f *fakeObjectStore) GetSegmentIndex(_ context.Context, _ string) (*storage.SegmentIndex, error) {
-	return nil, errors.New("not implemented")
+func (f *fakeObjectStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.segIndices != nil {
+		if idx, ok := f.segIndices[key]; ok {
+			return idx, nil
+		}
+	}
+	return nil, fmt.Errorf("fake seg index %q: %w", key, storage.ErrNotFound)
 }
 
 func (f *fakeObjectStore) PutFile(_ context.Context, key, filePath, _ string) (int64, error) {
@@ -109,6 +121,10 @@ type fakeCutterDB struct {
 	reusableErr     error
 	createClipCalls int
 	lastCreateParam db.CreateClipWithJobParams
+	completedKey    string
+	completedSize   int64
+	snappedStartMS  *int64
+	snappedEndMS    *int64
 }
 
 func (f *fakeCutterDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {
@@ -147,7 +163,11 @@ func (f *fakeCutterDB) GetClip(_ context.Context, _ uuid.UUID) (*db.Clip, error)
 	return nil, db.ErrNotFound
 }
 func (f *fakeCutterDB) MarkClipRunning(_ context.Context, _ uuid.UUID) error { return nil }
-func (f *fakeCutterDB) CompleteClip(_ context.Context, _ uuid.UUID, _, _ *int64, _ string, _ int64) error {
+func (f *fakeCutterDB) CompleteClip(_ context.Context, _ uuid.UUID, snappedStart, snappedEnd *int64, filePath string, fileSize int64) error {
+	f.snappedStartMS = snappedStart
+	f.snappedEndMS = snappedEnd
+	f.completedKey = filePath
+	f.completedSize = fileSize
 	return nil
 }
 func (f *fakeCutterDB) FailClip(_ context.Context, _ uuid.UUID, _ string) error { return nil }
@@ -266,11 +286,11 @@ func TestLoopbackServerAndPlaylists(t *testing.T) {
 		"#EXT-X-TARGETDURATION:5",
 		"#EXT-X-MEDIA-SEQUENCE:0",
 		"#EXT-X-PLAYLIST-TYPE:VOD",
-		fmt.Sprintf(`#EXT-X-MAP:URI="%s/init"`, lb.BaseURL()),
+		fmt.Sprintf(`#EXT-X-MAP:URI="%s/init.mp4"`, lb.BaseURL()),
 		"#EXTINF:4.500,",
-		lb.BaseURL() + "/seg/1",
+		lb.BaseURL() + "/seg/1.m4s",
 		"#EXTINF:3.800,",
-		lb.BaseURL() + "/seg/2",
+		lb.BaseURL() + "/seg/2.m4s",
 		"#EXT-X-ENDLIST",
 		"",
 	}, "\n")
@@ -312,12 +332,12 @@ func TestLoopbackServerAndPlaylists(t *testing.T) {
 		"#EXT-X-MEDIA-SEQUENCE:0",
 		"#EXT-X-PLAYLIST-TYPE:VOD",
 		"#EXTINF:2.000,",
-		tsLB.BaseURL() + "/seg/0",
+		tsLB.BaseURL() + "/seg/0.ts",
 		"#EXT-X-DISCONTINUITY",
 		"#EXTINF:2.100,",
-		tsLB.BaseURL() + "/seg/1",
+		tsLB.BaseURL() + "/seg/1.ts",
 		"#EXTINF:2.000,",
-		tsLB.BaseURL() + "/seg/2",
+		tsLB.BaseURL() + "/seg/2.ts",
 		"#EXT-X-ENDLIST",
 		"",
 	}, "\n")
@@ -566,5 +586,334 @@ func TestRunFFmpegToStorageAndLoopbackVerify(t *testing.T) {
 		if err := verifyOutputVideo(ctx, ffprobePath, lb.VerifyURL(), 1440); err == nil {
 			t.Fatal("expected verifyOutputVideo to reject mismatched expectedHeight 1440")
 		}
+	})
+}
+
+func TestWriteRangePlaylistAndVerifyOutputStrictness(t *testing.T) {
+	store := newFakeObjectStore(map[string][]byte{
+		"av1/init.mp4":       []byte("INIT"),
+		"av1/seg_000000.m4s": []byte("S0"),
+		"av1/seg_000001.m4s": []byte("S1"),
+		"av1/seg_000002.m4s": []byte("S2"),
+	})
+	idx := &storage.SegmentIndex{
+		Version:   1,
+		Container: containerFMP4,
+		InitKey:   "av1/init.mp4",
+		Segments: []storage.SegmentEntry{
+			{Seq: 0, Key: "av1/seg_000000.m4s", StartMS: 0, DurationMS: 4000},
+			{Seq: 1, Key: "av1/seg_000001.m4s", StartMS: 4000, DurationMS: 4000},
+			{Seq: 2, Key: "av1/seg_000002.m4s", StartMS: 8000, DurationMS: 4000},
+		},
+	}
+	lb, err := newLoopbackServer(store, idx, 0, 2)
+	if err != nil {
+		t.Fatalf("newLoopbackServer: %v", err)
+	}
+	defer func() { _ = lb.Close() }()
+
+	subPath := filepath.Join(t.TempDir(), "sub.m3u8")
+	if err := lb.WriteRangePlaylist(subPath, 1, 2); err != nil {
+		t.Fatalf("WriteRangePlaylist: %v", err)
+	}
+	raw, err := os.ReadFile(subPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, "/seg/0.m4s") || !strings.Contains(s, "/seg/1.m4s") || !strings.Contains(s, "/seg/2.m4s") {
+		t.Fatalf("unexpected subrange playlist:\n%s", s)
+	}
+	if err := lb.WriteRangePlaylist(subPath, 2, 1); err == nil {
+		t.Fatal("expected error for inverted range")
+	}
+	if err := lb.WriteRangePlaylist(subPath, 0, 3); err == nil {
+		t.Fatal("expected error for out-of-bounds range")
+	}
+
+	// Verify verifyOutputVideo rejects 10-bit H.264 and non-H.264 codecs.
+	makeProbe := func(codec, pixFmt string) string {
+		t.Helper()
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "ffprobe-stub")
+		body := fmt.Sprintf(`{"streams":[{"codec_name":%q,"width":1920,"height":1080,"pix_fmt":%q,"r_frame_rate":"60/1"}],"format":{"duration":"5.0"}}`, codec, pixFmt)
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s' '"+body+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin
+	}
+	if err := verifyOutputVideo(context.Background(), makeProbe("h264", "yuv420p10le"), "clip.mp4", 1080); err == nil {
+		t.Fatal("expected verifyOutputVideo to reject 10-bit yuv420p10le H.264")
+	}
+	if err := verifyOutputVideo(context.Background(), makeProbe("av1", "yuv420p"), "clip.mp4", 1080); err == nil {
+		t.Fatal("expected verifyOutputVideo to reject av1 codec for Mode B H.264")
+	}
+	if err := verifyOutputVideo(context.Background(), makeProbe("h264", "yuv420p"), "clip.mp4", 1080); err != nil {
+		t.Fatalf("expected valid 8-bit 1080p h264 to pass, got %v", err)
+	}
+}
+
+func TestRealTwitchSampleCopyAndParallelH264Cut(t *testing.T) {
+	samplePath := filepath.Join("..", "..", "testdata", "twitch_h264_sample.ts")
+	if _, err := os.Stat(samplePath); err != nil {
+		t.Skipf("real Twitch sample %q not present locally: %v", samplePath, err)
+	}
+	ffmpegPath, err1 := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err1 != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	av1MP4 := filepath.Join(dir, "av1_8bit.mp4")
+
+	// Encode real Twitch sample to 8-bit AV1 with 2s GOP so 10s yields 5 independent CMAF segments
+	// (exercising both Mode A keyframe snap and Mode B parallel multi-chunk NVENC cut!).
+	hasNVENC := true
+	nvArgs := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+		"-i", samplePath,
+		"-map", "0:v:0", "-map", "0:a:0",
+		"-vf", "scale_cuda=format=nv12",
+		"-c:v", "av1_nvenc", "-preset", "p5", "-tune", "hq", "-multipass", "disabled",
+		"-rc", "vbr", "-cq", "40", "-b:v", "0", "-g", "120", "-forced-idr", "1",
+		"-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+		"-bsf:v", "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv",
+		"-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart+write_colr",
+		av1MP4,
+	}
+	if err := mediautil.RunFFmpeg(ctx, ffmpegPath, nvArgs, "CUDA_VISIBLE_DEVICES=0"); err != nil {
+		hasNVENC = false
+		t.Logf("av1_nvenc unavailable (%v); encoding test fixture with 8-bit libsvtav1", err)
+		svtArgs := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-i", samplePath,
+			"-map", "0:v:0", "-map", "0:a:0",
+			"-pix_fmt", "yuv420p", "-c:v", "libsvtav1", "-preset", "8", "-crf", "32",
+			"-svtav1-params", "keyint=120:irefresh-type=2:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=tv",
+			"-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart+write_colr",
+			av1MP4,
+		}
+		if err := mediautil.RunFFmpeg(ctx, ffmpegPath, svtArgs); err != nil {
+			t.Fatalf("encode 8-bit AV1 fixture: %v", err)
+		}
+	}
+
+	cmafDir := filepath.Join(dir, "cmaf")
+	if err := os.MkdirAll(cmafDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	playlistPath := filepath.Join(cmafDir, "playlist.m3u8")
+	if err := mediautil.RunFFmpeg(ctx, ffmpegPath, []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-i", av1MP4, "-c", "copy",
+		"-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+		"-hls_flags", "independent_segments",
+		"-hls_segment_filename", filepath.Join(cmafDir, "seg_%06d.m4s"),
+		playlistPath,
+	}); err != nil {
+		t.Fatalf("package CMAF fixture: %v", err)
+	}
+
+	// Load CMAF segments into fakeObjectStore + SegmentIndex.
+	archiveID := uuid.New()
+	initKey := fmt.Sprintf("archives/%s/av1/init.mp4", archiveID)
+	segIndexKey := fmt.Sprintf("archives/%s/av1/segments.json", archiveID)
+	initData, err := os.ReadFile(filepath.Join(cmafDir, "init.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := map[string][]byte{initKey: initData}
+	plRaw, err := os.ReadFile(playlistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		segs      []storage.SegmentEntry
+		curStart  int64
+		pendingMS int64
+	)
+	for _, line := range strings.Split(string(plRaw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#EXTINF:") {
+			val := strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ",")
+			sec, parseErr := strconv.ParseFloat(val, 64)
+			if parseErr != nil {
+				t.Fatalf("parse EXTINF %q: %v", line, parseErr)
+			}
+			pendingMS = int64(math.Round(sec * 1000))
+		} else if strings.HasSuffix(line, ".m4s") {
+			data, readErr := os.ReadFile(filepath.Join(cmafDir, line))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			key := fmt.Sprintf("archives/%s/av1/%s", archiveID, line)
+			objs[key] = data
+			segs = append(segs, storage.SegmentEntry{
+				Seq:        len(segs),
+				Key:        key,
+				StartMS:    curStart,
+				DurationMS: pendingMS,
+				Bytes:      int64(len(data)),
+			})
+			curStart += pendingMS
+		}
+	}
+	if len(segs) < 4 {
+		t.Fatalf("expected >=4 CMAF segments for parallel test, got %d", len(segs))
+	}
+
+	segIdx := &storage.SegmentIndex{
+		Version:         1,
+		ArchiveID:       archiveID.String(),
+		Codec:           db.CodecAV1,
+		Container:       containerFMP4,
+		Width:           1920,
+		Height:          1080,
+		FPS:             60,
+		InitKey:         initKey,
+		TotalDurationMS: curStart,
+		Segments:        segs,
+	}
+	store := newFakeObjectStore(objs)
+	store.segIndices = map[string]*storage.SegmentIndex{segIndexKey: segIdx}
+
+	archive := &db.Archive{
+		ID:              archiveID,
+		ActiveCodec:     db.CodecAV1,
+		Width:           1920,
+		Height:          1080,
+		FPS:             60,
+		DurationMS:      curStart,
+		SegmentIndexKey: segIndexKey,
+	}
+
+	probeClip := func(mp4Bytes []byte) (vCodec, vPixFmt string, vStart, vDur, aDur float64) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "clip.mp4")
+		if err := os.WriteFile(p, mp4Bytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(ffprobePath, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", p).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe clip failed: %v (%s)", err, string(out))
+		}
+		var parsed struct {
+			Streams []struct {
+				CodecType string `json:"codec_type"`
+				CodecName string `json:"codec_name"`
+				PixFmt    string `json:"pix_fmt"`
+				StartTime string `json:"start_time"`
+				Duration  string `json:"duration"`
+			} `json:"streams"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range parsed.Streams {
+			switch st.CodecType {
+			case "video":
+				vCodec = st.CodecName
+				vPixFmt = st.PixFmt
+				vStart, _ = strconv.ParseFloat(st.StartTime, 64)
+				vDur, _ = strconv.ParseFloat(st.Duration, 64)
+			case "audio":
+				aDur, _ = strconv.ParseFloat(st.Duration, 64)
+			}
+		}
+		return
+	}
+
+	// 1. Mode A (copy) clip starting mid-segment (2500ms..8500ms) snaps cleanly to segment keyframe.
+	t.Run("Mode A copy snaps to keyframe with zero missing initial video", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.TmpDir = t.TempDir()
+		cfg.TmpMinFreeGiB = 1
+		cfg.FFmpegBin = ffmpegPath
+		cfg.FFprobeBin = ffprobePath
+		qg, err := storage.NewQuotaGuard(cfg.TmpDir, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fdb := &fakeCutterDB{archive: archive}
+		svc := NewService(cfg, nil, nil, qg, nil)
+		svc.db = fdb
+		svc.store = store
+
+		clip := &db.Clip{
+			ID:        uuid.New(),
+			ArchiveID: archiveID,
+			StartMS:   2500,
+			EndMS:     8500,
+			Format:    db.ClipModeCopy,
+		}
+		if err := svc.processClip(ctx, clip); err != nil {
+			t.Fatalf("Mode A processClip failed: %v", err)
+		}
+		if fdb.snappedStartMS == nil || *fdb.snappedStartMS != segs[1].StartMS {
+			t.Fatalf("snappedStartMS = %v, want seg[1].StartMS=%d", fdb.snappedStartMS, segs[1].StartMS)
+		}
+		vCodec, vPixFmt, vStart, vDur, aDur := probeClip(store.objects[fdb.completedKey])
+		if vCodec != "av1" || vPixFmt != "yuv420p" {
+			t.Fatalf("Mode A output = (%s, %s), want (av1, yuv420p)", vCodec, vPixFmt)
+		}
+		if vStart > 0.2 {
+			t.Fatalf("Mode A video start_time = %.3fs (dropped leading video before IDR!); want <= 0.2s", vStart)
+		}
+		if math.Abs(vDur-aDur) > 0.25 {
+			t.Fatalf("Mode A A/V duration mismatch: video=%.3fs audio=%.3fs", vDur, aDur)
+		}
+	})
+
+	// 2. Mode B (h264) parallel multi-chunk NVENC cut across 8-bit AV1 CMAF.
+	t.Run("Mode B parallel multi-chunk h264_nvenc cut produces frame-accurate 8-bit 1080p H.264", func(t *testing.T) {
+		if !hasNVENC {
+			t.Skip("CUDA NVENC unavailable on host")
+		}
+		cfg := config.Defaults()
+		cfg.TmpDir = t.TempDir()
+		cfg.TmpMinFreeGiB = 1
+		cfg.FFmpegBin = ffmpegPath
+		cfg.FFprobeBin = ffprobePath
+		cfg.CutEncoder = "nvenc"
+		cfg.NVENCSlots = []int{0, 0} // exercise parallel multi-chunk path on GPU 0
+		qg, err := storage.NewQuotaGuard(cfg.TmpDir, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fdb := &fakeCutterDB{archive: archive}
+		svc := NewService(cfg, nil, nil, qg, nil)
+		svc.db = fdb
+		svc.store = store
+
+		clip := &db.Clip{
+			ID:        uuid.New(),
+			ArchiveID: archiveID,
+			StartMS:   1500,
+			EndMS:     8500, // 7.000s spanning segments 0..4 (5 segments -> parallel!)
+			Format:    db.ClipModeH264,
+		}
+		if err := svc.processClip(ctx, clip); err != nil {
+			t.Fatalf("Mode B parallel processClip failed: %v", err)
+		}
+		vCodec, vPixFmt, vStart, vDur, aDur := probeClip(store.objects[fdb.completedKey])
+		if vCodec != "h264" || vPixFmt != "yuv420p" {
+			t.Fatalf("Mode B output = (%s, %s), want (h264, yuv420p)", vCodec, vPixFmt)
+		}
+		if vStart > 0.1 {
+			t.Fatalf("Mode B video start_time = %.3fs, want <= 0.1s", vStart)
+		}
+		if math.Abs(vDur-7.0) > 0.25 {
+			t.Fatalf("Mode B video duration = %.3fs, want ~7.000s", vDur)
+		}
+		if math.Abs(vDur-aDur) > 0.15 {
+			t.Fatalf("Mode B A/V duration drift: video=%.3fs audio=%.3fs", vDur, aDur)
+		}
+		t.Logf("Mode B parallel h264_nvenc clip verified: codec=%s pix_fmt=%s vDur=%.3fs aDur=%.3fs", vCodec, vPixFmt, vDur, aDur)
 	})
 }

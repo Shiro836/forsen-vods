@@ -240,12 +240,13 @@ func benchSVTAV1(
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", samplePath,
 		"-map", "0:v:0",
-		"-pix_fmt", "yuv420p10le",
+		"-pix_fmt", "yuv420p",
 		"-c:v", "libsvtav1",
 		"-preset", strconv.Itoa(preset),
 		"-crf", strconv.Itoa(crf),
 		"-svtav1-params", svtParams,
 		"-an",
+		"-movflags", "+faststart+write_colr",
 		outPath,
 	}
 
@@ -281,21 +282,32 @@ func benchAV1NVENC(
 	}()
 
 	args := []string{
-		"-hide_banner", "-loglevel", "error", "-y",
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-hwaccel", "cuda",
+		"-hwaccel_output_format", "cuda",
 		"-i", samplePath,
 		"-map", "0:v:0",
-		"-pix_fmt", "p010le",
+		"-vf", "scale_cuda=format=nv12",
 		"-c:v", "av1_nvenc",
-		"-preset", "p7",
+		"-preset", "p5",
 		"-tune", "hq",
+		"-multipass", "disabled",
 		"-rc", "vbr",
 		"-cq", strconv.Itoa(cq),
 		"-b:v", "0",
-		"-multipass", "fullres",
 		"-spatial-aq", "1",
 		"-temporal-aq", "1",
+		"-rc-lookahead", "32",
+		"-b_ref_mode", "middle",
 		"-g", strconv.Itoa(keyint),
+		"-forced-idr", "1",
+		"-color_primaries", "bt709",
+		"-color_trc", "bt709",
+		"-colorspace", "bt709",
+		"-color_range", "tv",
+		"-bsf:v", "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv",
 		"-an",
+		"-movflags", "+faststart+write_colr",
 		outPath,
 	}
 
@@ -307,7 +319,7 @@ func benchAV1NVENC(
 	wallSec := time.Since(start).Seconds()
 
 	// serv2 has 3 NVENC engines (2x RTX 4090 + 1x RTX 4060 Ti).
-	return finalizeBenchRow(ctx, opts, samplePath, sampleName, "av1_nvenc", "p7", cq, 0, probe, srcSizeBytes, srcBitrateK, srcFPS, durSec, wallSec, 3, outPath, vmafPath)
+	return finalizeBenchRow(ctx, opts, samplePath, sampleName, "av1_nvenc", "p5", cq, 0, probe, srcSizeBytes, srcBitrateK, srcFPS, durSec, wallSec, 3, outPath, vmafPath)
 }
 
 func finalizeBenchRow(
