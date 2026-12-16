@@ -499,6 +499,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "login", http.StatusOK, loginViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "login",
 		},
 		Next: next,

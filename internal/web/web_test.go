@@ -1315,7 +1315,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		"/static/vendor/htmx.min.js",
 		"/static/vendor/htmx-ext-sse.js",
 		"/static/vendor/hls.min.js",
-		"/static/js/theme.js",
+		"/static/js/app.js",
 		"/static/js/sse.js",
 		"/static/js/player.js",
 		"/static/js/cutter.js",
@@ -2700,7 +2700,7 @@ func TestPublicMetricsPage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("mod GET /metrics status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), `class="side-tab tab-active" href="/metrics" aria-current="page"`) {
+	if !strings.Contains(rec.Body.String(), `class="side-tab tab-active" href="/metrics"`) || !strings.Contains(rec.Body.String(), `aria-current="page">Metrics</a>`) {
 		t.Error("mod GET /metrics should show active Metrics tab in Mod/Admin nav section")
 	}
 

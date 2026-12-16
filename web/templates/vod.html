@@ -19,7 +19,18 @@
 {{end}}
 
 {{define "head_extra"}}
-<script defer src="{{asset "/static/vendor/hls.min.js"}}"></script>
+<script defer fetchpriority="high" src="{{asset "/static/vendor/hls.min.js"}}"></script>
+<link rel="modulepreload" href="{{asset "/static/js/player_core.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_vtt.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_storage.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_timeline.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_hls.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_segments.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_controls.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/cutter.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/chat.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/chat_render.js"}}">
 {{end}}
 
 {{define "shell"}}

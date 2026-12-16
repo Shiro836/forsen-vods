@@ -77,6 +77,7 @@ func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 	view := modViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "mod",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),

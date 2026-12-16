@@ -81,6 +81,7 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 	view := linksViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "links",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),

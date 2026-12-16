@@ -22,6 +22,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "metrics", http.StatusOK, metricsViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "metrics",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),

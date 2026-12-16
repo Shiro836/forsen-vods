@@ -21,6 +21,7 @@ const (
 
 type baseViewData struct {
 	AssetVersion string
+	ColorScheme  string
 	ActiveNav    string
 	Live         LiveState
 	User         *SessionUser
@@ -120,6 +121,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	view := indexViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "vods",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
@@ -256,6 +258,7 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 	view := vodViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "vods",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),

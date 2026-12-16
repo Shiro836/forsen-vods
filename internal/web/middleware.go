@@ -29,7 +29,7 @@ func (s *Server) buildCSPHeader() string {
 	}
 	return strings.Join([]string{
 		"default-src 'self'",
-		"script-src 'self'",
+		"script-src 'self' 'inline-speculation-rules'",
 		"style-src 'self' 'unsafe-inline'",
 		"img-src 'self' data: https:",
 		"media-src 'self' blob:",
@@ -237,6 +237,7 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 	s.renderPage(w, "error", status, errorViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "error",
 			Live:         s.ingest.LiveState(),
 			User:         user,

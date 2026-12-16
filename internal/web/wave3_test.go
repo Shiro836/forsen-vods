@@ -86,7 +86,8 @@ func TestPublicViewingAndLoginToClipMatrix(t *testing.T) {
 		"Login with Twitch to Export Clip",
 		`id="vod-chapters-dynamic"`,
 		`/vod/` + archID.String() + `/partials/chapters`,
-		`/static/js/theme_init.js`,
+		`/static/js/app.js`,
+		`rel="modulepreload"`,
 	} {
 		if !strings.Contains(vodBody, want) {
 			t.Errorf("logged-out GET /vod/{id} missing %q", want)
@@ -277,7 +278,7 @@ func TestSecurityCSRFCSPHSTSAndErrorPages(t *testing.T) {
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	csp := rec.Header().Get("Content-Security-Policy")
 	for _, want := range []string{
-		"script-src 'self'",
+		"script-src 'self' 'inline-speculation-rules'",
 		"frame-src 'self' https://grafana.forsen.fun",
 		"frame-ancestors 'none'",
 		"form-action 'self' https://id.twitch.tv",
@@ -293,11 +294,11 @@ func TestSecurityCSRFCSPHSTSAndErrorPages(t *testing.T) {
 		t.Errorf("HSTS missing on HTTPS PublicBaseURL: %q", hsts)
 	}
 
-	// Verify theme_init.js is served and no inline <script> exists in base.html output.
+	// Verify app.js is served (no blocking theme_init.js in <head>).
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/js/theme_init.js", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/js/app.js", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "color-scheme") {
-		t.Errorf("GET /static/js/theme_init.js failed: status=%d", rec.Code)
+		t.Errorf("GET /static/js/app.js failed: status=%d", rec.Code)
 	}
 
 	// 2. CSRF middleware cases on POST /clips

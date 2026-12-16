@@ -232,7 +232,9 @@ func (s *Server) buildHandler() http.Handler {
 			s.loggingMiddleware(
 				s.securityHeadersMiddleware(
 					s.maxBodyMiddleware(
-						s.csrfMiddleware(mux),
+						s.csrfMiddleware(
+							s.responseETagMiddleware(mux),
+						),
 					),
 				),
 			),

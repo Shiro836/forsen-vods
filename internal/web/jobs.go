@@ -231,6 +231,7 @@ func (s *Server) handleAdminBatchDetail(w http.ResponseWriter, r *http.Request) 
 	view := adminBatchPageViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "admin",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),

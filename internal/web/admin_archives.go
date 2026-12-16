@@ -52,6 +52,7 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	view := adminViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "admin",
 			Live:         s.ingest.LiveState(),
 			User:         user,

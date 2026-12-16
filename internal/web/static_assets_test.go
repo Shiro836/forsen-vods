@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/andybalholm/brotli"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
 )
 
 func TestStaticAssetsPrecompressedBrotliGzipAndETag(t *testing.T) {
@@ -98,5 +100,47 @@ func TestStaticAssetsPrecompressedBrotliGzipAndETag(t *testing.T) {
 	h.ServeHTTP(headRec, headReq)
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") == "" {
 		t.Fatalf("HEAD status=%d body=%d cl=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"))
+	}
+}
+
+func TestHTMLResponsivenessETagThemeCookieHTMXTabsAndSpeculationRules(t *testing.T) {
+	srv := newTestServer(t, config.Defaults(), &fakeDB{}, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{}, &fakeTranscode{})
+
+	// 1. SSR theme cookie sets <meta name="color-scheme"> directly without blocking head JS.
+	req := httptest.NewRequest(http.MethodGet, "/vods", nil)
+	req.AddCookie(&http.Cookie{Name: "theme", Value: "dark"})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vods = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`<meta name="color-scheme" content="dark">`,
+		`hx-select="#main-content"`,
+		`hx-target="#main-content"`,
+		`hx-sync="#tabs:abort"`,
+		`<script type="speculationrules">`,
+		`fetchpriority="high"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /vods missing %q", want)
+		}
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" || !strings.HasPrefix(etag, `"`) {
+		t.Fatalf("expected strong ETag on GET /vods, got %q", etag)
+	}
+
+	// 2. If-None-Match (both exact and Nginx weak W/ form) returns 304 Not Modified.
+	for _, inm := range []string{etag, "W/" + etag} {
+		req304 := httptest.NewRequest(http.MethodGet, "/vods", nil)
+		req304.AddCookie(&http.Cookie{Name: "theme", Value: "dark"})
+		req304.Header.Set("If-None-Match", inm)
+		rec304 := httptest.NewRecorder()
+		srv.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+			t.Errorf("If-None-Match=%q -> status=%d len=%d, want 304 empty", inm, rec304.Code, rec304.Body.Len())
+		}
 	}
 }

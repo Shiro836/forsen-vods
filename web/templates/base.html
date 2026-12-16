@@ -3,8 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
-  <script src="{{asset "/static/js/theme_init.js"}}"></script>
+  <meta name="color-scheme" content="{{if .ColorScheme}}{{.ColorScheme}}{{else}}light dark{{end}}">
   <title>{{block "title" .}}BAJ VODS{{end}}</title>
   {{block "meta_tags" .}}
   <meta property="og:site_name" content="BAJ VODS">
@@ -14,12 +13,10 @@
   <link rel="icon" type="image/png" href="{{asset "/static/img/logo.png"}}">
   <link rel="apple-touch-icon" href="{{asset "/static/img/logo.png"}}">
   <link rel="stylesheet" href="{{asset "/static/style.css"}}">
-  <script defer src="{{asset "/static/js/theme.js"}}"></script>
-  <script defer src="{{asset "/static/vendor/htmx.min.js"}}"></script>
+  <script defer fetchpriority="high" src="{{asset "/static/vendor/htmx.min.js"}}"></script>
   <script defer src="{{asset "/static/vendor/htmx-ext-sse.js"}}"></script>
   <script defer src="{{asset "/static/js/sse.js"}}"></script>
-  <script defer src="{{asset "/static/js/time_local.js"}}"></script>
-  <script defer src="{{asset "/static/js/poster_fallback.js"}}"></script>
+  <script defer src="{{asset "/static/js/app.js"}}"></script>
   {{block "head_extra" .}}{{end}}
 </head>
 <body class="{{block "body_class" .}}{{end}}" data-layout="{{block "layout_mode" .}}sidebar{{end}}">
@@ -77,24 +74,24 @@
     <div class="app-shell-inner">
       <nav id="tabs" class="side-tabs" aria-label="Primary">
         <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
+          <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods" data-path="/vods,/" hx-get="/vods" hx-select="#main-content" hx-target="#main-content" hx-swap="outerHTML" hx-push-url="true" hx-sync="#tabs:abort"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
         </div>
         <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
+          <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links" data-path="/links" hx-get="/links" hx-select="#main-content" hx-target="#main-content" hx-swap="outerHTML" hx-push-url="true" hx-sync="#tabs:abort"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
         </div>
         {{if and .User (or .User.IsMod .User.IsAdmin)}}
         <div class="side-tabs-section">
           <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
+            <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics" data-path="/metrics" hx-get="/metrics" hx-select="#main-content" hx-target="#main-content" hx-swap="outerHTML" hx-push-url="true" hx-sync="#tabs:abort"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
           </div>
           {{if .User.IsMod}}
           <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "mod"}} tab-active{{end}}" href="/mod"{{if eq .ActiveNav "mod"}} aria-current="page"{{end}}>Mod Page</a>
+            <a class="side-tab{{if eq .ActiveNav "mod"}} tab-active{{end}}" href="/mod" data-path="/mod" hx-get="/mod" hx-select="#main-content" hx-target="#main-content" hx-swap="outerHTML" hx-push-url="true" hx-sync="#tabs:abort"{{if eq .ActiveNav "mod"}} aria-current="page"{{end}}>Mod Page</a>
           </div>
           {{end}}
           {{if .User.IsAdmin}}
           <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
+            <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin" data-path="/admin" hx-get="/admin" hx-select="#main-content" hx-target="#main-content" hx-swap="outerHTML" hx-push-url="true" hx-sync="#tabs:abort"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
           </div>
           {{end}}
         </div>
@@ -116,6 +113,29 @@
     </div>
   </div>
   {{end}}
+
+  <script type="speculationrules">
+    {
+      "prefetch": [{
+        "where": {
+          "and": [
+            { "href_matches": "/*" },
+            { "not": { "href_matches": "/login*" } },
+            { "not": { "href_matches": "/auth/*" } },
+            { "not": { "href_matches": "/sse*" } },
+            { "not": { "href_matches": "/api/*" } },
+            { "not": { "href_matches": "/media/*" } },
+            { "not": { "href_matches": "/clips/*/download" } },
+            { "not": { "href_matches": "/vod/*/download" } },
+            { "not": { "href_matches": "/admin*" } },
+            { "not": { "href_matches": "/mod*" } },
+            { "not": { "selector_matches": "[hx-get]" } }
+          ]
+        },
+        "eagerness": "moderate"
+      }]
+    }
+  </script>
 
   {{block "scripts_extra" .}}{{end}}
 </body>
