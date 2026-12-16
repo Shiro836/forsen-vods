@@ -175,15 +175,17 @@ function initCutter() {
     showClipOverlay(true);
   }
 
-  btnSetStart?.addEventListener('click', () => {
+  btnSetStart?.addEventListener('click', (evt) => {
     setStartFromMs((video.currentTime || 0) * 1000);
+    if (evt.detail > 0) btnSetStart.blur();
   });
 
-  btnSetEnd?.addEventListener('click', () => {
+  btnSetEnd?.addEventListener('click', (evt) => {
     setEndFromMs((video.currentTime || 0) * 1000);
+    if (evt.detail > 0) btnSetEnd.blur();
   });
 
-  btnToggleClip?.addEventListener('click', () => {
+  btnToggleClip?.addEventListener('click', (evt) => {
     const next = !clipOverlayVisible;
     if (next && durationMs > 0 && endMs <= startMs) {
       const curMs = Math.floor((video.currentTime || 0) * 1000);
@@ -194,11 +196,13 @@ function initCutter() {
     if (next) {
       document.getElementById('cutter-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+    if (evt.detail > 0) btnToggleClip.blur();
   });
 
-  btnPreviewRange?.addEventListener('click', () => {
+  btnPreviewRange?.addEventListener('click', (evt) => {
     window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
     video.play().catch(() => {});
+    if (evt.detail > 0) btnPreviewRange.blur();
   });
 
   startInput?.addEventListener('change', () => {
@@ -281,6 +285,7 @@ function initCutter() {
       if (handleEl.hasPointerCapture(evt.pointerId)) {
         handleEl.releasePointerCapture(evt.pointerId);
       }
+      handleEl.blur();
     };
 
     handleEl.addEventListener('pointerup', endDrag);

@@ -10,17 +10,15 @@ import (
 
 func validServeEnv() map[string]string {
 	return map[string]string{
-		"APP_ENV":                   "production",
-		"SESSION_SECRET":            "0123456789abcdef0123456789abcdef",
-		"ADMIN_TWITCH_LOGINS":       "shirogopher",
-		"ADMIN_PASSWORD":            "super-secret-admin",
-		"DATABASE_URL":              "postgres://forsen_vods:secret@127.0.0.1:5440/forsen_vods?sslmode=disable",
-		"MINIO_ACCESS_KEY":          "minioaccess",
-		"MINIO_SECRET_KEY":          "miniosecret",
-		"TWITCH_CLIENT_ID":          "twitch-client-id",
-		"TWITCH_CLIENT_SECRET":      "twitch-client-secret",
-		"TWITCH_TURBO_OAUTH_TOKEN":  "OAuth turbo-secret-token",
-		"CUT_NVENC_GPUS":            "0, 1",
+		"APP_ENV":                  "production",
+		"SESSION_SECRET":           "0123456789abcdef0123456789abcdef",
+		"DATABASE_URL":             "postgres://forsen_vods:secret@127.0.0.1:5440/forsen_vods?sslmode=disable",
+		"MINIO_ACCESS_KEY":         "minioaccess",
+		"MINIO_SECRET_KEY":         "miniosecret",
+		"TWITCH_CLIENT_ID":         "twitch-client-id",
+		"TWITCH_CLIENT_SECRET":     "twitch-client-secret",
+		"TWITCH_TURBO_OAUTH_TOKEN": "OAuth turbo-secret-token",
+		"CUT_NVENC_GPUS":           "0, 1",
 	}
 }
 
@@ -225,5 +223,14 @@ func TestLoadFromLookupParseError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "TRANSCODE_WORKERS") || !strings.Contains(err.Error(), "CUT_NVENC_GPUS") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestNoLegacyAdminEnvFields(t *testing.T) {
+	cfgType := reflect.TypeOf(Config{})
+	for _, forbidden := range []string{"AdminTwitchLogins", "AdminUsername", "AdminPassword"} {
+		if _, exists := cfgType.FieldByName(forbidden); exists {
+			t.Errorf("Config must not contain legacy env-auth field %q", forbidden)
+		}
 	}
 }

@@ -1,0 +1,139 @@
+{{define "admin_permissions"}}
+<section id="admin-permissions-panel" class="permissions-section" aria-label="Permissions">
+  {{if .Notice}}
+  <div class="permissions-notice-wrap">
+    {{template "admin_notice" .Notice}}
+  </div>
+  {{end}}
+
+  <div class="permissions-manage-grid">
+    <div class="perm-col">
+      <div class="perm-heading">Manage Moderator Permissions</div>
+      <div class="perm-box">
+        <form class="perm-form"
+              action="/admin/permissions/grant"
+              method="POST"
+              hx-post="/admin/permissions/grant"
+              hx-target="#admin-permissions-panel"
+              hx-swap="outerHTML">
+          <input type="hidden" name="role" value="mod">
+          <label class="perm-label" for="perm-mod-login">Twitch Username</label>
+          <input id="perm-mod-login" class="input" type="text" name="twitch_login" placeholder="forsen" autocomplete="off" required>
+          <div class="perm-btn-row">
+            <button type="submit"
+                    class="btn perm-action-btn"
+                    hx-post="/admin/permissions/grant"
+                    hx-include="closest form"
+                    hx-target="#admin-permissions-panel"
+                    hx-swap="outerHTML">Grant</button>
+            <button type="button"
+                    class="btn perm-action-btn"
+                    hx-post="/admin/permissions/revoke"
+                    hx-include="closest form"
+                    hx-target="#admin-permissions-panel"
+                    hx-swap="outerHTML">Revoke</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="perm-col">
+      <div class="perm-heading">Manage Admin Permissions</div>
+      <div class="perm-box">
+        <form class="perm-form"
+              action="/admin/permissions/grant"
+              method="POST"
+              hx-post="/admin/permissions/grant"
+              hx-target="#admin-permissions-panel"
+              hx-swap="outerHTML">
+          <input type="hidden" name="role" value="admin">
+          <label class="perm-label" for="perm-admin-login">Twitch Username</label>
+          <input id="perm-admin-login" class="input" type="text" name="twitch_login" placeholder="forsen" autocomplete="off" required>
+          <div class="perm-btn-row">
+            <button type="submit"
+                    class="btn perm-action-btn"
+                    hx-post="/admin/permissions/grant"
+                    hx-include="closest form"
+                    hx-target="#admin-permissions-panel"
+                    hx-swap="outerHTML">Grant</button>
+            <button type="button"
+                    class="btn perm-action-btn"
+                    hx-post="/admin/permissions/revoke"
+                    hx-include="closest form"
+                    hx-target="#admin-permissions-panel"
+                    hx-swap="outerHTML">Revoke</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="permissions-lists-grid">
+    <div class="perm-col">
+      <div class="perm-heading">Current Moderators ({{len .Mods}})</div>
+      <div class="perm-list-box">
+        {{if gt (len .Mods) 0}}
+        <ul class="perm-list">
+          {{range .Mods}}
+          <li class="perm-list-row">
+            <div class="perm-user-meta">
+              <span class="perm-user-login">{{.TwitchLogin}}</span>
+              <span class="perm-user-sub cell-mono tabular-nums">{{.TwitchUserID}}{{if .GrantedBy}} &middot; by {{.GrantedBy}}{{end}}</span>
+            </div>
+            <form action="/admin/permissions/revoke"
+                  method="POST"
+                  hx-post="/admin/permissions/revoke"
+                  hx-target="#admin-permissions-panel"
+                  hx-swap="outerHTML"
+                  hx-confirm="Revoke moderator access from {{.TwitchLogin}}?">
+              <input type="hidden" name="twitch_user_id" value="{{.TwitchUserID}}">
+              <input type="hidden" name="twitch_login" value="{{.TwitchLogin}}">
+              <input type="hidden" name="role" value="mod">
+              <button type="submit" class="btn btn-sm perm-revoke-btn">Revoke</button>
+            </form>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <div class="perm-list-empty">No moderators</div>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="perm-col">
+      <div class="perm-heading">Current Admins ({{len .Admins}})</div>
+      <div class="perm-list-box">
+        {{if gt (len .Admins) 0}}
+        <ul class="perm-list">
+          {{range .Admins}}
+          <li class="perm-list-row">
+            <div class="perm-user-meta">
+              <span class="perm-user-login">{{.TwitchLogin}}</span>
+              <span class="perm-user-sub cell-mono tabular-nums">{{.TwitchUserID}}{{if .GrantedBy}} &middot; by {{.GrantedBy}}{{end}}</span>
+            </div>
+            {{if ne .TwitchUserID $.CurrentUserID}}
+            <form action="/admin/permissions/revoke"
+                  method="POST"
+                  hx-post="/admin/permissions/revoke"
+                  hx-target="#admin-permissions-panel"
+                  hx-swap="outerHTML"
+                  hx-confirm="Revoke admin access from {{.TwitchLogin}}?">
+              <input type="hidden" name="twitch_user_id" value="{{.TwitchUserID}}">
+              <input type="hidden" name="twitch_login" value="{{.TwitchLogin}}">
+              <input type="hidden" name="role" value="admin">
+              <button type="submit" class="btn btn-sm perm-revoke-btn">Revoke</button>
+            </form>
+            {{else}}
+            <span class="perm-self-tag">You</span>
+            {{end}}
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <div class="perm-list-empty">No admins</div>
+        {{end}}
+      </div>
+    </div>
+  </div>
+</section>
+{{end}}

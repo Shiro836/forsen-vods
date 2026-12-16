@@ -31,6 +31,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/twitch"
 	webassets "github.com/Shiro836/forsen-vods/web"
 )
 
@@ -84,6 +85,11 @@ type LinkHelper interface {
 	CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error)
 }
 
+// TwitchUserResolver decouples internal/web from internal/twitch for resolving Twitch logins to user IDs.
+type TwitchUserResolver interface {
+	GetUserByLogin(ctx context.Context, login string) (*twitch.User, error)
+}
+
 // Narrow internal interfaces satisfied by *db.Store, *storage.Client,
 // *storage.QuotaGuard, and *cutter.Service for clean unit testing.
 type archiveDB interface {
@@ -95,7 +101,6 @@ type archiveDB interface {
 	ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]db.ViewerSample, error)
 	ListRecentClips(ctx context.Context, limit int) ([]db.ClipJob, error)
 	GetClipJob(ctx context.Context, id uuid.UUID) (*db.ClipJob, error)
-	CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error)
 	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
 	ListLinksFeed(ctx context.Context, filter db.LinkFilter) (*db.LinkListResult, error)
 	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
@@ -104,7 +109,11 @@ type archiveDB interface {
 	DeleteArchiveLink(ctx context.Context, id uuid.UUID) error
 	UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error
 	ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]db.Archive, error)
-	GetPublicStats(ctx context.Context) (*db.PublicStats, error)
+	UpsertUser(ctx context.Context, twitchUserID, login, displayName, avatarURL string) (*db.User, error)
+	GetUserRoles(ctx context.Context, twitchUserID string) (isMod bool, isAdmin bool, err error)
+	GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, grantedBy string) error
+	RevokeRole(ctx context.Context, twitchUserID, role, revokedBy string) error
+	ListGrantedRoles(ctx context.Context, role string) ([]db.PermissionEntry, error)
 }
 
 type objectStore interface {
@@ -126,12 +135,13 @@ type clipController interface {
 }
 
 var (
-	_ archiveDB      = (*db.Store)(nil)
-	_ objectStore    = (*storage.Client)(nil)
-	_ scratchQuota   = (*storage.QuotaGuard)(nil)
-	_ clipController = (*cutter.Service)(nil)
-	_ JobController  = (*jobs.Service)(nil)
-	_ LinkHelper     = (*links.Extractor)(nil)
+	_ archiveDB          = (*db.Store)(nil)
+	_ objectStore        = (*storage.Client)(nil)
+	_ scratchQuota       = (*storage.QuotaGuard)(nil)
+	_ clipController     = (*cutter.Service)(nil)
+	_ JobController      = (*jobs.Service)(nil)
+	_ LinkHelper         = (*links.Extractor)(nil)
+	_ TwitchUserResolver = (*twitch.HelixClient)(nil)
 )
 
 type noopIngestController struct{}
@@ -145,7 +155,7 @@ type noopTranscodeController struct{}
 func (noopTranscodeController) RunningCount() int { return 0 }
 
 // Server serves the SSR HTML UI, HTMX partials, media presign/X-Accel-Redirect
-// endpoints, health check JSON, and HTTP Basic Auth protected admin endpoints.
+// endpoints, health check JSON, and Twitch OAuth2 DB-permissioned mod/admin endpoints.
 type Server struct {
 	cfg       config.Config
 	db        archiveDB
@@ -156,11 +166,12 @@ type Server struct {
 	transcode TranscodeController
 	logger    *slog.Logger
 
-	depMu      sync.RWMutex
-	eventBus   *events.Bus
-	jobs       JobController
-	pipeline   PipelineController
-	linkHelper LinkHelper
+	depMu       sync.RWMutex
+	eventBus    *events.Bus
+	jobs        JobController
+	pipeline    PipelineController
+	linkHelper  LinkHelper
+	twitchUsers TwitchUserResolver
 
 	pages        map[string]*template.Template
 	partials     map[string]*template.Template
@@ -280,6 +291,13 @@ func (s *Server) SetLinkHelper(h LinkHelper) {
 	s.depMu.Unlock()
 }
 
+// SetTwitchUserResolver wires the Twitch Helix user resolver used for granting/revoking roles.
+func (s *Server) SetTwitchUserResolver(r TwitchUserResolver) {
+	s.depMu.Lock()
+	s.twitchUsers = r
+	s.depMu.Unlock()
+}
+
 func (s *Server) getEventBus() *events.Bus {
 	s.depMu.RLock()
 	b := s.eventBus
@@ -308,6 +326,13 @@ func (s *Server) getLinkHelper() LinkHelper {
 	return lh
 }
 
+func (s *Server) getTwitchUsers() TwitchUserResolver {
+	s.depMu.RLock()
+	r := s.twitchUsers
+	s.depMu.RUnlock()
+	return r
+}
+
 // Handler returns the root http.Handler wrapped with recovery, logging, and security headers.
 func (s *Server) Handler() http.Handler {
 	return s.handler
@@ -325,7 +350,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleRoot)
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
-	mux.HandleFunc("GET /partials/metrics-strip", s.handleMetricsStripPartial)
 	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
@@ -347,17 +371,26 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /partials/live-banner", s.requireLogin(http.HandlerFunc(s.handleLiveBanner)))
 	mux.Handle("GET /partials/clips-table", s.requireLogin(http.HandlerFunc(s.handleClipsTablePartial)))
 
-	// Server-Sent Events push stream (public for topic=metrics; 401 unauthenticated for all other topics; 403 non-admin for topic=jobs)
+	// Server-Sent Events push stream (401 unauthenticated; 403 non-admin for topic=jobs)
 	mux.HandleFunc("GET /sse", s.handleSSE)
 
-	// Admin endpoints (Twitch OAuth2 session + ADMIN_TWITCH_LOGINS allowlist)
+	// Moderator endpoints (DB-backed mod OR admin role)
+	mux.Handle("GET /mod", s.requireModAuth(http.HandlerFunc(s.handleMod)))
+	mux.Handle("GET /mod/partials/link-warnings", s.requireModAuth(http.HandlerFunc(s.handleModLinkWarningsPartial)))
+	mux.Handle("POST /mod/links/{id}/dismiss", s.requireModAuth(http.HandlerFunc(s.handleModLinkDismiss)))
+	mux.Handle("POST /mod/links/{id}/rescan", s.requireModAuth(http.HandlerFunc(s.handleModLinkRescan)))
+	mux.Handle("POST /mod/segments", s.requireModAuth(http.HandlerFunc(s.handleModCreateSegment)))
+	mux.Handle("POST /mod/segments/{id}/delete", s.requireModAuth(http.HandlerFunc(s.handleModDeleteSegment)))
+
+	// Admin endpoints (DB-backed admin role ONLY)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
 	mux.Handle("GET /admin/batches/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchDetail)))
 	mux.Handle("GET /admin/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchesPartial)))
 	mux.Handle("GET /admin/partials/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchJobsPartial)))
-	mux.Handle("GET /admin/partials/metrics", s.requireAdminAuth(http.HandlerFunc(s.handleAdminMetricsPartial)))
-	mux.Handle("GET /admin/partials/link-warnings", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkWarningsPartial)))
 	mux.Handle("GET /admin/partials/failed-archives", s.requireAdminAuth(http.HandlerFunc(s.handleAdminFailedArchivesPartial)))
+	mux.Handle("GET /admin/partials/permissions", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPermissionsPartial)))
+	mux.Handle("POST /admin/permissions/grant", s.requireAdminAuth(http.HandlerFunc(s.handleAdminGrantPermission)))
+	mux.Handle("POST /admin/permissions/revoke", s.requireAdminAuth(http.HandlerFunc(s.handleAdminRevokePermission)))
 	mux.Handle("POST /admin/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBackfill)))
 	mux.Handle("POST /admin/stitch", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
 	mux.Handle("POST /admin/stitch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminStitch)))
@@ -366,10 +399,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/batches/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchRetry)))
 	mux.Handle("POST /admin/jobs/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobCancel)))
 	mux.Handle("POST /admin/jobs/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobRetry)))
-	mux.Handle("POST /admin/links/{id}/dismiss", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkDismiss)))
-	mux.Handle("POST /admin/links/{id}/rescan", s.requireAdminAuth(http.HandlerFunc(s.handleAdminLinkRescan)))
-	mux.Handle("POST /admin/segments", s.requireAdminAuth(http.HandlerFunc(s.handleAdminCreateSegment)))
-	mux.Handle("POST /admin/segments/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteSegment)))
 	mux.Handle("GET /api/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatches)))
 	mux.Handle("GET /api/batches/{id}/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
 
@@ -560,16 +589,21 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"metrics": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
-			"templates/partials/metrics_strip.html",
 			"templates/metrics.html",
+		},
+		"mod": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/mod_link_warnings.html",
+			"templates/mod.html",
 		},
 		"admin": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
 			"templates/partials/admin_notice.html",
-			"templates/partials/admin_metrics.html",
+			"templates/partials/admin_permissions.html",
 			"templates/partials/admin_batches.html",
-			"templates/partials/admin_link_warnings.html",
 			"templates/partials/admin_failed_archives.html",
 			"templates/admin.html",
 		},
@@ -597,21 +631,24 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"live_banner":           "templates/partials/live_banner.html",
 		"clip_status":           "templates/partials/clip_status.html",
 		"clips_table":           "templates/partials/clips_table.html",
-		"metrics_strip":         "templates/partials/metrics_strip.html",
 		"vod_header":            "templates/partials/vod_header.html",
 		"vod_links":             "templates/partials/vod_links.html",
 		"vod_clips":             "templates/partials/vod_clips.html",
 		"admin_notice":          "templates/partials/admin_notice.html",
+		"admin_permissions":     "templates/partials/admin_permissions.html",
 		"admin_batches":         "templates/partials/admin_batches.html",
 		"admin_batch_jobs":      "templates/partials/admin_batch_jobs.html",
-		"admin_metrics":         "templates/partials/admin_metrics.html",
-		"admin_link_warnings":   "templates/partials/admin_link_warnings.html",
 		"admin_failed_archives": "templates/partials/admin_failed_archives.html",
+		"mod_link_warnings":     "templates/partials/mod_link_warnings.html",
 	}
 
 	partials = make(map[string]*template.Template, len(partialSpecs))
 	for name, file := range partialSpecs {
-		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, file)
+		files := []string{file}
+		if name == "admin_permissions" {
+			files = append(files, "templates/partials/admin_notice.html")
+		}
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
 		if parseErr != nil {
 			return nil, nil, fmt.Errorf("partial %s: %w", name, parseErr)
 		}

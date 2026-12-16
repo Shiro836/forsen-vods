@@ -18,7 +18,7 @@ var sseKeepaliveInterval = 15 * time.Second
 
 func isValidSSETopic(topic string) bool {
 	switch topic {
-	case events.TopicJobs, events.TopicLive, events.TopicClips, events.TopicArchives, events.TopicLinks, events.TopicMetrics:
+	case events.TopicJobs, events.TopicLive, events.TopicClips, events.TopicArchives, events.TopicLinks, events.TopicChat:
 		return true
 	default:
 		return false
@@ -53,29 +53,22 @@ func parseSSETopics(raw string) ([]string, bool) {
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	user := s.currentUser(r)
+	if user == nil {
+		http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
+		return
+	}
+
 	topics, ok := parseSSETopics(r.URL.Query().Get("topic"))
 	if !ok {
-		// Unauthenticated callers requesting an invalid topic still get 401 when not public metrics.
-		if s.currentUser(r) == nil {
-			http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
-			return
-		}
 		http.Error(w, "Invalid or missing SSE topic", http.StatusBadRequest)
 		return
 	}
 
-	isPublicMetricsOnly := len(topics) == 1 && topics[0] == events.TopicMetrics
-	user := s.currentUser(r)
-	if !isPublicMetricsOnly {
-		if user == nil {
-			http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
+	for _, t := range topics {
+		if t == events.TopicJobs && !user.HasAdmin() {
+			http.Error(w, "Forbidden: admin access required for jobs stream", http.StatusForbidden)
 			return
-		}
-		for _, t := range topics {
-			if t == events.TopicJobs && !user.IsAdmin {
-				http.Error(w, "Forbidden: admin access required for jobs stream", http.StatusForbidden)
-				return
-			}
 		}
 	}
 
@@ -95,6 +88,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	for _, t := range topics {
+		if t == events.TopicChat && scope["archive_id"] == "" {
+			http.Error(w, "archive_id is required for chat stream", http.StatusBadRequest)
+			return
+		}
+	}
+
 	ctx := r.Context()
 	for _, t := range topics {
 		metrics.SSEActiveClients.WithLabelValues(t).Inc()
@@ -102,15 +102,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var ch <-chan events.Event
-	if isPublicMetricsOnly {
-		ch = subscribeMultiTopics(ctx, bus, []string{
-			events.TopicLive,
-			events.TopicArchives,
-			events.TopicLinks,
-			events.TopicClips,
-			events.TopicMetrics,
-		})
-	} else if len(topics) == 1 {
+	if len(topics) == 1 {
 		ch = bus.Subscribe(ctx, topics[0])
 	} else {
 		ch = subscribeMultiTopics(ctx, bus, topics)
@@ -147,24 +139,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if isPublicMetricsOnly {
-				// Emit strictly aggregate refresh pings without exposing private fields.
-				if evt.Type == events.LiveTelemetry {
-					// Avoid high-frequency viewer ticks from re-rendering the metrics strip every 15s unless state/data changes.
-					// Still refresh periodically on telemetry so live viewer count & duration stay fresh.
-				}
-				dataBytes, err := marshalSSEData(map[string]string{"reason": evt.Type})
-				if err != nil {
-					continue
-				}
-				if err := writeSSEFrame(w, events.MetricsUpdated, dataBytes); err != nil {
-					return
-				}
-				flushSSE(w, rc)
-				continue
-			}
 
-			if evt.UserID != "" && (user == nil || !strings.EqualFold(evt.UserID, user.Login)) {
+			if evt.UserID != "" && !strings.EqualFold(evt.UserID, user.Login) {
 				continue
 			}
 			if !matchScope(scope, evt.Scope) {

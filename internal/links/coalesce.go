@@ -28,6 +28,7 @@ type RawSegment struct {
 	WatchedMS    int64
 	YTStartSec   int
 	TabTitleHint string
+	Observations int
 }
 
 type activeSpan struct {
@@ -36,6 +37,7 @@ type activeSpan struct {
 	lastVisibleMS int64
 	ytStartSec    int
 	tabTitleHint  string
+	observations  int
 }
 
 // SpanCoalescer is a streaming state machine that coalesces time-ordered keyframe
@@ -98,6 +100,7 @@ func (c *SpanCoalescer) closeCurrent(nextVideoStartMS int64) *RawSegment {
 		WatchedMS:    watchedMS,
 		YTStartSec:   cur.ytStartSec,
 		TabTitleHint: cur.tabTitleHint,
+		Observations: cur.observations,
 	}
 }
 
@@ -124,6 +127,7 @@ func (c *SpanCoalescer) Push(o Observation) *RawSegment {
 			lastVisibleMS: o.OffsetMS,
 			ytStartSec:    o.YTStartSec,
 			tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
+			observations:  1,
 		}
 		return nil
 	}
@@ -136,6 +140,7 @@ func (c *SpanCoalescer) Push(o Observation) *RawSegment {
 			if o.OffsetMS > c.cur.lastVisibleMS {
 				c.cur.lastVisibleMS = o.OffsetMS
 			}
+			c.cur.observations++
 			if hint := strings.TrimSpace(o.TabTitleHint); len(hint) > len(c.cur.tabTitleHint) {
 				c.cur.tabTitleHint = hint
 			}
@@ -152,6 +157,7 @@ func (c *SpanCoalescer) Push(o Observation) *RawSegment {
 			lastVisibleMS: o.OffsetMS,
 			ytStartSec:    o.YTStartSec,
 			tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
+			observations:  1,
 		}
 		return emitted
 	}
@@ -164,6 +170,7 @@ func (c *SpanCoalescer) Push(o Observation) *RawSegment {
 		lastVisibleMS: o.OffsetMS,
 		ytStartSec:    o.YTStartSec,
 		tabTitleHint:  strings.TrimSpace(o.TabTitleHint),
+		observations:  1,
 	}
 	return emitted
 }

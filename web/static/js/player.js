@@ -1,7 +1,7 @@
 // Custom HLS video player with WebVTT sprite hover preview, chapter markers,
-// muted-segment indicators, live DVR edge jump, and keyboard shortcuts.
+// muted-segment indicators, live DVR edge jump, segment focus mode, and
+// deterministic state machine / keyboard routing via VodPlayerCore.
 
-const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const CHAPTER_PALETTE = [
   '#9147ff',
   '#38bdf8',
@@ -45,36 +45,6 @@ export function formatDeepLinkTime(seconds) {
   if (m > 0 || h > 0) out += `${m}m`;
   out += `${s}s`;
   return out;
-}
-
-function parseDeepLinkSeconds() {
-  const params = new URLSearchParams(window.location.search);
-  const raw = (params.get('t') || '').trim();
-  if (!raw) return null;
-
-  if (/^\d+$/.test(raw)) {
-    return parseInt(raw, 10);
-  }
-
-  // Matches 1h23m45s, 23m45s, 45s, etc.
-  const hmsMatch = raw.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i);
-  if (hmsMatch && (hmsMatch[1] || hmsMatch[2] || hmsMatch[3])) {
-    const h = parseInt(hmsMatch[1] || '0', 10);
-    const m = parseInt(hmsMatch[2] || '0', 10);
-    const s = parseInt(hmsMatch[3] || '0', 10);
-    return h * 3600 + m * 60 + s;
-  }
-
-  // Matches HH:MM:SS or MM:SS
-  const colonParts = raw.split(':');
-  if (colonParts.length === 2 || colonParts.length === 3) {
-    const nums = colonParts.map((p) => Number(p));
-    if (nums.every((n) => Number.isFinite(n) && n >= 0)) {
-      if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2];
-      return nums[0] * 60 + nums[1];
-    }
-  }
-  return null;
 }
 
 function parseVTTTimestamp(ts) {
@@ -168,17 +138,27 @@ function findChapterAt(chapters, ms) {
   return active;
 }
 
-function isEditableTarget(target) {
-  if (!target || !(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+function formatCompactClockMs(ms) {
+  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+  return `${pad(m)}:${pad(s)}`;
 }
 
-function initPlayer() {
+function blurOnPointerClick(evt, el) {
+  if (evt && evt.detail > 0 && el && typeof el.blur === 'function') {
+    el.blur();
+  }
+}
+
+function initPlayer(core) {
   const cfg = readConfig();
   const video = document.getElementById('vod-video');
   const container = document.getElementById('player-container');
-  if (!cfg || !video || !container) return;
+  if (!cfg || !video || !container || !core) return;
 
   const statusOverlay = document.getElementById('player-status-overlay');
   const centerPlayBtn = document.getElementById('player-center-play');
@@ -200,6 +180,7 @@ function initPlayer() {
   const chapterPill = document.getElementById('current-chapter-pill');
   const shortcutsBtn = document.getElementById('btn-shortcuts');
   const shortcutsDialog = document.getElementById('shortcuts-dialog');
+  const toggleChatBtn = document.getElementById('btn-toggle-chat');
 
   const scrubContainer = document.getElementById('scrub-container');
   const scrubTooltip = document.getElementById('scrub-tooltip');
@@ -225,146 +206,47 @@ function initPlayer() {
   const chapterCards = Array.from(document.querySelectorAll('.chapter-card'));
   const chapters = Array.isArray(cfg.chapters) ? cfg.chapters : [];
   const mutedSegments = Array.isArray(cfg.mutedSegments) ? cfg.mutedSegments : [];
-  let links = Array.isArray(cfg.links) ? cfg.links : [];
+  const initialLinks = Array.isArray(cfg.links) ? cfg.links : [];
   const initialLinkId = cfg.activeLinkId || new URLSearchParams(window.location.search).get('link') || '';
+  const deepLinkSec = core.parseDeepLinkSeconds(window.location.search);
+
+  // Restore saved volume/mute preference safely before creating state machine.
+  let savedVolume = 1;
+  let savedMuted = false;
+  try {
+    const rawVol = localStorage.getItem('forsen_vods_volume');
+    if (rawVol !== null) {
+      const v = Number(rawVol);
+      if (Number.isFinite(v) && v >= 0 && v <= 1) {
+        savedVolume = v;
+      }
+    }
+    if (localStorage.getItem('forsen_vods_muted') === 'true') {
+      savedMuted = true;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+
+  const controller = core.createPlayerController({
+    isLive: Boolean(cfg.isLive),
+    durationSec: Math.max(0, (cfg.durationMs || 0) / 1000),
+    links: initialLinks,
+    initialLinkId,
+    deepLinkSec,
+    savedVolume,
+    savedMuted,
+  });
 
   let hls = null;
   let vttCues = [];
-  let knownDurationSec = Math.max(0, (cfg.durationMs || 0) / 1000);
   let activeChapterIdx = -1;
-  let isScrubbing = false;
   let idleTimer = null;
   let statusTimer = null;
   let mediaRecoveryCooldown = 0;
 
-  // Option C: Zoomed Segment Mode state
-  let activeLink = null;
-  let activeLinkIndex = -1;
-  let zoomStartSec = 0;
-  let zoomEndSec = 0;
-  let segmentEndPaused = false;
-
-  function isZoomed() {
-    return activeLink !== null && zoomEndSec > zoomStartSec;
-  }
-
-  function formatCompactClockMs(ms) {
-    const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
-    const h = Math.floor(totalSec / 3600);
-    const m = Math.floor((totalSec % 3600) / 60);
-    const s = totalSec % 60;
-    const pad = (n) => String(n).padStart(2, '0');
-    if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
-    return `${pad(m)}:${pad(s)}`;
-  }
-
-  function computeZoomBounds(link) {
-    const totalDur = getDurationSec();
-    const startSec = Math.max(0, (link.start_ms || 0) / 1000);
-    const endSec = Math.max(startSec + 1, (link.end_ms || 0) / 1000);
-    const zStart = Math.max(0, startSec - 5);
-    let zEnd = totalDur > 0 ? Math.min(totalDur, endSec + 10) : endSec + 10;
-    if (zEnd <= zStart) zEnd = zStart + 1;
-    return { start: zStart, end: zEnd };
-  }
-
-  function updateSegmentRowHighlights() {
-    const listEl = document.getElementById('vod-links-list');
-    if (!listEl) return;
-    listEl.querySelectorAll('.vod-link-row').forEach((row) => {
-      row.classList.toggle('is-active', activeLink !== null && row.dataset.linkId === activeLink.id);
-    });
-  }
-
-  function renderSegmentFocusBar() {
-    if (!segmentFocusBar) return;
-    if (!activeLink) {
-      segmentFocusBar.hidden = true;
-      segmentNextBtn?.classList.remove('is-next-ready');
-      return;
-    }
-
-    segmentFocusBar.hidden = false;
-    if (segmentFocusTitle) {
-      segmentFocusTitle.textContent = activeLink.title || 'Untitled Segment';
-    }
-    if (segmentFocusMeta) {
-      const watched = formatCompactClockMs(activeLink.watched_ms || Math.max(0, (activeLink.end_ms || 0) - (activeLink.start_ms || 0)));
-      if (activeLink.yt_duration_ms > 0) {
-        segmentFocusMeta.textContent = `Watched ${watched} / ${formatCompactClockMs(activeLink.yt_duration_ms)}`;
-      } else {
-        segmentFocusMeta.textContent = `Watched ${watched}`;
-      }
-    }
-    if (segmentPrevBtn) {
-      segmentPrevBtn.disabled = activeLinkIndex <= 0;
-    }
-    if (segmentNextBtn) {
-      segmentNextBtn.disabled = activeLinkIndex < 0 || activeLinkIndex >= links.length - 1;
-      segmentNextBtn.classList.remove('is-next-ready');
-    }
-    if (segmentExternalBtn) {
-      if (activeLink.url) {
-        segmentExternalBtn.href = activeLink.url;
-        segmentExternalBtn.hidden = false;
-      } else {
-        segmentExternalBtn.hidden = true;
-      }
-    }
-  }
-
-  function enterSegmentFocus(linkId, seekNow = true) {
-    const idx = links.findIndex((l) => l.id === linkId);
-    if (idx < 0) return false;
-
-    activeLink = links[idx];
-    activeLinkIndex = idx;
-    segmentEndPaused = false;
-    const bounds = computeZoomBounds(activeLink);
-    zoomStartSec = bounds.start;
-    zoomEndSec = bounds.end;
-
-    const u = new URL(window.location.href);
-    u.searchParams.set('link', activeLink.id);
-    u.searchParams.delete('t');
-    window.history.replaceState(null, '', u.toString());
-
-    scrubContainer?.classList.add('is-segment-zoomed');
-    renderSegmentFocusBar();
-    updateSegmentRowHighlights();
-    renderTimelineOverlays();
-
-    if (seekNow) {
-      seekToSeconds(zoomStartSec);
-    } else {
-      syncProgressUI();
-    }
-    return true;
-  }
-
-  function exitSegmentFocus() {
-    if (!activeLink) return;
-    const curSec = Math.floor(video.currentTime || 0);
-    activeLink = null;
-    activeLinkIndex = -1;
-    zoomStartSec = 0;
-    zoomEndSec = 0;
-    segmentEndPaused = false;
-
-    const u = new URL(window.location.href);
-    u.searchParams.delete('link');
-    if (curSec > 0) {
-      u.searchParams.set('t', String(curSec));
-    } else {
-      u.searchParams.delete('t');
-    }
-    window.history.replaceState(null, '', u.toString());
-
-    scrubContainer?.classList.remove('is-segment-zoomed');
-    renderSegmentFocusBar();
-    updateSegmentRowHighlights();
-    renderTimelineOverlays();
-    syncProgressUI();
+  function dispatch(name, detail) {
+    window.dispatchEvent(new CustomEvent(name, { detail }));
   }
 
   function showStatus(msg, persist = false) {
@@ -387,20 +269,73 @@ function initPlayer() {
       const end = video.seekable.end(video.seekable.length - 1);
       if (Number.isFinite(end) && end > 0) return end;
     }
-    return knownDurationSec;
+    return controller.getState().durationSec;
   }
 
-  function dispatch(name, detail) {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
+  function syncControlsVisibilityUI() {
+    const state = controller.getState();
+    container.classList.toggle('is-controls-idle', !state.controlsVisible);
+  }
+
+  function updateSegmentRowHighlights() {
+    const listEl = document.getElementById('vod-links-list');
+    if (!listEl) return;
+    const activeLink = controller.getState().activeLink;
+    listEl.querySelectorAll('.vod-link-row').forEach((row) => {
+      row.classList.toggle('is-active', activeLink !== null && row.dataset.linkId === activeLink.id);
+    });
+  }
+
+  function renderSegmentFocusBar() {
+    if (!segmentFocusBar) return;
+    const state = controller.getState();
+    const { activeLink, activeLinkIndex, links, segmentNextReady } = state;
+
+    if (!activeLink) {
+      segmentFocusBar.hidden = true;
+      segmentNextBtn?.classList.remove('is-next-ready');
+      return;
+    }
+
+    segmentFocusBar.hidden = false;
+    if (segmentFocusTitle) {
+      segmentFocusTitle.textContent = activeLink.title || 'Untitled Segment';
+    }
+    if (segmentFocusMeta) {
+      const watched = formatCompactClockMs(
+        activeLink.watched_ms || Math.max(0, (activeLink.end_ms || 0) - (activeLink.start_ms || 0)),
+      );
+      if (activeLink.yt_duration_ms > 0) {
+        segmentFocusMeta.textContent = `Watched ${watched} / ${formatCompactClockMs(activeLink.yt_duration_ms)}`;
+      } else {
+        segmentFocusMeta.textContent = `Watched ${watched}`;
+      }
+    }
+    if (segmentPrevBtn) {
+      segmentPrevBtn.disabled = activeLinkIndex <= 0;
+    }
+    if (segmentNextBtn) {
+      segmentNextBtn.disabled = activeLinkIndex < 0 || activeLinkIndex >= links.length - 1;
+      segmentNextBtn.classList.toggle('is-next-ready', Boolean(segmentNextReady && !segmentNextBtn.disabled));
+    }
+    if (segmentExternalBtn) {
+      if (activeLink.url) {
+        segmentExternalBtn.href = activeLink.url;
+        segmentExternalBtn.hidden = false;
+      } else {
+        segmentExternalBtn.hidden = true;
+      }
+    }
   }
 
   function renderTimelineOverlays() {
     const durMs = getDurationSec() * 1000;
     if (durMs <= 0) return;
 
-    const zoomed = isZoomed();
-    const rangeStartMs = zoomed ? zoomStartSec * 1000 : 0;
-    const rangeEndMs = zoomed ? zoomEndSec * 1000 : durMs;
+    const state = controller.getState();
+    const zoomed = core.isZoomedState(state);
+    const rangeStartMs = zoomed ? state.zoomStartSec * 1000 : 0;
+    const rangeEndMs = zoomed ? state.zoomEndSec * 1000 : durMs;
     const rangeSpanMs = Math.max(1, rangeEndMs - rangeStartMs);
 
     if (scrubChaptersEl) {
@@ -447,6 +382,14 @@ function initPlayer() {
     }
   }
 
+  function syncSegmentModeUI() {
+    const state = controller.getState();
+    scrubContainer?.classList.toggle('is-segment-zoomed', core.isZoomedState(state));
+    renderSegmentFocusBar();
+    updateSegmentRowHighlights();
+    renderTimelineOverlays();
+  }
+
   function updateChapterHighlight(ms) {
     const idx = findChapterAt(chapters, ms);
     if (idx === activeChapterIdx) return;
@@ -488,13 +431,14 @@ function initPlayer() {
     }
   }
 
-  function syncProgressUI() {
+  function syncProgressUI(emitTimeUpdate = true) {
     const dur = getDurationSec();
     const cur = Math.max(0, video.currentTime || 0);
+    const state = controller.getState();
 
-    if (isZoomed()) {
-      const span = Math.max(0.1, zoomEndSec - zoomStartSec);
-      const relCur = Math.max(0, Math.min(span, cur - zoomStartSec));
+    if (core.isZoomedState(state)) {
+      const span = Math.max(0.1, state.zoomEndSec - state.zoomStartSec);
+      const relCur = Math.max(0, Math.min(span, cur - state.zoomStartSec));
       const forceHours = span >= 3600;
 
       if (timeCurrentEl) timeCurrentEl.textContent = formatTime(relCur, forceHours);
@@ -517,26 +461,9 @@ function initPlayer() {
           if (bufEnd === 0) {
             bufEnd = video.buffered.end(video.buffered.length - 1);
           }
-          const bufPct = Math.max(0, Math.min(100, ((bufEnd - zoomStartSec) / span) * 100));
+          const bufPct = Math.max(0, Math.min(100, ((bufEnd - state.zoomStartSec) / span) * 100));
           scrubContainer.style.setProperty('--buffered-pct', `${bufPct}%`);
         }
-      }
-
-      // Pause cleanly at end of zoomed segment with subtle Next Link highlight.
-      if (!video.paused && !isScrubbing && cur >= zoomEndSec) {
-        if (!segmentEndPaused) {
-          segmentEndPaused = true;
-          video.pause();
-          if (segmentNextBtn && !segmentNextBtn.disabled) {
-            segmentNextBtn.classList.add('is-next-ready');
-            showStatus('Segment finished — click Next or Full VOD');
-          } else {
-            showStatus('Segment finished — click Full VOD to continue');
-          }
-        }
-      } else if (cur < zoomEndSec - 0.5) {
-        segmentEndPaused = false;
-        segmentNextBtn?.classList.remove('is-next-ready');
       }
     } else {
       const forceHours = dur >= 3600;
@@ -559,34 +486,145 @@ function initPlayer() {
     }
 
     if (liveEdgeBtn && dur > 0) {
-      const liveTarget = hls && Number.isFinite(hls.liveSyncPosition) ? hls.liveSyncPosition : dur;
-      const behind = liveTarget - cur;
-      liveEdgeBtn.classList.toggle('is-at-live', behind < 12);
+      liveEdgeBtn.classList.toggle('is-at-live', state.atLiveEdge);
+    }
+
+    if (segmentNextBtn) {
+      segmentNextBtn.classList.toggle('is-next-ready', Boolean(state.segmentNextReady && !segmentNextBtn.disabled));
     }
 
     updateChapterHighlight(cur * 1000);
-    dispatch('vod:timeupdate', {
-      currentTimeMs: Math.floor(cur * 1000),
-      durationMs: Math.floor(dur * 1000),
-      paused: video.paused,
-    });
-  }
-
-  function seekToSeconds(sec) {
-    const dur = getDurationSec();
-    const clamped = Math.max(0, dur > 0 ? Math.min(dur, sec) : sec);
-    video.currentTime = clamped;
-    syncProgressUI();
-    dispatch('vod:seeked', { currentTimeMs: Math.floor(clamped * 1000) });
-  }
-
-  function seekRelativeSeconds(deltaSec) {
-    const next = (video.currentTime || 0) + deltaSec;
-    if (isZoomed()) {
-      seekToSeconds(Math.max(zoomStartSec, Math.min(zoomEndSec, next)));
-      return;
+    if (emitTimeUpdate) {
+      dispatch('vod:timeupdate', {
+        currentTimeMs: Math.floor(cur * 1000),
+        durationMs: Math.floor(dur * 1000),
+        paused: video.paused,
+      });
     }
-    seekToSeconds(next);
+  }
+
+  function runAutoplayAttempt(isRetryMuted = false) {
+    const p = video.play();
+    if (!p || typeof p.then !== 'function') return;
+    p.then(
+      () => {
+        dispatchAction({ type: 'AUTOPLAY_RESOLVED' });
+      },
+      (err) => {
+        dispatchAction({
+          type: 'AUTOPLAY_REJECTED',
+          errorName: isRetryMuted ? 'RetryFailed' : (err && err.name) || 'Error',
+        });
+      },
+    );
+  }
+
+  function executeEffects(effects) {
+    for (const eff of effects) {
+      switch (eff.type) {
+        case 'seek_video':
+          video.currentTime = eff.seconds;
+          syncProgressUI(true);
+          break;
+        case 'emit_seeked':
+          dispatch('vod:seeked', {
+            currentTimeMs: eff.currentTimeMs,
+            seekToken: eff.seekToken,
+          });
+          break;
+        case 'attempt_autoplay':
+          runAutoplayAttempt(false);
+          break;
+        case 'retry_autoplay_muted':
+          runAutoplayAttempt(true);
+          break;
+        case 'apply_audio':
+          video.volume = eff.volume;
+          video.muted = eff.muted;
+          syncVolumeUI();
+          break;
+        case 'persist_audio':
+          try {
+            localStorage.setItem('forsen_vods_volume', String(eff.volume));
+            if (eff.persistMuted) {
+              localStorage.setItem('forsen_vods_muted', String(eff.muted));
+            }
+          } catch {
+            // Ignore storage access errors
+          }
+          break;
+        case 'apply_speed':
+          video.playbackRate = eff.rate;
+          if (speedSelect) speedSelect.value = String(eff.rate);
+          break;
+        case 'show_status':
+          showStatus(eff.message, eff.persist);
+          break;
+        case 'pause_video':
+          video.pause();
+          break;
+        case 'play_video':
+          video.play().catch(() => {});
+          break;
+        case 'sync_url': {
+          const u = new URL(window.location.href);
+          if (eff.mode === 'segment' && eff.linkId) {
+            u.searchParams.set('link', eff.linkId);
+            u.searchParams.delete('t');
+          } else {
+            u.searchParams.delete('link');
+            if (eff.timeSec > 0) {
+              u.searchParams.set('t', String(eff.timeSec));
+            } else {
+              u.searchParams.delete('t');
+            }
+          }
+          window.history.replaceState(null, '', u.toString());
+          break;
+        }
+        case 'schedule_idle_hide':
+          window.clearTimeout(idleTimer);
+          idleTimer = window.setTimeout(() => {
+            dispatchAction({ type: 'IDLE_TIMEOUT' });
+          }, eff.delayMs);
+          break;
+        case 'cancel_idle_hide':
+          window.clearTimeout(idleTimer);
+          idleTimer = null;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  function dispatchAction(action) {
+    const result = controller.dispatch(action);
+    executeEffects(result.effects);
+    syncControlsVisibilityUI();
+    return result;
+  }
+
+  function enterSegmentFocusUI(linkId, seekNow = true, play = false) {
+    const prevMode = controller.getState().mode;
+    const prevLinkId = controller.getState().activeLink?.id || '';
+    dispatchAction({ type: 'ENTER_SEGMENT_FOCUS', linkId, seekNow, play });
+    const nextState = controller.getState();
+    const entered = core.isZoomedState(nextState) && nextState.activeLink?.id === linkId;
+    if (entered || prevMode !== nextState.mode || prevLinkId !== (nextState.activeLink?.id || '')) {
+      syncSegmentModeUI();
+      if (!seekNow) {
+        syncProgressUI(false);
+      }
+    }
+    return entered;
+  }
+
+  function exitSegmentFocusUI() {
+    if (!core.isZoomedState(controller.getState())) return;
+    dispatchAction({ type: 'EXIT_SEGMENT_FOCUS', currentTimeSec: video.currentTime || 0 });
+    syncSegmentModeUI();
+    syncProgressUI(false);
   }
 
   function togglePlay() {
@@ -597,12 +635,6 @@ function initPlayer() {
     }
   }
 
-  function setSpeed(rate) {
-    video.playbackRate = rate;
-    if (speedSelect) speedSelect.value = String(rate);
-    showStatus(`Speed ${rate}x`);
-  }
-
   function toggleFullscreen() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -611,77 +643,21 @@ function initPlayer() {
     }
   }
 
-  function bumpIdleTimer() {
-    container.classList.remove('is-controls-idle');
-    window.clearTimeout(idleTimer);
-    if (!video.paused) {
-      idleTimer = window.setTimeout(() => {
-        if (!isScrubbing && !video.paused) {
-          container.classList.add('is-controls-idle');
-        }
-      }, 2800);
-    }
-  }
-
-  // Restore saved volume preference safely.
-  try {
-    const savedVol = localStorage.getItem('forsen_vods_volume');
-    if (savedVol !== null) {
-      const v = Number(savedVol);
-      if (Number.isFinite(v) && v >= 0 && v <= 1) {
-        video.volume = v;
-      }
-    }
-    const savedMuted = localStorage.getItem('forsen_vods_muted');
-    if (savedMuted === 'true') video.muted = true;
-  } catch {
-    // Ignore storage access errors
-  }
+  // Apply initial audio preferences.
+  const initState = controller.getState();
+  video.volume = initState.volume;
+  video.muted = initState.muted;
   syncVolumeUI();
 
-  // Initialize HLS playback.
-  const deepLinkSec = parseDeepLinkSeconds();
-  if (initialLinkId) {
-    enterSegmentFocus(initialLinkId, false);
+  if (core.isZoomedState(initState)) {
+    syncSegmentModeUI();
   }
 
-  let appliedDeepLink = false;
-  let suppressMutePersist = false;
-
-  function tryAutoplay() {
-    const p = video.play();
-    if (!p || typeof p.catch !== 'function') return;
-    p.catch((err) => {
-      if (err && err.name === 'NotAllowedError' && !video.muted) {
-        suppressMutePersist = true;
-        video.muted = true;
-        syncVolumeUI();
-        showStatus('Autoplayed muted — press M or click volume to unmute');
-        const p2 = video.play();
-        if (p2 && typeof p2.catch === 'function') {
-          p2.catch(() => {});
-        }
-        window.setTimeout(() => { suppressMutePersist = false; }, 50);
-      }
-    });
-  }
-
-  function applyDeepLinkOnce() {
-    if (appliedDeepLink) return;
-    appliedDeepLink = true;
-    if (isZoomed()) {
-      seekToSeconds(zoomStartSec);
-    } else if (deepLinkSec !== null) {
-      seekToSeconds(deepLinkSec);
-    }
-    tryAutoplay();
-  }
-
-  const initialStartPos = isZoomed()
-    ? zoomStartSec
-    : (deepLinkSec !== null ? deepLinkSec : -1);
+  // Initialize HLS playback with initial startPosition for instant deep-link/segment seek.
+  const { startPosition: initialStartPos } = core.computeInitialSeekTarget(controller.getState());
 
   if (cfg.hlsUrl) {
+    dispatchAction({ type: 'LOAD_START' });
     if (window.Hls && window.Hls.isSupported()) {
       hls = new window.Hls({
         startPosition: initialStartPos,
@@ -694,48 +670,46 @@ function initPlayer() {
       hls.attachMedia(video);
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-        applyDeepLinkOnce();
+        dispatchAction({ type: 'MEDIA_READY' });
       });
 
       hls.on(window.Hls.Events.LEVEL_UPDATED, (_evt, data) => {
-        if (data?.details?.totalduration && data.details.totalduration > knownDurationSec) {
-          knownDurationSec = data.details.totalduration;
-          if (activeLink) {
-            const bounds = computeZoomBounds(activeLink);
-            zoomStartSec = bounds.start;
-            zoomEndSec = bounds.end;
-          }
+        const totalDur = data?.details?.totalduration;
+        if (totalDur && totalDur > controller.getState().durationSec) {
+          dispatchAction({ type: 'UPDATE_DURATION', durationSec: totalDur });
           renderTimelineOverlays();
-          dispatch('vod:durationchange', { durationMs: Math.floor(knownDurationSec * 1000) });
+          dispatch('vod:durationchange', { durationMs: Math.floor(totalDur * 1000) });
         }
       });
 
       hls.on(window.Hls.Events.ERROR, (_evt, data) => {
         if (!data || !data.fatal) return;
         if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-          showStatus('Network stall, retrying stream…');
+          dispatchAction({ type: 'VIDEO_ERROR', message: 'Network stall, retrying stream…', fatal: false });
           hls.startLoad();
         } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
           const now = Date.now();
           if (now - mediaRecoveryCooldown > 5000) {
             mediaRecoveryCooldown = now;
-            showStatus('Recovering media decoder…');
+            dispatchAction({ type: 'VIDEO_ERROR', message: 'Recovering media decoder…', fatal: false });
             hls.recoverMediaError();
           } else {
-            showStatus('Playback error: media decode failed', true);
+            dispatchAction({ type: 'VIDEO_ERROR', message: 'Playback error: media decode failed', fatal: true });
           }
         } else {
-          showStatus('Playback error: stream unavailable', true);
+          dispatchAction({ type: 'VIDEO_ERROR', message: 'Playback error: stream unavailable', fatal: true });
         }
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = cfg.hlsUrl;
-      video.addEventListener('loadedmetadata', applyDeepLinkOnce, { once: true });
+      video.addEventListener('loadedmetadata', () => {
+        dispatchAction({ type: 'MEDIA_READY' });
+      }, { once: true });
     } else {
-      showStatus('Your browser does not support HLS playback.', true);
+      dispatchAction({ type: 'VIDEO_ERROR', message: 'Your browser does not support HLS playback.', fatal: true });
     }
   } else {
-    showStatus('Stream playlist is not ready yet.', true);
+    dispatchAction({ type: 'VIDEO_ERROR', message: 'Stream playlist is not ready yet.', fatal: true });
   }
 
   // Load WebVTT scrub preview sprites asynchronously.
@@ -752,92 +726,146 @@ function initPlayer() {
 
   // Initial timeline overlays.
   renderTimelineOverlays();
-  syncProgressUI();
+  syncProgressUI(false);
 
-  // Video element events.
+  // Video element lifecycle events.
   video.addEventListener('play', () => {
     syncPlayState();
-    bumpIdleTimer();
+    dispatchAction({ type: 'VIDEO_PLAY' });
   });
   video.addEventListener('pause', () => {
     syncPlayState();
-    container.classList.remove('is-controls-idle');
+    dispatchAction({ type: 'VIDEO_PAUSE' });
   });
-  video.addEventListener('ended', syncPlayState);
-  video.addEventListener('timeupdate', syncProgressUI);
-  video.addEventListener('progress', syncProgressUI);
+  video.addEventListener('ended', () => {
+    syncPlayState();
+    dispatchAction({ type: 'VIDEO_ENDED' });
+  });
+  video.addEventListener('timeupdate', () => {
+    dispatchAction({
+      type: 'TIME_UPDATE',
+      currentTimeSec: video.currentTime || 0,
+      paused: video.paused,
+      liveSyncPosition: hls && Number.isFinite(hls.liveSyncPosition) ? hls.liveSyncPosition : null,
+    });
+    syncProgressUI(true);
+  });
+  video.addEventListener('progress', () => {
+    syncProgressUI(false);
+  });
   video.addEventListener('durationchange', () => {
     const dur = getDurationSec();
     if (dur > 0) {
-      knownDurationSec = dur;
-      if (activeLink) {
-        const bounds = computeZoomBounds(activeLink);
-        zoomStartSec = bounds.start;
-        zoomEndSec = bounds.end;
-      }
+      dispatchAction({ type: 'UPDATE_DURATION', durationSec: dur });
       renderTimelineOverlays();
-      syncProgressUI();
+      syncProgressUI(false);
       dispatch('vod:durationchange', { durationMs: Math.floor(dur * 1000) });
     }
   });
   video.addEventListener('seeked', () => {
-    syncProgressUI();
-    dispatch('vod:seeked', { currentTimeMs: Math.floor((video.currentTime || 0) * 1000) });
+    dispatchAction({ type: 'VIDEO_SEEKED', currentTimeSec: video.currentTime || 0 });
+    syncProgressUI(false);
   });
   video.addEventListener('volumechange', () => {
+    dispatchAction({
+      type: 'VIDEO_VOLUMECHANGE',
+      volume: video.volume,
+      muted: video.muted,
+    });
     syncVolumeUI();
-    try {
-      localStorage.setItem('forsen_vods_volume', String(video.volume));
-      if (!suppressMutePersist) {
-        localStorage.setItem('forsen_vods_muted', String(video.muted));
-      }
-    } catch {
-      // ignore
+  });
+
+  // Click video surface to toggle play/pause without leaving sticky focus on #player-container.
+  video.addEventListener('click', (evt) => {
+    togglePlay();
+    if (evt.detail > 0 && document.activeElement === container) {
+      container.blur();
+    }
+  });
+  video.addEventListener('dblclick', (evt) => {
+    toggleFullscreen();
+    if (evt.detail > 0 && document.activeElement === container) {
+      container.blur();
     }
   });
 
-  // Click video surface to toggle play/pause; double-click for fullscreen.
-  video.addEventListener('click', togglePlay);
-  video.addEventListener('dblclick', toggleFullscreen);
-  centerPlayBtn?.addEventListener('click', togglePlay);
-  playBtn?.addEventListener('click', togglePlay);
-  back10Btn?.addEventListener('click', () => seekRelativeSeconds(-10));
-  fwd10Btn?.addEventListener('click', () => seekRelativeSeconds(10));
-
-  muteBtn?.addEventListener('click', () => {
-    if (video.muted || video.volume === 0) {
-      video.muted = false;
-      if (video.volume === 0) video.volume = 0.7;
-    } else {
-      video.muted = true;
+  centerPlayBtn?.addEventListener('click', (evt) => {
+    togglePlay();
+    blurOnPointerClick(evt, centerPlayBtn);
+    if (evt.detail > 0 && document.activeElement === container) {
+      container.blur();
     }
   });
 
-  volumeSlider?.addEventListener('input', () => {
-    const val = Number(volumeSlider.value);
-    video.volume = val;
-    video.muted = val === 0;
+  playBtn?.addEventListener('click', (evt) => {
+    togglePlay();
+    blurOnPointerClick(evt, playBtn);
   });
+
+  back10Btn?.addEventListener('click', (evt) => {
+    dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: -10 });
+    blurOnPointerClick(evt, back10Btn);
+  });
+
+  fwd10Btn?.addEventListener('click', (evt) => {
+    dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: 10 });
+    blurOnPointerClick(evt, fwd10Btn);
+  });
+
+  muteBtn?.addEventListener('click', (evt) => {
+    dispatchAction({ type: 'USER_TOGGLE_MUTE' });
+    blurOnPointerClick(evt, muteBtn);
+  });
+
+  if (volumeSlider) {
+    let volumePointerActive = false;
+    volumeSlider.addEventListener('pointerdown', () => {
+      volumePointerActive = true;
+    });
+    const finishVolumePointer = () => {
+      if (!volumePointerActive) return;
+      volumePointerActive = false;
+      volumeSlider.blur();
+    };
+    volumeSlider.addEventListener('pointerup', finishVolumePointer);
+    volumeSlider.addEventListener('pointercancel', finishVolumePointer);
+    volumeSlider.addEventListener('input', () => {
+      dispatchAction({ type: 'USER_SET_VOLUME', volume: Number(volumeSlider.value) });
+    });
+  }
 
   speedSelect?.addEventListener('change', () => {
     const val = Number(speedSelect.value);
-    if (Number.isFinite(val) && val > 0) setSpeed(val);
-  });
-
-  fullscreenBtn?.addEventListener('click', toggleFullscreen);
-
-  liveEdgeBtn?.addEventListener('click', () => {
-    const target = hls && Number.isFinite(hls.liveSyncPosition) ? hls.liveSyncPosition : getDurationSec();
-    if (target > 0) {
-      seekToSeconds(target);
-      video.play().catch(() => {});
+    if (Number.isFinite(val) && val > 0) {
+      dispatchAction({ type: 'SET_SPEED', rate: val });
     }
+    // Blur select after choosing speed so Space never re-opens the dropdown.
+    speedSelect.blur();
   });
 
-  shareBtn?.addEventListener('click', async () => {
+  fullscreenBtn?.addEventListener('click', (evt) => {
+    toggleFullscreen();
+    blurOnPointerClick(evt, fullscreenBtn);
+  });
+
+  toggleChatBtn?.addEventListener('click', (evt) => {
+    blurOnPointerClick(evt, toggleChatBtn);
+  });
+
+  liveEdgeBtn?.addEventListener('click', (evt) => {
+    dispatchAction({
+      type: 'JUMP_TO_LIVE',
+      liveSyncPosition: hls && Number.isFinite(hls.liveSyncPosition) ? hls.liveSyncPosition : null,
+    });
+    blurOnPointerClick(evt, liveEdgeBtn);
+  });
+
+  shareBtn?.addEventListener('click', async (evt) => {
+    blurOnPointerClick(evt, shareBtn);
+    const state = controller.getState();
     const url = new URL(window.location.href);
-    if (isZoomed() && activeLink) {
-      url.searchParams.set('link', activeLink.id);
+    if (core.isZoomedState(state) && state.activeLink) {
+      url.searchParams.set('link', state.activeLink.id);
       url.searchParams.delete('t');
     } else {
       url.searchParams.delete('link');
@@ -845,45 +873,55 @@ function initPlayer() {
     }
     try {
       await navigator.clipboard.writeText(url.toString());
-      showStatus(isZoomed() ? 'Copied segment link' : `Copied link at ${formatTime(video.currentTime, getDurationSec() >= 3600)}`);
+      showStatus(
+        core.isZoomedState(state)
+          ? 'Copied segment link'
+          : `Copied link at ${formatTime(video.currentTime, getDurationSec() >= 3600)}`,
+      );
     } catch {
       window.history.replaceState(null, '', url.toString());
       showStatus('Updated URL with current timestamp');
     }
   });
 
-  shortcutsBtn?.addEventListener('click', () => {
+  shortcutsBtn?.addEventListener('click', (evt) => {
+    blurOnPointerClick(evt, shortcutsBtn);
     if (shortcutsDialog && typeof shortcutsDialog.showModal === 'function') {
       shortcutsDialog.showModal();
     }
   });
 
   // Segment focus bar & Links list interactions.
-  exitSegmentFocusBtn?.addEventListener('click', () => {
-    exitSegmentFocus();
+  exitSegmentFocusBtn?.addEventListener('click', (evt) => {
+    exitSegmentFocusUI();
+    blurOnPointerClick(evt, exitSegmentFocusBtn);
   });
 
-  segmentPrevBtn?.addEventListener('click', () => {
-    if (activeLinkIndex > 0) {
-      enterSegmentFocus(links[activeLinkIndex - 1].id, true);
-      video.play().catch(() => {});
-    }
+  segmentPrevBtn?.addEventListener('click', (evt) => {
+    dispatchAction({ type: 'PREV_SEGMENT' });
+    syncSegmentModeUI();
+    blurOnPointerClick(evt, segmentPrevBtn);
   });
 
-  segmentNextBtn?.addEventListener('click', () => {
-    if (activeLinkIndex >= 0 && activeLinkIndex < links.length - 1) {
-      enterSegmentFocus(links[activeLinkIndex + 1].id, true);
-      video.play().catch(() => {});
-    }
+  segmentNextBtn?.addEventListener('click', (evt) => {
+    dispatchAction({ type: 'NEXT_SEGMENT' });
+    syncSegmentModeUI();
+    blurOnPointerClick(evt, segmentNextBtn);
   });
 
   vodLinksPanel?.addEventListener('click', (evt) => {
     const trigger = evt.target instanceof Element ? evt.target.closest('.vod-link-trigger') : null;
     if (!trigger) return;
     const linkId = trigger.getAttribute('data-link-id');
-    if (linkId && enterSegmentFocus(linkId, true)) {
-      video.play().catch(() => {});
-      container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (linkId && enterSegmentFocusUI(linkId, true, true)) {
+      const headerEl = document.querySelector('.site-header');
+      const topOffset = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
+      if (core.shouldScrollPlayerIntoView(container.getBoundingClientRect(), window.innerHeight, topOffset)) {
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      if (evt.detail > 0 && trigger instanceof HTMLElement) {
+        trigger.blur();
+      }
     }
   });
 
@@ -898,30 +936,29 @@ function initPlayer() {
     try {
       const parsed = JSON.parse(dataEl.textContent || '[]');
       if (Array.isArray(parsed)) {
-        links = parsed;
-        if (vodLinksPanel && links.length > 0) {
+        if (vodLinksPanel && parsed.length > 0) {
           vodLinksPanel.hidden = false;
         }
-        if (activeLink) {
-          const nextIdx = links.findIndex((l) => l.id === activeLink.id);
-          if (nextIdx >= 0) {
-            activeLink = links[nextIdx];
-            activeLinkIndex = nextIdx;
-            renderSegmentFocusBar();
-          } else {
-            exitSegmentFocus();
-          }
-        }
-        updateSegmentRowHighlights();
+        dispatchAction({
+          type: 'SYNC_LINKS',
+          links: parsed,
+          currentTimeSec: video.currentTime || 0,
+        });
+        syncSegmentModeUI();
       }
-    } catch (_err) {}
+    } catch {
+      // Ignore malformed links payload
+    }
   });
 
   // Ensure Cut Clip mode exits segment zoom cleanly (capture phase runs before cutter.js).
   [btnToggleClip, btnSetStart, btnSetEnd].forEach((el) => {
-    el?.addEventListener('click', () => {
-      if (isZoomed()) {
-        exitSegmentFocus();
+    el?.addEventListener('click', (evt) => {
+      if (core.isZoomedState(controller.getState())) {
+        exitSegmentFocusUI();
+      }
+      if (el === btnToggleClip) {
+        blurOnPointerClick(evt, el);
       }
     }, true);
   });
@@ -939,15 +976,16 @@ function initPlayer() {
 
   // Chapters strip click handlers.
   chapterCards.forEach((card) => {
-    card.addEventListener('click', () => {
-      if (isZoomed()) {
-        exitSegmentFocus();
+    card.addEventListener('click', (evt) => {
+      if (core.isZoomedState(controller.getState())) {
+        exitSegmentFocusUI();
       }
       const offsetMs = Number(card.dataset.offsetMs || '0');
       if (Number.isFinite(offsetMs)) {
-        seekToSeconds(offsetMs / 1000);
+        dispatchAction({ type: 'REQUEST_SEEK', seconds: offsetMs / 1000 });
         video.play().catch(() => {});
       }
+      blurOnPointerClick(evt, card);
     });
   });
 
@@ -955,7 +993,7 @@ function initPlayer() {
   window.addEventListener('vod:seekto', (evt) => {
     const timeMs = evt.detail?.timeMs;
     if (Number.isFinite(timeMs)) {
-      seekToSeconds(timeMs / 1000);
+      dispatchAction({ type: 'REQUEST_SEEK', seconds: timeMs / 1000 });
     }
   });
 
@@ -965,10 +1003,11 @@ function initPlayer() {
       const rect = scrubContainer.getBoundingClientRect();
       if (rect.width <= 0) return { sec: 0, relSec: 0, span: 0, x: 0, width: 0 };
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      if (isZoomed()) {
-        const span = Math.max(0.1, zoomEndSec - zoomStartSec);
+      const state = controller.getState();
+      if (core.isZoomedState(state)) {
+        const span = Math.max(0.1, state.zoomEndSec - state.zoomStartSec);
         return {
-          sec: zoomStartSec + ratio * span,
+          sec: state.zoomStartSec + ratio * span,
           relSec: ratio * span,
           span,
           x: ratio * rect.width,
@@ -987,8 +1026,10 @@ function initPlayer() {
 
     const updateTooltip = (clientX) => {
       if (!scrubTooltip) return;
+      const state = controller.getState();
+      const zoomed = core.isZoomedState(state);
       const dur = getDurationSec();
-      if (dur <= 0 && !isZoomed()) return;
+      if (dur <= 0 && !zoomed) return;
 
       const { sec, relSec, span, x, width } = pointerToSeconds(clientX);
       const halfTip = vttCues.length > 0 ? 88 : 42;
@@ -996,13 +1037,13 @@ function initPlayer() {
       scrubTooltip.style.setProperty('--tooltip-x', `${clampedX}px`);
 
       if (scrubTooltipTime) {
-        const displaySec = isZoomed() ? relSec : sec;
+        const displaySec = zoomed ? relSec : sec;
         scrubTooltipTime.textContent = formatTime(displaySec, span >= 3600);
       }
 
       if (scrubTooltipChapter) {
-        if (isZoomed() && activeLink) {
-          scrubTooltipChapter.textContent = activeLink.title || '';
+        if (zoomed && state.activeLink) {
+          scrubTooltipChapter.textContent = state.activeLink.title || '';
         } else {
           const chIdx = findChapterAt(chapters, sec * 1000);
           scrubTooltipChapter.textContent = chIdx >= 0 && chapters[chIdx] ? chapters[chIdx].game_name : '';
@@ -1027,14 +1068,14 @@ function initPlayer() {
 
     scrubContainer.addEventListener('pointermove', (evt) => {
       updateTooltip(evt.clientX);
-      if (isScrubbing) {
+      if (controller.getState().isScrubbing) {
         const { sec } = pointerToSeconds(evt.clientX);
-        seekToSeconds(sec);
+        dispatchAction({ type: 'REQUEST_SEEK', seconds: sec });
       }
     });
 
     scrubContainer.addEventListener('pointerleave', () => {
-      if (!isScrubbing && scrubTooltip) scrubTooltip.hidden = true;
+      if (!controller.getState().isScrubbing && scrubTooltip) scrubTooltip.hidden = true;
     });
 
     scrubContainer.addEventListener('pointerdown', (evt) => {
@@ -1042,17 +1083,17 @@ function initPlayer() {
       if (evt.target instanceof HTMLElement && evt.target.classList.contains('clip-handle')) {
         return;
       }
-      isScrubbing = true;
+      dispatchAction({ type: 'SCRUB_START' });
       scrubContainer.classList.add('is-dragging');
       scrubContainer.setPointerCapture(evt.pointerId);
       const { sec } = pointerToSeconds(evt.clientX);
-      seekToSeconds(sec);
+      dispatchAction({ type: 'REQUEST_SEEK', seconds: sec });
       updateTooltip(evt.clientX);
     });
 
     const endScrub = (evt) => {
-      if (!isScrubbing) return;
-      isScrubbing = false;
+      if (!controller.getState().isScrubbing) return;
+      dispatchAction({ type: 'SCRUB_END' });
       scrubContainer.classList.remove('is-dragging');
       if (scrubContainer.hasPointerCapture(evt.pointerId)) {
         scrubContainer.releasePointerCapture(evt.pointerId);
@@ -1062,90 +1103,107 @@ function initPlayer() {
 
     scrubContainer.addEventListener('pointerup', endScrub);
     scrubContainer.addEventListener('pointercancel', endScrub);
-
-    scrubContainer.addEventListener('keydown', (evt) => {
-      if (evt.key === 'ArrowLeft') {
-        evt.preventDefault();
-        seekRelativeSeconds(evt.shiftKey ? -30 : -5);
-      } else if (evt.key === 'ArrowRight') {
-        evt.preventDefault();
-        seekRelativeSeconds(evt.shiftKey ? 30 : 5);
-      }
-    });
   }
 
-  container.addEventListener('pointermove', bumpIdleTimer);
-  container.addEventListener('focusin', () => container.classList.remove('is-controls-idle'));
+  // Controls idle hide/show lifecycle (fixes missing focusout bug).
+  container.addEventListener('pointermove', () => {
+    dispatchAction({ type: 'POINTER_ACTIVITY' });
+  });
+  container.addEventListener('focusin', (evt) => {
+    if (evt.target === container) return;
+    dispatchAction({ type: 'CONTROLS_FOCUS_IN' });
+  });
+  container.addEventListener('focusout', (evt) => {
+    if (evt.relatedTarget instanceof Node && container.contains(evt.relatedTarget)) {
+      return;
+    }
+    dispatchAction({ type: 'CONTROLS_FOCUS_OUT' });
+  });
 
-  // Global keyboard shortcuts when not typing in form controls.
+  // Single unified keyboard router (eliminates duplicate scrub-bar double-seek
+  // and enforces global Space play/pause without scrolling or player focus outlines).
   window.addEventListener('keydown', (evt) => {
-    if (evt.ctrlKey || evt.metaKey || evt.altKey) return;
-    if (isEditableTarget(evt.target)) return;
-    if (shortcutsDialog && shortcutsDialog.open) return;
+    const keyEvent = core.describeKeyEvent(evt, {
+      playerContainer: container,
+      dialogOpen: Boolean(shortcutsDialog && shortcutsDialog.open),
+    });
+    const action = controller.resolveKey(keyEvent);
+    if (action.preventDefault) evt.preventDefault();
+    if (action.stopPropagation) evt.stopPropagation();
 
-    const key = evt.key;
-    if (key === ' ' || key === 'k' || key === 'K') {
-      evt.preventDefault();
-      togglePlay();
-    } else if (key === 'j' || key === 'J') {
-      evt.preventDefault();
-      seekRelativeSeconds(-10);
-    } else if (key === 'l' || key === 'L') {
-      evt.preventDefault();
-      seekRelativeSeconds(10);
-    } else if (key === 'ArrowLeft') {
-      evt.preventDefault();
-      seekRelativeSeconds(evt.shiftKey ? -30 : -5);
-    } else if (key === 'ArrowRight') {
-      evt.preventDefault();
-      seekRelativeSeconds(evt.shiftKey ? 30 : 5);
-    } else if (key === 'm' || key === 'M') {
-      evt.preventDefault();
-      video.muted = !video.muted;
-    } else if (key === 'f' || key === 'F') {
-      evt.preventDefault();
-      toggleFullscreen();
-    } else if (key >= '0' && key <= '9') {
-      if (isZoomed()) {
-        evt.preventDefault();
-        const span = zoomEndSec - zoomStartSec;
-        seekToSeconds(zoomStartSec + (Number(key) / 10) * span);
-      } else {
-        const dur = getDurationSec();
-        if (dur > 0) {
-          evt.preventDefault();
-          seekToSeconds((Number(key) / 10) * dur);
+    if (action.blurContainer && document.activeElement === container) {
+      container.blur();
+    }
+
+    switch (action.type) {
+      case 'toggle_play':
+        togglePlay();
+        break;
+      case 'seek_relative':
+        dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: action.deltaSec });
+        break;
+      case 'seek_percent':
+        dispatchAction({ type: 'REQUEST_PERCENT_SEEK', percent: action.percent });
+        break;
+      case 'seek_boundary':
+        dispatchAction({ type: 'REQUEST_BOUNDARY_SEEK', boundary: action.boundary });
+        break;
+      case 'toggle_mute':
+        dispatchAction({ type: 'USER_TOGGLE_MUTE' });
+        break;
+      case 'toggle_fullscreen':
+        toggleFullscreen();
+        break;
+      case 'step_speed':
+        dispatchAction({ type: 'STEP_SPEED', direction: action.direction });
+        break;
+      case 'clip_hotkey':
+        if (core.isZoomedState(controller.getState())) {
+          exitSegmentFocusUI();
         }
-      }
-    } else if (key === '<') {
+        dispatch('vod:cliphotkey', {
+          which: action.which,
+          timeMs: Math.floor((video.currentTime || 0) * 1000),
+        });
+        break;
+      case 'open_shortcuts':
+        if (shortcutsDialog && typeof shortcutsDialog.showModal === 'function') {
+          shortcutsDialog.showModal();
+        }
+        break;
+      default:
+        break;
+    }
+  });
+
+  // Prevent focused non-form buttons from synthesizing click on Space keyup.
+  window.addEventListener('keyup', (evt) => {
+    if (evt.key !== ' ' && evt.key !== 'Spacebar' && evt.code !== 'Space') return;
+    const keyEvent = core.describeKeyEvent(evt, {
+      playerContainer: container,
+      dialogOpen: Boolean(shortcutsDialog && shortcutsDialog.open),
+    });
+    const action = controller.resolveKey(keyEvent);
+    if (action.preventDefault) {
       evt.preventDefault();
-      const idx = SPEED_STEPS.indexOf(video.playbackRate);
-      const next = idx > 0 ? SPEED_STEPS[idx - 1] : SPEED_STEPS[0];
-      setSpeed(next);
-    } else if (key === '>') {
-      evt.preventDefault();
-      const idx = SPEED_STEPS.indexOf(video.playbackRate);
-      const next = idx >= 0 && idx < SPEED_STEPS.length - 1 ? SPEED_STEPS[idx + 1] : SPEED_STEPS[SPEED_STEPS.length - 1];
-      setSpeed(next);
-    } else if (key === '[') {
-      evt.preventDefault();
-      if (isZoomed()) exitSegmentFocus();
-      dispatch('vod:cliphotkey', { which: 'start', timeMs: Math.floor((video.currentTime || 0) * 1000) });
-    } else if (key === ']') {
-      evt.preventDefault();
-      if (isZoomed()) exitSegmentFocus();
-      dispatch('vod:cliphotkey', { which: 'end', timeMs: Math.floor((video.currentTime || 0) * 1000) });
-    } else if (key === '?') {
-      evt.preventDefault();
-      if (shortcutsDialog && typeof shortcutsDialog.showModal === 'function') {
-        shortcutsDialog.showModal();
-      }
     }
   });
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initPlayer);
-} else {
-  initPlayer();
+async function bootPlayer() {
+  const coreSearch = new URL(import.meta.url).search;
+  const core =
+    (typeof window !== 'undefined' && window.VodPlayerCore) ||
+    (await import(`./player_core.js${coreSearch}`)).VodPlayerCore;
+  initPlayer(core);
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      bootPlayer().catch(() => {});
+    });
+  } else {
+    bootPlayer().catch(() => {});
+  }
 }

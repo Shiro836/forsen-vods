@@ -91,6 +91,20 @@ func TestParseYouTubeURL(t *testing.T) {
 			wantOK:    true,
 		},
 		{
+			name:      "ocr 12-char rn split recovers m",
+			raw:       "youtube.com/watch?v=cUupEFjrnHA0&t=42s",
+			wantID:    "cUupEFjmHA0",
+			wantStart: 42,
+			wantOK:    true,
+		},
+		{
+			name:      "ocr 12-char vv split recovers w",
+			raw:       "https://www.youtube.com/watch?v=dQvv4w9WgXcQ",
+			wantID:    "dQw4w9WgXcQ",
+			wantStart: 0,
+			wantOK:    true,
+		},
+		{
 			name:   "invalid non-youtube domain",
 			raw:    "https://twitch.tv/forsen",
 			wantOK: false,
@@ -135,14 +149,15 @@ func TestExpandHomoglyphs(t *testing.T) {
 	t.Run("original first and hamming-1 before hamming-2", func(t *testing.T) {
 		raw := "r-OLXil9y8s"
 		cands := ExpandHomoglyphs(raw, 50)
-		if len(cands) != 6 {
-			t.Fatalf("len(cands) = %d, want 6 (%v)", len(cands), cands)
+		// 'O' has 3 alts ('0','Q','o') and 'l' has 2 alts ('I','1') -> 4*3 = 12 total variants.
+		if len(cands) != 12 {
+			t.Fatalf("len(cands) = %d, want 12 (%v)", len(cands), cands)
 		}
 		if cands[0] != raw {
 			t.Fatalf("cands[0] = %q, want original %q", cands[0], raw)
 		}
 
-		// Verify target r-OLXiI9y8s is present at Hamming distance 1 (indices 1..3).
+		// Verify target r-OLXiI9y8s is present at Hamming distance 1 (indices 1..5).
 		foundAt := -1
 		seen := make(map[string]bool, len(cands))
 		for i, c := range cands {
@@ -154,20 +169,37 @@ func TestExpandHomoglyphs(t *testing.T) {
 				foundAt = i
 			}
 		}
-		if foundAt < 1 || foundAt > 3 {
-			t.Errorf("expected r-OLXiI9y8s at Hamming-1 index [1..3], got index %d (%v)", foundAt, cands)
+		if foundAt < 1 || foundAt > 5 {
+			t.Errorf("expected r-OLXiI9y8s at Hamming-1 index [1..5], got index %d (%v)", foundAt, cands)
 		}
-		// Hamming-1 candidates (indices 1..3) must all differ from raw in exactly 1 position;
-		// Hamming-2 candidates (indices 4..5) must differ in exactly 2 positions.
-		for i := 1; i <= 3; i++ {
+		// Hamming-1 candidates (indices 1..5) must all differ from raw in exactly 1 position;
+		// Hamming-2 candidates (indices 6..11) must differ in exactly 2 positions.
+		for i := 1; i <= 5; i++ {
 			if d := hammingDist(raw, cands[i]); d != 1 {
 				t.Errorf("cands[%d]=%q has hamming distance %d, want 1", i, cands[i], d)
 			}
 		}
-		for i := 4; i <= 5; i++ {
+		for i := 6; i <= 11; i++ {
 			if d := hammingDist(raw, cands[i]); d != 2 {
 				t.Errorf("cands[%d]=%q has hamming distance %d, want 2", i, cands[i], d)
 			}
+		}
+	})
+
+	t.Run("recovers Q misread for zero in cUupEFjmHAQ", func(t *testing.T) {
+		cands := ExpandHomoglyphs("cUupEFjmHAQ", 50)
+		found := false
+		for _, c := range cands {
+			if c == "cUupEFjmHA0" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("ExpandHomoglyphs(\"cUupEFjmHAQ\", 50) = %v, expected to include \"cUupEFjmHA0\"", cands)
+		}
+		if cands[0] != "cUupEFjmHAQ" || cands[1] != "cUupEFjmHA0" {
+			t.Errorf("expected original at [0] and '0' variant at [1], got %v", cands)
 		}
 	})
 
@@ -580,8 +612,8 @@ func TestComputeStripRect(t *testing.T) {
 	url1080 := scaledCropRect(1920, 1080, urlCropX, urlCropY, urlCropW, urlCropH)
 	tab1080 := scaledCropRect(1920, 1080, tabCropX, tabCropY, tabCropW, tabCropH)
 	strip1080 := computeStripRect(1920, 1080, url1080, tab1080)
-	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 72}) {
-		t.Fatalf("1080p strip = %+v, want {0 0 740 72}", strip1080)
+	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 78}) {
+		t.Fatalf("1080p strip = %+v, want {0 0 740 78}", strip1080)
 	}
 
 	// Verify clamping when frame dimensions are smaller than rects.
@@ -594,7 +626,7 @@ func TestComputeStripRect(t *testing.T) {
 func TestMeanAbsDiffRect(t *testing.T) {
 	const (
 		stripW = 740
-		stripH = 72
+		stripH = 78
 	)
 	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
 	tabRect := cropRect{X: tabCropX, Y: tabCropY, W: tabCropW, H: tabCropH}
@@ -826,16 +858,16 @@ func TestUpscaleGrayRectBicubicWithTesseract(t *testing.T) {
 
 	const (
 		stripW = 740
-		stripH = 72
+		stripH = 78
 	)
 	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
 
-	// Render a 1x 740x72 grayscale strip with a YouTube URL placed inside urlRect.
+	// Render a 1x 740x78 grayscale strip with a YouTube URL placed inside urlRect.
 	cmd := exec.Command(
 		ffmpegPath,
 		"-nostdin", "-hide_banner", "-loglevel", "error",
 		"-f", "lavfi",
-		"-i", "color=c=white:s=740x72:d=1",
+		"-i", "color=c=white:s=740x78:d=1",
 		"-vf", "drawtext=text='youtube.com/watch?v=dQw4w9WgXcQ&t=90s':fontcolor=black:fontsize=16:x=162:y=50,format=gray",
 		"-frames:v", "1",
 		"-f", "rawvideo",
@@ -1163,4 +1195,625 @@ func TestExtractSingleKeyframeStripFFmpeg(t *testing.T) {
 	if len(strip) != layout.FrameBytes() {
 		t.Fatalf("strip len = %d, want %d", len(strip), layout.FrameBytes())
 	}
+}
+
+func TestExpandSecondaryOCRVariantsAndResolution(t *testing.T) {
+	t.Run("generates single-position same-shape case and glyph flips capped at 50", func(t *testing.T) {
+		raw := "cuuPEFjmHA0"
+		variants := ExpandSecondaryOCRVariants(raw, 50)
+		if len(variants) == 0 || len(variants) > 50 {
+			t.Fatalf("len(variants) = %d, want 1..50", len(variants))
+		}
+		seen := make(map[string]bool, len(variants))
+		for _, v := range variants {
+			if v == raw {
+				t.Fatalf("secondary variants must not re-emit rawID %q", raw)
+			}
+			if seen[v] {
+				t.Fatalf("duplicate secondary variant %q", v)
+			}
+			seen[v] = true
+		}
+		// Single-position flips from cuuPEFjmHA0:
+		for _, want := range []string{"CuuPEFjmHA0", "cUuPEFjmHA0", "cuUPEFjmHA0", "cuupEFjmHA0", "cuuPEFJmHA0"} {
+			if !seen[want] {
+				t.Errorf("expected single-edit variant %q in %v", want, variants)
+			}
+		}
+
+		// Heavy confusable ID must strictly respect the 50-candidate batch cap.
+		capped := ExpandSecondaryOCRVariants("cUpVwSxZkJi", 50)
+		if len(capped) > 50 {
+			t.Fatalf("len(capped) = %d, want <= 50", len(capped))
+		}
+	})
+
+	t.Run("API v3 stage 1 recovers Q->0 in 1 call and stage 2 recovers u->U and P->p in 2 calls", func(t *testing.T) {
+		const realID = "cUupEFjmHA0"
+		var apiCalls atomic.Int32
+		var maxBatch atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			ids := strings.Split(r.URL.Query().Get("id"), ",")
+			if int32(len(ids)) > maxBatch.Load() {
+				maxBatch.Store(int32(len(ids)))
+			}
+			var items []map[string]any
+			for _, id := range ids {
+				if id == realID {
+					items = append(items, map[string]any{
+						"id": realID,
+						"snippet": map[string]any{
+							"title":        "Creeping Out the Cheesecake Factory",
+							"channelId":    "UC_REAL",
+							"channelTitle": "RealChannel",
+						},
+						"contentDetails": map[string]any{"duration": "PT10M12S"},
+					})
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		}))
+		defer srv.Close()
+
+		resolver := NewYouTubeResolver("test-api-key", srv.Client())
+		resolver.apiBaseURL = srv.URL
+
+		// Stage 1: Q misread for 0 -> resolves in 1 call.
+		apiCalls.Store(0)
+		meta, err := resolver.ResolveCandidateGroup(context.Background(), "cUupEFjmHAQ", "Creeping Out")
+		if err != nil || meta == nil || meta.ID != realID {
+			t.Fatalf("stage 1 Q->0: meta=%+v err=%v, want %s", meta, err, realID)
+		}
+		if got := apiCalls.Load(); got != 1 {
+			t.Errorf("stage 1 API calls = %d, want 1", got)
+		}
+
+		// Stage 2: U misread as u -> resolves in 2 batched calls (stage 1 miss, stage 2 hit).
+		apiCalls.Store(0)
+		meta, err = resolver.ResolveCandidateGroup(context.Background(), "cuupEFjmHA0", "Creeping Out")
+		if err != nil || meta == nil || meta.ID != realID {
+			t.Fatalf("stage 2 u->U: meta=%+v err=%v, want %s", meta, err, realID)
+		}
+		if got := apiCalls.Load(); got != 2 {
+			t.Errorf("stage 2 u->U API calls = %d, want 2", got)
+		}
+
+		// Stage 2: p misread as P -> resolves in 2 batched calls.
+		apiCalls.Store(0)
+		meta, err = resolver.ResolveCandidateGroup(context.Background(), "cUuPEFjmHA0", "Creeping Out")
+		if err != nil || meta == nil || meta.ID != realID {
+			t.Fatalf("stage 2 P->p: meta=%+v err=%v, want %s", meta, err, realID)
+		}
+		if got := apiCalls.Load(); got != 2 {
+			t.Errorf("stage 2 P->p API calls = %d, want 2", got)
+		}
+
+		// Stage 2B: simultaneous U->u and 0->Q -> also resolves in 2 batched calls.
+		apiCalls.Store(0)
+		meta, err = resolver.ResolveCandidateGroup(context.Background(), "cuupEFjmHAQ", "Creeping Out")
+		if err != nil || meta == nil || meta.ID != realID {
+			t.Fatalf("stage 2 combined u->U + Q->0: meta=%+v err=%v, want %s", meta, err, realID)
+		}
+		if got := apiCalls.Load(); got != 2 {
+			t.Errorf("stage 2 combined API calls = %d, want 2", got)
+		}
+
+		if mb := maxBatch.Load(); mb > maxYouTubeBatchSize {
+			t.Errorf("max batch size = %d, want <= %d", mb, maxYouTubeBatchSize)
+		}
+	})
+
+	t.Run("keyless oEmbed does not invoke second-stage variants", func(t *testing.T) {
+		var oembedCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			oembedCalls.Add(1)
+			http.Error(w, "Not Found", http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		resolver := NewYouTubeResolver("", srv.Client())
+		resolver.oembedBaseURL = srv.URL
+
+		// "cuupEFjmHA0" has only one primary confusable char ('0' -> 4 primary candidates total).
+		meta, err := resolver.ResolveCandidateGroup(context.Background(), "cuupEFjmHA0", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if meta != nil {
+			t.Fatalf("expected nil meta, got %+v", meta)
+		}
+		if calls := oembedCalls.Load(); calls != 4 {
+			t.Errorf("oEmbed calls = %d, want 4 (primary homoglyphs only, no stage-2 spam)", calls)
+		}
+	})
+}
+
+func TestCleanTabTitleHint(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"Creeping Out the Cheesecake Factory - YouTube", "Creeping Out the Cheesecake Factory"},
+		{"Creeping Out the Cheesecake Factory - You...", "Creeping Out the Cheesecake Factory"},
+		{"Creeping Out the Cheesecake Factory - You…", "Creeping Out the Cheesecake Factory"},
+		{"Creeping Out the Cheesecake Factory - Yo", "Creeping Out the Cheesecake Factory"},
+		{"Creeping Out the Cheesecake Factory -", "Creeping Out the Cheesecake Factory"},
+		{"  Creeping   Out\tthe Cheesecake  - YouTube ", "Creeping Out the Cheesecake"},
+		{"Track - Yellow", "Track - Yellow"},
+		{"YouTube", ""},
+		{"- YouTube", ""},
+		{"   | ...  ", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := cleanTabTitleHint(tc.in); got != tc.want {
+			t.Errorf("cleanTabTitleHint(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
+	newTestExtractor := func(apiKey, apiURL, oembedURL string) *Extractor {
+		cfg := config.Defaults()
+		cfg.YouTubeAPIKey = apiKey
+		cfg.LinksMinPresenceSec = 4
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.Resolver.apiBaseURL = apiURL
+		ext.Resolver.oembedBaseURL = oembedURL
+		return ext
+	}
+
+	t.Run("persists removed video with cleaned TabTitleHint and captured VOD frame thumbnail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		}))
+		defer srv.Close()
+
+		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		archiveID := uuid.New()
+		metaCache := make(map[string]*VideoMeta)
+
+		var capturedOffset int64 = -1
+		captureFn := func(_ context.Context, offsetMS int64, _ string) (unavailableFallbackCapture, error) {
+			capturedOffset = offsetMS
+			return unavailableFallbackCapture{
+				ThumbnailKey: "archives/" + archiveID.String() + "/links/custom_thumb.jpg",
+			}, nil
+		}
+
+		seg := RawSegment{
+			YouTubeID:    "cUupEFjmHA0",
+			StartMS:      1675000,
+			EndMS:        1715000,
+			WatchedMS:    40000,
+			YTStartSec:   12,
+			TabTitleHint: "Creeping Out the Cheesecake Factory - YouTube",
+			Observations: 20,
+		}
+		got, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, seg, metaCache, captureFn)
+		if !ok {
+			t.Fatal("expected unavailable YouTube video to be persisted via OCR fallback")
+		}
+		if got.Kind != db.LinkKindYouTube || got.Source != db.LinkSourceAuto {
+			t.Errorf("kind/source = %q/%q, want youtube/auto", got.Kind, got.Source)
+		}
+		if got.YouTubeID != "cUupEFjmHA0" || got.URL != "https://www.youtube.com/watch?v=cUupEFjmHA0" {
+			t.Errorf("unexpected id/url: %+v", got)
+		}
+		if got.Title != "Creeping Out the Cheesecake Factory" {
+			t.Errorf("Title = %q, want %q", got.Title, "Creeping Out the Cheesecake Factory")
+		}
+		if got.ChannelName != "Unavailable on YouTube" {
+			t.Errorf("ChannelName = %q, want %q", got.ChannelName, "Unavailable on YouTube")
+		}
+		wantThumb := "archives/" + archiveID.String() + "/links/custom_thumb.jpg"
+		if got.ThumbnailKey != wantThumb {
+			t.Errorf("ThumbnailKey = %q, want %q", got.ThumbnailKey, wantThumb)
+		}
+		// span=40000 -> min(5000, 20000) = 5000 -> 1675000 + 5000 = 1680000
+		if capturedOffset != 1680000 {
+			t.Errorf("capture offset = %d, want 1680000", capturedOffset)
+		}
+		if got.YTStartSec != 12 {
+			t.Errorf("YTStartSec = %d, want 12", got.YTStartSec)
+		}
+	})
+
+	t.Run("short span captures at midpoint and empty hint uses YouTube Video fallback title", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "Not Found", http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		ext := newTestExtractor("", srv.URL, srv.URL)
+		archiveID := uuid.New()
+
+		var capturedOffset int64 = -1
+		captureFn := func(_ context.Context, offsetMS int64, _ string) (unavailableFallbackCapture, error) {
+			capturedOffset = offsetMS
+			return unavailableFallbackCapture{}, io.ErrUnexpectedEOF // simulate frame capture failure -> empty thumbnail key
+		}
+
+		seg := RawSegment{
+			YouTubeID:    "cUupEFjmHA0",
+			StartMS:      10000,
+			EndMS:        16000,
+			WatchedMS:    6000,
+			TabTitleHint: " - YouTube",
+			Observations: 3,
+		}
+		got, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, seg, make(map[string]*VideoMeta), captureFn)
+		if !ok {
+			t.Fatal("expected reliable unavailable video to persist even with empty cleaned title")
+		}
+		if got.Title != "YouTube Video (cUupEFjmHA0)" {
+			t.Errorf("Title = %q, want %q", got.Title, "YouTube Video (cUupEFjmHA0)")
+		}
+		if got.ChannelName != "Unavailable on YouTube" {
+			t.Errorf("ChannelName = %q, want %q", got.ChannelName, "Unavailable on YouTube")
+		}
+		if got.ThumbnailKey != "" {
+			t.Errorf("ThumbnailKey = %q, want empty on capture error", got.ThumbnailKey)
+		}
+		// span=6000 -> min(5000, 3000) = 3000 -> 10000 + 3000 = 13000
+		if capturedOffset != 13000 {
+			t.Errorf("capture offset = %d, want 13000", capturedOffset)
+		}
+	})
+
+	t.Run("rejects unreliable single-frame OCR garbage without title", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		}))
+		defer srv.Close()
+
+		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		seg := RawSegment{
+			YouTubeID:    "cUupEFjmHA0",
+			StartMS:      0,
+			EndMS:        2000,
+			WatchedMS:    2000,
+			TabTitleHint: "",
+			Observations: 1,
+		}
+		if _, ok := ext.resolveAndMirrorSegment(context.Background(), uuid.New(), seg, make(map[string]*VideoMeta), nil); ok {
+			t.Fatal("expected unreliable single-frame garbage without tab title to be rejected")
+		}
+	})
+
+	t.Run("uses full title and channel recovered by fallback capture over truncated tab hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		}))
+		defer srv.Close()
+
+		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		archiveID := uuid.New()
+		captureFn := func(_ context.Context, _ int64, hint string) (unavailableFallbackCapture, error) {
+			if hint != "Creeping Out the Cheeseca" {
+				t.Errorf("unexpected tab hint passed to fallback capture: %q", hint)
+			}
+			return unavailableFallbackCapture{
+				ThumbnailKey: "archives/" + archiveID.String() + "/links/custom_vision.jpg",
+				FullTitle:    "Creeping Out the Cheesecake Factory",
+				ChannelName:  "CheesecakeCreator",
+			}, nil
+		}
+
+		seg := RawSegment{
+			YouTubeID:    "cUupEFjmHA0",
+			StartMS:      1675000,
+			EndMS:        1715000,
+			WatchedMS:    40000,
+			TabTitleHint: "Creeping Out the Cheeseca",
+			Observations: 20,
+		}
+		got, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, seg, make(map[string]*VideoMeta), captureFn)
+		if !ok {
+			t.Fatal("expected unavailable video to be persisted")
+		}
+		if got.Title != "Creeping Out the Cheesecake Factory" {
+			t.Errorf("Title = %q, want full recovered title", got.Title)
+		}
+		if got.ChannelName != "CheesecakeCreator" {
+			t.Errorf("ChannelName = %q, want CheesecakeCreator", got.ChannelName)
+		}
+	})
+
+	t.Run("does NOT persist on transient 5xx YouTube API or oEmbed errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		seg := RawSegment{
+			YouTubeID:    "cUupEFjmHA0",
+			StartMS:      10000,
+			EndMS:        30000,
+			WatchedMS:    20000,
+			TabTitleHint: "Creeping Out the Cheesecake Factory - YouTube",
+			Observations: 10,
+		}
+
+		// Data API v3 503
+		extAPI := newTestExtractor("test-key", srv.URL, srv.URL)
+		cacheAPI := make(map[string]*VideoMeta)
+		if _, ok := extAPI.resolveAndMirrorSegment(context.Background(), uuid.New(), seg, cacheAPI, nil); ok {
+			t.Fatal("expected Data API 503 error NOT to persist unavailable fallback")
+		}
+		if len(cacheAPI) != 0 {
+			t.Errorf("transient API error must not be cached in metaCache, got len=%d", len(cacheAPI))
+		}
+
+		// oEmbed 503
+		extOEmbed := newTestExtractor("", srv.URL, srv.URL)
+		cacheOEmbed := make(map[string]*VideoMeta)
+		if _, ok := extOEmbed.resolveAndMirrorSegment(context.Background(), uuid.New(), seg, cacheOEmbed, nil); ok {
+			t.Fatal("expected oEmbed 503 error NOT to persist unavailable fallback")
+		}
+		if len(cacheOEmbed) != 0 {
+			t.Errorf("transient oEmbed error must not be cached in metaCache, got len=%d", len(cacheOEmbed))
+		}
+	})
+}
+
+func TestLiveSessionPersistsUnavailableYouTubeVideo(t *testing.T) {
+	ytSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+	}))
+	defer ytSrv.Close()
+
+	cfg := config.Defaults()
+	cfg.TmpDir = t.TempDir()
+	cfg.YouTubeAPIKey = "test-key"
+	cfg.LinksMinPresenceSec = 4
+	cfg.LinksHideMergeWindowSec = 300
+
+	bus := events.NewBus()
+	defer bus.Close()
+	linkEvCh := bus.Subscribe(context.Background(), events.TopicLinks)
+
+	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ext.SetEventBus(bus)
+	ext.Resolver.apiBaseURL = ytSrv.URL
+
+	ext.OCRFunc = func(_ context.Context, imagePath string) (string, error) {
+		if strings.HasSuffix(imagePath, "ocr_tab.png") {
+			return "Creeping Out the Cheesecake Factory - You...", nil
+		}
+		return "youtube.com/watch?v=cUupEFjmHA0", nil
+	}
+
+	fakeStore := &fakeLiveLinkStore{}
+	archiveID := uuid.New()
+	extractStrip := func(_ context.Context, tsBytes []byte, layout StripLayout) ([]byte, error) {
+		buf := make([]byte, layout.FrameBytes())
+		for i := range buf {
+			buf[i] = tsBytes[0]
+		}
+		return buf, nil
+	}
+
+	sess, err := ext.startLiveSessionWithStore(archiveID, 1920, 1080, fakeStore, extractStrip)
+	if err != nil {
+		t.Fatalf("startLiveSessionWithStore failed: %v", err)
+	}
+
+	sess.OnSegment(0, 2000, []byte{10}, "Just Chatting")
+	sess.OnSegment(2000, 2000, []byte{10}, "Just Chatting")
+	sess.OnSegment(4000, 2000, []byte{10}, "Just Chatting")
+	sess.Close(true)
+
+	select {
+	case evt := <-linkEvCh:
+		if evt.Type != events.LinksUpdated {
+			t.Fatalf("SSE event type = %q, want %q", evt.Type, events.LinksUpdated)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE links.updated for unavailable video")
+	}
+
+	fakeStore.mu.Lock()
+	defer fakeStore.mu.Unlock()
+	if len(fakeStore.links) != 1 {
+		t.Fatalf("persisted links = %d, want 1: %+v", len(fakeStore.links), fakeStore.links)
+	}
+	got := fakeStore.links[0]
+	if got.YouTubeID != "cUupEFjmHA0" ||
+		got.Title != "Creeping Out the Cheesecake Factory" ||
+		got.ChannelName != "Unavailable on YouTube" ||
+		got.ThumbnailKey != "" ||
+		got.WatchedMS != 6000 {
+		t.Fatalf("unexpected live unavailable link: %+v", got)
+	}
+}
+
+func TestMatchFullTitleFromSparseOCR(t *testing.T) {
+	tests := []struct {
+		name      string
+		tabHint   string
+		sparseOCR string
+		want      string
+	}{
+		{
+			name:    "matches full title at arbitrary vertical position in sparse OCR",
+			tabHint: "Creeping Out the Cheeseca",
+			sparseOCR: strings.Join([]string{
+				"0:14 / 12:34",
+				"HD",
+				"Subscribe",
+				"124K views 2 years ago",
+				"Creeping Out the Cheesecake Factory",
+				"Share   Download   Clip",
+				"forsen: LULE",
+			}, "\n"),
+			want: "Creeping Out the Cheesecake Factory",
+		},
+		{
+			name:    "tolerates Chrome tab right-edge fade-out glitch on last 1-2 chars",
+			tabHint: "Creeping Out the Cheesecakc",
+			sparseOCR: strings.Join([]string{
+				"Creeping Out the Cheeseburgers of New York",
+				"Creeping Out the Cheesecake Factory",
+				"Comments 412",
+			}, "\n"),
+			want: "Creeping Out the Cheesecake Factory",
+		},
+		{
+			name:    "tolerates 2 garbled fade-out chars at end of tab hint",
+			tabHint: "Creeping Out the Cheesecxx",
+			sparseOCR: strings.Join([]string{
+				"Some subtitle line",
+				"Creeping Out the Cheesecake Factory",
+			}, "\n"),
+			want: "Creeping Out the Cheesecake Factory",
+		},
+		{
+			name:    "strips YouTube tab suffix and trailing ellipsis before matching",
+			tabHint: "Creeping Out the Cheeseca - You...",
+			sparseOCR: strings.Join([]string{
+				"Creeping Out the Cheesecake Factory",
+			}, "\n"),
+			want: "Creeping Out the Cheesecake Factory",
+		},
+		{
+			name:    "tolerates single mid-string OCR glitch in tab hint",
+			tabHint: "Creeping 0ut the Cheeseca",
+			sparseOCR: strings.Join([]string{
+				"Creeping Out the Cheesecake Factory",
+			}, "\n"),
+			want: "Creeping Out the Cheesecake Factory",
+		},
+		{
+			name:    "rejects unrelated subtitles and chat lines sharing only a short prefix or substring",
+			tabHint: "Creeping Out the Cheeseca",
+			sparseOCR: strings.Join([]string{
+				"Creeping around the corner in Dark Souls",
+				"forsen: Creeping Out the Cheesecake Factory LULE",
+				"Welcome back to another video",
+				"Subscribe for more content",
+			}, "\n"),
+			want: "Creeping Out the Cheeseca",
+		},
+		{
+			name:    "falls back cleanly to cleaned tab hint when fullscreen or scrolled past title",
+			tabHint: "Creeping Out the Cheeseca - YouTube",
+			sparseOCR: strings.Join([]string{
+				"Wait what did he just say",
+				"Subtitles enabled",
+			}, "\n"),
+			want: "Creeping Out the Cheeseca",
+		},
+		{
+			name:    "does not attempt match when cleaned tab hint is shorter than 8 chars",
+			tabHint: "Cats",
+			sparseOCR: strings.Join([]string{
+				"Cats and Dogs Compilation 2026",
+			}, "\n"),
+			want: "Cats",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchFullTitleFromSparseOCR(tc.tabHint, tc.sparseOCR); got != tc.want {
+				t.Errorf("matchFullTitleFromSparseOCR(%q, ...) = %q, want %q", tc.tabHint, got, tc.want)
+			}
+		})
+	}
+}
+
+type fakeVisionExtractor struct {
+	meta  *VisionFrameMeta
+	err   error
+	calls int
+}
+
+func (f *fakeVisionExtractor) ExtractYouTubeFrameMeta(_ context.Context, _ []byte, _ string) (*VisionFrameMeta, error) {
+	f.calls++
+	return f.meta, f.err
+}
+
+func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
+	cfg := config.Defaults()
+	archiveID := uuid.New()
+	sampleJPEG := []byte{0xff, 0xd8, 0xff, 0xd9}
+
+	t.Run("Vision succeeds with title_present=true and skips sparse Tesseract OCR", func(t *testing.T) {
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		vision := &fakeVisionExtractor{
+			meta: &VisionFrameMeta{
+				TitlePresent: true,
+				Title:        "Creeping Out the Cheesecake Factory",
+				ChannelName:  "VisionChannel",
+			},
+		}
+		ext.SetVisionExtractor(vision)
+
+		sparseCalled := false
+		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
+			sparseCalled = true
+			return "Creeping Out the Cheesecake Factory", nil
+		}
+
+		title, ch := ext.recoverUnavailableMetaFromFrame(
+			context.Background(), archiveID, 1680000, sampleJPEG,
+			func() (string, error) { return "/tmp/unused.png", nil },
+			"Creeping Out the Cheeseca",
+		)
+		if title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" {
+			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, VisionChannel)", title, ch)
+		}
+		if vision.calls != 1 {
+			t.Errorf("vision calls = %d, want 1", vision.calls)
+		}
+		if sparseCalled {
+			t.Error("expected sparse OCR to be skipped when Vision returned title_present=true")
+		}
+	})
+
+	t.Run("Vision returns title_present=false -> falls back to sparse Tesseract match", func(t *testing.T) {
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(&fakeVisionExtractor{
+			meta: &VisionFrameMeta{TitlePresent: false},
+		})
+		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
+			return "Subscribe\nCreeping Out the Cheesecake Factory\nComments", nil
+		}
+
+		title, ch := ext.recoverUnavailableMetaFromFrame(
+			context.Background(), archiveID, 1680000, sampleJPEG,
+			func() (string, error) { return "/tmp/body.png", nil },
+			"Creeping Out the Cheeseca",
+		)
+		if title != "Creeping Out the Cheesecake Factory" || ch != "" {
+			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, \"\")", title, ch)
+		}
+	})
+
+	t.Run("Vision errors -> falls back cleanly to sparse Tesseract match", func(t *testing.T) {
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(&fakeVisionExtractor{
+			err: io.ErrUnexpectedEOF,
+		})
+		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
+			return "Random noise\nCreeping Out the Cheesecake Factory", nil
+		}
+
+		title, ch := ext.recoverUnavailableMetaFromFrame(
+			context.Background(), archiveID, 1680000, sampleJPEG,
+			func() (string, error) { return "/tmp/body.png", nil },
+			"Creeping Out the Cheeseca",
+		)
+		if title != "Creeping Out the Cheesecake Factory" || ch != "" {
+			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, \"\")", title, ch)
+		}
+	})
 }

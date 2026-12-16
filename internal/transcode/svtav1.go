@@ -405,35 +405,64 @@ func (w *Worker) encodeSingleChunk(
 		if err := concatFilesBinary(inputPath, sources...); err != nil {
 			return fmt.Errorf("concat fmp4 chunk input: %w", err)
 		}
-		return w.encodeChunkInput(ctx, inputPath, outMP4, true, ch.Profile, preset, fps, nvencGPU)
+		return w.encodeChunkInput(ctx, inputPath, outMP4, true, false, ch.Profile, preset, fps, nvencGPU)
 	}
 
-	// Group MPEG-TS segments by PAT/PMT stream signature so mixed-PID boundaries
-	// (e.g. a stream-copied stitch segment adjacent to raw Twitch TS) never collide
+	durationsMS := make([]int64, len(ch.Segments))
+	for i, seg := range ch.Segments {
+		durationsMS[i] = seg.DurationMS
+	}
+
+	return w.encodeLocalMPEGTSSegments(ctx, ch.Index, chunkDir, localSegs, durationsMS, outMP4, ch.Profile, preset, fps, nvencGPU)
+}
+
+func (w *Worker) encodeLocalMPEGTSSegments(
+	ctx context.Context,
+	chunkIndex int,
+	chunkDir string,
+	localSegs []string,
+	durationsMS []int64,
+	outMP4 string,
+	prof Profile,
+	preset int,
+	fps float64,
+	nvencGPU int,
+) error {
+	// Group MPEG-TS segments by PAT/PMT stream layout (including 0x15 timed_id3) and
+	// monotonic PES PTS so mixed-PID, stream-count, or PTS-reset boundaries never collide
 	// inside a single ffmpeg -f concat invocation.
-	runs := groupSegmentsBySignature(localSegs, detectMPEGTSStreamSignature)
-	if len(runs) <= 1 {
+	runs := groupSegmentsForConcat(localSegs, durationsMS, inspectMPEGTSSegment)
+	if len(runs) == 1 {
+		if len(runs[0].Paths) == 1 {
+			return w.encodeChunkInput(ctx, runs[0].Paths[0], outMP4, false, false, prof, preset, fps, nvencGPU)
+		}
 		inputPath := filepath.Join(chunkDir, "list.txt")
-		if err := writeConcatList(inputPath, localSegs); err != nil {
+		if err := writeConcatList(inputPath, runs[0].Paths); err != nil {
 			return fmt.Errorf("write chunk concat list: %w", err)
 		}
-		return w.encodeChunkInput(ctx, inputPath, outMP4, false, ch.Profile, preset, fps, nvencGPU)
+		return w.encodeChunkInput(ctx, inputPath, outMP4, false, true, prof, preset, fps, nvencGPU)
 	}
 
-	w.logger.Info("chunk contains mixed MPEG-TS stream layouts; encoding uniform runs separately",
-		"chunk_index", ch.Index,
+	w.logger.Info("chunk contains mixed MPEG-TS stream layouts or PTS discontinuities; encoding uniform runs separately",
+		"chunk_index", chunkIndex,
 		"runs", len(runs),
 		"segments", len(localSegs),
 	)
 	partMP4s := make([]string, len(runs))
 	for i, run := range runs {
-		listPath := filepath.Join(chunkDir, fmt.Sprintf("list_part_%03d.txt", i))
-		if err := writeConcatList(listPath, run); err != nil {
-			return fmt.Errorf("write chunk part %d concat list: %w", i, err)
-		}
 		partMP4 := filepath.Join(chunkDir, fmt.Sprintf("part_%03d.mp4", i))
-		if err := w.encodeChunkInput(ctx, listPath, partMP4, false, ch.Profile, preset, fps, nvencGPU); err != nil {
-			return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
+		if len(run.Paths) == 1 {
+			if err := w.encodeChunkInput(ctx, run.Paths[0], partMP4, false, false, prof, preset, fps, nvencGPU); err != nil {
+				return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
+			}
+		} else {
+			listPath := filepath.Join(chunkDir, fmt.Sprintf("list_part_%03d.txt", i))
+			if err := writeConcatList(listPath, run.Paths); err != nil {
+				return fmt.Errorf("write chunk part %d concat list: %w", i, err)
+			}
+			if err := w.encodeChunkInput(ctx, listPath, partMP4, false, true, prof, preset, fps, nvencGPU); err != nil {
+				return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
+			}
 		}
 		partMP4s[i] = partMP4
 	}
@@ -460,20 +489,21 @@ func (w *Worker) encodeChunkInput(
 	inputPath string,
 	outMP4 string,
 	isFMP4Source bool,
+	useConcat bool,
 	prof Profile,
 	preset int,
 	fps float64,
 	nvencGPU int,
 ) error {
 	if nvencGPU >= 0 {
-		args := buildNVENCAV1ChunkArgs(inputPath, outMP4, isFMP4Source, prof, fps, w.cfg)
+		args := buildNVENCAV1ChunkArgs(inputPath, outMP4, isFMP4Source, useConcat, prof, fps, w.cfg)
 		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args, fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", nvencGPU)); err != nil {
 			return fmt.Errorf("ffmpeg av1_nvenc(gpu=%d) encode: %w", nvencGPU, err)
 		}
 		return nil
 	}
 
-	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, prof, preset, fps, w.cfg)
+	args := buildSVTAV1ChunkArgs(inputPath, outMP4, isFMP4Source, useConcat, prof, preset, fps, w.cfg)
 	if err := runFFmpeg(ctx, w.cfg.FFmpegBin, args); err != nil {
 		return fmt.Errorf("ffmpeg libsvtav1 encode: %w", err)
 	}
@@ -483,12 +513,13 @@ func (w *Worker) encodeChunkInput(
 // buildNVENCAV1ChunkArgs constructs the exact FFmpeg command line for a single Ada Lovelace
 // av1_nvenc archival chunk using a zero-copy CUDA decode -> scale_cuda=format=p010le -> av1_nvenc
 // pipeline (eliminating PCIe frame round-trips and CPU swscale), locking identical 10-bit BT.709
-// colorimetry and closed GOP keyint across every chunk for shared init.mp4 compatibility, and
-// copying AAC-LC audio untouched.
+// limited-range colorimetry and closed GOP keyint across every chunk for shared init.mp4
+// compatibility, and copying AAC-LC audio untouched.
 func buildNVENCAV1ChunkArgs(
 	inputPath string,
 	outMP4 string,
 	isFMP4Source bool,
+	useConcat bool,
 	prof Profile,
 	fps float64,
 	cfg config.Config,
@@ -528,10 +559,10 @@ func buildNVENCAV1ChunkArgs(
 		"-hwaccel", "cuda",
 		"-hwaccel_output_format", "cuda",
 	}
-	if isFMP4Source {
-		args = append(args, "-i", inputPath)
-	} else {
+	if useConcat {
 		args = append(args, "-f", "concat", "-safe", "0", "-i", inputPath)
+	} else {
+		args = append(args, "-i", inputPath)
 	}
 
 	args = append(args,
@@ -554,6 +585,7 @@ func buildNVENCAV1ChunkArgs(
 		"-color_primaries", "bt709",
 		"-color_trc", "bt709",
 		"-colorspace", "bt709",
+		"-color_range", "tv",
 		"-c:a", "copy",
 	)
 	if !isFMP4Source {
@@ -570,6 +602,7 @@ func buildSVTAV1ChunkArgs(
 	inputPath string,
 	outMP4 string,
 	isFMP4Source bool,
+	useConcat bool,
 	prof Profile,
 	preset int,
 	fps float64,
@@ -601,10 +634,10 @@ func buildSVTAV1ChunkArgs(
 	)
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
-	if isFMP4Source {
-		args = append(args, "-i", inputPath)
-	} else {
+	if useConcat {
 		args = append(args, "-f", "concat", "-safe", "0", "-i", inputPath)
+	} else {
+		args = append(args, "-i", inputPath)
 	}
 
 	args = append(args,
@@ -799,18 +832,36 @@ func (w *Worker) samplePackagedVMAF(
 			return 0, err
 		}
 	} else {
-		refList := filepath.Join(sampleDir, "ref.txt")
-		if err := writeConcatList(refList, srcFiles); err != nil {
-			return 0, err
-		}
 		refInput = filepath.Join(sampleDir, "ref.mp4")
-		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, []string{
-			"-hide_banner", "-loglevel", "error", "-y",
-			"-f", "concat", "-safe", "0", "-i", refList,
+		refArgs := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y"}
+		runs := groupSegmentsForConcat(srcFiles, nil, inspectMPEGTSSegment)
+		if len(runs) == 1 && len(runs[0].Paths) == 1 {
+			refArgs = append(refArgs, "-i", runs[0].Paths[0])
+		} else if len(runs) == 1 {
+			refList := filepath.Join(sampleDir, "ref.txt")
+			if err := writeConcatList(refList, runs[0].Paths); err != nil {
+				return 0, err
+			}
+			refArgs = append(refArgs, "-f", "concat", "-safe", "0", "-i", refList)
+		} else {
+			// Multiple layouts inside the first 4s sample window: compare against the first uniform run.
+			if len(runs[0].Paths) == 1 {
+				refArgs = append(refArgs, "-i", runs[0].Paths[0])
+			} else {
+				refList := filepath.Join(sampleDir, "ref.txt")
+				if err := writeConcatList(refList, runs[0].Paths); err != nil {
+					return 0, err
+				}
+				refArgs = append(refArgs, "-f", "concat", "-safe", "0", "-i", refList)
+			}
+		}
+		refArgs = append(refArgs,
+			"-map", "0:v:0", "-map", "0:a:0",
 			"-t", formatSecondsArg(seg.DurationMS),
 			"-c", "copy", "-bsf:a", "aac_adtstoasc",
 			refInput,
-		}); err != nil {
+		)
+		if err := runFFmpeg(ctx, w.cfg.FFmpegBin, refArgs); err != nil {
 			return 0, err
 		}
 	}

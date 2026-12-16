@@ -1,14 +1,17 @@
 BINARY := bin/forsen-vods
 PKG    := ./cmd/forsen-vods
 
-.PHONY: build test vet clean
+.PHONY: build test test-js vet clean
 
 build:
 	@mkdir -p $(dir $(BINARY))
 	go build -trimpath -o $(BINARY) $(PKG)
 
-test:
+test: test-js
 	go test -race ./...
+
+test-js:
+	node --test web/static/js/*.test.mjs
 
 vet:
 	go vet ./...

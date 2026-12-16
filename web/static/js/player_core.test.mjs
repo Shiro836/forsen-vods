@@ -1,0 +1,759 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  IDLE_HIDE_DELAY_MS,
+  SPEED_STEPS,
+  VodPlayerCore,
+  computeInitialSeekTarget,
+  computeZoomBounds,
+  createPlayerController,
+  createPlayerState,
+  describeKeyEvent,
+  formatDeepLinkTime,
+  formatTime,
+  parseDeepLinkSeconds,
+  reducePlayerState,
+  resolveKeyAction,
+  shouldBlurAfterPointerInteraction,
+  shouldScrollPlayerIntoView,
+  stepPlaybackSpeed,
+} from './player_core.js';
+
+const SAMPLE_LINKS = [
+  { id: 'link-1', title: 'First Video', url: 'https://youtu.be/aaa', start_ms: 100000, end_ms: 160000, watched_ms: 60000, yt_duration_ms: 90000 },
+  { id: 'link-2', title: 'Second Video', url: 'https://youtu.be/bbb', start_ms: 300000, end_ms: 390000, watched_ms: 90000, yt_duration_ms: 120000 },
+  { id: 'link-3', title: 'Third Video', url: 'https://youtu.be/ccc', start_ms: 600000, end_ms: 650000, watched_ms: 50000, yt_duration_ms: 0 },
+];
+
+function makeKey(key, overrides = {}) {
+  const { target = {}, ...rest } = overrides;
+  return {
+    key,
+    code: key === ' ' ? 'Space' : '',
+    shiftKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    repeat: false,
+    isComposing: false,
+    dialogOpen: false,
+    ...rest,
+    target: {
+      tagName: 'BODY',
+      id: '',
+      type: '',
+      role: '',
+      isContentEditable: false,
+      inPlayer: false,
+      inForm: false,
+      inDialog: false,
+      ...target,
+    },
+  };
+}
+
+describe('VodPlayerCore exports & formatting helpers', () => {
+  it('exposes identical namespace on ESM export and globalThis.VodPlayerCore', () => {
+    assert.equal(globalThis.VodPlayerCore, VodPlayerCore);
+    assert.equal(typeof VodPlayerCore.createPlayerController, 'function');
+    assert.equal(typeof VodPlayerCore.resolveKeyAction, 'function');
+  });
+
+  it('formats timestamps and deep-link times accurately', () => {
+    assert.equal(formatTime(0), '00:00');
+    assert.equal(formatTime(65), '01:05');
+    assert.equal(formatTime(65, true), '00:01:05');
+    assert.equal(formatTime(3661), '01:01:01');
+    assert.equal(formatDeepLinkTime(45), '45s');
+    assert.equal(formatDeepLinkTime(125), '2m5s');
+    assert.equal(formatDeepLinkTime(3661), '1h1m1s');
+  });
+
+  it('parses deep-link ?t= formats cleanly', () => {
+    assert.equal(parseDeepLinkSeconds(''), null);
+    assert.equal(parseDeepLinkSeconds('?t=90'), 90);
+    assert.equal(parseDeepLinkSeconds('?t=1h2m3s'), 3723);
+    assert.equal(parseDeepLinkSeconds('?t=12m30s'), 750);
+    assert.equal(parseDeepLinkSeconds('?t=05:10'), 310);
+    assert.equal(parseDeepLinkSeconds('?t=01:02:03'), 3723);
+    assert.equal(parseDeepLinkSeconds('?t=invalid'), null);
+  });
+
+  it('steps playback speed within SPEED_STEPS bounds', () => {
+    assert.deepEqual([...SPEED_STEPS], [0.5, 0.75, 1, 1.25, 1.5, 2]);
+    assert.equal(stepPlaybackSpeed(1, 1), 1.25);
+    assert.equal(stepPlaybackSpeed(1, -1), 0.75);
+    assert.equal(stepPlaybackSpeed(0.5, -1), 0.5);
+    assert.equal(stepPlaybackSpeed(2, 1), 2);
+    assert.equal(stepPlaybackSpeed(1.1, 1), 1.25);
+    assert.equal(stepPlaybackSpeed(1.1, -1), 1);
+  });
+});
+
+describe('Autoplay Lifecycle State Machine', () => {
+  it('autoplays normal VOD on load (idle -> loading -> playing)', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    assert.equal(ctrl.getState().playbackState, 'idle');
+
+    const initial = computeInitialSeekTarget(ctrl.getState());
+    assert.deepEqual(initial, { startPosition: -1, targetSec: null, kind: 'start' });
+
+    ctrl.dispatch({ type: 'LOAD_START' });
+    assert.equal(ctrl.getState().playbackState, 'loading');
+
+    const ready = ctrl.dispatch({ type: 'MEDIA_READY' });
+    assert.equal(ready.effects.some((e) => e.type === 'seek_video'), false);
+    assert.equal(ready.effects.some((e) => e.type === 'attempt_autoplay'), true);
+
+    // MEDIA_READY is idempotent once applied.
+    const readyAgain = ctrl.dispatch({ type: 'MEDIA_READY' });
+    assert.equal(readyAgain.effects.length, 0);
+
+    ctrl.dispatch({ type: 'AUTOPLAY_RESOLVED' });
+    assert.equal(ctrl.getState().playbackState, 'playing');
+    assert.equal(ctrl.getState().policyMuted, false);
+  });
+
+  it('autoplays with deep-link ?t= initial seek target', () => {
+    const ctrl = createPlayerController({ durationSec: 3600, deepLinkSec: 420 });
+    const initial = computeInitialSeekTarget(ctrl.getState());
+    assert.deepEqual(initial, { startPosition: 420, targetSec: 420, kind: 'deeplink' });
+
+    const ready = ctrl.dispatch({ type: 'MEDIA_READY' });
+    assert.deepEqual(
+      ready.effects.map((e) => e.type),
+      ['seek_video', 'emit_seeked', 'attempt_autoplay'],
+    );
+    assert.equal(ready.effects[0].seconds, 420);
+    assert.equal(ctrl.getState().currentTimeSec, 420);
+  });
+
+  it('autoplays with segment focus ?link= taking priority over ?t=', () => {
+    const ctrl = createPlayerController({
+      durationSec: 3600,
+      links: SAMPLE_LINKS,
+      initialLinkId: 'link-2',
+      deepLinkSec: 50,
+    });
+    assert.equal(ctrl.getState().mode, 'segment');
+    assert.equal(ctrl.getState().zoomStartSec, 295);
+    assert.equal(ctrl.getState().zoomEndSec, 400);
+
+    const initial = computeInitialSeekTarget(ctrl.getState());
+    assert.deepEqual(initial, { startPosition: 295, targetSec: 295, kind: 'segment' });
+
+    const ready = ctrl.dispatch({ type: 'MEDIA_READY' });
+    assert.equal(ready.effects[0].type, 'seek_video');
+    assert.equal(ready.effects[0].seconds, 295);
+    assert.equal(ready.effects[2].type, 'attempt_autoplay');
+  });
+
+  it('autoplays live stream at live edge', () => {
+    const ctrl = createPlayerController({ isLive: true, durationSec: 1200 });
+    assert.equal(ctrl.getState().isLive, true);
+    assert.equal(ctrl.getState().atLiveEdge, true);
+    assert.deepEqual(computeInitialSeekTarget(ctrl.getState()), {
+      startPosition: -1,
+      targetSec: null,
+      kind: 'live',
+    });
+  });
+
+  it('handles NotAllowedError fallback WITHOUT overwriting saved mute preference (no timer race)', () => {
+    const ctrl = createPlayerController({
+      durationSec: 3600,
+      savedVolume: 0.8,
+      savedMuted: false,
+    });
+
+    ctrl.dispatch({ type: 'LOAD_START' });
+    ctrl.dispatch({ type: 'MEDIA_READY' });
+
+    const rej = ctrl.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'NotAllowedError' });
+    assert.equal(ctrl.getState().playbackState, 'playing_muted_fallback');
+    assert.equal(ctrl.getState().muted, true);
+    assert.equal(ctrl.getState().policyMuted, true);
+    assert.equal(ctrl.getState().savedMuted, false);
+    assert.equal(rej.effects.some((e) => e.type === 'apply_audio' && e.muted === true), true);
+    assert.equal(rej.effects.some((e) => e.type === 'show_status' && e.message.includes('unmute')), true);
+    assert.equal(rej.effects.some((e) => e.type === 'retry_autoplay_muted'), true);
+    assert.equal(rej.effects.some((e) => e.type === 'persist_audio'), false);
+
+    // Even if native volumechange fires much later (no 50ms timeout race!), savedMuted stays false.
+    const volEvt = ctrl.dispatch({ type: 'VIDEO_VOLUMECHANGE', volume: 0.8, muted: true });
+    assert.equal(ctrl.getState().policyMuted, true);
+    assert.equal(ctrl.getState().savedMuted, false);
+    assert.deepEqual(volEvt.effects, [
+      { type: 'persist_audio', volume: 0.8, muted: false, persistMuted: false },
+    ]);
+
+    // Retry resolves -> stays in playing_muted_fallback.
+    ctrl.dispatch({ type: 'AUTOPLAY_RESOLVED' });
+    assert.equal(ctrl.getState().playbackState, 'playing_muted_fallback');
+
+    // Pausing and resuming keeps policyMuted until explicit user unmute.
+    ctrl.dispatch({ type: 'VIDEO_PAUSE' });
+    assert.equal(ctrl.getState().playbackState, 'paused');
+    assert.equal(ctrl.getState().policyMuted, true);
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    assert.equal(ctrl.getState().playbackState, 'playing_muted_fallback');
+
+    // Explicit user unmute clears policyMuted and persists muted: false.
+    const unmute = ctrl.dispatch({ type: 'USER_TOGGLE_MUTE' });
+    assert.equal(ctrl.getState().policyMuted, false);
+    assert.equal(ctrl.getState().muted, false);
+    assert.equal(ctrl.getState().savedMuted, false);
+    assert.equal(ctrl.getState().playbackState, 'playing');
+    assert.deepEqual(unmute.effects, [
+      { type: 'apply_audio', volume: 0.8, muted: false },
+      { type: 'persist_audio', volume: 0.8, muted: false, persistMuted: true },
+    ]);
+
+    // Subsequent explicit mute persists muted: true.
+    const muteAgain = ctrl.dispatch({ type: 'USER_TOGGLE_MUTE' });
+    assert.equal(ctrl.getState().muted, true);
+    assert.equal(ctrl.getState().savedMuted, true);
+    assert.deepEqual(muteAgain.effects, [
+      { type: 'apply_audio', volume: 0.8, muted: true },
+      { type: 'persist_audio', volume: 0.8, muted: true, persistMuted: true },
+    ]);
+  });
+
+  it('clears policyMuted when user adjusts volume slider or unmutes externally', () => {
+    const ctrl = createPlayerController({ durationSec: 1000, savedVolume: 0, savedMuted: false });
+    ctrl.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'NotAllowedError' });
+    assert.equal(ctrl.getState().policyMuted, true);
+
+    // Unmuting when volume was 0 raises volume to 0.7 cleanly.
+    const res = ctrl.dispatch({ type: 'USER_TOGGLE_MUTE' });
+    assert.equal(ctrl.getState().volume, 0.7);
+    assert.equal(ctrl.getState().muted, false);
+    assert.equal(ctrl.getState().policyMuted, false);
+    assert.equal(res.effects[1].persistMuted, true);
+
+    // Volume slider change from fallback also clears policyMuted.
+    const ctrl2 = createPlayerController({ durationSec: 1000, savedVolume: 0.5, savedMuted: false });
+    ctrl2.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'NotAllowedError' });
+    const setVol = ctrl2.dispatch({ type: 'USER_SET_VOLUME', volume: 0.65 });
+    assert.equal(ctrl2.getState().policyMuted, false);
+    assert.equal(ctrl2.getState().muted, false);
+    assert.equal(ctrl2.getState().playbackState, 'playing');
+    assert.deepEqual(setVol.effects[1], {
+      type: 'persist_audio',
+      volume: 0.65,
+      muted: false,
+      persistMuted: true,
+    });
+
+    // External browser unmute (e.g. PiP) also clears policyMuted.
+    const ctrl3 = createPlayerController({ durationSec: 1000, savedVolume: 0.5, savedMuted: false });
+    ctrl3.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'NotAllowedError' });
+    const ext = ctrl3.dispatch({ type: 'VIDEO_VOLUMECHANGE', volume: 0.5, muted: false });
+    assert.equal(ctrl3.getState().policyMuted, false);
+    assert.equal(ctrl3.getState().playbackState, 'playing');
+    assert.equal(ext.effects[0].persistMuted, true);
+  });
+
+  it('does not loop or force mute on non-NotAllowedError or already-muted autoplay rejections', () => {
+    const ctrlMuted = createPlayerController({ durationSec: 1000, savedMuted: true });
+    const rej1 = ctrlMuted.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'NotAllowedError' });
+    assert.equal(ctrlMuted.getState().playbackState, 'paused');
+    assert.equal(ctrlMuted.getState().policyMuted, false);
+    assert.equal(rej1.effects.some((e) => e.type === 'retry_autoplay_muted'), false);
+
+    const ctrlAbort = createPlayerController({ durationSec: 1000, savedMuted: false });
+    ctrlAbort.dispatch({ type: 'AUTOPLAY_REJECTED', errorName: 'AbortError' });
+    assert.equal(ctrlAbort.getState().muted, false);
+    assert.equal(ctrlAbort.getState().policyMuted, false);
+    assert.equal(ctrlAbort.getState().playbackState, 'paused');
+  });
+
+  it('transitions to ended and fatal error states cleanly', () => {
+    const ctrl = createPlayerController({ durationSec: 100 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    ctrl.dispatch({ type: 'VIDEO_ENDED' });
+    assert.equal(ctrl.getState().playbackState, 'ended');
+    assert.equal(ctrl.getState().controlsVisible, true);
+
+    const err = ctrl.dispatch({ type: 'VIDEO_ERROR', message: 'Decode failed', fatal: true });
+    assert.equal(ctrl.getState().playbackState, 'error');
+    assert.equal(err.effects[0].persist, true);
+  });
+});
+
+describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusions)', () => {
+  const baseState = createPlayerState({ durationSec: 3600 });
+
+  it('Space while focused on #player-container toggles play/pause, prevents scroll, and requests container blur (no outline)', () => {
+    const act = resolveKeyAction(
+      baseState,
+      makeKey(' ', { target: { tagName: 'DIV', id: 'player-container', inPlayer: true } }),
+    );
+    assert.equal(act.type, 'toggle_play');
+    assert.equal(act.preventDefault, true);
+    assert.equal(act.stopPropagation, true);
+    assert.equal(act.blurContainer, true);
+  });
+
+  it('Space outside player (body, chat, links, chapters, non-form buttons, clip Set [) toggles play/pause and prevents scroll', () => {
+    const outsideTargets = [
+      { tagName: 'BODY', id: '' },
+      { tagName: 'DIV', id: 'chat-viewport' },
+      { tagName: 'SECTION', id: 'vod-links-panel' },
+      { tagName: 'BUTTON', id: '', type: 'button' }, // chapter card or link row
+      { tagName: 'A', id: '' },
+      { tagName: 'BUTTON', id: 'btn-set-start', type: 'button', inForm: true },
+    ];
+    for (const target of outsideTargets) {
+      const act = resolveKeyAction(baseState, makeKey(' ', { target }));
+      assert.equal(act.type, 'toggle_play', `expected toggle_play for ${JSON.stringify(target)}`);
+      assert.equal(act.preventDefault, true, `expected preventDefault for ${JSON.stringify(target)}`);
+    }
+  });
+
+  it('Space on player toolbar buttons and sliders toggles play/pause ONCE without re-triggering button clicks', () => {
+    const toolbarTargets = [
+      { tagName: 'BUTTON', id: 'btn-play', type: 'button', inPlayer: true },
+      { tagName: 'BUTTON', id: 'btn-mute', type: 'button', inPlayer: true },
+      { tagName: 'BUTTON', id: 'btn-fullscreen', type: 'button', inPlayer: true },
+      { tagName: 'BUTTON', id: 'btn-live-edge', type: 'button', inPlayer: true },
+      { tagName: 'BUTTON', id: 'btn-toggle-clip', type: 'button', inPlayer: true },
+      { tagName: 'DIV', id: 'scrub-container', role: 'slider', inPlayer: true },
+      { tagName: 'INPUT', id: 'volume-slider', type: 'range', inPlayer: true },
+    ];
+    for (const target of toolbarTargets) {
+      const act = resolveKeyAction(baseState, makeKey(' ', { target }));
+      assert.equal(act.type, 'toggle_play', `expected toggle_play for ${target.id}`);
+      assert.equal(act.preventDefault, true);
+      assert.equal(act.stopPropagation, true);
+    }
+  });
+
+  it('holding Space down (repeat: true) prevents scroll without strobing play/pause', () => {
+    const act = resolveKeyAction(baseState, makeKey(' ', { repeat: true }));
+    assert.equal(act.type, 'noop');
+    assert.equal(act.preventDefault, true);
+  });
+
+  it('Space and shortcuts are NEVER intercepted while typing in text inputs, textarea, contentEditable, select, open dialog, or form controls', () => {
+    const textTargets = [
+      { tagName: 'INPUT', type: 'text' },
+      { tagName: 'INPUT', type: 'search' },
+      { tagName: 'INPUT', type: 'url' },
+      { tagName: 'INPUT', type: 'email' },
+      { tagName: 'INPUT', type: 'password' },
+      { tagName: 'INPUT', type: 'number' },
+      { tagName: 'INPUT', type: 'tel' },
+      { tagName: 'INPUT', type: 'date' },
+      { tagName: 'INPUT', type: 'time' },
+      { tagName: 'INPUT', type: 'datetime-local' },
+      { tagName: 'INPUT', type: 'month' },
+      { tagName: 'INPUT', type: 'week' },
+      { tagName: 'INPUT', type: '' },
+      { tagName: 'TEXTAREA' },
+      { tagName: 'DIV', isContentEditable: true },
+      { tagName: 'DIV', role: 'textbox' },
+      { tagName: 'SELECT', id: 'playback-speed', inPlayer: true },
+    ];
+
+    for (const target of textTargets) {
+      for (const key of [' ', 'k', 'ArrowLeft', 'ArrowRight', 'm', 'f', '0', '[', '?']) {
+        const act = resolveKeyAction(baseState, makeKey(key, { target }));
+        assert.equal(act.type, 'noop', `expected noop for key "${key}" on ${JSON.stringify(target)}`);
+        assert.equal(act.preventDefault, false);
+      }
+    }
+
+    // Open <dialog open> (e.g. #shortcuts-dialog) passes through untouched.
+    for (const key of [' ', 'k', 'Escape', '?']) {
+      const act = resolveKeyAction(baseState, makeKey(key, { dialogOpen: true }));
+      assert.equal(act.type, 'noop');
+      assert.equal(act.preventDefault, false);
+    }
+
+    // Form interactive controls outside player pass Space through natively.
+    const formSpaceTargets = [
+      { tagName: 'INPUT', type: 'checkbox', inForm: true, inPlayer: false },
+      { tagName: 'INPUT', type: 'radio', inForm: true, inPlayer: false },
+      { tagName: 'BUTTON', type: 'submit', inForm: true, inPlayer: false },
+      { tagName: 'INPUT', type: 'submit', inForm: true, inPlayer: false },
+    ];
+    for (const target of formSpaceTargets) {
+      const act = resolveKeyAction(baseState, makeKey(' ', { target }));
+      assert.equal(act.type, 'noop', `expected native Space on ${JSON.stringify(target)}`);
+      assert.equal(act.preventDefault, false);
+    }
+  });
+
+  it('ignores shortcuts with modifier keys or IME composition', () => {
+    for (const mods of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }]) {
+      const act = resolveKeyAction(baseState, makeKey(' ', mods));
+      assert.equal(act.type, 'noop');
+      assert.equal(act.preventDefault, false);
+    }
+  });
+
+  it('ArrowLeft / ArrowRight on #scrub-container seeks ONCE (±5s, Shift ±30s) with stopPropagation (no double-seek)', () => {
+    const scrubTarget = { tagName: 'DIV', id: 'scrub-container', role: 'slider', inPlayer: true };
+    const left = resolveKeyAction(baseState, makeKey('ArrowLeft', { target: scrubTarget }));
+    assert.deepEqual(left, { type: 'seek_relative', deltaSec: -5, preventDefault: true, stopPropagation: true });
+
+    const shiftRight = resolveKeyAction(baseState, makeKey('ArrowRight', { shiftKey: true, target: scrubTarget }));
+    assert.deepEqual(shiftRight, { type: 'seek_relative', deltaSec: 30, preventDefault: true, stopPropagation: true });
+
+    // On keyboard-focused #volume-slider, ArrowLeft/ArrowRight adjust volume natively.
+    const volTarget = { tagName: 'INPUT', id: 'volume-slider', type: 'range', inPlayer: true };
+    const volLeft = resolveKeyAction(baseState, makeKey('ArrowLeft', { target: volTarget }));
+    assert.equal(volLeft.type, 'noop');
+    assert.equal(volLeft.preventDefault, false);
+
+    // On form radio outside player, ArrowLeft/ArrowRight select radio natively.
+    const radioTarget = { tagName: 'INPUT', type: 'radio', inForm: true, inPlayer: false };
+    const radioRight = resolveKeyAction(baseState, makeKey('ArrowRight', { target: radioTarget }));
+    assert.equal(radioRight.type, 'noop');
+    assert.equal(radioRight.preventDefault, false);
+  });
+
+  it('never hijacks vertical scrolling keys (ArrowUp, ArrowDown, PageUp, PageDown) anywhere', () => {
+    const targets = [
+      { tagName: 'BODY' },
+      { tagName: 'DIV', id: 'player-container', inPlayer: true },
+      { tagName: 'DIV', id: 'scrub-container', role: 'slider', inPlayer: true },
+      { tagName: 'DIV', id: 'chat-viewport' },
+    ];
+    for (const target of targets) {
+      for (const key of ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']) {
+        const act = resolveKeyAction(baseState, makeKey(key, { target }));
+        assert.equal(act.type, 'noop', `vertical scroll key ${key} must not be hijacked`);
+        assert.equal(act.preventDefault, false);
+      }
+    }
+  });
+
+  it('Home / End seek timeline ONLY on #scrub-container and scroll natively everywhere else', () => {
+    const scrubTarget = { tagName: 'DIV', id: 'scrub-container', role: 'slider', inPlayer: true };
+    assert.deepEqual(
+      resolveKeyAction(baseState, makeKey('Home', { target: scrubTarget })),
+      { type: 'seek_boundary', boundary: 'start', preventDefault: true, stopPropagation: true },
+    );
+    assert.deepEqual(
+      resolveKeyAction(baseState, makeKey('End', { target: scrubTarget })),
+      { type: 'seek_boundary', boundary: 'end', preventDefault: true, stopPropagation: true },
+    );
+
+    for (const target of [{ tagName: 'BODY' }, { tagName: 'DIV', id: 'chat-viewport' }, { tagName: 'DIV', id: 'player-container', inPlayer: true }]) {
+      assert.equal(resolveKeyAction(baseState, makeKey('Home', { target })).preventDefault, false);
+      assert.equal(resolveKeyAction(baseState, makeKey('End', { target })).preventDefault, false);
+    }
+  });
+
+  it('routes all other player shortcuts accurately (K, J, L, M, F, 0-9, <, >, [, ], ?)', () => {
+    assert.equal(resolveKeyAction(baseState, makeKey('k')).type, 'toggle_play');
+    assert.equal(resolveKeyAction(baseState, makeKey('K')).type, 'toggle_play');
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('j')), {
+      type: 'seek_relative', deltaSec: -10, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('L')), {
+      type: 'seek_relative', deltaSec: 10, preventDefault: true, stopPropagation: false,
+    });
+    assert.equal(resolveKeyAction(baseState, makeKey('m')).type, 'toggle_mute');
+    assert.equal(resolveKeyAction(baseState, makeKey('M')).type, 'toggle_mute');
+    assert.equal(resolveKeyAction(baseState, makeKey('f')).type, 'toggle_fullscreen');
+    assert.equal(resolveKeyAction(baseState, makeKey('F')).type, 'toggle_fullscreen');
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('5')), {
+      type: 'seek_percent', percent: 0.5, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('<')), {
+      type: 'step_speed', direction: -1, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('>')), {
+      type: 'step_speed', direction: 1, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('[')), {
+      type: 'clip_hotkey', which: 'start', preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey(']')), {
+      type: 'clip_hotkey', which: 'end', preventDefault: true, stopPropagation: false,
+    });
+    assert.equal(resolveKeyAction(baseState, makeKey('?')).type, 'open_shortcuts');
+
+    // Digits are no-op when duration is unknown and not zoomed.
+    const zeroDurState = createPlayerState({ durationSec: 0 });
+    assert.equal(resolveKeyAction(zeroDurState, makeKey('3')).type, 'noop');
+    assert.equal(resolveKeyAction(zeroDurState, makeKey('3')).preventDefault, false);
+  });
+
+  it('decides pointer blur and scroll-into-view policy accurately', () => {
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'DIV', id: 'player-container', inPlayer: true }), true);
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'BUTTON', id: 'btn-mute', inPlayer: true }), true);
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'SELECT', id: 'playback-speed', inPlayer: true }), true);
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'INPUT', id: 'volume-slider', type: 'range', inPlayer: true }), true);
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'INPUT', type: 'text', inPlayer: false }), false);
+
+    // Fully visible player below 73px fixed header -> do NOT scroll.
+    assert.equal(shouldScrollPlayerIntoView({ top: 80, bottom: 600 }, 900, 73), false);
+    // Scrolled partially under fixed header -> DO scroll.
+    assert.equal(shouldScrollPlayerIntoView({ top: 20, bottom: 540 }, 900, 73), true);
+    // Partially off bottom of viewport -> DO scroll.
+    assert.equal(shouldScrollPlayerIntoView({ top: 500, bottom: 1020 }, 900, 73), true);
+  });
+
+  it('extracts DOM key event metadata cleanly via describeKeyEvent', () => {
+    const fakeContainer = { contains: (node) => node === fakeBtn };
+    const fakeBtn = {
+      tagName: 'button',
+      id: 'btn-mute',
+      type: 'button',
+      isContentEditable: false,
+      getAttribute: (name) => (name === 'role' ? '' : null),
+      closest: () => null,
+    };
+    const described = describeKeyEvent(
+      { key: ' ', code: 'Space', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, target: fakeBtn },
+      { playerContainer: fakeContainer, dialogOpen: false },
+    );
+    assert.equal(described.target.tagName, 'BUTTON');
+    assert.equal(described.target.id, 'btn-mute');
+    assert.equal(described.target.inPlayer, true);
+    assert.equal(described.target.inForm, false);
+    assert.equal(described.dialogOpen, false);
+  });
+});
+
+describe('Single Authoritative vod:seeked Emission (No Double-Abort Bug)', () => {
+  it('emits vod:seeked ONCE for programmatic seek and suppresses duplicate native seeked event', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+
+    const req = ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 120 });
+    const seekedEffects = req.effects.filter((e) => e.type === 'emit_seeked');
+    assert.equal(seekedEffects.length, 1);
+    assert.equal(seekedEffects[0].currentTimeMs, 120000);
+    assert.equal(seekedEffects[0].seekToken, 1);
+
+    // Native <video> seeked fires moments later (even with slight HLS keyframe snap).
+    const native = ctrl.dispatch({ type: 'VIDEO_SEEKED', currentTimeSec: 120.35 });
+    assert.equal(native.effects.filter((e) => e.type === 'emit_seeked').length, 0);
+    assert.equal(ctrl.getState().pendingSeek, null);
+  });
+
+  it('emits vod:seeked once for external native seeks (e.g. PiP / OS media controls)', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    const native = ctrl.dispatch({ type: 'VIDEO_SEEKED', currentTimeSec: 315 });
+    assert.deepEqual(native.effects, [
+      { type: 'emit_seeked', currentTimeMs: 315000, seekToken: 1 },
+    ]);
+  });
+
+  it('emits corrective vod:seeked if HLS snapped significantly far from target (>1.5s)', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 120 });
+    const native = ctrl.dispatch({ type: 'VIDEO_SEEKED', currentTimeSec: 126 });
+    assert.deepEqual(native.effects, [
+      { type: 'emit_seeked', currentTimeMs: 126000, seekToken: 2 },
+    ]);
+  });
+
+  it('dedups rapid consecutive seeks cleanly and clears stale pendingSeek on playback progress', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    const s1 = ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 100 });
+    const s2 = ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 105 });
+    assert.equal(s1.effects.filter((e) => e.type === 'emit_seeked').length, 1);
+    assert.equal(s2.effects.filter((e) => e.type === 'emit_seeked').length, 1);
+    assert.equal(ctrl.getState().seekToken, 2);
+
+    const native = ctrl.dispatch({ type: 'VIDEO_SEEKED', currentTimeSec: 105 });
+    assert.equal(native.effects.length, 0);
+
+    // Seek whose native seeked never fires (e.g. same position) clears after playback moves >2s.
+    ctrl.dispatch({ type: 'REQUEST_SEEK', seconds: 105 });
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 108, paused: false });
+    assert.equal(ctrl.getState().pendingSeek, null);
+  });
+});
+
+describe('Segment Focus Mode (Option C) & Live-Edge State Machine', () => {
+  it('runs complete segment focus flow: enter -> play -> auto-pause once -> resume past end -> next/prev -> exit', () => {
+    const ctrl = createPlayerController({ durationSec: 1200, links: SAMPLE_LINKS });
+
+    // Enter first link.
+    const enter = ctrl.dispatch({ type: 'ENTER_SEGMENT_FOCUS', linkId: 'link-1', seekNow: true, play: true });
+    assert.equal(ctrl.getState().mode, 'segment');
+    assert.equal(ctrl.getState().activeLink.id, 'link-1');
+    assert.equal(ctrl.getState().zoomStartSec, 95);
+    assert.equal(ctrl.getState().zoomEndSec, 170);
+    assert.equal(enter.effects.some((e) => e.type === 'sync_url' && e.linkId === 'link-1'), true);
+    assert.equal(enter.effects.some((e) => e.type === 'seek_video' && e.seconds === 95), true);
+    assert.equal(enter.effects.some((e) => e.type === 'play_video'), true);
+
+    // Relative, percent, and boundary seeks operate within segment bounds.
+    ctrl.dispatch({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: -50 });
+    assert.equal(ctrl.getState().currentTimeSec, 95);
+    ctrl.dispatch({ type: 'REQUEST_PERCENT_SEEK', percent: 0.5 });
+    assert.equal(ctrl.getState().currentTimeSec, 132.5);
+    ctrl.dispatch({ type: 'REQUEST_BOUNDARY_SEEK', boundary: 'end' });
+    assert.equal(ctrl.getState().currentTimeSec, 170);
+    ctrl.dispatch({ type: 'REQUEST_BOUNDARY_SEEK', boundary: 'start' });
+    assert.equal(ctrl.getState().currentTimeSec, 95);
+
+    // Play and reach zoomEndSec -> auto-pauses ONCE with Next highlight.
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    const endHit = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 170.1, paused: false });
+    assert.equal(ctrl.getState().segmentAutoPaused, true);
+    assert.equal(ctrl.getState().segmentNextReady, true);
+    assert.equal(endHit.effects.some((e) => e.type === 'pause_video'), true);
+    assert.equal(endHit.effects.some((e) => e.type === 'show_status' && e.message.includes('Next')), true);
+
+    // User clicks Play / presses Space to continue past end -> does NOT auto-pause again!
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    const pastEnd = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 175, paused: false });
+    assert.equal(pastEnd.effects.some((e) => e.type === 'pause_video'), false);
+
+    // Seeking back below zoomEndSec - 0.5 resets auto-pause flag.
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 160, paused: false });
+    assert.equal(ctrl.getState().segmentAutoPaused, false);
+    assert.equal(ctrl.getState().segmentNextReady, false);
+
+    // Next segment moves to link-2; Prev moves back to link-1.
+    ctrl.dispatch({ type: 'NEXT_SEGMENT' });
+    assert.equal(ctrl.getState().activeLink.id, 'link-2');
+    assert.equal(ctrl.getState().zoomStartSec, 295);
+    assert.equal(ctrl.getState().zoomEndSec, 400);
+
+    ctrl.dispatch({ type: 'PREV_SEGMENT' });
+    assert.equal(ctrl.getState().activeLink.id, 'link-1');
+
+    // Prev at index 0 is no-op.
+    const prevAtZero = ctrl.dispatch({ type: 'PREV_SEGMENT' });
+    assert.equal(prevAtZero.effects.length, 0);
+
+    // Exit to Full VOD restores full mode and syncs ?t=.
+    const exit = ctrl.dispatch({ type: 'EXIT_SEGMENT_FOCUS', currentTimeSec: 123.8 });
+    assert.equal(ctrl.getState().mode, 'full');
+    assert.equal(ctrl.getState().activeLink, null);
+    assert.deepEqual(exit.effects, [{ type: 'sync_url', mode: 'full', timeSec: 123 }]);
+  });
+
+  it('exits segment focus cleanly when active link is deleted via SSE SYNC_LINKS', () => {
+    const ctrl = createPlayerController({ durationSec: 1200, links: SAMPLE_LINKS, initialLinkId: 'link-2' });
+    assert.equal(ctrl.getState().mode, 'segment');
+
+    // Update link-2 metadata -> stays zoomed and refreshes bounds.
+    ctrl.dispatch({
+      type: 'SYNC_LINKS',
+      links: [
+        SAMPLE_LINKS[0],
+        { ...SAMPLE_LINKS[1], title: 'Updated Second', start_ms: 310000, end_ms: 410000 },
+      ],
+    });
+    assert.equal(ctrl.getState().mode, 'segment');
+    assert.equal(ctrl.getState().activeLink.title, 'Updated Second');
+    assert.equal(ctrl.getState().zoomStartSec, 305);
+    assert.equal(ctrl.getState().zoomEndSec, 420);
+
+    // Delete link-2 -> cleanly exits segment focus!
+    const del = ctrl.dispatch({
+      type: 'SYNC_LINKS',
+      links: [SAMPLE_LINKS[0]],
+      currentTimeSec: 320,
+    });
+    assert.equal(ctrl.getState().mode, 'full');
+    assert.equal(ctrl.getState().activeLink, null);
+    assert.equal(del.effects.some((e) => e.type === 'sync_url' && e.mode === 'full' && e.timeSec === 320), true);
+  });
+
+  it('clamps zoomEndSec when duration updates later', () => {
+    const ctrl = createPlayerController({ durationSec: 0, links: SAMPLE_LINKS, initialLinkId: 'link-3' });
+    assert.equal(ctrl.getState().zoomEndSec, 660);
+
+    ctrl.dispatch({ type: 'UPDATE_DURATION', durationSec: 655 });
+    assert.equal(ctrl.getState().zoomEndSec, 655);
+
+    assert.deepEqual(computeZoomBounds({ start_ms: 2000, end_ms: 8000 }, 10), { start: 0, end: 10 });
+  });
+
+  it('tracks live edge within 12s threshold and jumps to live cleanly', () => {
+    const ctrl = createPlayerController({ isLive: true, durationSec: 1000 });
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 992, paused: false, liveSyncPosition: 1000 });
+    assert.equal(ctrl.getState().atLiveEdge, true);
+
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 960, paused: false, liveSyncPosition: 1000 });
+    assert.equal(ctrl.getState().atLiveEdge, false);
+
+    const jump = ctrl.dispatch({ type: 'JUMP_TO_LIVE', liveSyncPosition: 1005 });
+    assert.equal(ctrl.getState().atLiveEdge, true);
+    assert.equal(ctrl.getState().currentTimeSec, 1000); // clamped to known durationSec=1000
+    assert.equal(jump.effects.some((e) => e.type === 'play_video'), true);
+  });
+});
+
+describe('Controls Idle Visibility Lifecycle (play, pause, pointer, focusin/focusout, scrub)', () => {
+  it('hides controls after idle timeout while playing, and keeps visible when paused', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+
+    const play = ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(ctrl.getState().idleTimerActive, true);
+    assert.deepEqual(play.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
+
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, false);
+
+    // Pointer activity restores controls and reschedules timer.
+    const move = ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
+    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(move.effects[0].type, 'schedule_idle_hide');
+
+    // Pause cancels timer and prevents hiding.
+    const pause = ctrl.dispatch({ type: 'VIDEO_PAUSE' });
+    assert.equal(pause.effects[0].type, 'cancel_idle_hide');
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, true);
+  });
+
+  it('keeps controls visible on focusin and resumes idle timer on focusout', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+
+    const fi = ctrl.dispatch({ type: 'CONTROLS_FOCUS_IN' });
+    assert.equal(ctrl.getState().hasFocusWithin, true);
+    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.deepEqual(fi.effects, [{ type: 'cancel_idle_hide' }]);
+
+    // Even if an idle timeout fires while focused inside, controls stay visible.
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, true);
+
+    // Leaving focus restarts idle timer and allows hiding.
+    const fo = ctrl.dispatch({ type: 'CONTROLS_FOCUS_OUT' });
+    assert.equal(ctrl.getState().hasFocusWithin, false);
+    assert.deepEqual(fo.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
+
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, false);
+  });
+
+  it('keeps controls visible while scrubbing and resumes idle timer after scrub ends', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+
+    const start = ctrl.dispatch({ type: 'SCRUB_START' });
+    assert.equal(start.effects[0].type, 'cancel_idle_hide');
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, true);
+
+    const end = ctrl.dispatch({ type: 'SCRUB_END' });
+    assert.equal(end.effects[0].type, 'schedule_idle_hide');
+    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsVisible, false);
+  });
+});
+
+describe('Direct pure reducer smoke check', () => {
+  it('returns identical state on unknown action without throwing', () => {
+    const state = createPlayerState({ durationSec: 500 });
+    const res = reducePlayerState(state, { type: 'UNKNOWN_NOOP' });
+    assert.equal(res.state, state);
+    assert.deepEqual(res.effects, []);
+  });
+});

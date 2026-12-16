@@ -19,6 +19,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -28,6 +29,8 @@ const (
 
 	defaultTailFlushInterval    = 20 * time.Second
 	defaultEmoteRefreshInterval = 30 * time.Minute
+	defaultLiveFlushInterval    = 120 * time.Millisecond
+	defaultLiveBatchMax         = 25
 	ircReadLimitBytes           = 1 << 20 // 1 MiB
 	ircWriteTimeout             = 10 * time.Second
 	ircDialTimeout              = 15 * time.Second
@@ -48,6 +51,18 @@ type OffsetClock interface {
 // archiveManifestUpdater abstracts the subset of *db.Store used to persist chat metadata.
 type archiveManifestUpdater interface {
 	UpdateArchiveEmoteManifest(ctx context.Context, id uuid.UUID, emoteManifestKey string, chatChunkCount int) error
+}
+
+// EventPublisher publishes real-time live chat events onto the server event bus.
+type EventPublisher interface {
+	Publish(topic string, evt events.Event)
+}
+
+// LiveChatBatch is the JSON payload published on events.TopicChat as events.ChatMessages.
+type LiveChatBatch struct {
+	ArchiveID string                   `json:"archive_id"`
+	Messages  []Message                `json:"messages"`
+	Emotes    map[string]ManifestEmote `json:"emotes,omitempty"`
 }
 
 // IRCMessage represents a parsed IRCv3 wire message.
@@ -327,6 +342,9 @@ type LiveRecorderConfig struct {
 	BucketMS      int64
 	TailFlush     time.Duration
 	EmoteRefresh  time.Duration
+	LiveFlush     time.Duration
+	LiveBatchMax  int
+	Events        EventPublisher
 	DB            *db.Store
 	Store         *storage.Client
 	Mirror        *EmoteMirror
@@ -350,7 +368,10 @@ type LiveRecorder struct {
 	bucketMS      int64
 	tailFlush     time.Duration
 	emoteRefresh  time.Duration
+	liveFlush     time.Duration
+	liveBatchMax  int
 
+	events EventPublisher
 	db     archiveManifestUpdater
 	store  objectWriter
 	mirror *EmoteMirror
@@ -366,6 +387,13 @@ type LiveRecorder struct {
 	manifestDirty      bool
 	manifestUploaded   bool
 	queuedTwitchEmotes map[string]struct{}
+
+	livePublishMu   sync.Mutex
+	liveMu          sync.Mutex
+	liveQueue       []Message
+	liveEmotes      map[string]ManifestEmote
+	liveLastPublish time.Time
+	liveNotifyCh    chan struct{}
 
 	flushMu    sync.Mutex
 	rolloverWG sync.WaitGroup
@@ -409,6 +437,14 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 	if emoteRefresh <= 0 {
 		emoteRefresh = defaultEmoteRefreshInterval
 	}
+	liveFlush := cfg.LiveFlush
+	if liveFlush <= 0 {
+		liveFlush = defaultLiveFlushInterval
+	}
+	liveBatchMax := cfg.LiveBatchMax
+	if liveBatchMax <= 0 {
+		liveBatchMax = defaultLiveBatchMax
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -423,12 +459,16 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 		bucketMS:           bucketMS,
 		tailFlush:          tailFlush,
 		emoteRefresh:       emoteRefresh,
+		liveFlush:          liveFlush,
+		liveBatchMax:       liveBatchMax,
+		events:             cfg.Events,
 		mirror:             cfg.Mirror,
 		logger:             logger,
 		activeChunkIdx:     -1,
 		sealedUpTo:         -1,
 		manifest:           NewManifest(bucketMS),
 		queuedTwitchEmotes: make(map[string]struct{}),
+		liveNotifyCh:       make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 		emoteCh:            make(chan twitchEmoteRef, liveEmoteMirrorQueueSize),
@@ -512,9 +552,9 @@ func (r *LiveRecorder) Run(ctx context.Context) error {
 		}
 	}
 
-	// Start periodic tail flush & emote refresh background loops.
+	// Start periodic tail flush, emote refresh, and real-time SSE micro-batch loops.
 	var bgWG sync.WaitGroup
-	bgWG.Add(2)
+	bgWG.Add(3)
 	go func() {
 		defer bgWG.Done()
 		r.tailFlushLoop(runCtx)
@@ -522,6 +562,10 @@ func (r *LiveRecorder) Run(ctx context.Context) error {
 	go func() {
 		defer bgWG.Done()
 		r.emoteRefreshLoop(runCtx)
+	}()
+	go func() {
+		defer bgWG.Done()
+		r.livePublishLoop(runCtx)
 	}()
 
 	// Connect and consume IRC messages with exponential backoff until runCtx is cancelled.
@@ -801,6 +845,8 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 		}
 	}
 
+	r.enqueueLiveMessage(msg)
+
 	if len(rolloverChunks) > 0 {
 		r.rolloverWG.Add(1)
 		go func() {
@@ -810,6 +856,190 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 			r.flushRolledOverChunks(flushCtx, rolloverChunks, newChunkCount)
 		}()
 	}
+}
+
+func (r *LiveRecorder) enqueueLiveMessage(msg Message) {
+	if r.events == nil {
+		return
+	}
+
+	r.liveMu.Lock()
+	r.liveQueue = append(r.liveQueue, msg)
+	shouldFlushNow := len(r.liveQueue) >= r.liveBatchMax ||
+		r.liveLastPublish.IsZero() ||
+		time.Since(r.liveLastPublish) >= r.liveFlush
+	r.liveMu.Unlock()
+
+	if shouldFlushNow {
+		r.flushLiveStep()
+		if r.hasLivePending() {
+			r.signalLivePublish()
+		}
+		return
+	}
+	r.signalLivePublish()
+}
+
+func (r *LiveRecorder) enqueueLiveEmote(code string, emote ManifestEmote) {
+	if r.events == nil || code == "" {
+		return
+	}
+
+	r.liveMu.Lock()
+	if r.liveEmotes == nil {
+		r.liveEmotes = make(map[string]ManifestEmote)
+	}
+	r.liveEmotes[code] = emote
+	r.liveMu.Unlock()
+
+	r.signalLivePublish()
+}
+
+func (r *LiveRecorder) signalLivePublish() {
+	select {
+	case r.liveNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *LiveRecorder) hasLivePending() bool {
+	r.liveMu.Lock()
+	pending := len(r.liveQueue) > 0 || len(r.liveEmotes) > 0
+	r.liveMu.Unlock()
+	return pending
+}
+
+func (r *LiveRecorder) nextLiveFlushDelay() time.Duration {
+	r.liveMu.Lock()
+	last := r.liveLastPublish
+	r.liveMu.Unlock()
+
+	if last.IsZero() {
+		return 0
+	}
+	remaining := r.liveFlush - time.Since(last)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func (r *LiveRecorder) livePublishLoop(ctx context.Context) {
+	if r.events == nil {
+		return
+	}
+
+	var (
+		timer  *time.Timer
+		timerC <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-ctx.Done():
+			r.flushAllLivePending()
+			return
+		case <-r.liveNotifyCh:
+			if timer != nil {
+				continue
+			}
+			delay := r.nextLiveFlushDelay()
+			if delay <= 0 {
+				r.flushLiveStep()
+				if r.hasLivePending() {
+					timer = time.NewTimer(r.liveFlush)
+					timerC = timer.C
+				}
+			} else {
+				timer = time.NewTimer(delay)
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			r.flushLiveStep()
+			if r.hasLivePending() {
+				timer = time.NewTimer(r.liveFlush)
+				timerC = timer.C
+			}
+		}
+	}
+}
+
+func (r *LiveRecorder) flushLiveStep() bool {
+	if r.events == nil {
+		return false
+	}
+
+	r.livePublishMu.Lock()
+	defer r.livePublishMu.Unlock()
+
+	r.liveMu.Lock()
+	if len(r.liveQueue) == 0 && len(r.liveEmotes) == 0 {
+		r.liveMu.Unlock()
+		return false
+	}
+
+	var batch []Message
+	if len(r.liveQueue) > 0 {
+		n := len(r.liveQueue)
+		if n > r.liveBatchMax {
+			n = r.liveBatchMax
+		}
+		batch = make([]Message, n)
+		copy(batch, r.liveQueue[:n])
+		if n == len(r.liveQueue) {
+			r.liveQueue = nil
+		} else {
+			remaining := make([]Message, len(r.liveQueue)-n)
+			copy(remaining, r.liveQueue[n:])
+			r.liveQueue = remaining
+		}
+	}
+	emotes := r.liveEmotes
+	r.liveEmotes = nil
+	r.liveLastPublish = time.Now()
+	r.liveMu.Unlock()
+
+	r.publishLiveBatch(batch, emotes)
+	return true
+}
+
+func (r *LiveRecorder) flushAllLivePending() {
+	for r.flushLiveStep() {
+	}
+}
+
+func (r *LiveRecorder) publishLiveBatch(msgs []Message, emotes map[string]ManifestEmote) {
+	if r.events == nil || (len(msgs) == 0 && len(emotes) == 0) {
+		return
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	archiveID := r.archiveID.String()
+	r.events.Publish(events.TopicChat, events.Event{
+		Type:  events.ChatMessages,
+		Scope: map[string]string{"archive_id": archiveID},
+		Data: LiveChatBatch{
+			ArchiveID: archiveID,
+			Messages:  msgs,
+			Emotes:    emotes,
+		},
+	})
 }
 
 func (r *LiveRecorder) flushRolledOverChunks(ctx context.Context, chunks []Chunk, chunkCount int) {
@@ -981,18 +1211,24 @@ func (r *LiveRecorder) emoteMirrorWorker(ctx context.Context) {
 			if ref.code == "" {
 				continue
 			}
+			var newlyMirrored *ManifestEmote
 			r.mu.Lock()
 			if _, exists := r.manifest.Emotes[ref.code]; !exists {
-				r.manifest.Emotes[ref.code] = ManifestEmote{
+				em := ManifestEmote{
 					Provider:  db.ProviderTwitch,
 					URL:       MediaURL(asset.StorageKey),
 					Width:     asset.Width,
 					Height:    asset.Height,
 					ZeroWidth: false,
 				}
+				r.manifest.Emotes[ref.code] = em
 				r.manifestDirty = true
+				newlyMirrored = &em
 			}
 			r.mu.Unlock()
+			if newlyMirrored != nil {
+				r.enqueueLiveEmote(ref.code, *newlyMirrored)
+			}
 		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -919,6 +920,198 @@ func TestLiveRecorder_WebSocketFlow(t *testing.T) {
 	}
 	if fe, ok := m.Emotes["forsenE"]; !ok || fe.Provider != db.ProviderTwitch || fe.URL != "/media/assets/emotes/twitch/521050/2x.png" {
 		t.Fatalf("expected lazily mirrored forsenE in manifest, got %+v (ok=%v)", fe, ok)
+	}
+}
+
+func TestLiveRecorder_RealTimeMicroBatchPublishing(t *testing.T) {
+	pngBytes := makeTestPNG(t, 56, 56)
+	sendBurstCh := make(chan struct{})
+	serverDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/irc" {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() {
+				_ = conn.Close(websocket.StatusNormalClosure, "done")
+				close(serverDone)
+			}()
+
+			ctx := r.Context()
+			for i := 0; i < 4; i++ {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+
+			// 1. Send single message with native Twitch emote immediately.
+			first := "@color=#FF4500;display-name=FirstBaj;emotes=521050:0-6;id=rt-0 :firstbaj!firstbaj@firstbaj.tmi.twitch.tv PRIVMSG #forsen :forsenE live\r\n"
+			_ = conn.Write(ctx, websocket.MessageText, []byte(first))
+
+			select {
+			case <-sendBurstCh:
+			case <-ctx.Done():
+				return
+			}
+
+			// 2. Send a 12-message spam burst to verify micro-batching (max 5/frame).
+			var lines []string
+			for i := 1; i <= 12; i++ {
+				lines = append(lines, "@display-name=Spammer;id=rt-"+string(rune('a'+i-1))+" :spammer!spammer@spammer.tmi.twitch.tv PRIVMSG #forsen :LULE")
+			}
+			_ = conn.Write(ctx, websocket.MessageText, []byte(strings.Join(lines, "\r\n")+"\r\n"))
+
+			for {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+		}
+		if r.URL.Path == "/emoticons/v2/521050/default/dark/2.0" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	bus := events.NewBus()
+	defer bus.Close()
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	chatCh := bus.Subscribe(subCtx, events.TopicChat)
+
+	store := newFakeObjectStore()
+	fakeDB := newFakeEmoteDB()
+	mirror := NewEmoteMirror(nil, nil, nil, srv.Client(), discardLogger())
+	mirror.store = store
+	mirror.db = fakeDB
+	mirror.sevenTVBaseURL = srv.URL + "/none"
+	mirror.bttvBaseURL = srv.URL + "/none"
+	mirror.ffzBaseURL = srv.URL + "/none"
+	mirror.twitchEmoteCDNBaseURL = srv.URL
+
+	clock := &atomicClock{}
+	clock.ms.Store(15_250)
+	archiveID := uuid.New()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/irc"
+	rec, err := NewLiveRecorder(LiveRecorderConfig{
+		ArchiveID:     archiveID,
+		ChannelLogin:  "forsen",
+		BroadcasterID: "22484632",
+		Clock:         clock,
+		IRCURL:        wsURL,
+		BucketMS:      DefaultBucketMS,
+		TailFlush:     30 * time.Second, // Intentionally long to prove SSE does NOT wait for MinIO tail flush.
+		LiveFlush:     50 * time.Millisecond,
+		LiveBatchMax:  5,
+		Events:        bus,
+		EmoteRefresh:  time.Hour,
+		Mirror:        mirror,
+		Logger:        discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewLiveRecorder: %v", err)
+	}
+	rec.store = store
+	rec.db = fakeDB
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- rec.Run(runCtx)
+	}()
+
+	// Expect first message promptly (well under 30s TailFlush).
+	var gotIDs []string
+	var sawMirroredEmote bool
+	waitFirst := time.After(2 * time.Second)
+	for len(gotIDs) == 0 {
+		select {
+		case evt := <-chatCh:
+			if evt.Type != events.ChatMessages {
+				t.Fatalf("event type = %q, want %q", evt.Type, events.ChatMessages)
+			}
+			if evt.Scope["archive_id"] != archiveID.String() {
+				t.Fatalf("event scope archive_id = %q, want %q", evt.Scope["archive_id"], archiveID.String())
+			}
+			batch, ok := evt.Data.(LiveChatBatch)
+			if !ok {
+				t.Fatalf("event data type = %T, want LiveChatBatch", evt.Data)
+			}
+			if fe, ok := batch.Emotes["forsenE"]; ok && fe.URL == "/media/assets/emotes/twitch/521050/2x.png" {
+				sawMirroredEmote = true
+			}
+			for _, m := range batch.Messages {
+				gotIDs = append(gotIDs, m.ID)
+			}
+		case <-waitFirst:
+			t.Fatal("timed out waiting for immediate real-time chat.messages event")
+		}
+	}
+	if gotIDs[0] != "rt-0" {
+		t.Fatalf("first message id = %q, want rt-0", gotIDs[0])
+	}
+
+	// Trigger 12-message burst and verify bounded micro-batches (<= 5 messages each).
+	clock.ms.Store(16_500)
+	close(sendBurstCh)
+
+	burstDeadline := time.After(2 * time.Second)
+	for len(gotIDs) < 13 || !sawMirroredEmote {
+		select {
+		case evt := <-chatCh:
+			batch, ok := evt.Data.(LiveChatBatch)
+			if !ok {
+				t.Fatalf("event data type = %T, want LiveChatBatch", evt.Data)
+			}
+			if len(batch.Messages) > 5 {
+				t.Fatalf("live micro-batch exceeded LiveBatchMax=5: got %d messages", len(batch.Messages))
+			}
+			if fe, ok := batch.Emotes["forsenE"]; ok && fe.URL == "/media/assets/emotes/twitch/521050/2x.png" {
+				sawMirroredEmote = true
+			}
+			for _, m := range batch.Messages {
+				gotIDs = append(gotIDs, m.ID)
+			}
+		case <-burstDeadline:
+			t.Fatalf("timed out waiting for live burst/emote: gotIDs=%d sawMirroredEmote=%v", len(gotIDs), sawMirroredEmote)
+		}
+	}
+
+	// Verify strict FIFO order across all 13 messages.
+	if len(gotIDs) != 13 {
+		t.Fatalf("got %d live messages, want 13", len(gotIDs))
+	}
+	for i := 1; i <= 12; i++ {
+		want := "rt-" + string(rune('a'+i-1))
+		if gotIDs[i] != want {
+			t.Fatalf("gotIDs[%d] = %q, want %q (FIFO order broken)", i, gotIDs[i], want)
+		}
+	}
+
+	// Stop recorder and verify the 5-minute gzipped chunk in MinIO still contains all 13 messages.
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("LiveRecorder.Run: %v", err)
+	}
+	<-serverDone
+
+	chunkObj, ok := store.get(ChunkKey(archiveID, 0))
+	if !ok {
+		t.Fatal("expected sealed chunk 0 in store")
+	}
+	chunk, err := DecodeChunkGzip(chunkObj.data)
+	if err != nil {
+		t.Fatalf("DecodeChunkGzip: %v", err)
+	}
+	if len(chunk.Messages) != 13 {
+		t.Fatalf("sealed chunk messages = %d, want 13", len(chunk.Messages))
 	}
 }
 

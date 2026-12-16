@@ -16,10 +16,18 @@
     return getSystemScheme();
   }
 
+  function syncButtonLabel() {
+    var btn = document.getElementById('light_switch');
+    if (!btn) return;
+    var rendered = getRenderedScheme();
+    btn.setAttribute('aria-label', rendered === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+  }
+
   function applyScheme(value, useTransition) {
     if (!meta) return;
     var update = function () {
       meta.content = value;
+      syncButtonLabel();
     };
     var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (useTransition && typeof document.startViewTransition === 'function' && !reduceMotion) {
@@ -55,6 +63,7 @@
     var btn = document.getElementById('light_switch');
     if (btn) {
       btn.addEventListener('click', toggleTheme);
+      syncButtonLabel();
     }
   }
 

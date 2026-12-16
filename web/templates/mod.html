@@ -1,0 +1,72 @@
+{{define "title"}}Mod Page &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-mod{{end}}
+
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Mod Page</h1>
+    {{if .User}}<p class="page-subtitle">Signed in as {{.User.DisplayName}}</p>{{end}}
+  </div>
+  <div class="page-head-actions">
+    <a class="btn btn-secondary btn-sm" href="/links">Browse Links</a>
+    <a class="btn btn-secondary btn-sm" href="/metrics">Metrics</a>
+    {{if .GrafanaDashboardURL}}
+    <a class="btn btn-secondary btn-sm" href="{{.GrafanaDashboardURL}}" target="_blank" rel="noopener noreferrer">Open in Grafana</a>
+    {{end}}
+  </div>
+</div>
+
+<div id="mod-sse-wrap"
+     hx-ext="sse"
+     sse-connect="/sse?topic=archives,links">
+  {{template "mod_link_warnings" .}}
+
+  <section class="panel" aria-labelledby="custom-segment-heading">
+    <h2 id="custom-segment-heading" class="panel-title">Add Custom Segment</h2>
+    <form class="admin-form"
+          action="/mod/segments"
+          method="POST"
+          hx-post="/mod/segments"
+          hx-target="#mod-segment-result"
+          hx-swap="innerHTML">
+      <div class="form-row">
+        <div class="form-group">
+          <label class="label" for="mod-seg-archive">Archive</label>
+          <select id="mod-seg-archive" class="select" name="archive_id" required>
+            <option value="">Select an archive&hellip;</option>
+            {{range .RecentArchives}}
+            <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="label" for="mod-seg-title">Title (optional if YouTube URL)</label>
+          <input id="mod-seg-title" class="input" type="text" name="title" placeholder="e.g. Game Showcase or leave blank for YT">
+        </div>
+      </div>
+      <div class="form-row segment-admin-row">
+        <div class="form-group">
+          <label class="label" for="mod-seg-url">URL (optional)</label>
+          <input id="mod-seg-url" class="input" type="url" name="url" placeholder="https://www.youtube.com/watch?v=...">
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="mod-seg-tag">Tag</label>
+          <input id="mod-seg-tag" class="input" type="text" name="tag" placeholder="Event, Highlight">
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="mod-seg-start">Start</label>
+          <input id="mod-seg-start" class="input tabular-nums" type="text" name="start_time" placeholder="HH:MM:SS" required>
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="mod-seg-end">End</label>
+          <input id="mod-seg-end" class="input tabular-nums" type="text" name="end_time" placeholder="HH:MM:SS" required>
+        </div>
+        <div class="form-group form-group-btn">
+          <button type="submit" class="btn">Save Segment</button>
+        </div>
+      </div>
+    </form>
+    <div id="mod-segment-result"></div>
+  </section>
+</div>
+{{end}}

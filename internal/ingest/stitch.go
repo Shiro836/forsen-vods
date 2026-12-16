@@ -195,9 +195,11 @@ func DetectGaps(vodStart time.Time, vodDurationMS int64, liveSegs []storage.Segm
 }
 
 type ffprobeStream struct {
-	CodecType string `json:"codec_type"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
+	CodecType  string `json:"codec_type"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Channels   int    `json:"channels"`
+	SampleRate string `json:"sample_rate"`
 }
 
 type ffprobeFormat struct {
@@ -283,8 +285,9 @@ func TrimMPEGTSStreamCopy(
 		return 0, fmt.Errorf("ingest: ffmpeg stream-copy trim failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 	}
 
-	// Verify output segment has a valid video stream and duration >= minTrimSliverSec.
-	durSec, hasVideo, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, outputPath)
+	// Verify output segment has BOTH a valid video stream AND a valid audio stream,
+	// plus duration >= minTrimSliverSec, so a video-only sliver can never crash -map 0:a:0.
+	durSec, hasVideo, hasAudio, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, outputPath)
 	if err != nil {
 		_ = os.Remove(outputPath)
 		return 0, fmt.Errorf("ingest: verify trimmed segment %q: %w", outputPath, err)
@@ -292,6 +295,10 @@ func TrimMPEGTSStreamCopy(
 	if !hasVideo {
 		_ = os.Remove(outputPath)
 		return 0, fmt.Errorf("ingest: trimmed segment %q has no valid video stream", outputPath)
+	}
+	if !hasAudio {
+		_ = os.Remove(outputPath)
+		return 0, fmt.Errorf("ingest: trimmed segment %q has no valid audio stream", outputPath)
 	}
 	if durSec < minTrimSliverSec {
 		_ = os.Remove(outputPath)
@@ -372,7 +379,7 @@ func snapToNearestKeyframe(keyframes []float64, targetSec float64) float64 {
 	return best
 }
 
-func probeSegmentVideoAndDuration(ctx context.Context, ffprobeBin, filePath string) (durationSec float64, hasVideo bool, err error) {
+func probeSegmentVideoAndDuration(ctx context.Context, ffprobeBin, filePath string) (durationSec float64, hasVideo bool, hasAudio bool, err error) {
 	probeCtx, cancel := context.WithTimeout(ctx, ffprobeTimeout)
 	defer cancel()
 
@@ -381,37 +388,39 @@ func probeSegmentVideoAndDuration(ctx context.Context, ffprobeBin, filePath stri
 		probeCtx,
 		ffprobeBin,
 		"-v", "error",
-		"-show_entries", "format=duration:stream=codec_type,width,height",
+		"-show_entries", "format=duration:stream=codec_type,width,height,channels,sample_rate",
 		"-of", "json",
 		filePath,
 	)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return 0, false, fmt.Errorf("ffprobe verify: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return 0, false, false, fmt.Errorf("ffprobe verify: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
 	var out ffprobeOutput
 	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
-		return 0, false, fmt.Errorf("parse ffprobe verify json: %w", err)
+		return 0, false, false, fmt.Errorf("parse ffprobe verify json: %w", err)
 	}
 
 	for _, st := range out.Streams {
 		if st.CodecType == "video" && st.Width > 0 && st.Height > 0 {
 			hasVideo = true
-			break
+		}
+		if st.CodecType == "audio" && st.Channels > 0 {
+			hasAudio = true
 		}
 	}
 
 	durStr := strings.TrimSpace(out.Format.Duration)
 	if durStr == "" || durStr == "N/A" {
-		return 0, hasVideo, errors.New("ffprobe returned missing format duration")
+		return 0, hasVideo, hasAudio, errors.New("ffprobe returned missing format duration")
 	}
 	dur, err := strconv.ParseFloat(durStr, 64)
 	if err != nil || math.IsNaN(dur) || math.IsInf(dur, 0) || dur <= 0 {
-		return 0, hasVideo, fmt.Errorf("ffprobe returned invalid duration %q", durStr)
+		return 0, hasVideo, hasAudio, fmt.Errorf("ffprobe returned invalid duration %q", durStr)
 	}
-	return dur, hasVideo, nil
+	return dur, hasVideo, hasAudio, nil
 }
 
 type vodSegmentSpan struct {
@@ -436,8 +445,35 @@ type stitchedSegmentPlan struct {
 }
 
 type timelineEntry struct {
-	entry storage.SegmentEntry
-	isVOD bool
+	entry     storage.SegmentEntry
+	isVOD     bool
+	isTrimmed bool
+}
+
+// rebuildStitchedTimeline normalizes Seq, StartMS, Muted, and Discontinuity across a
+// spliced live+VOD timeline. It sets Discontinuity=true on every live<->VOD seam AND
+// on every boundary touching a trimmed stitch segment (whose -mpegts_copyts 0 resets
+// PTS/PCR to ~0s relative to adjacent untrimmed VOD segments).
+func rebuildStitchedTimeline(combined []timelineEntry) (rebuilt []storage.SegmentEntry, totalDurMS int64, totalBytes int64) {
+	rebuilt = make([]storage.SegmentEntry, len(combined))
+	for i := range combined {
+		e := combined[i].entry
+		if i > 0 {
+			prev := combined[i-1]
+			if combined[i].isVOD != prev.isVOD || combined[i].isTrimmed || prev.isTrimmed {
+				e.Discontinuity = true
+			}
+		}
+		if !combined[i].isVOD {
+			e.Muted = false
+		}
+		e.Seq = i
+		e.StartMS = totalDurMS
+		totalDurMS += e.DurationMS
+		totalBytes += e.Bytes
+		rebuilt[i] = e
+	}
+	return rebuilt, totalDurMS, totalBytes
 }
 
 // StitchArchiveGaps detects prefix, mid-stream, and tail gaps in a live H.264 archive
@@ -623,7 +659,7 @@ func (m *Manager) StitchArchiveGaps(
 		ffprobeBin = "ffprobe"
 	}
 
-	stitchedByGap := make([][]storage.SegmentEntry, len(gaps))
+	stitchedByGap := make([][]timelineEntry, len(gaps))
 	segmentsAdded := 0
 
 	for i, plan := range plans {
@@ -682,13 +718,17 @@ func (m *Manager) StitchArchiveGaps(
 			return nil, fmt.Errorf("ingest: upload stitched segment %q: %w", plan.targetKey, err)
 		}
 
-		stitchedByGap[plan.gapIdx] = append(stitchedByGap[plan.gapIdx], storage.SegmentEntry{
-			Key:           plan.targetKey,
-			DurationMS:    actualDurMS,
-			Bytes:         int64(len(uploadBytes)),
-			Discontinuity: plan.vodSpan.seg.Discontinuity,
-			Muted:         plan.vodSpan.muted,
-			PDT:           plan.pdtUTC.Format(time.RFC3339Nano),
+		stitchedByGap[plan.gapIdx] = append(stitchedByGap[plan.gapIdx], timelineEntry{
+			entry: storage.SegmentEntry{
+				Key:           plan.targetKey,
+				DurationMS:    actualDurMS,
+				Bytes:         int64(len(uploadBytes)),
+				Discontinuity: plan.vodSpan.seg.Discontinuity,
+				Muted:         plan.vodSpan.muted,
+				PDT:           plan.pdtUTC.Format(time.RFC3339Nano),
+			},
+			isVOD:     true,
+			isTrimmed: plan.needsTrim,
 		})
 		segmentsAdded++
 	}
@@ -721,7 +761,7 @@ func (m *Manager) StitchArchiveGaps(
 		})
 		if gap.Kind == GapPrefix {
 			for _, se := range stitchedByGap[gIdx] {
-				prefixShiftMS += se.DurationMS
+				prefixShiftMS += se.entry.DurationMS
 			}
 		}
 	}
@@ -730,9 +770,7 @@ func (m *Manager) StitchArchiveGaps(
 	for liveIdx := 0; liveIdx <= len(segIdx.Segments); liveIdx++ {
 		if gIndices, ok := gapsByInsertIdx[liveIdx]; ok {
 			for _, gIdx := range gIndices {
-				for _, ve := range stitchedByGap[gIdx] {
-					combined = append(combined, timelineEntry{entry: ve, isVOD: true})
-				}
+				combined = append(combined, stitchedByGap[gIdx]...)
 			}
 		}
 		if liveIdx < len(segIdx.Segments) {
@@ -742,24 +780,7 @@ func (m *Manager) StitchArchiveGaps(
 		}
 	}
 
-	// Rebuild monotonic Seq, StartMS, TotalDurationMS, Bytes, and Discontinuity at every live<->VOD seam.
-	rebuilt := make([]storage.SegmentEntry, len(combined))
-	var cursorMS int64
-	var totalBytes int64
-	for i := range combined {
-		e := combined[i].entry
-		if i > 0 && combined[i].isVOD != combined[i-1].isVOD {
-			e.Discontinuity = true
-		}
-		if !combined[i].isVOD {
-			e.Muted = false
-		}
-		e.Seq = i
-		e.StartMS = cursorMS
-		cursorMS += e.DurationMS
-		totalBytes += e.Bytes
-		rebuilt[i] = e
-	}
+	rebuilt, cursorMS, totalBytes := rebuildStitchedTimeline(combined)
 
 	newSegIdx := &storage.SegmentIndex{
 		Version:         storage.SegmentIndexVersion,

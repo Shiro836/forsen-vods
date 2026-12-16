@@ -32,12 +32,12 @@
         {{if .URL}}
         <a class="btn btn-sm" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">YouTube &#8599;</a>
         {{end}}
-        {{if and $.User $.User.IsAdmin}}
+        {{if and $.User $.User.IsMod}}
         <button type="button"
                 class="btn btn-danger btn-sm"
                 title="Delete segment"
                 aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
-                hx-post="/admin/segments/{{.ID}}/delete"
+                hx-post="/mod/segments/{{.ID}}/delete"
                 hx-target="#vod-link-row-{{.ID}}"
                 hx-swap="outerHTML"
                 hx-confirm="Delete this link/segment?">&times;</button>

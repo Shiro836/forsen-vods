@@ -29,14 +29,29 @@ const (
 	defaultTwitchUsersURL     = "https://api.twitch.tv/helix/users"
 )
 
+type ctxKeyUser struct{}
+
 // SessionUser represents an authenticated Twitch user stored in the signed HttpOnly cookie.
+// Role flags (IsMod, IsAdmin) are never trusted from the cookie and are always hydrated
+// live from PostgreSQL on each request.
 type SessionUser struct {
 	TwitchID    string `json:"id"`
 	Login       string `json:"login"`
 	DisplayName string `json:"display_name"`
 	AvatarURL   string `json:"avatar_url"`
-	IsAdmin     bool   `json:"is_admin"`
+	IsMod       bool   `json:"-"`
+	IsAdmin     bool   `json:"-"`
 	ExpiresAt   int64  `json:"exp"`
+}
+
+// HasMod reports whether the user has moderator or administrator access.
+func (u *SessionUser) HasMod() bool {
+	return u != nil && (u.IsMod || u.IsAdmin)
+}
+
+// HasAdmin reports whether the user has administrator access.
+func (u *SessionUser) HasAdmin() bool {
+	return u != nil && u.IsAdmin
 }
 
 type oauthStatePayload struct {
@@ -72,19 +87,6 @@ func (s *Server) oauthRedirectURI() string {
 
 func (s *Server) cookieSecure() bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.PublicBaseURL)), "https://")
-}
-
-func (s *Server) isAdminLogin(login string) bool {
-	norm := strings.ToLower(strings.TrimSpace(login))
-	if norm == "" {
-		return false
-	}
-	for _, allowed := range s.cfg.AdminTwitchLogins {
-		if strings.ToLower(strings.TrimSpace(allowed)) == norm {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) signToken(payload []byte) (string, error) {
@@ -136,9 +138,16 @@ func (s *Server) signSession(u SessionUser) (string, error) {
 	return s.signToken(raw)
 }
 
+func withCurrentUser(r *http.Request, u *SessionUser) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
+}
+
 func (s *Server) currentUser(r *http.Request) *SessionUser {
 	if r == nil {
 		return nil
+	}
+	if cached, ok := r.Context().Value(ctxKeyUser{}).(*SessionUser); ok {
+		return cached
 	}
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
@@ -155,8 +164,16 @@ func (s *Server) currentUser(r *http.Request) *SessionUser {
 	if u.TwitchID == "" || u.Login == "" || time.Now().UTC().Unix() >= u.ExpiresAt {
 		return nil
 	}
-	// Always re-evaluate admin membership against current config so changes take effect immediately.
-	u.IsAdmin = s.isAdminLogin(u.Login)
+	// Always hydrate live roles from PostgreSQL so grants and revocations take effect immediately.
+	if s.db != nil {
+		isMod, isAdmin, roleErr := s.db.GetUserRoles(r.Context(), u.TwitchID)
+		if roleErr != nil {
+			s.logger.Warn("load user roles failed", "twitch_id", u.TwitchID, "error", roleErr)
+		} else {
+			u.IsAdmin = isAdmin
+			u.IsMod = isMod || isAdmin
+		}
+	}
 	return &u
 }
 
@@ -280,7 +297,24 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user.IsAdmin = s.isAdminLogin(user.Login)
+	if s.db == nil {
+		s.logger.Error("twitch oauth callback failed: database unavailable")
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := s.db.UpsertUser(r.Context(), user.TwitchID, user.Login, user.DisplayName, user.AvatarURL); err != nil {
+		s.logger.Error("upsert twitch user failed", "twitch_id", user.TwitchID, "login", user.Login, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	isMod, isAdmin, roleErr := s.db.GetUserRoles(r.Context(), user.TwitchID)
+	if roleErr != nil {
+		s.logger.Warn("load user roles on sign-in failed", "twitch_id", user.TwitchID, "error", roleErr)
+	} else {
+		user.IsAdmin = isAdmin
+		user.IsMod = isMod || isAdmin
+	}
+
 	user.ExpiresAt = time.Now().UTC().Add(sessionTTL).Unix()
 
 	signedSession, err := s.signSession(*user)
@@ -303,14 +337,18 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("twitch user signed in",
 		"twitch_id", user.TwitchID,
 		"login", user.Login,
+		"is_mod", user.IsMod,
 		"is_admin", user.IsAdmin,
 	)
 
 	target := sanitizeNextPath(st.Next)
 	if target == "" {
-		if user.IsAdmin {
+		switch {
+		case user.IsAdmin:
 			target = "/admin"
-		} else {
+		case user.IsMod:
+			target = "/mod"
+		default:
 			target = "/"
 		}
 	}
@@ -459,8 +497,9 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.currentUser(r) != nil {
-			next.ServeHTTP(w, r)
+		user := s.currentUser(r)
+		if user != nil {
+			next.ServeHTTP(w, withCurrentUser(r, user))
 			return
 		}
 		loginURL := "/login"
@@ -484,30 +523,49 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) requireModAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := s.currentUser(r)
+		if user == nil {
+			s.handleUnauthenticatedRoleRequest(w, r, "Twitch moderator sign-in required")
+			return
+		}
+		if !user.HasMod() {
+			http.Error(w, fmt.Sprintf("Forbidden: Twitch account %q does not have moderator access", user.Login), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, withCurrentUser(r, user))
+	})
+}
+
 func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := s.currentUser(r)
 		if user == nil {
-			loginURL := "/auth/twitch/login"
-			if nextPath := sanitizeNextPath(r.URL.RequestURI()); nextPath != "" {
-				loginURL += "?next=" + url.QueryEscape(nextPath)
-			}
-			if r.Header.Get("HX-Request") == "true" {
-				w.Header().Set("HX-Redirect", loginURL)
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			if r.Method == http.MethodGet || r.Method == http.MethodHead {
-				http.Redirect(w, r, loginURL, http.StatusFound)
-				return
-			}
-			http.Error(w, "Twitch admin sign-in required", http.StatusUnauthorized)
+			s.handleUnauthenticatedRoleRequest(w, r, "Twitch admin sign-in required")
 			return
 		}
-		if !user.IsAdmin {
+		if !user.HasAdmin() {
 			http.Error(w, fmt.Sprintf("Forbidden: Twitch account %q does not have admin access", user.Login), http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, withCurrentUser(r, user))
 	})
+}
+
+func (s *Server) handleUnauthenticatedRoleRequest(w http.ResponseWriter, r *http.Request, msg string) {
+	loginURL := "/auth/twitch/login"
+	if nextPath := sanitizeNextPath(r.URL.RequestURI()); nextPath != "" {
+		loginURL += "?next=" + url.QueryEscape(nextPath)
+	}
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", loginURL)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		http.Redirect(w, r, loginURL, http.StatusFound)
+		return
+	}
+	http.Error(w, msg, http.StatusUnauthorized)
 }

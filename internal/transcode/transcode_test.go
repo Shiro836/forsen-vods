@@ -373,10 +373,11 @@ func TestBuildSVTAV1ChunkArgsInvariants(t *testing.T) {
 	cfg := config.Defaults()
 	prof := SelectProfileForChapter("Just Chatting", cfg)
 
-	argsTS := buildSVTAV1ChunkArgs("/tmp/list.txt", "/tmp/chunk_00000.mp4", false, prof, 5, 60.0, cfg)
+	argsTS := buildSVTAV1ChunkArgs("/tmp/list.txt", "/tmp/chunk_00000.mp4", false, true, prof, 5, 60.0, cfg)
 	joinedTS := strings.Join(argsTS, " ")
 
 	mustContain := []string{
+		"-f concat -safe 0 -i /tmp/list.txt",
 		"-pix_fmt yuv420p10le",
 		"-c:v libsvtav1",
 		"-preset 5",
@@ -397,8 +398,17 @@ func TestBuildSVTAV1ChunkArgsInvariants(t *testing.T) {
 		t.Errorf("SVT-AV1 args MUST NEVER encode Opus: %s", joinedTS)
 	}
 
+	// Single-segment MPEG-TS input passes -i seg.ts directly (no -f concat) while keeping aac_adtstoasc.
+	argsDirectTS := strings.Join(buildSVTAV1ChunkArgs("/tmp/seg_000000.ts", "/tmp/chunk_00000.mp4", false, false, prof, 5, 60.0, cfg), " ")
+	if strings.Contains(argsDirectTS, "-f concat") {
+		t.Errorf("direct single-TS input must not use -f concat: %s", argsDirectTS)
+	}
+	if !strings.Contains(argsDirectTS, "-i /tmp/seg_000000.ts") || !strings.Contains(argsDirectTS, "-bsf:a aac_adtstoasc") {
+		t.Errorf("direct single-TS input missing -i or aac_adtstoasc: %s", argsDirectTS)
+	}
+
 	// fMP4 input must NOT apply aac_adtstoasc bitstream filter.
-	argsFMP4 := buildSVTAV1ChunkArgs("/tmp/in.mp4", "/tmp/chunk_00000.mp4", true, prof, 5, 60.0, cfg)
+	argsFMP4 := buildSVTAV1ChunkArgs("/tmp/in.mp4", "/tmp/chunk_00000.mp4", true, false, prof, 5, 60.0, cfg)
 	if strings.Contains(strings.Join(argsFMP4, " "), "aac_adtstoasc") {
 		t.Errorf("fMP4 input should not include aac_adtstoasc: %v", argsFMP4)
 	}
@@ -472,16 +482,21 @@ func TestParseVMAFReportAndFormatMarkdown(t *testing.T) {
 
 func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
 	cfg := config.Defaults()
-	args := buildNVENCAV1ChunkArgs("/tmp/list.txt", "/tmp/out.mp4", false, Profile{Name: "game_3d", NVENCCQ: 40}, 60, cfg)
+	args := buildNVENCAV1ChunkArgs("/tmp/list.txt", "/tmp/out.mp4", false, true, Profile{Name: "game_3d", NVENCCQ: 40}, 60, cfg)
 	joined := strings.Join(args, " ")
 
 	for _, want := range []string{
 		"-hwaccel cuda",
 		"-hwaccel_output_format cuda",
+		"-f concat -safe 0 -i /tmp/list.txt",
 		"-vf scale_cuda=format=p010le",
 		"-c:v av1_nvenc",
 		"-preset p5",
 		"-multipass disabled",
+		"-color_primaries bt709",
+		"-color_trc bt709",
+		"-colorspace bt709",
+		"-color_range tv",
 		"-bsf:a aac_adtstoasc",
 	} {
 		if !strings.Contains(joined, want) {
@@ -490,6 +505,15 @@ func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
 	}
 	if strings.Contains(joined, "-pix_fmt p010le") {
 		t.Errorf("buildNVENCAV1ChunkArgs must not use CPU -pix_fmt p010le (breaks zero-copy CUDA): %s", joined)
+	}
+
+	// Single-segment MPEG-TS run passes -i seg.ts directly without -f concat.
+	directArgs := strings.Join(buildNVENCAV1ChunkArgs("/tmp/seg_000000.ts", "/tmp/out.mp4", false, false, Profile{Name: "game_3d", NVENCCQ: 40}, 60, cfg), " ")
+	if strings.Contains(directArgs, "-f concat") {
+		t.Errorf("direct single-TS NVENC args must not use -f concat: %s", directArgs)
+	}
+	if !strings.Contains(directArgs, "-i /tmp/seg_000000.ts") || !strings.Contains(directArgs, "-bsf:a aac_adtstoasc") {
+		t.Errorf("direct single-TS NVENC args missing -i or aac_adtstoasc: %s", directArgs)
 	}
 }
 

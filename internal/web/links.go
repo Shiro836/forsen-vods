@@ -135,7 +135,7 @@ func (s *Server) publishArchiveUpdated(archiveID uuid.UUID, reason string) {
 	})
 }
 
-func (s *Server) handleAdminLinkDismiss(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleModLinkDismiss(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
 		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
 		return
@@ -152,7 +152,7 @@ func (s *Server) handleAdminLinkDismiss(w http.ResponseWriter, r *http.Request) 
 			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Archive not found.")
 			return
 		}
-		s.logger.Error("admin dismiss link warning failed", "archive_id", archiveID, "error", err)
+		s.logger.Error("mod dismiss link warning failed", "archive_id", archiveID, "error", err)
 		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to dismiss warning: "+err.Error())
 		return
 	}
@@ -163,7 +163,7 @@ func (s *Server) handleAdminLinkDismiss(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleAdminLinkRescan(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleModLinkRescan(w http.ResponseWriter, r *http.Request) {
 	archiveID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid archive ID.")
@@ -180,14 +180,15 @@ func (s *Server) handleAdminLinkRescan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adminLogin := ""
-	if u := s.currentUser(r); u != nil {
-		adminLogin = u.Login
+	actor := s.currentUser(r)
+	actorLogin := ""
+	if actor != nil {
+		actorLogin = actor.Login
 	}
 
-	batch, err := pc.TriggerExtractLinksBatch(r.Context(), archiveID, fullVOD, adminLogin)
+	batch, err := pc.TriggerExtractLinksBatch(r.Context(), archiveID, fullVOD, actorLogin)
 	if err != nil {
-		s.logger.Error("admin link rescan trigger failed", "archive_id", archiveID, "full_vod", fullVOD, "error", err)
+		s.logger.Error("mod link rescan trigger failed", "archive_id", archiveID, "full_vod", fullVOD, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
 			Message: err.Error(),
@@ -199,12 +200,16 @@ func (s *Server) handleAdminLinkRescan(w http.ResponseWriter, r *http.Request) {
 	if fullVOD {
 		prefix = fmt.Sprintf("Full VOD link scan queued for archive %s.", shortID(archiveID))
 	}
+	var msg any = prefix
+	if actor.HasAdmin() {
+		msg = batchNoticeHTML(prefix, batch)
+	}
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML(prefix, batch),
+		Message: msg,
 	})
 }
 
-func (s *Server) handleAdminCreateSegment(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleModCreateSegment(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
 		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
 		return
@@ -351,7 +356,7 @@ func (s *Server) handleAdminCreateSegment(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) handleAdminDeleteSegment(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleModDeleteSegment(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
 		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
 		return

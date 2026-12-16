@@ -1,11 +1,11 @@
-{{define "admin_link_warnings"}}
-<div id="admin-link-warnings-panel"
-     hx-get="/admin/partials/link-warnings"
+{{define "mod_link_warnings"}}
+<div id="mod-link-warnings-panel"
+     hx-get="/mod/partials/link-warnings"
      hx-trigger="sse:archive.updated delay:250ms, sse:links.updated delay:250ms"
      hx-swap="outerHTML">
-  {{if gt (len .LinkWarnings) 0}}
   <section class="panel" aria-labelledby="link-warnings-heading">
     <h2 id="link-warnings-heading" class="panel-title">Link Extraction Warnings ({{len .LinkWarnings}})</h2>
+    {{if gt (len .LinkWarnings) 0}}
     <div class="table-wrap">
       <table class="data-table">
         <thead>
@@ -35,21 +35,21 @@
               <div class="link-warning-actions">
                 <button type="button"
                         class="btn btn-sm"
-                        hx-post="/admin/links/{{.ID}}/dismiss"
+                        hx-post="/mod/links/{{.ID}}/dismiss"
                         hx-target="#link-warn-result-{{.ID}}"
                         hx-swap="innerHTML">
                   Mark OK
                 </button>
                 <button type="button"
                         class="btn btn-sm"
-                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-post="/mod/links/{{.ID}}/rescan"
                         hx-target="#link-warn-result-{{.ID}}"
                         hx-swap="innerHTML">
                   Re-scan
                 </button>
                 <button type="button"
                         class="btn btn-sm"
-                        hx-post="/admin/links/{{.ID}}/rescan"
+                        hx-post="/mod/links/{{.ID}}/rescan"
                         hx-vals='{"full_vod":"1"}'
                         hx-target="#link-warn-result-{{.ID}}"
                         hx-swap="innerHTML">
@@ -63,7 +63,9 @@
         </tbody>
       </table>
     </div>
+    {{else}}
+    <p class="panel-copy">No link extraction warnings.</p>
+    {{end}}
   </section>
-  {{end}}
 </div>
 {{end}}

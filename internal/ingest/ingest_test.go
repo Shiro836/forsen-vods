@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
@@ -426,4 +431,246 @@ func TestLiveRecorderTokenRefreshLeadAndInFlightGrace(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatalf("expected in-flight segment context to expire after shutdown grace")
 	}
+}
+
+type fakeLiveStore struct {
+	mu      sync.Mutex
+	putErr  func(key string, call int) error
+	calls   map[string]int
+	objects map[string][]byte
+}
+
+func newFakeLiveStore(putErr func(key string, call int) error) *fakeLiveStore {
+	return &fakeLiveStore{
+		putErr:  putErr,
+		calls:   make(map[string]int),
+		objects: make(map[string][]byte),
+	}
+}
+
+func (f *fakeLiveStore) Exists(_ context.Context, key string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.objects[key]
+	return ok, nil
+}
+
+func (f *fakeLiveStore) GetSegmentIndex(_ context.Context, _ string) (*storage.SegmentIndex, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeLiveStore) PutSegmentIndex(_ context.Context, _ string, _ *storage.SegmentIndex) error {
+	return nil
+}
+
+func (f *fakeLiveStore) PutBytes(_ context.Context, key string, data []byte, _, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[key]++
+	if f.putErr != nil {
+		if err := f.putErr(key, f.calls[key]); err != nil {
+			return err
+		}
+	}
+	f.objects[key] = append([]byte(nil), data...)
+	return nil
+}
+
+func TestLiveRecorder_DiscontinuityAfterFailedSegment(t *testing.T) {
+	t.Run("marks Discontinuity=true after skipped download failure", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "seg1.ts") {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("ts-bytes"))
+		}))
+		defer srv.Close()
+
+		archiveID := uuid.New()
+		rec := &LiveRecorder{
+			cfg:        config.Defaults(),
+			store:      newFakeLiveStore(nil),
+			httpClient: srv.Client(),
+			logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			archive:    &db.Archive{ID: archiveID},
+			segIdx:     &storage.SegmentIndex{ArchiveID: archiveID.String()},
+			deduper:    NewSegmentDeduper(64),
+		}
+
+		t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		pl := &twitch.MediaPlaylist{
+			Segments: []twitch.Segment{
+				{Seq: 1, URI: "seg0.ts", URL: srv.URL + "/seg0.ts", DurationMS: 2000, ProgramDate: t0},
+				{Seq: 2, URI: "seg1.ts", URL: srv.URL + "/seg1.ts", DurationMS: 2000, ProgramDate: t0.Add(2 * time.Second)},
+				{Seq: 3, URI: "seg2.ts", URL: srv.URL + "/seg2.ts", DurationMS: 2000, ProgramDate: t0.Add(4 * time.Second)},
+			},
+		}
+
+		committed := rec.ingestPlaylistSegments(context.Background(), pl)
+		if committed != 2 {
+			t.Fatalf("committed = %d, want 2", committed)
+		}
+		if len(rec.segIdx.Segments) != 2 {
+			t.Fatalf("len(Segments) = %d, want 2", len(rec.segIdx.Segments))
+		}
+		if rec.segIdx.Segments[0].Discontinuity {
+			t.Errorf("seg 0 should have Discontinuity=false")
+		}
+		if !rec.segIdx.Segments[1].Discontinuity {
+			t.Errorf("seg after failed download MUST have Discontinuity=true")
+		}
+	})
+
+	t.Run("marks Discontinuity=true after skipped upload failure", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("ts-bytes-" + r.URL.Path))
+		}))
+		defer srv.Close()
+
+		archiveID := uuid.New()
+		failSecond := true
+		store := newFakeLiveStore(func(key string, _ int) error {
+			// Fail all retry attempts for the second upload (seq 1).
+			if failSecond && strings.HasSuffix(key, "seg_000001.ts") {
+				return errors.New("simulated minio error")
+			}
+			return nil
+		})
+
+		rec := &LiveRecorder{
+			cfg:        config.Defaults(),
+			store:      store,
+			httpClient: srv.Client(),
+			logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			archive:    &db.Archive{ID: archiveID},
+			segIdx:     &storage.SegmentIndex{ArchiveID: archiveID.String()},
+			deduper:    NewSegmentDeduper(64),
+		}
+
+		t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		// First poll: seg0 succeeds (seq 0), seg1 fails upload (seq 1 never committed).
+		pl1 := &twitch.MediaPlaylist{
+			Segments: []twitch.Segment{
+				{Seq: 1, URI: "seg0.ts", URL: srv.URL + "/seg0.ts", DurationMS: 2000, ProgramDate: t0},
+				{Seq: 2, URI: "seg1.ts", URL: srv.URL + "/seg1.ts", DurationMS: 2000, ProgramDate: t0.Add(2 * time.Second)},
+			},
+		}
+		if got := rec.ingestPlaylistSegments(context.Background(), pl1); got != 1 {
+			t.Fatalf("first poll committed = %d, want 1", got)
+		}
+
+		// MinIO recovers; next playlist delivers seg2 (seq 3).
+		failSecond = false
+		pl2 := &twitch.MediaPlaylist{
+			Segments: []twitch.Segment{
+				{Seq: 3, URI: "seg2.ts", URL: srv.URL + "/seg2.ts", DurationMS: 2000, ProgramDate: t0.Add(4 * time.Second)},
+			},
+		}
+		if got := rec.ingestPlaylistSegments(context.Background(), pl2); got != 1 {
+			t.Fatalf("second poll committed = %d, want 1", got)
+		}
+		if len(rec.segIdx.Segments) != 2 {
+			t.Fatalf("len(Segments) = %d, want 2", len(rec.segIdx.Segments))
+		}
+		if !rec.segIdx.Segments[1].Discontinuity {
+			t.Errorf("seg after failed upload MUST have Discontinuity=true")
+		}
+	})
+}
+
+func TestLiveRecorder_CurrentOffsetMS_SmoothMonotonicInterpolation(t *testing.T) {
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	rec := &LiveRecorder{
+		nowFn: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		},
+	}
+
+	// Before any segment commits, CurrentOffsetMS stays exact at 0 without drifting.
+	rec.resetOffsetClock(0)
+	advance(3 * time.Second)
+	if got := rec.CurrentOffsetMS(); got != 0 {
+		t.Fatalf("before first segment commit: CurrentOffsetMS=%d, want 0", got)
+	}
+
+	// Commit segment 0 (2000ms) -> smooth millisecond interpolation begins.
+	rec.advanceOffsetClock(2000)
+	if got := rec.CurrentOffsetMS(); got != 2000 {
+		t.Fatalf("at commit: CurrentOffsetMS=%d, want 2000", got)
+	}
+
+	advance(450 * time.Millisecond)
+	if got := rec.CurrentOffsetMS(); got != 2450 {
+		t.Fatalf("at +450ms: CurrentOffsetMS=%d, want 2450", got)
+	}
+	if exact := rec.recordedMS.Load(); exact != 2000 {
+		t.Fatalf("recordedMS must stay exact at 2000, got %d", exact)
+	}
+
+	// Simulate slow network poll (2400ms since last commit) -> offset reaches 4400ms.
+	advance(1950 * time.Millisecond)
+	if got := rec.CurrentOffsetMS(); got != 4400 {
+		t.Fatalf("at +2400ms: CurrentOffsetMS=%d, want 4400", got)
+	}
+
+	// Segment 1 (2000ms) commits at +2500ms -> recordedMS steps to 4000,
+	// but CurrentOffsetMS MUST NOT go backwards from 4400!
+	advance(100 * time.Millisecond)
+	rec.advanceOffsetClock(4000)
+	if got := rec.CurrentOffsetMS(); got != 4400 {
+		t.Fatalf("immediately after step: CurrentOffsetMS=%d, want 4400 (monotonic)", got)
+	}
+	if exact := rec.recordedMS.Load(); exact != 4000 {
+		t.Fatalf("recordedMS must stay exact at 4000, got %d", exact)
+	}
+
+	// Once wall clock catches up (+600ms -> 4600), offset resumes smooth forward progress.
+	advance(600 * time.Millisecond)
+	if got := rec.CurrentOffsetMS(); got != 4600 {
+		t.Fatalf("after catch-up +600ms: CurrentOffsetMS=%d, want 4600", got)
+	}
+
+	// Long stall (30s) must clamp interpolation at maxOffsetInterpolationMS (6000ms).
+	advance(30 * time.Second)
+	if got := rec.CurrentOffsetMS(); got != 4000+maxOffsetInterpolationMS {
+		t.Fatalf("during 30s stall: CurrentOffsetMS=%d, want %d", got, 4000+maxOffsetInterpolationMS)
+	}
+	if exact := rec.recordedMS.Load(); exact != 4000 {
+		t.Fatalf("recordedMS must still be exact at 4000, got %d", exact)
+	}
+
+	// Concurrent -race monotonicity verification.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var prev int64
+			for i := 0; i < 200; i++ {
+				cur := rec.CurrentOffsetMS()
+				if cur < prev {
+					t.Errorf("concurrent CurrentOffsetMS went backwards: %d -> %d", prev, cur)
+					return
+				}
+				prev = cur
+			}
+		}()
+	}
+	for step := 1; step <= 10; step++ {
+		advance(250 * time.Millisecond)
+		rec.advanceOffsetClock(4000 + int64(step)*2000)
+	}
+	wg.Wait()
 }

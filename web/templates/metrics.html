@@ -7,24 +7,13 @@
 <div class="page-head">
   <div>
     <h1 class="page-title">Metrics</h1>
-    <p class="page-subtitle">Archive telemetry &amp; live Grafana observability</p>
   </div>
+  {{if .GrafanaDashboardURL}}
+  <a class="btn btn-sm btn-secondary" href="{{.GrafanaDashboardURL}}" target="_blank" rel="noopener noreferrer">Open in Grafana</a>
+  {{end}}
 </div>
 
-<div id="metrics-sse-wrap"
-     hx-ext="sse"
-     sse-connect="/sse?topic=metrics">
-  {{template "metrics_strip" .}}
-</div>
-
-<section class="grafana-section" aria-labelledby="grafana-heading">
-  <div class="grafana-section-head">
-    <h2 id="grafana-heading" class="panel-title">Grafana Live Metrics</h2>
-    {{if .GrafanaDashboardURL}}
-    <a class="btn btn-sm btn-secondary" href="{{.GrafanaDashboardURL}}" target="_blank" rel="noopener noreferrer">Open in Grafana</a>
-    {{end}}
-  </div>
-
+<section class="grafana-section" aria-label="Grafana dashboard">
   {{if .GrafanaDashboardURL}}
   <div class="grafana-frame-wrap">
     <iframe id="grafana-metrics-frame"
@@ -38,7 +27,7 @@
   </div>
   {{else}}
   <div class="grafana-empty">
-    <p>Grafana public dashboard not configured yet &mdash; set <code>GRAFANA_DASHBOARD_URL</code> to embed <code>https://forsen.fun/grafana/public-dashboards/&lt;uid&gt;</code>.</p>
+    <p>Grafana dashboard is not configured yet.</p>
   </div>
   {{end}}
 </section>

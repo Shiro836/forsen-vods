@@ -78,12 +78,12 @@
           </div>
         </a>
 
-        {{if and $.User $.User.IsAdmin}}
+        {{if and $.User $.User.IsMod}}
         <button type="button"
                 class="link-card-delete"
                 title="Delete link/segment"
                 aria-label="Delete {{if $item.Title}}{{$item.Title}}{{else}}segment{{end}}"
-                hx-post="/admin/segments/{{$item.ID}}/delete"
+                hx-post="/mod/segments/{{$item.ID}}/delete"
                 hx-target="#link-card-{{$item.ID}}"
                 hx-swap="outerHTML"
                 hx-confirm="Delete this link/segment?">

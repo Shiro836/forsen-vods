@@ -20,19 +20,6 @@ const (
 	maxAPIBatchesLimit       = 100
 )
 
-type adminMetricsViewData struct {
-	Live             LiveState
-	TmpDir           string
-	TmpFreeGiB       float64
-	TmpMinFreeGiB    int
-	TmpLow           bool
-	TmpErr           bool
-	TranscodeRunning int
-	ClipsRunning     int
-	DBClipsRunning   int
-	JobsRunning      int
-}
-
 type adminBatchesViewData struct {
 	Batches          []*jobs.BatchSummary
 	HasJobController bool
@@ -52,46 +39,6 @@ type adminBatchJobsViewData struct {
 type adminBatchPageViewData struct {
 	baseViewData
 	adminBatchJobsViewData
-}
-
-func (s *Server) buildAdminMetrics(ctx context.Context) adminMetricsViewData {
-	m := adminMetricsViewData{
-		Live:             s.ingest.LiveState(),
-		TmpDir:           s.cfg.TmpDir,
-		TmpMinFreeGiB:    s.cfg.TmpMinFreeGiB,
-		TranscodeRunning: s.transcode.RunningCount(),
-	}
-	if s.cutter != nil {
-		m.ClipsRunning = s.cutter.RunningCount()
-	}
-
-	if s.quota != nil {
-		m.TmpDir = s.quota.BaseDir()
-		m.TmpMinFreeGiB = s.quota.MinFreeGiB()
-		freeGiB, err := s.quota.FreeGiB()
-		if err != nil {
-			m.TmpErr = true
-		} else {
-			m.TmpFreeGiB = freeGiB
-			m.TmpLow = freeGiB < float64(s.quota.MinFreeGiB())
-		}
-	}
-
-	if s.db != nil {
-		if _, cRun, err := s.db.CountRunningJobs(ctx); err == nil {
-			m.DBClipsRunning = cRun
-		}
-	}
-
-	if jc := s.getJobs(); jc != nil {
-		if running, err := jc.CountRunning(ctx); err == nil {
-			m.JobsRunning = running
-		} else {
-			s.logger.Warn("admin count running jobs failed", "error", err)
-		}
-	}
-
-	return m
 }
 
 func (s *Server) buildAdminBatchesView(ctx context.Context, limit int) adminBatchesViewData {
@@ -323,11 +270,6 @@ func (s *Server) handleAdminBatchJobsPartial(w http.ResponseWriter, r *http.Requ
 	}
 
 	s.renderPartial(w, "admin_batch_jobs", http.StatusOK, batchView)
-}
-
-func (s *Server) handleAdminMetricsPartial(w http.ResponseWriter, r *http.Request) {
-	view := s.buildAdminMetrics(r.Context())
-	s.renderPartial(w, "admin_metrics", http.StatusOK, view)
 }
 
 func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {

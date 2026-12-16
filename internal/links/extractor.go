@@ -31,25 +31,26 @@ const (
 	baseFrameWidth  = 1920
 	baseFrameHeight = 1080
 
-	// 1080p Forsen Chrome layout crop coordinates.
+	// 1080p Forsen Chrome layout crop coordinates (extra vertical margin avoids clipping address-bar descenders).
 	urlCropX = 154
-	urlCropY = 44
+	urlCropY = 42
 	urlCropW = 586
-	urlCropH = 28
+	urlCropH = 36
 
 	tabCropX = 68
 	tabCropY = 8
 	tabCropW = 184
 	tabCropH = 24
 
-	frameDiffThreshold        = 2.5
-	periodicOCRIntervalFrames = 15 // 15 * 2s = 30s static sanity check
-	ocrUpscaleFactor          = 3
-	maxOCRWarnsPerChunk       = 5
-	maxScanChunkDurationMS    = 30 * 60 * 1000
-	defaultNoChapterLimitMS   = 90 * 60 * 1000
-	minWarningJustChattingMS  = 10 * 60 * 1000
-	downloadConcurrency       = 6
+	frameDiffThreshold            = 2.5
+	periodicOCRIntervalFrames     = 15 // 15 * 2s = 30s static sanity check
+	ocrUpscaleFactor              = 3
+	maxOCRWarnsPerChunk           = 5
+	maxScanChunkDurationMS        = 30 * 60 * 1000
+	defaultNoChapterLimitMS       = 90 * 60 * 1000
+	minWarningJustChattingMS      = 10 * 60 * 1000
+	downloadConcurrency           = 6
+	unavailableYouTubeChannelName = "Unavailable on YouTube"
 )
 
 // ExtractResult summarizes the outcome of a VOD link extraction pass.
@@ -77,8 +78,16 @@ type Extractor struct {
 	httpClient *http.Client
 	eventBus   atomic.Pointer[events.Bus]
 
-	Resolver *YouTubeResolver
-	OCRFunc  OCRFunc
+	Resolver      *YouTubeResolver
+	OCRFunc       OCRFunc
+	SparseOCRFunc OCRFunc
+	Vision        VisionExtractor
+}
+
+// SetVisionExtractor configures an optional Vision LLM extractor for recovering full
+// YouTube title and channel metadata from captured frames of unavailable videos.
+func (e *Extractor) SetVisionExtractor(v VisionExtractor) {
+	e.Vision = v
 }
 
 // SetEventBus configures the optional in-process event bus for real-time SSE notifications.
@@ -132,11 +141,23 @@ func NewExtractor(
 		Resolver:   NewYouTubeResolver(cfg.YouTubeAPIKey, httpClient),
 	}
 	e.OCRFunc = e.defaultOCR
+	e.SparseOCRFunc = e.defaultSparseOCR
 	return e
 }
 
 func (e *Extractor) defaultOCR(ctx context.Context, imagePath string) (string, error) {
 	return RunTesseract(ctx, e.tesseractBin(), imagePath)
+}
+
+func (e *Extractor) defaultSparseOCR(ctx context.Context, imagePath string) (string, error) {
+	return RunTesseractSparse(ctx, e.tesseractBin(), imagePath)
+}
+
+func (e *Extractor) sparseOCR(ctx context.Context, imagePath string) (string, error) {
+	if e.SparseOCRFunc != nil {
+		return e.SparseOCRFunc(ctx, imagePath)
+	}
+	return e.defaultSparseOCR(ctx, imagePath)
 }
 
 func (e *Extractor) ffmpegBin() string {
@@ -156,10 +177,20 @@ func (e *Extractor) tesseractBin() string {
 // RunTesseract invokes tesseract in single-line mode (--psm 7 -l eng) on imagePath
 // and returns the trimmed recognized text.
 func RunTesseract(ctx context.Context, tesseractBin, imagePath string) (string, error) {
+	return runTesseractPSM(ctx, tesseractBin, imagePath, "7")
+}
+
+// RunTesseractSparse invokes tesseract in sparse-text mode (--psm 11 -l eng) on imagePath
+// and returns the trimmed multiline recognized text.
+func RunTesseractSparse(ctx context.Context, tesseractBin, imagePath string) (string, error) {
+	return runTesseractPSM(ctx, tesseractBin, imagePath, "11")
+}
+
+func runTesseractPSM(ctx context.Context, tesseractBin, imagePath, psm string) (string, error) {
 	if strings.TrimSpace(tesseractBin) == "" {
 		tesseractBin = "tesseract"
 	}
-	cmd := exec.CommandContext(ctx, tesseractBin, imagePath, "stdout", "--psm", "7", "-l", "eng")
+	cmd := exec.CommandContext(ctx, tesseractBin, imagePath, "stdout", "--psm", psm, "-l", "eng")
 	cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -400,6 +431,10 @@ func (e *Extractor) ExtractArchiveLinks(
 	minPresenceMS, hideMergeWindowMS := e.coalesceParams()
 	rawSegments := CoalesceObservations(allObs, minPresenceMS, hideMergeWindowMS)
 
+	fallbackCapture := func(captureCtx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error) {
+		return e.captureFrameFromIndex(captureCtx, archiveID, segIdx, offsetMS, tabTitleHint, true)
+	}
+
 	// Resolve each coalesced segment against YouTube Data API v3 / oEmbed (with homoglyph expansion).
 	resolvedLinks := make([]db.ArchiveLink, 0, len(rawSegments))
 	metaCache := make(map[string]*VideoMeta)
@@ -407,7 +442,7 @@ func (e *Extractor) ExtractArchiveLinks(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		resolved, ok := e.resolveAndMirrorSegment(ctx, archiveID, seg, metaCache)
+		resolved, ok := e.resolveAndMirrorSegment(ctx, archiveID, seg, metaCache, fallbackCapture)
 		if !ok {
 			continue
 		}
@@ -473,8 +508,34 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 	if err != nil {
 		return "", err
 	}
-	if len(segIdx.Segments) == 0 {
-		return "", fmt.Errorf("links: archive %s has no indexed segments", archiveID)
+	captured, err := e.captureFrameFromIndex(ctx, archiveID, segIdx, offsetMS, "", false)
+	if err != nil {
+		return "", err
+	}
+	return captured.ThumbnailKey, nil
+}
+
+type unavailableFallbackCapture struct {
+	ThumbnailKey string
+	FullTitle    string
+	ChannelName  string
+}
+
+type unavailableFallbackFunc func(ctx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error)
+
+func (e *Extractor) captureFrameFromIndex(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	segIdx *storage.SegmentIndex,
+	offsetMS int64,
+	tabTitleHint string,
+	extractMetadata bool,
+) (unavailableFallbackCapture, error) {
+	if e.storage == nil {
+		return unavailableFallbackCapture{}, fmt.Errorf("links: storage client is nil")
+	}
+	if segIdx == nil || len(segIdx.Segments) == 0 {
+		return unavailableFallbackCapture{}, fmt.Errorf("links: archive %s has no indexed segments", archiveID)
 	}
 
 	totalDur := segIdx.TotalDurationMS
@@ -496,21 +557,21 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 
 	if e.quota != nil {
 		if err := e.quota.RequireFree(e.cfg.TmpMinFreeGiB); err != nil {
-			return "", fmt.Errorf("links: scratch quota check failed: %w", err)
+			return unavailableFallbackCapture{}, fmt.Errorf("links: scratch quota check failed: %w", err)
 		}
 	}
 
 	thumbID := uuid.New()
 	workDir, err := e.ensureWorkDir(filepath.Join("links", "thumb-"+thumbID.String()))
 	if err != nil {
-		return "", err
+		return unavailableFallbackCapture{}, err
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
 	seg := segIdx.Segments[firstIdx]
 	playlistPath, err := e.prepareLocalPlaylist(ctx, workDir, segIdx, []storage.SegmentEntry{seg})
 	if err != nil {
-		return "", fmt.Errorf("links: prepare single-segment playlist: %w", err)
+		return unavailableFallbackCapture{}, fmt.Errorf("links: prepare single-segment playlist: %w", err)
 	}
 
 	relMS := offsetMS - seg.StartMS
@@ -521,10 +582,11 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 		relMS = seg.DurationMS - 500
 	}
 
+	ssArg := fmt.Sprintf("%.3f", float64(relMS)/1000.0)
 	outJPG := filepath.Join(workDir, "thumb.jpg")
 	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-ss", fmt.Sprintf("%.3f", float64(relMS)/1000.0),
+		"-ss", ssArg,
 		"-allowed_extensions", "ALL",
 		"-i", playlistPath,
 		"-frames:v", "1",
@@ -535,14 +597,126 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 		outJPG,
 	}
 	if err := runFFmpegCommand(ctx, e.ffmpegBin(), args); err != nil {
-		return "", fmt.Errorf("links: capture frame thumbnail ffmpeg failed: %w", err)
+		return unavailableFallbackCapture{}, fmt.Errorf("links: capture frame thumbnail ffmpeg failed: %w", err)
 	}
 
 	key := fmt.Sprintf("archives/%s/links/custom_%s.jpg", archiveID.String(), thumbID.String())
 	if _, err := e.storage.PutFile(ctx, key, outJPG, "image/jpeg"); err != nil {
-		return "", fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
+		return unavailableFallbackCapture{}, fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
 	}
-	return key, nil
+
+	res := unavailableFallbackCapture{ThumbnailKey: key}
+	if !extractMetadata {
+		return res, nil
+	}
+
+	// Unavailable-video metadata recovery (never runs for live YouTube videos or manual captures):
+	// 1. Try Vision LLM first on a native-resolution browser-region JPEG (x=0..1280 scaled).
+	// 2. Otherwise fall back to sparse Tesseract OCR (--psm 11) on the lower page body
+	//    (x=0..1280 scaled, y=160..frameHeight) matched against Chrome's truncated tabTitleHint.
+	var visionFrameJPEG []byte
+	if e.Vision != nil {
+		visionJPG := filepath.Join(workDir, "vision.jpg")
+		visionArgs := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", ssArg,
+			"-allowed_extensions", "ALL",
+			"-i", playlistPath,
+			"-frames:v", "1",
+			"-an", "-sn", "-dn",
+			"-vf", "crop=trunc(iw*1280/1920):ih:0:0",
+			"-q:v", "3",
+			"-update", "1",
+			visionJPG,
+		}
+		if err := runFFmpegCommand(ctx, e.ffmpegBin(), visionArgs); err != nil {
+			e.logger.Warn("links failed to capture vision fallback frame",
+				"archive_id", archiveID,
+				"offset_ms", offsetMS,
+				"error", err,
+			)
+		} else if data, readErr := os.ReadFile(visionJPG); readErr != nil {
+			e.logger.Warn("links failed to read vision fallback frame",
+				"archive_id", archiveID,
+				"offset_ms", offsetMS,
+				"error", readErr,
+			)
+		} else {
+			visionFrameJPEG = data
+		}
+	}
+
+	fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, func() (string, error) {
+		bodyPNG := filepath.Join(workDir, "body.png")
+		bodyArgs := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-ss", ssArg,
+			"-allowed_extensions", "ALL",
+			"-i", playlistPath,
+			"-frames:v", "1",
+			"-an", "-sn", "-dn",
+			"-vf", "crop=trunc(iw*1280/1920):ih-trunc(ih*160/1080):0:trunc(ih*160/1080),format=gray",
+			"-update", "1",
+			bodyPNG,
+		}
+		if err := runFFmpegCommand(ctx, e.ffmpegBin(), bodyArgs); err != nil {
+			return "", err
+		}
+		return bodyPNG, nil
+	}, tabTitleHint)
+
+	res.FullTitle = fullTitle
+	res.ChannelName = channelName
+	return res, nil
+}
+
+// recoverUnavailableMetaFromFrame attempts Vision LLM extraction first (when configured)
+// and falls back to sparse Tesseract OCR (--psm 11) matched against tabTitleHint.
+func (e *Extractor) recoverUnavailableMetaFromFrame(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	offsetMS int64,
+	visionFrameJPEG []byte,
+	prepareBodyPNG func() (string, error),
+	tabTitleHint string,
+) (fullTitle string, channelName string) {
+	if e.Vision != nil && len(visionFrameJPEG) > 0 {
+		vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
+		if err != nil {
+			e.logger.Warn("links vision metadata extraction failed; falling back to sparse ocr",
+				"archive_id", archiveID,
+				"offset_ms", offsetMS,
+				"error", err,
+			)
+		} else if vMeta != nil && vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
+			return strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
+		}
+	}
+
+	cleanHint := cleanTabTitleHint(tabTitleHint)
+	if len([]rune(strings.TrimRight(cleanHint, ".… "))) < 8 || prepareBodyPNG == nil {
+		return "", ""
+	}
+
+	bodyPNG, err := prepareBodyPNG()
+	if err != nil {
+		e.logger.Warn("links failed to capture sparse ocr body crop",
+			"archive_id", archiveID,
+			"offset_ms", offsetMS,
+			"error", err,
+		)
+		return "", ""
+	}
+	sparseText, err := e.sparseOCR(ctx, bodyPNG)
+	if err != nil {
+		e.logger.Warn("links sparse ocr failed",
+			"archive_id", archiveID,
+			"offset_ms", offsetMS,
+			"error", err,
+		)
+		return "", ""
+	}
+	return matchFullTitleFromSparseOCR(tabTitleHint, sparseText), ""
 }
 
 // ResolveYouTubeLink parses a manually supplied YouTube URL (or 11-char video ID),
@@ -674,25 +848,30 @@ func (e *Extractor) coalesceParams() (minPresenceMS, hideMergeWindowMS int64) {
 
 // resolveAndMirrorSegment resolves a coalesced RawSegment via YouTubeResolver (using metaCache),
 // mirrors its thumbnail to MinIO, and builds a ready-to-persist db.ArchiveLink.
+// When YouTube confirms no live metadata (removed, private, unavailable, or age-restricted),
+// reliably observed segments fall back to an OCR/Vision-derived ArchiveLink (optionally capturing
+// a VOD frame thumbnail and full title/channel via fallbackCapture) rather than being dropped.
 // Shared cleanly by both offline ExtractArchiveLinks and live LiveSession.
 func (e *Extractor) resolveAndMirrorSegment(
 	ctx context.Context,
 	archiveID uuid.UUID,
 	seg RawSegment,
 	metaCache map[string]*VideoMeta,
+	fallbackCapture unavailableFallbackFunc,
 ) (db.ArchiveLink, bool) {
 	if e.Resolver == nil {
 		return db.ArchiveLink{}, false
 	}
-	cacheKey := seg.YouTubeID + "\x00" + seg.TabTitleHint
+	rawID := strings.TrimSpace(seg.YouTubeID)
+	cacheKey := rawID + "\x00" + seg.TabTitleHint
 	meta, cached := metaCache[cacheKey]
 	if !cached {
 		var resolveErr error
-		meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, seg.YouTubeID, seg.TabTitleHint)
+		meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, rawID, seg.TabTitleHint)
 		if resolveErr != nil {
 			e.logger.Warn("links youtube resolve failed",
 				"archive_id", archiveID,
-				"raw_id", seg.YouTubeID,
+				"raw_id", rawID,
 				"error", resolveErr,
 			)
 			return db.ArchiveLink{}, false
@@ -702,7 +881,74 @@ func (e *Extractor) resolveAndMirrorSegment(
 		}
 	}
 	if meta == nil {
-		return db.ArchiveLink{}, false
+		if !IsValidYouTubeID(rawID) {
+			return db.ArchiveLink{}, false
+		}
+		minPresenceMS, _ := e.coalesceParams()
+		effectiveWatchedMS := seg.WatchedMS
+		if effectiveWatchedMS <= 0 && seg.EndMS > seg.StartMS {
+			effectiveWatchedMS = seg.EndMS - seg.StartMS
+		}
+		cleanTitle := cleanTabTitleHint(seg.TabTitleHint)
+		if cleanTitle == "" && seg.Observations < 2 && effectiveWatchedMS < minPresenceMS {
+			return db.ArchiveLink{}, false
+		}
+
+		title := cleanTitle
+		channelName := unavailableYouTubeChannelName
+		var thumbKey string
+		if fallbackCapture != nil {
+			spanMS := seg.EndMS - seg.StartMS
+			if spanMS < 0 {
+				spanMS = 0
+			}
+			captureOffsetMS := seg.StartMS + min(int64(5000), spanMS/2)
+			captured, capErr := fallbackCapture(ctx, captureOffsetMS, seg.TabTitleHint)
+			if capErr != nil {
+				e.logger.Warn("links failed to capture fallback frame thumbnail",
+					"archive_id", archiveID,
+					"youtube_id", rawID,
+					"offset_ms", captureOffsetMS,
+					"error", capErr,
+				)
+			} else {
+				thumbKey = captured.ThumbnailKey
+				if recovered := strings.TrimSpace(captured.FullTitle); recovered != "" {
+					title = recovered
+				}
+				if ch := strings.TrimSpace(captured.ChannelName); ch != "" {
+					channelName = ch
+				}
+			}
+		}
+		if title == "" {
+			title = fmt.Sprintf("YouTube Video (%s)", rawID)
+		}
+
+		e.logger.Info("persisted unavailable YouTube link using OCR fallback",
+			"archive_id", archiveID,
+			"youtube_id", rawID,
+			"title", title,
+			"channel_name", channelName,
+			"start_ms", seg.StartMS,
+			"watched_ms", seg.WatchedMS,
+			"thumbnail_key", thumbKey,
+		)
+
+		return db.ArchiveLink{
+			ArchiveID:    archiveID,
+			Kind:         db.LinkKindYouTube,
+			Source:       db.LinkSourceAuto,
+			YouTubeID:    rawID,
+			URL:          "https://www.youtube.com/watch?v=" + rawID,
+			Title:        title,
+			ChannelName:  channelName,
+			ThumbnailKey: thumbKey,
+			StartMS:      seg.StartMS,
+			EndMS:        seg.EndMS,
+			WatchedMS:    seg.WatchedMS,
+			YTStartSec:   seg.YTStartSec,
+		}, true
 	}
 
 	var thumbKey string

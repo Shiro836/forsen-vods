@@ -15,8 +15,11 @@
     <div class="watch-topbar-links">
       <a class="watch-nav-link" href="/links">Links</a>
       <a class="watch-nav-link" href="/clips">Clips</a>
+      {{if and .User .User.IsMod}}
+      <a class="watch-nav-link" href="/mod">Mod Page</a>
+      {{end}}
       {{if and .User .User.IsAdmin}}
-      <a class="watch-nav-link" href="/admin">Admin</a>
+      <a class="watch-nav-link" href="/admin">Admin Page</a>
       {{end}}
     </div>
   </div>
@@ -216,17 +219,17 @@
       </section>
       {{end}}
 
-      <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading"{{if and (eq (len .Links) 0) (not (and .User .User.IsAdmin))}} hidden{{end}}>
+      <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading"{{if and (eq (len .Links) 0) (not (and .User .User.IsMod))}} hidden{{end}}>
         {{template "vod_links" .}}
 
-        {{if and .User .User.IsAdmin}}
+        {{if and .User .User.IsMod}}
         <details class="panel-details">
           <summary>+ Add Custom Segment</summary>
           <form id="vod-add-segment-form"
                 class="segment-add-form"
-                action="/admin/segments"
+                action="/mod/segments"
                 method="POST"
-                hx-post="/admin/segments"
+                hx-post="/mod/segments"
                 hx-target="#vod-add-segment-result"
                 hx-swap="innerHTML">
             <input type="hidden" name="archive_id" value="{{.Archive.ID}}">
@@ -440,6 +443,7 @@
 {{end}}
 
 {{define "scripts_extra"}}
+<script type="module" src="/static/js/player_core.js?v={{.AssetVersion}}"></script>
 <script type="module" src="/static/js/player.js?v={{.AssetVersion}}"></script>
 <script type="module" src="/static/js/cutter.js?v={{.AssetVersion}}"></script>
 <script type="module" src="/static/js/chat.js?v={{.AssetVersion}}"></script>

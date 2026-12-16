@@ -261,7 +261,7 @@ func (s *LiveSession) run() {
 }
 
 func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegment) {
-	resolved, ok := s.extractor.resolveAndMirrorSegment(ctx, s.archiveID, seg, s.metaCache)
+	resolved, ok := s.extractor.resolveAndMirrorSegment(ctx, s.archiveID, seg, s.metaCache, nil)
 	if !ok {
 		return
 	}

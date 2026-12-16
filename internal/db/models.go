@@ -65,6 +65,38 @@ const (
 	LinksScanFailed    = "failed"
 )
 
+// Permission roles and statuses.
+const (
+	RoleMod   = "mod"
+	RoleAdmin = "admin"
+
+	PermissionStatusGranted = "granted"
+	PermissionStatusDenied  = "denied"
+)
+
+// User represents a Twitch account that has signed into BAJ VODS.
+type User struct {
+	ID           uuid.UUID `json:"id"`
+	TwitchUserID string    `json:"twitch_user_id"`
+	TwitchLogin  string    `json:"twitch_login"`
+	DisplayName  string    `json:"display_name"`
+	AvatarURL    string    `json:"avatar_url"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// PermissionEntry represents a DB-backed role grant or denial keyed by Twitch user ID.
+type PermissionEntry struct {
+	ID           uuid.UUID `json:"id"`
+	TwitchUserID string    `json:"twitch_user_id"`
+	TwitchLogin  string    `json:"twitch_login"`
+	Role         string    `json:"role"`
+	Status       string    `json:"status"`
+	GrantedBy    string    `json:"granted_by"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 // MutedSegment represents a muted audio range within a Twitch VOD.
 type MutedSegment struct {
 	OffsetMS   int64 `json:"offset_ms"`

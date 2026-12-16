@@ -103,12 +103,11 @@ type clipStatusViewData struct {
 
 type adminViewData struct {
 	baseViewData
-	Metrics        adminMetricsViewData
+	Permissions    permissionsViewData
 	BatchesView    adminBatchesViewData
 	Batches        []*jobs.BatchSummary
 	RecentArchives []db.ArchiveSummary
 	FailedArchives []db.ArchiveSummary
-	LinkWarnings   []db.Archive
 	HasPipeline    bool
 }
 
@@ -687,18 +686,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	user := s.currentUser(r)
 
-	metrics := s.buildAdminMetrics(ctx)
 	batchesView := s.buildAdminBatchesView(ctx, defaultAdminBatchesLimit)
 
 	view := adminViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
 			ActiveNav:    "admin",
-			Live:         metrics.Live,
-			User:         s.currentUser(r),
+			Live:         s.ingest.LiveState(),
+			User:         user,
 		},
-		Metrics:     metrics,
+		Permissions: s.buildPermissionsView(ctx, user, nil),
 		BatchesView: batchesView,
 		Batches:     batchesView.Batches,
 		HasPipeline: s.getPipeline() != nil,
@@ -718,28 +717,9 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		}); err == nil && failed != nil {
 			view.FailedArchives = failed.Items
 		}
-		if warnings, err := s.db.ListArchivesWithLinkWarnings(ctx, 20); err == nil {
-			view.LinkWarnings = warnings
-		} else {
-			s.logger.Warn("admin list link warnings failed", "error", err)
-		}
 	}
 
 	s.renderPage(w, "admin", http.StatusOK, view)
-}
-
-func (s *Server) handleAdminLinkWarningsPartial(w http.ResponseWriter, r *http.Request) {
-	var warnings []db.Archive
-	if s.db != nil {
-		if fetched, err := s.db.ListArchivesWithLinkWarnings(r.Context(), 20); err == nil {
-			warnings = fetched
-		} else {
-			s.logger.Warn("admin link warnings partial query failed", "error", err)
-		}
-	}
-	s.renderPartial(w, "admin_link_warnings", http.StatusOK, adminViewData{
-		LinkWarnings: warnings,
-	})
 }
 
 func (s *Server) handleAdminFailedArchivesPartial(w http.ResponseWriter, r *http.Request) {

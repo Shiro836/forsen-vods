@@ -35,10 +35,7 @@ type Config struct {
 	PublicBaseURL       string
 	LogLevel            string
 	AutoMigrate         bool
-	SessionSecret     string
-	AdminTwitchLogins []string
-	AdminUsername     string
-	AdminPassword     string
+	SessionSecret       string
 
 	// PostgreSQL 17
 	DatabaseURL string
@@ -123,6 +120,9 @@ type Config struct {
 	LinksExtractEnabled     bool
 	LinksHideMergeWindowSec int
 	LinksMinPresenceSec     int
+	VisionLLMURL            string
+	VisionLLMModel          string
+	VisionLLMAPIKey         string
 
 	// External Binaries
 	FFmpegBin  string
@@ -139,8 +139,6 @@ func Defaults() Config {
 		PublicBaseURL:           "https://vods.forsen.fun",
 		LogLevel:                "info",
 		AutoMigrate:             true,
-		AdminTwitchLogins:       []string{"shirogopher"},
-		AdminUsername:           "admin",
 		DBMaxConns:              20,
 		DBMinConns:              2,
 		MinIOEndpoint:           "127.0.0.1:9000",
@@ -335,19 +333,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getStr("LOG_LEVEL", &cfg.LogLevel)
 	getBool("AUTO_MIGRATE", &cfg.AutoMigrate)
 	getStr("SESSION_SECRET", &cfg.SessionSecret)
-	if rawAdmins, ok := lookup("ADMIN_TWITCH_LOGINS"); ok && strings.TrimSpace(rawAdmins) != "" {
-		parts := strings.Split(rawAdmins, ",")
-		admins := make([]string, 0, len(parts))
-		for _, p := range parts {
-			p = strings.ToLower(strings.TrimSpace(p))
-			if p != "" {
-				admins = append(admins, p)
-			}
-		}
-		cfg.AdminTwitchLogins = admins
-	}
-	getStr("ADMIN_USERNAME", &cfg.AdminUsername)
-	getStr("ADMIN_PASSWORD", &cfg.AdminPassword)
 
 	// PostgreSQL 17
 	getStr("DATABASE_URL", &cfg.DatabaseURL)
@@ -432,6 +417,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	getBool("LINKS_EXTRACT_ENABLED", &cfg.LinksExtractEnabled)
 	getInt("LINKS_HIDE_MERGE_WINDOW_SEC", &cfg.LinksHideMergeWindowSec)
 	getInt("LINKS_MIN_PRESENCE_SEC", &cfg.LinksMinPresenceSec)
+	getStr("VISION_LLM_URL", &cfg.VisionLLMURL)
+	getStr("VISION_LLM_MODEL", &cfg.VisionLLMModel)
+	getStr("VISION_LLM_API_KEY", &cfg.VisionLLMAPIKey)
 
 	// External Binaries
 	getStr("FFMPEG_BIN", &cfg.FFmpegBin)
@@ -702,9 +690,6 @@ func (c Config) Validate(mode Mode) error {
 					errs = append(errs, fmt.Sprintf("GRAFANA_DASHBOARD_URL scheme must be http or https, got %q", u.Scheme))
 				}
 			}
-		}
-		if len(c.AdminTwitchLogins) == 0 {
-			errs = append(errs, "ADMIN_TWITCH_LOGINS must contain at least one Twitch login")
 		}
 		validateDB()
 		validateMinIO()

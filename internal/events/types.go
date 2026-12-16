@@ -7,6 +7,7 @@ const (
 	TopicClips    = "clips"
 	TopicArchives = "archives"
 	TopicLinks    = "links"
+	TopicChat     = "chat"
 	TopicMetrics  = "metrics"
 )
 
@@ -21,6 +22,7 @@ const (
 	ClipStatusChanged = "clip.status_changed"
 	ArchiveUpdated    = "archive.updated"
 	LinksUpdated      = "links.updated"
+	ChatMessages      = "chat.messages"
 	MetricsUpdated    = "metrics.updated"
 )
 

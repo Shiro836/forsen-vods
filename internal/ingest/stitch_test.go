@@ -216,9 +216,9 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 			"-t", "2",
 			"-c", "copy", "-mpegts_copyts", "0", "-f", "mpegts", segPath,
 		)
-		durSec, hasVideo, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, segPath)
-		if err != nil || !hasVideo {
-			t.Fatalf("probe live seg %d: dur=%v hasVideo=%v err=%v", i, durSec, hasVideo, err)
+		durSec, hasVideo, hasAudio, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, segPath)
+		if err != nil || !hasVideo || !hasAudio {
+			t.Fatalf("probe live seg %d: dur=%v hasVideo=%v hasAudio=%v err=%v", i, durSec, hasVideo, hasAudio, err)
 		}
 		info, _ := os.Stat(segPath)
 		liveEntries[i] = storage.SegmentEntry{
@@ -268,7 +268,7 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 	if err := os.WriteFile(stitch0Path, vod0Bytes, 0o600); err != nil {
 		t.Fatalf("write stitch_000000.ts: %v", err)
 	}
-	vod0DurSec, _, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, stitch0Path)
+	vod0DurSec, _, _, err := probeSegmentVideoAndDuration(ctx, ffprobeBin, stitch0Path)
 	if err != nil {
 		t.Fatalf("probe stitch_000000.ts: %v", err)
 	}
@@ -399,6 +399,96 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 
 	t.Logf("Verified stitched 1080p60 HLS playlist: duration=%.3fs (index=%dms), boundary_trim=%dms",
 		totalDurSec, idx.TotalDurationMS, stitch1DurMS)
+}
+
+func TestTrimMPEGTSStreamCopy_RejectsVideoOnlySegment(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not found in PATH")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	videoOnlyTS := filepath.Join(tmpDir, "video_only.ts")
+	runFFmpeg(t, ctx, ffmpegBin,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=4",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+		"-an", "-f", "mpegts", videoOnlyTS,
+	)
+
+	outTS := filepath.Join(tmpDir, "trimmed_video_only.ts")
+	_, trimErr := TrimMPEGTSStreamCopy(ctx, ffmpegBin, ffprobeBin, videoOnlyTS, outTS, 0, 3.0)
+	if trimErr == nil {
+		t.Fatalf("expected TrimMPEGTSStreamCopy to reject video-only segment")
+	}
+	if !strings.Contains(trimErr.Error(), "no valid audio stream") {
+		t.Fatalf("expected 'no valid audio stream' error, got: %v", trimErr)
+	}
+	if _, statErr := os.Stat(outTS); !os.IsNotExist(statErr) {
+		t.Fatalf("expected rejected output file %q to be cleaned up", outTS)
+	}
+}
+
+func TestRebuildStitchedTimeline_TrimmedAndUntrimmedSeams(t *testing.T) {
+	combined := []timelineEntry{
+		// Prefix gap: 2 untrimmed VOD segments followed by 1 trimmed boundary segment
+		{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
+		{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
+		{entry: storage.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 4_000, Bytes: 50}, isVOD: true, isTrimmed: true},
+		// Live span (2 segments)
+		{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 2_000, Bytes: 30, Muted: true}, isVOD: false},
+		{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
+		// Middle gap: trimmed start -> untrimmed middle -> trimmed end
+		{entry: storage.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 5_000, Bytes: 60}, isVOD: true, isTrimmed: true},
+		{entry: storage.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 10_000, Bytes: 100}, isVOD: true, isTrimmed: false},
+		{entry: storage.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
+		// Adjacent trimmed segment (e.g. two short boundary trims)
+		{entry: storage.SegmentEntry{Key: "stitch_000006.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
+		// Live tail
+		{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
+	}
+
+	rebuilt, totalDurMS, totalBytes := rebuildStitchedTimeline(combined)
+	if len(rebuilt) != len(combined) {
+		t.Fatalf("len(rebuilt)=%d, want %d", len(rebuilt), len(combined))
+	}
+	if totalDurMS != 51_000 || totalBytes != 580 {
+		t.Fatalf("totals=(%dms, %d bytes), want (51000ms, 580 bytes)", totalDurMS, totalBytes)
+	}
+
+	wantDiscont := []bool{
+		false, // 0: first segment
+		false, // 1: untrimmed VOD -> untrimmed VOD
+		true,  // 2: untrimmed VOD -> trimmed VOD (PTS reset!)
+		true,  // 3: trimmed VOD -> live
+		false, // 4: live -> live
+		true,  // 5: live -> trimmed VOD
+		true,  // 6: trimmed VOD -> untrimmed VOD (PTS jump!)
+		true,  // 7: untrimmed VOD -> trimmed VOD (PTS reset!)
+		true,  // 8: trimmed VOD -> trimmed VOD (both PTS reset!)
+		true,  // 9: trimmed VOD -> live
+	}
+	for i, want := range wantDiscont {
+		if rebuilt[i].Discontinuity != want {
+			t.Errorf("seg %d (%s): Discontinuity=%v, want %v", i, rebuilt[i].Key, rebuilt[i].Discontinuity, want)
+		}
+		if rebuilt[i].Seq != i {
+			t.Errorf("seg %d: Seq=%d, want %d", i, rebuilt[i].Seq, i)
+		}
+	}
+	if rebuilt[3].Muted {
+		t.Errorf("live segment 3 must always have Muted=false")
+	}
+	if !rebuilt[0].Muted || !rebuilt[1].Muted {
+		t.Errorf("VOD segments 0,1 must preserve Muted=true")
+	}
 }
 
 func runFFmpeg(t *testing.T, ctx context.Context, bin string, args ...string) {

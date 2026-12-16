@@ -42,7 +42,15 @@ const (
 	gracefulShutdownTimeout  = 10 * time.Second
 	finalizeTimeout          = 30 * time.Second
 	adRefusalBackoff         = 5 * time.Second
+	maxOffsetInterpolationMS = 6000
 )
+
+type liveSegmentStore interface {
+	Exists(ctx context.Context, key string) (bool, error)
+	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
+	PutSegmentIndex(ctx context.Context, key string, idx *storage.SegmentIndex) error
+	PutBytes(ctx context.Context, key string, data []byte, contentType string, cacheControl string) error
+}
 
 // httpStatusError represents a non-2xx HTTP response returned when fetching HLS playlists or segments.
 type httpStatusError struct {
@@ -99,7 +107,7 @@ type LiveRunResult struct {
 type LiveRecorder struct {
 	cfg                 config.Config
 	db                  *db.Store
-	store               *storage.Client
+	store               liveSegmentStore
 	gql                 *twitch.GQLClient
 	httpClient          *http.Client
 	logger              *slog.Logger
@@ -110,15 +118,21 @@ type LiveRecorder struct {
 	stopChatFn       func(context.Context) int
 
 	// Atomic / concurrency-safe state read by chat.OffsetClock and LiveSnapshot.
-	recordedMS    atomic.Int64
-	hasAdWarning  atomic.Bool
-	stateMu       sync.RWMutex
-	state         string
-	onStateChange func(string)
-	gameMu        sync.RWMutex
-	currentGame   string
-	liveLinkMu    sync.Mutex
-	liveLinks     LiveLinkSession
+	// recordedMS always stays exact (sum of committed HLS segment durations);
+	// CurrentOffsetMS interpolates smoothly between segment commits using clockMu.
+	recordedMS          atomic.Int64
+	clockMu             sync.Mutex
+	lastSegmentWallTime time.Time
+	lastReturnedOffset  int64
+	nowFn               func() time.Time
+	hasAdWarning        atomic.Bool
+	stateMu             sync.RWMutex
+	state               string
+	onStateChange       func(string)
+	gameMu              sync.RWMutex
+	currentGame         string
+	liveLinkMu          sync.Mutex
+	liveLinks           LiveLinkSession
 
 	// Recording session state (owned by Prepare/Run goroutine after Prepare returns).
 	archive                *db.Archive
@@ -171,10 +185,57 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 	}, nil
 }
 
-// CurrentOffsetMS returns the authoritative committed video recording duration in milliseconds.
-// It implements chat.OffsetClock and advances ONLY after each segment is durably committed to MinIO.
+func (r *LiveRecorder) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *LiveRecorder) resetOffsetClock(baseMS int64) {
+	r.recordedMS.Store(baseMS)
+	r.clockMu.Lock()
+	r.lastSegmentWallTime = time.Time{}
+	r.lastReturnedOffset = baseMS
+	r.clockMu.Unlock()
+}
+
+func (r *LiveRecorder) advanceOffsetClock(totalMS int64) {
+	now := r.now()
+	r.recordedMS.Store(totalMS)
+	r.clockMu.Lock()
+	r.lastSegmentWallTime = now
+	r.clockMu.Unlock()
+}
+
+// CurrentOffsetMS returns a smooth, monotonically non-decreasing playback offset in
+// milliseconds for live chat, chapter, and viewer timestamping. It advances from the
+// authoritative committed recordedMS with bounded wall-clock interpolation between
+// segment uploads so chat timestamps never clump onto 2-6s segment boundaries, while
+// recordedMS itself remains exact for HLS duration accounting.
 func (r *LiveRecorder) CurrentOffsetMS() int64 {
-	return r.recordedMS.Load()
+	baseMS := r.recordedMS.Load()
+
+	r.clockMu.Lock()
+	defer r.clockMu.Unlock()
+
+	offset := baseMS
+	if !r.lastSegmentWallTime.IsZero() {
+		elapsedMS := r.now().Sub(r.lastSegmentWallTime).Milliseconds()
+		if elapsedMS < 0 {
+			elapsedMS = 0
+		} else if elapsedMS > maxOffsetInterpolationMS {
+			elapsedMS = maxOffsetInterpolationMS
+		}
+		offset = baseMS + elapsedMS
+	}
+
+	if offset < r.lastReturnedOffset {
+		offset = r.lastReturnedOffset
+	} else {
+		r.lastReturnedOffset = offset
+	}
+	return offset
 }
 
 // State returns the current recorder state ("offline", "recording", or "grace_period").
@@ -386,7 +447,7 @@ func (r *LiveRecorder) Prepare(ctx context.Context) (*db.Archive, error) {
 	}
 	r.nextSeq = 0
 	r.sourceSizeBytes = 0
-	r.recordedMS.Store(0)
+	r.resetOffsetClock(0)
 	r.setState(StateRecording)
 
 	r.logger.Info("started live archive capture",
@@ -415,7 +476,7 @@ func (r *LiveRecorder) loadResumeSegmentIndex(ctx context.Context, archive *db.A
 			FPS:       sanitizeFPS(archive.FPS),
 			Segments:  []storage.SegmentEntry{},
 		}
-		r.recordedMS.Store(archive.DurationMS)
+		r.resetOffsetClock(archive.DurationMS)
 		r.sourceSizeBytes = archive.SourceSizeBytes
 		r.nextSeq = 0
 		r.forceNextDiscontinuity = false
@@ -451,7 +512,7 @@ func (r *LiveRecorder) loadResumeSegmentIndex(ctx context.Context, archive *db.A
 	}
 
 	r.segIdx = idx
-	r.recordedMS.Store(idx.TotalDurationMS)
+	r.resetOffsetClock(idx.TotalDurationMS)
 	r.sourceSizeBytes = totalBytes
 	r.nextSeq = maxSeq + 1
 	r.forceNextDiscontinuity = len(idx.Segments) > 0
@@ -814,6 +875,9 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 				"seq", seg.Seq,
 				"uri", seg.URI,
 			)
+			if len(r.segIdx.Segments) > 0 {
+				r.forceNextDiscontinuity = true
+			}
 			continue
 		}
 		if r.deduper.IsDuplicate(seg) {
@@ -831,6 +895,9 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 				"url", seg.URL,
 				"err", err,
 			)
+			if len(r.segIdx.Segments) > 0 {
+				r.forceNextDiscontinuity = true
+			}
 			var statusErr *httpStatusError
 			if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusForbidden || statusErr.StatusCode == http.StatusUnauthorized) {
 				// Force immediate token refresh on next tick.
@@ -850,6 +917,9 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 				"key", segKey,
 				"err", err,
 			)
+			if len(r.segIdx.Segments) > 0 {
+				r.forceNextDiscontinuity = true
+			}
 			continue
 		}
 		cancelSeg()
@@ -884,7 +954,7 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 		r.segIdx.TotalDurationMS = startMS + durMS
 		r.sourceSizeBytes += int64(len(data))
 		r.nextSeq++
-		r.recordedMS.Store(r.segIdx.TotalDurationMS)
+		r.advanceOffsetClock(r.segIdx.TotalDurationMS)
 		if sess := r.getLiveLinkSession(); sess != nil {
 			sess.OnSegment(startMS, durMS, data, r.CurrentGameName())
 		}

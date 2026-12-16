@@ -36,8 +36,9 @@ var (
 	reWatchURL  = regexp.MustCompile(`(?i)(?:https?://)?(?:(?:www|m|music)\.)?youtube\.com/watch\?([^\s"'<>#]+)`)
 	reShortBe   = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?youtu\.be/([A-Za-z0-9_-]+)(?:\?([^\s"'<>#]+))?`)
 	reShortsURL = regexp.MustCompile(`(?i)(?:https?://)?(?:(?:www|m)\.)?youtube\.com/shorts/([A-Za-z0-9_-]+)(?:\?([^\s"'<>#]+))?`)
-	reISODur    = regexp.MustCompile(`(?i)^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
-	reYTTimestamp = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$`)
+	reISODur             = regexp.MustCompile(`(?i)^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
+	reYTTimestamp        = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$`)
+	reTrailingYouTubeTab = regexp.MustCompile(`(?i)\s*[-–—]\s*(?:y(?:o(?:u(?:t(?:u(?:b(?:e)?)?)?)?)?)?)?(?:\.{1,3}|…)?\s*$`)
 )
 
 // IsValidYouTubeID reports whether id is a valid 11-character Base64URL YouTube video ID.
@@ -68,8 +69,8 @@ func ParseYouTubeURL(raw string) (videoID string, ytStartSec int, ok bool) {
 
 	if m := reWatchURL.FindStringSubmatch(raw); len(m) >= 2 {
 		params := parseQueryLenient(m[1])
-		id := params["v"]
-		if !IsValidYouTubeID(id) {
+		id, valid := normalizeYouTubeCandidateID(params["v"])
+		if !valid {
 			return "", 0, false
 		}
 		startSec := parseYouTubeTimestamp(params["t"])
@@ -80,8 +81,8 @@ func ParseYouTubeURL(raw string) (videoID string, ytStartSec int, ok bool) {
 	}
 
 	if m := reShortBe.FindStringSubmatch(raw); len(m) >= 2 {
-		id := m[1]
-		if !IsValidYouTubeID(id) {
+		id, valid := normalizeYouTubeCandidateID(m[1])
+		if !valid {
 			return "", 0, false
 		}
 		var startSec int
@@ -96,8 +97,8 @@ func ParseYouTubeURL(raw string) (videoID string, ytStartSec int, ok bool) {
 	}
 
 	if m := reShortsURL.FindStringSubmatch(raw); len(m) >= 2 {
-		id := m[1]
-		if !IsValidYouTubeID(id) {
+		id, valid := normalizeYouTubeCandidateID(m[1])
+		if !valid {
 			return "", 0, false
 		}
 		var startSec int
@@ -112,6 +113,30 @@ func ParseYouTubeURL(raw string) (videoID string, ytStartSec int, ok bool) {
 	}
 
 	return "", 0, false
+}
+
+// normalizeYouTubeCandidateID validates an 11-char YouTube ID and recovers common
+// 1-char -> 2-char OCR glyph splits ("m" -> "rn", "w" -> "vv", "W" -> "VV")
+// when OCR stretches an 11-char ID into 12 characters.
+func normalizeYouTubeCandidateID(id string) (string, bool) {
+	if IsValidYouTubeID(id) {
+		return id, true
+	}
+	if len(id) == 12 {
+		for _, pair := range [][2]string{
+			{"rn", "m"},
+			{"vv", "w"},
+			{"VV", "W"},
+		} {
+			if strings.Contains(id, pair[0]) {
+				collapsed := strings.Replace(id, pair[0], pair[1], 1)
+				if IsValidYouTubeID(collapsed) {
+					return collapsed, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func parseQueryLenient(q string) map[string]string {
@@ -174,7 +199,7 @@ func parseYouTubeTimestamp(raw string) int {
 // ExpandHomoglyphs generates OCR homoglyph candidate variants for rawID in
 // Hamming-distance order (original rawID always at index 0, then 1-char flips,
 // then 2-char flips, etc.), capped at maxCandidates (default 50).
-// Confusable groups: {'I','l','1'} and {'O','0'}.
+// Confusable groups: {'I','l','1'} and {'0','O','Q','o'}.
 func ExpandHomoglyphs(rawID string, maxCandidates int) []string {
 	if rawID == "" {
 		return nil
@@ -243,10 +268,159 @@ func homoglyphAlternatives(c byte) []byte {
 		return []byte{'I', '1'}
 	case '1':
 		return []byte{'I', 'l'}
-	case 'O':
-		return []byte{'0'}
 	case '0':
-		return []byte{'O'}
+		return []byte{'O', 'Q', 'o'}
+	case 'O':
+		return []byte{'0', 'Q', 'o'}
+	case 'Q':
+		return []byte{'0', 'O', 'o'}
+	case 'o':
+		return []byte{'0', 'O', 'Q'}
+	default:
+		return nil
+	}
+}
+
+// ExpandSecondaryOCRVariants generates second-stage OCR recovery candidates for rawID
+// using single-position same-shape case/glyph flips (and, if batch capacity remains,
+// 1-primary + 1-secondary pairs), capped at maxCandidates (default 50).
+// Intended strictly for batched YouTube Data API v3 calls (<=50 IDs in 1 API unit)
+// when primary homoglyph resolution returns 0 matches.
+func ExpandSecondaryOCRVariants(rawID string, maxCandidates int) []string {
+	if rawID == "" {
+		return nil
+	}
+	if maxCandidates <= 0 {
+		maxCandidates = defaultMaxCandidates
+	}
+
+	seen := map[string]struct{}{rawID: {}}
+	out := make([]string, 0, min(maxCandidates, 32))
+	buf := []byte(rawID)
+
+	// Stage 2A: single-position same-shape case/glyph flips (Hamming distance 1).
+	for i := 0; i < len(rawID) && len(out) < maxCandidates; i++ {
+		alts := secondaryOCRAlternatives(rawID[i])
+		if len(alts) == 0 {
+			continue
+		}
+		orig := buf[i]
+		for _, alt := range alts {
+			buf[i] = alt
+			cand := string(buf)
+			if _, dup := seen[cand]; !dup {
+				seen[cand] = struct{}{}
+				out = append(out, cand)
+				if len(out) >= maxCandidates {
+					break
+				}
+			}
+		}
+		buf[i] = orig
+	}
+
+	// Stage 2B: if batch slots remain, pair 1 primary homoglyph flip with 1 secondary flip
+	// at a distinct position so simultaneous OCR errors (e.g. 'U'->'u' + '0'->'Q') resolve
+	// within the same single 50-ID API v3 request.
+	for i := 0; i < len(rawID) && len(out) < maxCandidates; i++ {
+		pAlts := homoglyphAlternatives(rawID[i])
+		if len(pAlts) == 0 {
+			continue
+		}
+		origI := buf[i]
+		for _, pAlt := range pAlts {
+			buf[i] = pAlt
+			for j := 0; j < len(rawID) && len(out) < maxCandidates; j++ {
+				if j == i {
+					continue
+				}
+				sAlts := secondaryOCRAlternatives(rawID[j])
+				if len(sAlts) == 0 {
+					continue
+				}
+				origJ := buf[j]
+				for _, sAlt := range sAlts {
+					buf[j] = sAlt
+					cand := string(buf)
+					if _, dup := seen[cand]; !dup {
+						seen[cand] = struct{}{}
+						out = append(out, cand)
+						if len(out) >= maxCandidates {
+							break
+						}
+					}
+				}
+				buf[j] = origJ
+			}
+		}
+		buf[i] = origI
+	}
+
+	return out
+}
+
+func secondaryOCRAlternatives(c byte) []byte {
+	switch c {
+	case 'c':
+		return []byte{'C'}
+	case 'C':
+		return []byte{'c'}
+	case 'u':
+		return []byte{'U'}
+	case 'U':
+		return []byte{'u'}
+	case 'p':
+		return []byte{'P'}
+	case 'P':
+		return []byte{'p'}
+	case 'v':
+		return []byte{'V'}
+	case 'V':
+		return []byte{'v'}
+	case 'w':
+		return []byte{'W'}
+	case 'W':
+		return []byte{'w'}
+	case 's':
+		return []byte{'S', '5'}
+	case 'S':
+		return []byte{'s', '5'}
+	case '5':
+		return []byte{'S', 's'}
+	case 'x':
+		return []byte{'X'}
+	case 'X':
+		return []byte{'x'}
+	case 'z':
+		return []byte{'Z', '2'}
+	case 'Z':
+		return []byte{'z', '2'}
+	case '2':
+		return []byte{'Z', 'z'}
+	case 'k':
+		return []byte{'K'}
+	case 'K':
+		return []byte{'k'}
+	case 'j':
+		return []byte{'J'}
+	case 'J':
+		return []byte{'j'}
+	case 'i':
+		return []byte{'l', 'I', '1'}
+	case 'l', 'I', '1':
+		return []byte{'i'}
+	case '8':
+		return []byte{'B'}
+	case 'B':
+		return []byte{'8'}
+	case '6':
+		return []byte{'G'}
+	case 'G':
+		return []byte{'6'}
+	case 'n':
+		return []byte{'h'}
+	case 'h':
+		return []byte{'n'}
 	default:
 		return nil
 	}
@@ -376,15 +550,19 @@ func (r *YouTubeResolver) ResolveBatch(ctx context.Context, candidateIDs []strin
 }
 
 // ResolveCandidateGroup expands OCR homoglyphs for rawID (up to 50 candidates) and resolves
-// the matching YouTube video. When multiple candidates exist, tabTitleHint is used to pick
-// the best title match. Returns (nil, nil) if no candidate matches an existing video.
+// the matching YouTube video. When apiKey is configured and primary homoglyphs return 0 matches,
+// a single batched second-stage probe tests single-position same-shape case/glyph flips (<=50 IDs).
+// When multiple candidates exist, tabTitleHint is used to pick the best title match.
+// Returns (nil, nil) if no candidate matches an existing video.
 func (r *YouTubeResolver) ResolveCandidateGroup(ctx context.Context, rawID string, tabTitleHint string) (*VideoMeta, error) {
-	candidates := ExpandHomoglyphs(strings.TrimSpace(rawID), defaultMaxCandidates)
+	rawID = strings.TrimSpace(rawID)
+	candidates := ExpandHomoglyphs(rawID, defaultMaxCandidates)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 
-	// Fast path for keyless oEmbed: probe in Hamming-distance order and stop at the first valid match.
+	// Fast path for keyless oEmbed: probe primary homoglyphs in Hamming-distance order
+	// and stop at the first valid match (never spam oEmbed with secondary variants).
 	if r.apiKey == "" {
 		var firstErr error
 		for _, id := range candidates {
@@ -408,22 +586,58 @@ func (r *YouTubeResolver) ResolveCandidateGroup(ctx context.Context, rawID strin
 		return nil, nil
 	}
 
-	// Batched YouTube Data API v3 path: resolves all <=50 candidates in a single API call.
+	// Stage 1: Batched YouTube Data API v3 path resolves all <=50 primary candidates in 1 API call.
 	matched, err := r.ResolveBatch(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	if len(matched) > 0 {
+		return pickBestCandidateMatch(candidates, matched, tabTitleHint), nil
+	}
+
+	// Stage 2 (API v3 only): single-edit same-shape case/glyph flips in 1 extra batched call (<=50 IDs).
+	seen := make(map[string]struct{}, len(candidates))
+	for _, id := range candidates {
+		seen[id] = struct{}{}
+	}
+	rawSecondary := ExpandSecondaryOCRVariants(rawID, defaultMaxCandidates)
+	secondary := make([]string, 0, len(rawSecondary))
+	for _, id := range rawSecondary {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		secondary = append(secondary, id)
+		if len(secondary) >= defaultMaxCandidates {
+			break
+		}
+	}
+	if len(secondary) == 0 {
+		return nil, nil
+	}
+
+	matched, err = r.ResolveBatch(ctx, secondary)
 	if err != nil {
 		return nil, err
 	}
 	if len(matched) == 0 {
 		return nil, nil
 	}
+	return pickBestCandidateMatch(secondary, matched, tabTitleHint), nil
+}
+
+func pickBestCandidateMatch(candidates []string, matched map[string]VideoMeta, tabTitleHint string) *VideoMeta {
+	if len(matched) == 0 {
+		return nil
+	}
 	if len(matched) == 1 {
 		for _, meta := range matched {
 			cp := meta
-			return &cp, nil
+			return &cp
 		}
 	}
 
-	// Multiple homoglyph candidates exist on YouTube; score against tabTitleHint,
+	// Multiple candidates exist on YouTube; score against tabTitleHint,
 	// breaking ties by candidate order (smallest Hamming distance from rawID).
 	var (
 		bestMeta  VideoMeta
@@ -443,9 +657,9 @@ func (r *YouTubeResolver) ResolveCandidateGroup(ctx context.Context, rawID strin
 		}
 	}
 	if !hasBest {
-		return nil, nil
+		return nil
 	}
-	return &bestMeta, nil
+	return &bestMeta
 }
 
 type ytVideosResponse struct {
@@ -675,4 +889,114 @@ func normalizeAlphaNum(s string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// cleanTabTitleHint strips Chrome's trailing " - YouTube" / " - You..." suffix and
+// normalizes whitespace from an OCR-extracted browser tab title. Returns "" when
+// no meaningful video title text remains.
+func cleanTabTitleHint(raw string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSpace(reTrailingYouTubeTab.ReplaceAllString(s, ""))
+	if s == "" || strings.EqualFold(s, "youtube") || normalizeAlphaNum(s) == "" {
+		return ""
+	}
+	return s
+}
+
+func compactAlphaNum(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// matchFullTitleFromSparseOCR searches multiline sparse OCR text (tesseract --psm 11)
+// from the lower browser page body for the full untruncated video title matching Chrome's
+// truncated tabTitleHint. Falls back cleanly to the cleaned tabHint if no longer match exists.
+func matchFullTitleFromSparseOCR(tabHint string, sparseOCR string) string {
+	cleanHint := cleanTabTitleHint(tabHint)
+	if cleanHint == "" {
+		return ""
+	}
+
+	baseHint := strings.TrimRight(cleanHint, ".… ")
+	baseHintRuneLen := len([]rune(baseHint))
+	if baseHintRuneLen < 8 {
+		return cleanHint
+	}
+
+	hintRunes := []rune(compactAlphaNum(baseHint))
+	if len(hintRunes) < 8 {
+		return cleanHint
+	}
+
+	var (
+		bestLine     string
+		bestAligned  int
+		bestPrefix   int
+		bestCleanLen int
+	)
+
+	for _, rawLine := range strings.Split(sparseOCR, "\n") {
+		cleanLine := strings.Join(strings.Fields(strings.TrimSpace(rawLine)), " ")
+		if cleanLine == "" {
+			continue
+		}
+		lineRuneLen := len([]rune(cleanLine))
+		if lineRuneLen <= baseHintRuneLen || lineRuneLen > 120 {
+			continue
+		}
+
+		lineRunes := []rune(compactAlphaNum(cleanLine))
+		if len(lineRunes) < len(hintRunes)-2 {
+			continue
+		}
+
+		compareLen := min(len(hintRunes), len(lineRunes))
+		prefixLen := 0
+		for prefixLen < compareLen && hintRunes[prefixLen] == lineRunes[prefixLen] {
+			prefixLen++
+		}
+
+		alignedHits := 0
+		for i := 0; i < compareLen; i++ {
+			if hintRunes[i] == lineRunes[i] {
+				alignedHits++
+			}
+		}
+
+		prefixRatio := float64(prefixLen) / float64(len(hintRunes))
+		alignedRatio := float64(alignedHits) / float64(len(hintRunes))
+
+		// Accept either a strong contiguous prefix (>=8 alnum chars and >=70% of tabHint,
+		// tolerating Chrome's right-edge fade-out glitches on the last 1-2 chars) or high
+		// positional agreement (>=85% over >=12 alnum chars) for a single mid-string OCR glitch.
+		matched := (prefixLen >= 8 && prefixRatio >= 0.70) ||
+			(len(hintRunes) >= 12 && prefixLen >= 4 && alignedRatio >= 0.85)
+		if !matched {
+			continue
+		}
+
+		if bestLine == "" ||
+			alignedHits > bestAligned ||
+			(alignedHits == bestAligned && prefixLen > bestPrefix) ||
+			(alignedHits == bestAligned && prefixLen == bestPrefix && lineRuneLen > bestCleanLen) {
+			bestLine = cleanLine
+			bestAligned = alignedHits
+			bestPrefix = prefixLen
+			bestCleanLen = lineRuneLen
+		}
+	}
+
+	if bestLine != "" {
+		return bestLine
+	}
+	return cleanHint
 }

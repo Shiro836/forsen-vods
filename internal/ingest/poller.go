@@ -468,7 +468,7 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 		"reason": "recording_started",
 	})
 
-	chatRec, err := chat.NewLiveRecorder(chat.LiveRecorderConfig{
+	chatCfg := chat.LiveRecorderConfig{
 		ArchiveID:     archive.ID,
 		ChannelLogin:  m.cfg.TwitchChannelLogin,
 		BroadcasterID: broadcasterID,
@@ -480,7 +480,11 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 		Store:         m.store,
 		Mirror:        m.emoteMirror,
 		Logger:        m.logger,
-	})
+	}
+	if bus := m.eventBus.Load(); bus != nil {
+		chatCfg.Events = bus
+	}
+	chatRec, err := chat.NewLiveRecorder(chatCfg)
 	if err != nil {
 		if resumeArchive == nil {
 			failCtx, cancelFail := context.WithTimeout(context.Background(), 5*time.Second)

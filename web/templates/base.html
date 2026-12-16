@@ -19,47 +19,48 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header id="header" class="site-header">
-    <div class="header-inner">
-      <div class="header-left">
+    <div class="header-container">
+      <div class="header-inner">
         <a class="brand" href="/" aria-label="BAJ VODS home">
           <img src="/static/img/logo.png?v={{.AssetVersion}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
-          <span class="brand-text">BAJ VODS</span>
+          <div class="brand-text">BAJ VODS</div>
         </a>
-      </div>
 
-      <div class="header-right">
-        {{if not .User}}
-        <a class="btn-1 btn-header-nav{{if eq .ActiveNav "metrics"}} is-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
-        {{end}}
+        <div class="header-right">
+          <div class="header-icons">
+            <div class="theme-switch-wrap">
+              <button title="Switch Theme" id="light_switch" type="button" class="btn-1 theme-toggle">
+                <svg class="theme-icon-light" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path fill="currentColor" d="M7 0h2v2H7zM12.88 1.637l1.414 1.415-1.415 1.413-1.413-1.414zM14 7h2v2h-2zM12.95 14.433l-1.414-1.413 1.413-1.415 1.415 1.414zM7 14h2v2H7zM2.98 14.364l-1.413-1.415 1.414-1.414 1.414 1.415zM0 7h2v2H0zM3.05 1.706 4.463 3.12 3.05 4.535 1.636 3.12z"/>
+                  <path fill="currentColor" d="M8 4C5.8 4 4 5.8 4 8s1.8 4 4 4 4-1.8 4-4-1.8-4-4-4Z"/>
+                </svg>
+                <svg class="theme-icon-dark" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path fill="currentColor" d="M6.2 1C3.2 1.8 1 4.6 1 7.9 1 11.8 4.2 15 8.1 15c3.3 0 6-2.2 6.9-5.2C9.7 11.2 4.8 6.3 6.2 1Z"/>
+                  <path fill="currentColor" d="M12.5 5a.625.625 0 0 1-.625-.625 1.252 1.252 0 0 0-1.25-1.25.625.625 0 1 1 0-1.25 1.252 1.252 0 0 0 1.25-1.25.625.625 0 1 1 1.25 0c.001.69.56 1.249 1.25 1.25a.625.625 0 1 1 0 1.25c-.69.001-1.249.56-1.25 1.25A.625.625 0 0 1 12.5 5Z"/>
+                </svg>
+                <span class="sr-only">Switch Theme</span>
+              </button>
+            </div>
+            <a title="GitHub" aria-label="GitHub" class="btn-1 header-github-link" target="_blank" rel="noopener noreferrer" href="https://github.com/Shiro836/forsen-vods">
+              <svg width="16" height="16" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path d="M10 0a10 10 0 0 0-3.16 19.49c.5.1.68-.22.68-.48l-.01-1.7c-2.78.6-3.37-1.34-3.37-1.34-.46-1.16-1.11-1.47-1.11-1.47-.9-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.1-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.1.39-1.99 1.03-2.69a3.6 3.6 0 0 1 .1-2.64s.84-.27 2.75 1.02a9.58 9.58 0 0 1 5 0c1.91-1.3 2.75-1.02 2.75-1.02.55 1.37.2 2.4.1 2.64.64.7 1.03 1.6 1.03 2.69 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85l-.01 2.75c0 .26.18.58.69.48A10 10 0 0 0 10 0"/>
+              </svg>
+            </a>
+          </div>
 
-        <button id="light_switch" type="button" class="btn-1 theme-toggle">
-          <span class="theme-opt theme-opt-to-light">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4"/>
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-            </svg>
-            <span class="sr-only">Switch to light theme</span>
-          </span>
-          <span class="theme-opt theme-opt-to-dark">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-            </svg>
-            <span class="sr-only">Switch to dark theme</span>
-          </span>
-        </button>
-
-        {{if .User}}
-        <form method="post" action="/auth/logout" class="logout-form">
-          <button type="submit" class="btn-1 btn-header-logout">
-            <svg viewBox="0 0 18 16" width="18" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M1 8h11m0 0L8 4m4 4-4 4m4-11h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-3"/>
-            </svg>
-            <span class="logout-label">Logout</span>
-          </button>
-        </form>
-        {{else if ne .ActiveNav "login"}}
-        <a class="btn-1 btn-header-nav" href="/login">Login</a>
-        {{end}}
+          {{if .User}}
+          <form method="post" action="/auth/logout" class="logout-form">
+            <button id="logout" type="submit" class="btn-1 btn-header-logout">
+              <svg width="16" height="16" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 18 16" aria-hidden="true">
+                <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M1 8h11m0 0L8 4m4 4-4 4m4-11h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-3"/>
+              </svg>
+              <span class="logout-label">Logout</span>
+            </button>
+          </form>
+          {{else if ne .ActiveNav "login"}}
+          <a class="btn-1 btn-header-login" href="/login">Login</a>
+          {{end}}
+        </div>
       </div>
     </div>
   </header>
@@ -67,35 +68,56 @@
   {{block "shell" .}}
   {{if .User}}
   <div id="content" class="app-shell">
-    <nav id="tabs" class="side-tabs" aria-label="Primary">
-      <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
-      <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
-      <a class="side-tab{{if eq .ActiveNav "clips"}} tab-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a>
-      <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
-      {{if .User.IsAdmin}}
-      <div class="side-tabs-section">
-        <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a>
-      </div>
-      {{end}}
-    </nav>
+    <div class="app-shell-inner">
+      <nav id="tabs" class="side-tabs" aria-label="Primary">
+        <div class="side-tab-item">
+          <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
+        </div>
+        <div class="side-tab-item">
+          <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
+        </div>
+        <div class="side-tab-item">
+          <a class="side-tab{{if eq .ActiveNav "clips"}} tab-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a>
+        </div>
+        <div class="side-tab-item">
+          <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
+        </div>
+        {{if .User.IsMod}}
+        <div class="side-tabs-section">
+          <div class="side-tab-item">
+            <a class="side-tab{{if eq .ActiveNav "mod"}} tab-active{{end}}" href="/mod"{{if eq .ActiveNav "mod"}} aria-current="page"{{end}}>Mod Page</a>
+          </div>
+        </div>
+        {{end}}
+        {{if .User.IsAdmin}}
+        <div class="side-tabs-section">
+          <div class="side-tab-item">
+            <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
+          </div>
+        </div>
+        {{end}}
+      </nav>
 
-    <main id="main-content" class="tab-content">
-      <div id="live-banner-slot"
-           hx-ext="sse"
-           sse-connect="/sse?topic=live"
-           hx-get="/partials/live-banner"
-           hx-trigger="load, sse:live.state_changed, sse:live.telemetry"
-           hx-swap="innerHTML"
-           aria-live="polite">
-        {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
-      </div>
+      <main id="main-content" class="tab-content">
+        <div id="live-banner-slot"
+             hx-ext="sse"
+             sse-connect="/sse?topic=live"
+             hx-get="/partials/live-banner"
+             hx-trigger="load, sse:live.state_changed, sse:live.telemetry"
+             hx-swap="innerHTML"
+             aria-live="polite">
+          {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
+        </div>
+        {{block "content" .}}{{end}}
+      </main>
+    </div>
+  </div>
+  {{else}}
+  <div id="content" class="unauth-content-wrap">
+    <main id="main-content" class="{{block "unauth_shell_class" .}}centered-shell{{end}}">
       {{block "content" .}}{{end}}
     </main>
   </div>
-  {{else}}
-  <main id="main-content" class="{{block "unauth_shell_class" .}}centered-shell{{end}}">
-    {{block "content" .}}{{end}}
-  </main>
   {{end}}
   {{end}}
 
