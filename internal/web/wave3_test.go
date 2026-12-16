@@ -331,6 +331,18 @@ func TestSecurityCSRFCSPHSTSAndErrorPages(t *testing.T) {
 	if rr := makeClipPost("vods.forsen.fun", "same-origin", "https://vods.forsen.fun", ""); rr.Code != http.StatusOK {
 		t.Errorf("same-origin POST /clips = %d, want 200", rr.Code)
 	}
+	// Same-origin form POST with Origin: null (e.g. privacy extension / cached no-referrer) passes
+	if rr := makeClipPost("vods.forsen.fun", "same-origin", "null", ""); rr.Code != http.StatusOK {
+		t.Errorf("same-origin Origin:null POST /clips = %d, want 200", rr.Code)
+	}
+	// Origin: null WITHOUT same-origin Sec-Fetch-Site rejected 403
+	if rr := makeClipPost("vods.forsen.fun", "", "null", ""); rr.Code != http.StatusForbidden {
+		t.Errorf("unverified Origin:null POST /clips = %d, want 403", rr.Code)
+	}
+	// Same-site (subdomain) Sec-Fetch-Site rejected 403
+	if rr := makeClipPost("vods.forsen.fun", "same-site", "null", ""); rr.Code != http.StatusForbidden {
+		t.Errorf("same-site Sec-Fetch-Site POST = %d, want 403", rr.Code)
+	}
 	// Cross-site Sec-Fetch-Site rejected 403
 	if rr := makeClipPost("vods.forsen.fun", "cross-site", "https://vods.forsen.fun", ""); rr.Code != http.StatusForbidden {
 		t.Errorf("cross-site Sec-Fetch-Site POST = %d, want 403", rr.Code)

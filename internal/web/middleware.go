@@ -56,7 +56,7 @@ func (s *Server) buildCSPHeader() string {
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", s.cspHeader)
 		if s.cookieSecure() {
@@ -124,6 +124,11 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			if origin != "" {
+				// Privacy extensions or cached no-referrer pages send Origin: null on same-origin
+				// HTML form POSTs alongside browser-enforced Sec-Fetch-Site: same-origin.
+				if strings.EqualFold(origin, "null") && (secFetchSite == "same-origin" || secFetchSite == "none") {
+					break
+				}
 				if !originAllowed(origin, r.Host) {
 					http.Error(w, "Forbidden: origin mismatch", http.StatusForbidden)
 					return
