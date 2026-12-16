@@ -16,7 +16,6 @@ import (
 const (
 	defaultArchivesPerPage = 24
 	maxViewerChartPoints   = 120
-	recentClipsLimit       = 50
 	vodRecentClipsLimit    = 10
 )
 

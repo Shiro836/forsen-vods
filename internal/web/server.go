@@ -163,7 +163,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /vods", s.optionalUser(http.HandlerFunc(s.handleIndex)))
 	mux.Handle("GET /links", s.optionalUser(http.HandlerFunc(s.handleLinks)))
 	mux.Handle("GET /vod/{id}", s.optionalUser(http.HandlerFunc(s.handleVODWatch)))
-	mux.Handle("GET /clips", s.optionalUser(http.HandlerFunc(s.handleListClips)))
 	mux.Handle("GET /metrics", s.optionalUser(http.HandlerFunc(s.handleMetrics)))
 	mux.Handle("GET /vod/{id}/partials/links", s.optionalUser(http.HandlerFunc(s.handleVODLinksPartial)))
 
@@ -176,7 +175,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /clips/{id}", s.handleClipStatus)
 	mux.HandleFunc("GET /clips/{id}/download", s.handleClipDownload)
 	mux.HandleFunc("GET /partials/live-banner", s.handleLiveBanner)
-	mux.HandleFunc("GET /partials/clips-table", s.handleClipsTablePartial)
 	mux.HandleFunc("GET /media/{key...}", s.handleMedia)
 	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", s.handleVODChatChunk)
 

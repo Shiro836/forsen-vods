@@ -1225,14 +1225,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Errorf("unexpected vod-config payload: %+v", parsedCfg)
 	}
 
-	// 4. Clips page
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, authedGet("/clips"))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Recent Clips") {
-		t.Fatalf("GET /clips failed: status=%d", rec.Code)
-	}
-
-	// 5. Clip status partials: queued listens on page's single SSE (no nested sse-connect or polling), ready stops trigger & shows download
+	// 4. Clip status partials: queued listens on page's single SSE (no nested sse-connect or polling), ready stops trigger & shows download
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/clips/"+clipQueuedID.String()))
 	queuedBody := rec.Body.String()
@@ -1261,14 +1254,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Errorf("failed clip partial should omit sse-connect and render error message: %s", rec.Body.String())
 	}
 
-	// 5b. Clips table partial
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, authedGet("/partials/clips-table"))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="clips-table-panel"`) {
-		t.Errorf("GET /partials/clips-table failed: status=%d", rec.Code)
-	}
-
-	// 6. POST /clips
+	// 5. POST /clips
 	form := url.Values{
 		"archive_id": {archID.String()},
 		"start_ms":   {"10000"},
@@ -2783,11 +2769,6 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 			path:   "/links",
 			cookie: viewerCookie,
 			wants:  []string{`sse-connect="/sse?topic=live,links"`, `hx-trigger="sse:links.updated delay:250ms"`, `id="links-current-page"`},
-		},
-		{
-			path:   "/clips",
-			cookie: viewerCookie,
-			wants:  []string{`sse-connect="/sse?topic=live,clips"`, `hx-trigger="sse:clip.status_changed delay:200ms"`},
 		},
 		{
 			path:   "/vod/" + archID.String(),

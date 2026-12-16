@@ -87,7 +87,6 @@ type ArchiveDB interface {
 	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
 	ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]db.ViewerSample, error)
 	GetViewerSampleStats(ctx context.Context, archiveID uuid.UUID) (peak int, avg int, err error)
-	ListRecentClips(ctx context.Context, limit int) ([]db.ClipWithArchive, error)
 	ListClipsByArchive(ctx context.Context, archiveID uuid.UUID, limit int) ([]db.Clip, error)
 	CountActiveClipsByUser(ctx context.Context, createdBy string) (int, error)
 	GetClip(ctx context.Context, id uuid.UUID) (*db.Clip, error)

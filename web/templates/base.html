@@ -82,9 +82,6 @@
         <div class="side-tab-item">
           <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
         </div>
-        <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "clips"}} tab-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a>
-        </div>
         {{if and .User (or .User.IsMod .User.IsAdmin)}}
         <div class="side-tabs-section">
           <div class="side-tab-item">

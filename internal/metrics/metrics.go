@@ -139,8 +139,7 @@ func NormalizeRoute(path string) string {
 		"/admin/partials/batches",
 		"/admin/partials/permissions",
 		"/admin/partials/failed-archives",
-		"/partials/live-banner",
-		"/partials/clips-table":
+		"/partials/live-banner":
 		return path
 	}
 

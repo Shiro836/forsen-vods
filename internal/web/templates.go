@@ -91,12 +91,6 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/vod_clips.html",
 			"templates/vod.html",
 		},
-		"clips": {
-			"templates/base.html",
-			"templates/partials/live_banner.html",
-			"templates/partials/clips_table.html",
-			"templates/clips.html",
-		},
 		"metrics": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
@@ -141,7 +135,6 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"links_grid":            "templates/partials/links_grid.html",
 		"live_banner":           "templates/partials/live_banner.html",
 		"clip_status":           "templates/partials/clip_status.html",
-		"clips_table":           "templates/partials/clips_table.html",
 		"vod_header":            "templates/partials/vod_header.html",
 		"vod_chapters":          "templates/partials/vod_chapters.html",
 		"vod_links":             "templates/partials/vod_links.html",

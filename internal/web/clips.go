@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,17 +13,6 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
-
-type clipListItem struct {
-	Job          db.Clip
-	ArchiveTitle string
-}
-
-type clipsViewData struct {
-	baseViewData
-	Clips              []clipListItem
-	ClipRetentionHours int
-}
 
 type clipStatusViewData struct {
 	Job   *db.Clip
@@ -109,72 +97,6 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPartial(w, "clip_status", http.StatusOK, clipStatusViewData{Job: clip})
-}
-
-func (s *Server) loadClipListItems(ctx context.Context) ([]clipListItem, error) {
-	clips, err := s.db.ListRecentClips(ctx, recentClipsLimit)
-	if err != nil {
-		return nil, err
-	}
-
-	items := make([]clipListItem, 0, len(clips))
-	for _, c := range clips {
-		items = append(items, clipListItem{
-			Job:          c.Clip,
-			ArchiveTitle: c.ArchiveTitle,
-		})
-	}
-	return items, nil
-}
-
-func (s *Server) handleListClips(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		s.renderError(w, r, http.StatusServiceUnavailable, "Service Unavailable", "Database is currently unavailable.")
-		return
-	}
-
-	items, err := s.loadClipListItems(r.Context())
-	if err != nil {
-		s.logger.Error("list recent clips failed", "error", err)
-		s.renderError(w, r, http.StatusInternalServerError, "Internal Server Error", "Failed to load recent clips.")
-		return
-	}
-
-	retentionHours := s.cfg.ClipRetentionHours
-	if retentionHours <= 0 {
-		retentionHours = 24
-	}
-
-	view := clipsViewData{
-		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ActiveNav:    "clips",
-			Live:         s.ingest.LiveState(),
-			User:         s.currentUser(r),
-		},
-		Clips:              items,
-		ClipRetentionHours: retentionHours,
-	}
-
-	s.renderPage(w, "clips", http.StatusOK, view)
-}
-
-func (s *Server) handleClipsTablePartial(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	items, err := s.loadClipListItems(r.Context())
-	if err != nil {
-		s.logger.Error("list recent clips partial failed", "error", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	s.renderPartial(w, "clips_table", http.StatusOK, clipsViewData{
-		Clips: items,
-	})
 }
 
 func (s *Server) handleClipStatus(w http.ResponseWriter, r *http.Request) {

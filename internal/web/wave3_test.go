@@ -48,7 +48,6 @@ func TestPublicViewingAndLoginToClipMatrix(t *testing.T) {
 		"/",
 		"/vods",
 		"/links",
-		"/clips",
 		"/metrics",
 		"/vod/" + archID.String(),
 		"/vod/" + archID.String() + "/partials/header",
@@ -58,7 +57,6 @@ func TestPublicViewingAndLoginToClipMatrix(t *testing.T) {
 		"/clips/" + clipReadyID.String(),
 		"/clips/" + clipReadyID.String() + "/download",
 		"/partials/live-banner",
-		"/partials/clips-table",
 		"/media/archives/" + archID.String() + "/thumbs/poster.webp",
 		"/vod/" + archID.String() + "/chat/0",
 	}
