@@ -8,6 +8,7 @@ description: "Decision-making, verification, live serv2 operations, port hygiene
 - **Act when you have access:** Do not hand the user chores you can execute directly (deploying to `serv2`, reloading Nginx, checking `nvidia-smi`, inspecting Postgres). Still confirm before genuinely destructive actions.
 - **Never take UX shortcuts or fake verification:** Do not degrade quality/UX to dodge a technical issue — measure encoders, pipelines, or caching to solve it properly. Never claim something works based on a partial sub-check or synthetic stand-in when the real path can be tested; report clearly what is verified vs. unverified.
 - **Finish the actual outcome:** Building or deploying is not "done" until the live outcome is verified (e.g. `systemctl is-active`, `/api/health`, live `nvidia-smi dmon`, real extracted links in DB, SSE `: connected`).
+- **Always keep `STATE.md` current:** Before wrapping up any deploy, feature, bug fix, or infra/product change, update `STATE.md` so the deployed commit, live archive/DB/service counts, architecture decisions, and deferred plans strictly reflect current production ground truth (never leave stale commit SHAs, old archive counts, or outdated behavior in `STATE.md`).
 
 ## Live `serv2` Operations & Safety
 - **Verify live state first:** Notes can go stale fast. Before stating which service owns a port, what is running on GPUs, or what state an archive/job is in, inspect live ground truth (`systemctl`, `ss -tlnp`, `nvidia-smi`, `psql SELECT`, `journalctl`). Update `STATE.md` if you find stale info.
