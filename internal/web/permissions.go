@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -22,6 +23,7 @@ type modViewData struct {
 	baseViewData
 	LinkWarnings        []db.Archive
 	RecentArchives      []db.ArchiveSummary
+	SelectedArchiveID   string
 	GrafanaDashboardURL string
 	HasPipeline         bool
 }
@@ -51,6 +53,25 @@ func (s *Server) buildPermissionsView(ctx context.Context, user *SessionUser, no
 	return view
 }
 
+func (s *Server) publishPermissionsUpdated(targetUserID, role, action string) {
+	if s.eventBus == nil {
+		return
+	}
+	var scope map[string]string
+	if strings.TrimSpace(targetUserID) != "" {
+		scope = map[string]string{"user_id": targetUserID}
+	}
+	s.eventBus.Publish(events.TopicPermissions, events.Event{
+		Type:  events.PermissionsUpdated,
+		Scope: scope,
+		Data: map[string]any{
+			"user_id": targetUserID,
+			"role":    role,
+			"action":  action,
+		},
+	})
+}
+
 func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	view := modViewData{
@@ -60,18 +81,19 @@ func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
+		SelectedArchiveID:   strings.TrimSpace(r.URL.Query().Get("archive_id")),
 		GrafanaDashboardURL: s.safeGrafanaDashboardURL(),
-		HasPipeline:         s.getPipeline() != nil,
+		HasPipeline:         s.pipeline != nil,
 	}
 
 	if s.db != nil {
 		if recent, err := s.db.ListArchives(ctx, db.ArchiveFilter{
 			Page:    1,
-			PerPage: 20,
+			PerPage: adminArchiveDropdownLimit,
 		}); err == nil && recent != nil {
 			view.RecentArchives = recent.Items
 		}
-		if warnings, err := s.db.ListArchivesWithLinkWarnings(ctx, 20); err == nil {
+		if warnings, err := s.db.ListArchivesWithLinkWarnings(ctx, 50); err == nil {
 			view.LinkWarnings = warnings
 		} else {
 			s.logger.Warn("mod list link warnings failed", "error", err)
@@ -84,7 +106,7 @@ func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleModLinkWarningsPartial(w http.ResponseWriter, r *http.Request) {
 	var warnings []db.Archive
 	if s.db != nil {
-		if fetched, err := s.db.ListArchivesWithLinkWarnings(r.Context(), 20); err == nil {
+		if fetched, err := s.db.ListArchivesWithLinkWarnings(r.Context(), 50); err == nil {
 			warnings = fetched
 		} else {
 			s.logger.Warn("mod link warnings partial query failed", "error", err)
@@ -144,8 +166,7 @@ func (s *Server) handleAdminGrantPermission(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	resolver := s.getTwitchUsers()
-	if resolver == nil {
+	if s.twitchUsers == nil {
 		s.renderPermissionsResult(w, r, http.StatusServiceUnavailable, adminNoticeViewData{
 			IsError: true,
 			Message: "Twitch API user lookup is unavailable.",
@@ -153,7 +174,7 @@ func (s *Server) handleAdminGrantPermission(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	twUser, err := resolver.GetUserByLogin(r.Context(), login)
+	twUser, err := s.twitchUsers.GetUserByLogin(r.Context(), login)
 	if err != nil {
 		if errors.Is(err, twitch.ErrNotFound) {
 			s.renderPermissionsResult(w, r, http.StatusNotFound, adminNoticeViewData{
@@ -165,7 +186,7 @@ func (s *Server) handleAdminGrantPermission(w http.ResponseWriter, r *http.Reque
 		s.logger.Error("resolve twitch user for grant failed", "login", login, "role", role, "error", err)
 		s.renderPermissionsResult(w, r, http.StatusBadGateway, adminNoticeViewData{
 			IsError: true,
-			Message: "Failed to resolve Twitch user: " + err.Error(),
+			Message: "Failed to resolve Twitch user. Please try again.",
 		})
 		return
 	}
@@ -180,11 +201,12 @@ func (s *Server) handleAdminGrantPermission(w http.ResponseWriter, r *http.Reque
 		s.logger.Error("grant role failed", "target_id", twUser.ID, "target_login", twUser.Login, "role", role, "error", err)
 		s.renderPermissionsResult(w, r, http.StatusInternalServerError, adminNoticeViewData{
 			IsError: true,
-			Message: "Failed to grant role: " + err.Error(),
+			Message: "Failed to grant role.",
 		})
 		return
 	}
 
+	s.publishPermissionsUpdated(twUser.ID, role, "grant")
 	s.logger.Info("permission granted", "role", role, "target_id", twUser.ID, "target_login", twUser.Login, "granted_by", actorLogin)
 	s.renderPermissionsResult(w, r, http.StatusOK, adminNoticeViewData{
 		Message: fmt.Sprintf("Granted %s access to %s.", role, twUser.Login),
@@ -238,12 +260,10 @@ func (s *Server) handleAdminRevokePermission(w http.ResponseWriter, r *http.Requ
 				}
 			}
 		}
-		if targetID == "" {
-			if resolver := s.getTwitchUsers(); resolver != nil {
-				if twUser, lookupErr := resolver.GetUserByLogin(r.Context(), targetLogin); lookupErr == nil && twUser != nil {
-					targetID = twUser.ID
-					targetLogin = twUser.Login
-				}
+		if targetID == "" && s.twitchUsers != nil {
+			if twUser, lookupErr := s.twitchUsers.GetUserByLogin(r.Context(), targetLogin); lookupErr == nil && twUser != nil {
+				targetID = twUser.ID
+				targetLogin = twUser.Login
 			}
 		}
 		if targetID == "" {
@@ -284,12 +304,13 @@ func (s *Server) handleAdminRevokePermission(w http.ResponseWriter, r *http.Requ
 			s.logger.Error("revoke role failed", "target_id", targetID, "role", role, "error", err)
 			s.renderPermissionsResult(w, r, http.StatusInternalServerError, adminNoticeViewData{
 				IsError: true,
-				Message: "Failed to revoke role: " + err.Error(),
+				Message: "Failed to revoke role.",
 			})
 		}
 		return
 	}
 
+	s.publishPermissionsUpdated(targetID, role, "revoke")
 	label := targetLogin
 	if label == "" {
 		label = targetID

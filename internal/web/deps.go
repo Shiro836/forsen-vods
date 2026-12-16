@@ -1,0 +1,185 @@
+package web
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"reflect"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/twitch"
+)
+
+// LiveState represents the live ingest recorder snapshot shown in the UI and /api/health.
+type LiveState struct {
+	State       string `json:"state"` // "idle" | "recording" | "grace_period"
+	ArchiveID   string `json:"archive_id"`
+	Title       string `json:"title"`
+	GameName    string `json:"game_name"`
+	ViewerCount int    `json:"viewer_count"`
+	DurationMS  int64  `json:"duration_ms"`
+	HasAdWarn   bool   `json:"has_ad_warning"`
+}
+
+// IngestController decouples internal/web from internal/ingest.
+type IngestController interface {
+	LiveState() LiveState
+}
+
+// TranscodeController decouples internal/web from internal/transcode.
+type TranscodeController interface {
+	RunningCount() int
+}
+
+// JobController decouples internal/web from internal/jobs.
+// Satisfied directly by *jobs.Service.
+type JobController interface {
+	ListBatches(ctx context.Context, limit int) ([]*jobs.BatchSummary, error)
+	GetBatch(ctx context.Context, id uuid.UUID) (*jobs.JobBatch, error)
+	ListJobsByBatch(ctx context.Context, batchID uuid.UUID) ([]*jobs.Job, error)
+	ListRecentJobs(ctx context.Context, limit int) ([]*jobs.Job, error)
+	GetJob(ctx context.Context, id uuid.UUID) (*jobs.Job, error)
+	CancelJob(ctx context.Context, id uuid.UUID) (bool, error)
+	CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error)
+	RetryJob(ctx context.Context, id uuid.UUID) (*jobs.Job, error)
+	RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*jobs.Job, error)
+	CountRunning(ctx context.Context) (int, error)
+}
+
+// PipelineController decouples internal/web from the pipeline DAG orchestrator.
+type PipelineController interface {
+	TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error)
+	TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error)
+	TriggerImportChatBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+}
+
+// LinkHelper decouples internal/web from internal/links for manual segment creation & editing.
+type LinkHelper interface {
+	ResolveYouTubeLink(ctx context.Context, rawURL string) (*links.VideoMeta, string, int, error)
+	CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error)
+}
+
+// TwitchUserResolver decouples internal/web from internal/twitch for resolving Twitch logins to user IDs.
+type TwitchUserResolver interface {
+	GetUserByLogin(ctx context.Context, login string) (*twitch.User, error)
+}
+
+// ArchiveDB is the narrow database contract required by the web layer.
+// Satisfied directly by *db.Store.
+type ArchiveDB interface {
+	Ping(ctx context.Context) error
+	ListArchives(ctx context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error)
+	ListDistinctGames(ctx context.Context) ([]db.GameOption, error)
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title string) error
+	DeleteArchive(ctx context.Context, id uuid.UUID) error
+	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
+	ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]db.ViewerSample, error)
+	GetViewerSampleStats(ctx context.Context, archiveID uuid.UUID) (peak int, avg int, err error)
+	ListRecentClips(ctx context.Context, limit int) ([]db.ClipWithArchive, error)
+	ListClipsByArchive(ctx context.Context, archiveID uuid.UUID, limit int) ([]db.Clip, error)
+	CountActiveClipsByUser(ctx context.Context, createdBy string) (int, error)
+	GetClip(ctx context.Context, id uuid.UUID) (*db.Clip, error)
+	DeleteClip(ctx context.Context, id uuid.UUID) error
+	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
+	ListLinksFeed(ctx context.Context, filter db.LinkFilter) (*db.LinkListResult, error)
+	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
+	GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*db.ArchiveLink, error)
+	CreateArchiveLink(ctx context.Context, link db.ArchiveLink) (*db.ArchiveLink, error)
+	UpdateArchiveLink(ctx context.Context, id uuid.UUID, p db.UpdateArchiveLinkParams) (*db.ArchiveLink, error)
+	DeleteArchiveLink(ctx context.Context, id uuid.UUID) error
+	UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error
+	ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]db.Archive, error)
+	UpsertUser(ctx context.Context, twitchUserID, login, displayName, avatarURL string) (*db.User, error)
+	GetUserRoles(ctx context.Context, twitchUserID string) (isMod bool, isAdmin bool, err error)
+	GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, grantedBy string) error
+	RevokeRole(ctx context.Context, twitchUserID, role, revokedBy string) error
+	ListGrantedRoles(ctx context.Context, role string) ([]db.PermissionEntry, error)
+}
+
+// ObjectStore is the narrow object storage contract required by the web layer.
+// Satisfied directly by *storage.Client.
+type ObjectStore interface {
+	EnsureBucket(ctx context.Context) error
+	PresignGetURI(ctx context.Context, key string, ttl time.Duration, downloadFilename string) (string, error)
+	GetStream(ctx context.Context, key string) (io.ReadCloser, storage.ObjectInfo, error)
+	DeleteObject(ctx context.Context, key string) error
+	DeletePrefix(ctx context.Context, prefix string) (int, error)
+}
+
+// ScratchQuota is the narrow tmpfs quota contract required by the web layer.
+// Satisfied directly by *storage.QuotaGuard.
+type ScratchQuota interface {
+	FreeGiB() (float64, error)
+	MinFreeGiB() int
+	BaseDir() string
+}
+
+// ClipController is the narrow VOD cutter contract required by the web layer.
+// Satisfied directly by *cutter.Service.
+type ClipController interface {
+	SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format, createdBy string) (*db.Clip, error)
+	RunningCount() int
+	DownloadFilename(archive *db.Archive, clip *db.Clip) string
+}
+
+var (
+	_ ArchiveDB          = (*db.Store)(nil)
+	_ ObjectStore        = (*storage.Client)(nil)
+	_ ScratchQuota       = (*storage.QuotaGuard)(nil)
+	_ ClipController     = (*cutter.Service)(nil)
+	_ JobController      = (*jobs.Service)(nil)
+	_ LinkHelper         = (*links.Extractor)(nil)
+	_ TwitchUserResolver = (*twitch.HelixClient)(nil)
+)
+
+// Deps holds all dependencies for constructing a web.Server cleanly in one call.
+type Deps struct {
+	Config      config.Config
+	DB          ArchiveDB
+	Store       ObjectStore
+	Quota       ScratchQuota
+	Cutter      ClipController
+	Ingest      IngestController
+	Transcode   TranscodeController
+	EventBus    *events.Bus
+	Jobs        JobController
+	Pipeline    PipelineController
+	LinkHelper  LinkHelper
+	TwitchUsers TwitchUserResolver
+	Logger      *slog.Logger
+}
+
+type noopIngestController struct{}
+
+func (noopIngestController) LiveState() LiveState {
+	return LiveState{State: "idle"}
+}
+
+type noopTranscodeController struct{}
+
+func (noopTranscodeController) RunningCount() int { return 0 }
+
+func isTypedNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}

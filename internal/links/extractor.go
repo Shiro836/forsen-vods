@@ -1,19 +1,16 @@
 package links
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,36 +19,11 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
-const (
-	baseFrameWidth  = 1920
-	baseFrameHeight = 1080
-
-	// 1080p Forsen Chrome layout crop coordinates (calibrated against live stream captures).
-	// StripRect covers (0, 0, 740, 76): the full Chrome tab bar + address bar at raw 1x RGB24.
-	urlCropX = 154
-	urlCropY = 44
-	urlCropW = 586
-	urlCropH = 32
-
-	tabCropX = 68
-	tabCropY = 8
-	tabCropW = 184
-	tabCropH = 24
-
-	frameDiffThreshold            = 2.5
-	periodicVisionIntervalFrames  = 15 // 15 * 2s = 30s static sanity check
-	visionStripBatchSize          = contactSheetMaxRows
-	visionBatchConcurrency        = 2
-	maxVisionWarnsPerChunk        = 5
-	maxScanChunkDurationMS        = 30 * 60 * 1000
-	defaultNoChapterLimitMS       = 90 * 60 * 1000
-	minWarningJustChattingMS      = 10 * 60 * 1000
-	downloadConcurrency           = 6
-	unavailableYouTubeChannelName = "Unavailable on YouTube"
-)
+const unavailableYouTubeChannelName = "Unavailable on YouTube"
 
 // ExtractResult summarizes the outcome of a VOD link extraction pass.
 type ExtractResult struct {
@@ -138,9 +110,10 @@ func NewExtractor(
 	}
 	if strings.TrimSpace(cfg.VisionLLMURL) != "" && strings.TrimSpace(cfg.VisionLLMModel) != "" {
 		e.Vision = NewVisionClient(VisionClientConfig{
-			BaseURL: cfg.VisionLLMURL,
-			Model:   cfg.VisionLLMModel,
-			APIKey:  cfg.VisionLLMAPIKey,
+			BaseURL:         cfg.VisionLLMURL,
+			Model:           cfg.VisionLLMModel,
+			APIKey:          cfg.VisionLLMAPIKey,
+			DisableThinking: cfg.VisionDisableThinking,
 		})
 	}
 	return e
@@ -153,126 +126,35 @@ func (e *Extractor) ffmpegBin() string {
 	return "ffmpeg"
 }
 
-type scanWindow struct {
-	StartMS int64
-	EndMS   int64
-	Label   string
+func (e *Extractor) stripLayout(frameW, frameH int) StripLayout {
+	return NewStripLayoutWithCrop(frameW, frameH, CropConfigFromConfig(e.cfg.LinksConfig))
 }
 
-type cropRect struct {
-	X, Y, W, H int
+func (e *Extractor) ensureWorkDir(relSubpath string) (string, error) {
+	if e.quota != nil {
+		return e.quota.EnsureDir(relSubpath)
+	}
+	base := strings.TrimSpace(e.cfg.TmpDir)
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, relSubpath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", fmt.Errorf("links: mkdir scratch %q: %w", dir, err)
+	}
+	return dir, nil
 }
 
-func scaledCropRect(frameW, frameH, x, y, w, h int) cropRect {
-	if frameW <= 0 || frameH <= 0 || (frameW == baseFrameWidth && frameH == baseFrameHeight) {
-		return cropRect{X: x, Y: y, W: w, H: h}
+func (e *Extractor) coalesceParams() (minPresenceMS, hideMergeWindowMS int64) {
+	minPresenceMS = int64(e.cfg.LinksMinPresenceSec) * 1000
+	if minPresenceMS <= 0 {
+		minPresenceMS = 4000
 	}
-	sx := float64(frameW) / float64(baseFrameWidth)
-	sy := float64(frameH) / float64(baseFrameHeight)
-	rx := int(math.Round(float64(x) * sx))
-	ry := int(math.Round(float64(y) * sy))
-	rw := int(math.Round(float64(w) * sx))
-	rh := int(math.Round(float64(h) * sy))
-	if rw < 1 {
-		rw = 1
+	hideMergeWindowMS = int64(e.cfg.LinksHideMergeWindowSec) * 1000
+	if hideMergeWindowMS < 0 {
+		hideMergeWindowMS = 0
 	}
-	if rh < 1 {
-		rh = 1
-	}
-	if rx+rw > frameW {
-		rw = max(1, frameW-rx)
-	}
-	if ry+rh > frameH {
-		rh = max(1, frameH-ry)
-	}
-	return cropRect{X: rx, Y: ry, W: rw, H: rh}
-}
-
-func computeStripRect(frameW, frameH int, urlRect, tabRect cropRect) cropRect {
-	stripW := max(urlRect.X+urlRect.W, tabRect.X+tabRect.W)
-	stripH := max(urlRect.Y+urlRect.H, tabRect.Y+tabRect.H)
-	if frameW > 0 && stripW > frameW {
-		stripW = frameW
-	}
-	if frameH > 0 && stripH > frameH {
-		stripH = frameH
-	}
-	if stripW < 1 {
-		stripW = 1
-	}
-	if stripH < 1 {
-		stripH = 1
-	}
-	return cropRect{X: 0, Y: 0, W: stripW, H: stripH}
-}
-
-func computeScanWindows(durationMS int64, chapters []db.ArchiveChapter, fullVOD bool) ([]scanWindow, int64) {
-	if durationMS <= 0 {
-		return nil, 0
-	}
-
-	// Calculate total Just Chatting duration from chapters (used for zero-links warning logic).
-	sortedChapters := make([]db.ArchiveChapter, len(chapters))
-	copy(sortedChapters, chapters)
-	sort.SliceStable(sortedChapters, func(i, j int) bool {
-		return sortedChapters[i].OffsetMS < sortedChapters[j].OffsetMS
-	})
-
-	var (
-		jcWindows []scanWindow
-		jcTotalMS int64
-	)
-	for i, ch := range sortedChapters {
-		chStart := ch.OffsetMS
-		if chStart < 0 {
-			chStart = 0
-		}
-		if chStart >= durationMS {
-			continue
-		}
-		chEnd := durationMS
-		if i+1 < len(sortedChapters) && sortedChapters[i+1].OffsetMS > chStart && sortedChapters[i+1].OffsetMS < chEnd {
-			chEnd = sortedChapters[i+1].OffsetMS
-		} else if ch.DurationMS > 0 && chStart+ch.DurationMS < chEnd {
-			chEnd = chStart + ch.DurationMS
-		}
-		if chEnd <= chStart {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(ch.GameName), "Just Chatting") {
-			jcWindows = append(jcWindows, scanWindow{
-				StartMS: chStart,
-				EndMS:   chEnd,
-				Label:   "Just Chatting",
-			})
-			jcTotalMS += chEnd - chStart
-		}
-	}
-
-	if fullVOD {
-		if len(sortedChapters) == 0 {
-			jcTotalMS = durationMS
-		}
-		return []scanWindow{{
-			StartMS: 0,
-			EndMS:   durationMS,
-			Label:   "Full VOD",
-		}}, jcTotalMS
-	}
-
-	if len(sortedChapters) == 0 {
-		endMS := durationMS
-		if endMS > defaultNoChapterLimitMS {
-			endMS = defaultNoChapterLimitMS
-		}
-		return []scanWindow{{
-			StartMS: 0,
-			EndMS:   endMS,
-			Label:   "Intro (no chapters)",
-		}}, endMS
-	}
-
-	return jcWindows, jcTotalMS
+	return minPresenceMS, hideMergeWindowMS
 }
 
 // ExtractArchiveLinks scans an archive's Just Chatting chapters (or the entire VOD when fullVOD is true),
@@ -285,17 +167,20 @@ func (e *Extractor) ExtractArchiveLinks(
 	progressFn func(cur, total int, msg string),
 ) (*ExtractResult, error) {
 	if e.store == nil {
-		return nil, fmt.Errorf("links: db store is nil")
+		return nil, jobs.NewPermanentError(fmt.Errorf("%w: db store is nil", ErrMissingDependency))
 	}
 	if e.storage == nil {
-		return nil, fmt.Errorf("links: storage client is nil")
+		return nil, jobs.NewPermanentError(fmt.Errorf("%w: storage client is nil", ErrMissingDependency))
 	}
 	if e.Vision == nil {
-		return nil, fmt.Errorf("links: vision extractor is nil")
+		return nil, jobs.NewPermanentError(ErrVisionNotConfigured)
 	}
 
 	archive, err := e.store.GetArchiveByID(ctx, archiveID)
 	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, jobs.NewPermanentError(fmt.Errorf("%w: archive %s: %w", ErrArchiveNotFound, archiveID, err))
+		}
 		return nil, fmt.Errorf("links: load archive %s: %w", archiveID, err)
 	}
 
@@ -350,7 +235,7 @@ func (e *Extractor) ExtractArchiveLinks(
 		}
 	}()
 
-	layout := NewStripLayout(segIdx.Width, segIdx.Height)
+	layout := e.stripLayout(segIdx.Width, segIdx.Height)
 
 	var (
 		allObs           []Observation
@@ -393,7 +278,6 @@ func (e *Extractor) ExtractArchiveLinks(
 		return e.captureFrameFromIndex(captureCtx, archiveID, segIdx, offsetMS, tabTitleHint, true)
 	}
 
-	// Resolve each coalesced segment against YouTube Data API v3 / oEmbed (with homoglyph expansion).
 	resolvedLinks := make([]db.ArchiveLink, 0, len(rawSegments))
 	metaCache := make(map[string]*VideoMeta)
 	for _, seg := range rawSegments {
@@ -407,8 +291,6 @@ func (e *Extractor) ExtractArchiveLinks(
 		resolvedLinks = append(resolvedLinks, resolved)
 	}
 
-	// Deduplicate adjacent segments that resolved to the exact same verified YouTube ID
-	// within hideMergeWindowMS (catches OCR I/l flips on return from hide/fullscreen).
 	resolvedLinks = MergeAdjacentResolvedLinks(resolvedLinks, hideMergeWindowMS)
 
 	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, resolvedLinks); err != nil {
@@ -419,10 +301,7 @@ func (e *Extractor) ExtractArchiveLinks(
 	scanStatus := db.LinksScanOK
 	scanWarning := ""
 	if len(resolvedLinks) == 0 && justChattingMS >= minWarningJustChattingMS {
-		mins := int(math.Round(float64(justChattingMS) / 60000.0))
-		if mins < 1 {
-			mins = 1
-		}
+		mins := max(1, int(math.Round(float64(justChattingMS)/60000.0)))
 		scanStatus = db.LinksScanWarning
 		scanWarning = fmt.Sprintf(
 			"0 YouTube links detected in %dm Just Chatting segment (may be a non-links intro, game showcase, or different browser layout)",
@@ -451,14 +330,17 @@ func (e *Extractor) ExtractArchiveLinks(
 // MinIO under archives/{archiveID}/links/custom_{uuid}.jpg, and returns the MinIO key.
 func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error) {
 	if e.store == nil {
-		return "", fmt.Errorf("links: db store is nil")
+		return "", fmt.Errorf("%w: db store is nil", ErrMissingDependency)
 	}
 	if e.storage == nil {
-		return "", fmt.Errorf("links: storage client is nil")
+		return "", fmt.Errorf("%w: storage client is nil", ErrMissingDependency)
 	}
 
 	archive, err := e.store.GetArchiveByID(ctx, archiveID)
 	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return "", fmt.Errorf("%w: archive %s: %w", ErrArchiveNotFound, archiveID, err)
+		}
 		return "", fmt.Errorf("links: load archive %s: %w", archiveID, err)
 	}
 
@@ -471,188 +353,6 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 		return "", err
 	}
 	return captured.ThumbnailKey, nil
-}
-
-type unavailableFallbackCapture struct {
-	ThumbnailKey string
-	YouTubeID    string
-	FullTitle    string
-	ChannelName  string
-}
-
-type unavailableFallbackFunc func(ctx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error)
-
-func (e *Extractor) captureFrameFromIndex(
-	ctx context.Context,
-	archiveID uuid.UUID,
-	segIdx *storage.SegmentIndex,
-	offsetMS int64,
-	tabTitleHint string,
-	extractMetadata bool,
-) (unavailableFallbackCapture, error) {
-	if e.storage == nil {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: storage client is nil")
-	}
-	if segIdx == nil || len(segIdx.Segments) == 0 {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: archive %s has no indexed segments", archiveID)
-	}
-
-	totalDur := segIdx.TotalDurationMS
-	if totalDur <= 0 {
-		totalDur = segIdx.Segments[len(segIdx.Segments)-1].EndMS()
-	}
-	if offsetMS < 0 {
-		offsetMS = 0
-	}
-	if totalDur > 1000 && offsetMS >= totalDur {
-		offsetMS = totalDur - 1000
-	}
-
-	firstIdx, _, ok := segIdx.FindOverlappingRange(offsetMS, offsetMS+1000)
-	if !ok {
-		// Fall back to last segment if offsetMS is right at the tail.
-		firstIdx = len(segIdx.Segments) - 1
-	}
-
-	if e.quota != nil {
-		if err := e.quota.RequireFree(e.cfg.TmpMinFreeGiB); err != nil {
-			return unavailableFallbackCapture{}, fmt.Errorf("links: scratch quota check failed: %w", err)
-		}
-	}
-
-	thumbID := uuid.New()
-	workDir, err := e.ensureWorkDir(filepath.Join("links", "thumb-"+thumbID.String()))
-	if err != nil {
-		return unavailableFallbackCapture{}, err
-	}
-	defer func() { _ = os.RemoveAll(workDir) }()
-
-	seg := segIdx.Segments[firstIdx]
-	playlistPath, err := e.prepareLocalPlaylist(ctx, workDir, segIdx, []storage.SegmentEntry{seg})
-	if err != nil {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: prepare single-segment playlist: %w", err)
-	}
-
-	relMS := offsetMS - seg.StartMS
-	if relMS < 0 {
-		relMS = 0
-	}
-	if seg.DurationMS > 500 && relMS >= seg.DurationMS {
-		relMS = seg.DurationMS - 500
-	}
-
-	ssArg := fmt.Sprintf("%.3f", float64(relMS)/1000.0)
-	outJPG := filepath.Join(workDir, "thumb.jpg")
-	args := []string{
-		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-allowed_extensions", "ALL",
-		"-i", playlistPath,
-		"-ss", ssArg,
-		"-frames:v", "1",
-		"-an", "-sn", "-dn",
-		"-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2,format=yuvj420p",
-		"-strict", "unofficial",
-		"-q:v", "3",
-		"-update", "1",
-		outJPG,
-	}
-	if err := runFFmpegCommand(ctx, e.ffmpegBin(), args); err != nil {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: capture frame thumbnail ffmpeg failed: %w", err)
-	}
-
-	key := fmt.Sprintf("archives/%s/links/custom_%s.jpg", archiveID.String(), thumbID.String())
-	if _, err := e.storage.PutFile(ctx, key, outJPG, "image/jpeg"); err != nil {
-		return unavailableFallbackCapture{}, fmt.Errorf("links: upload custom thumbnail %q: %w", key, err)
-	}
-
-	res := unavailableFallbackCapture{ThumbnailKey: key}
-	if !extractMetadata {
-		return res, nil
-	}
-
-	// Unavailable-video metadata recovery (never runs for live YouTube videos or manual captures):
-	// capture a native-resolution browser-region JPEG (x=0..1280 scaled) and read title/channel/ID
-	// via Vision LLM.
-	var visionFrameJPEG []byte
-	if e.Vision != nil {
-		visionJPG := filepath.Join(workDir, "vision.jpg")
-		visionArgs := []string{
-			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-			"-allowed_extensions", "ALL",
-			"-i", playlistPath,
-			"-ss", ssArg,
-			"-frames:v", "1",
-			"-an", "-sn", "-dn",
-			"-vf", "crop=trunc(iw*1280/1920):ih:0:0,format=yuvj420p",
-			"-strict", "unofficial",
-			"-q:v", "3",
-			"-update", "1",
-			visionJPG,
-		}
-		if err := runFFmpegCommand(ctx, e.ffmpegBin(), visionArgs); err != nil {
-			e.logger.Warn("links failed to capture vision fallback frame",
-				"archive_id", archiveID,
-				"offset_ms", offsetMS,
-				"error", err,
-			)
-		} else if data, readErr := os.ReadFile(visionJPG); readErr != nil {
-			e.logger.Warn("links failed to read vision fallback frame",
-				"archive_id", archiveID,
-				"offset_ms", offsetMS,
-				"error", readErr,
-			)
-		} else {
-			visionFrameJPEG = data
-		}
-	}
-
-	visionID, fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, tabTitleHint)
-
-	res.YouTubeID = visionID
-	res.FullTitle = fullTitle
-	res.ChannelName = channelName
-	return res, nil
-}
-
-// recoverUnavailableMetaFromFrame calls the configured Vision LLM to recover a video's
-// ID, full title, and channel name from a captured browser screenshot of an unavailable video.
-func (e *Extractor) recoverUnavailableMetaFromFrame(
-	ctx context.Context,
-	archiveID uuid.UUID,
-	offsetMS int64,
-	visionFrameJPEG []byte,
-	tabTitleHint string,
-) (visionYouTubeID string, fullTitle string, channelName string) {
-	if e.Vision == nil || len(visionFrameJPEG) == 0 {
-		return "", "", ""
-	}
-	vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
-	if err != nil {
-		e.logger.Warn("links vision metadata extraction failed",
-			"archive_id", archiveID,
-			"offset_ms", offsetMS,
-			"error", err,
-		)
-		return "", "", ""
-	}
-	if vMeta == nil {
-		return "", "", ""
-	}
-	e.logger.Info("links vision metadata extracted",
-		"archive_id", archiveID,
-		"offset_ms", offsetMS,
-		"youtube_id", vMeta.YouTubeID,
-		"title_present", vMeta.TitlePresent,
-		"title", vMeta.Title,
-		"channel_name", vMeta.ChannelName,
-	)
-	if vid := strings.TrimSpace(vMeta.YouTubeID); IsValidYouTubeID(vid) {
-		visionYouTubeID = vid
-	}
-	if vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
-		return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
-	}
-	return visionYouTubeID, "", ""
 }
 
 // ResolveYouTubeLink parses a manually supplied YouTube URL (or 11-char video ID),
@@ -693,95 +393,6 @@ func (e *Extractor) ResolveYouTubeLink(ctx context.Context, rawURL string) (*Vid
 	return &meta, thumbKey, ytStartSec, nil
 }
 
-func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (*storage.SegmentIndex, error) {
-	candidates := make([]string, 0, 3)
-	if strings.TrimSpace(archive.SegmentIndexKey) != "" {
-		candidates = append(candidates, archive.SegmentIndexKey)
-	}
-	av1Key := fmt.Sprintf("archives/%s/av1/segments.json", archive.ID.String())
-	h264Key := fmt.Sprintf("archives/%s/h264/segments.json", archive.ID.String())
-	if archive.ActiveCodec == db.CodecAV1 {
-		candidates = append(candidates, av1Key, h264Key)
-	} else {
-		candidates = append(candidates, h264Key, av1Key)
-	}
-
-	seen := make(map[string]struct{}, len(candidates))
-	var lastErr error
-	for _, key := range candidates {
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		idx, err := e.storage.GetSegmentIndex(ctx, key)
-		if err == nil && idx != nil {
-			return idx, nil
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("links: load segment index for archive %s: %w", archive.ID, lastErr)
-}
-
-func (e *Extractor) ensureWorkDir(relSubpath string) (string, error) {
-	if e.quota != nil {
-		return e.quota.EnsureDir(relSubpath)
-	}
-	base := strings.TrimSpace(e.cfg.TmpDir)
-	if base == "" {
-		base = os.TempDir()
-	}
-	dir := filepath.Join(base, relSubpath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", fmt.Errorf("links: mkdir scratch %q: %w", dir, err)
-	}
-	return dir, nil
-}
-
-func splitWindowsIntoChunks(windows []scanWindow, maxChunkMS int64) []scanWindow {
-	if maxChunkMS <= 0 {
-		return windows
-	}
-	out := make([]scanWindow, 0, len(windows))
-	for _, w := range windows {
-		for start := w.StartMS; start < w.EndMS; start += maxChunkMS {
-			end := start + maxChunkMS
-			if end > w.EndMS {
-				end = w.EndMS
-			}
-			out = append(out, scanWindow{
-				StartMS: start,
-				EndMS:   end,
-				Label:   w.Label,
-			})
-		}
-	}
-	return out
-}
-
-type visionSamplePoint struct {
-	frameIdx int
-	offsetMS int64
-	stripBuf []byte
-}
-
-type stripFrameResult struct {
-	youtubeID    string
-	ytStartSec   int
-	tabTitleHint string
-}
-
-func (e *Extractor) coalesceParams() (minPresenceMS, hideMergeWindowMS int64) {
-	minPresenceMS = int64(e.cfg.LinksMinPresenceSec) * 1000
-	if minPresenceMS <= 0 {
-		minPresenceMS = 4000
-	}
-	hideMergeWindowMS = int64(e.cfg.LinksHideMergeWindowSec) * 1000
-	if hideMergeWindowMS < 0 {
-		hideMergeWindowMS = 0
-	}
-	return minPresenceMS, hideMergeWindowMS
-}
-
 // resolveAndMirrorSegment resolves a coalesced RawSegment via YouTubeResolver (using metaCache),
 // mirrors its thumbnail to MinIO, and builds a ready-to-persist db.ArchiveLink.
 // When YouTube confirms no live metadata (removed, private, unavailable, or age-restricted),
@@ -801,6 +412,12 @@ func (e *Extractor) resolveAndMirrorSegment(
 	rawID := strings.TrimSpace(seg.YouTubeID)
 	cacheKey := rawID + "\x00" + seg.TabTitleHint
 	meta, cached := metaCache[cacheKey]
+	if !cached && rawID != "" {
+		if m, ok := metaCache[rawID]; ok && m != nil {
+			meta = m
+			cached = true
+		}
+	}
 	if !cached {
 		var resolveErr error
 		meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, rawID, seg.TabTitleHint)
@@ -838,10 +455,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 		resolvedID := rawID
 		var thumbKey string
 		if fallbackCapture != nil {
-			spanMS := seg.EndMS - seg.StartMS
-			if spanMS < 0 {
-				spanMS = 0
-			}
+			spanMS := max(int64(0), seg.EndMS-seg.StartMS)
 			// Sample near the latter half of short segments so playlist SPA title/UI updates finish.
 			offsetWithin := spanMS / 2
 			if spanMS >= 2000 && spanMS <= 10000 {
@@ -866,6 +480,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 						meta = vMeta
 						if metaCache != nil {
 							metaCache[cacheKey] = vMeta
+							metaCache[captured.YouTubeID] = vMeta
 						}
 					} else {
 						resolvedID = captured.YouTubeID
@@ -943,425 +558,6 @@ func (e *Extractor) resolveAndMirrorSegment(
 	}, true
 }
 
-func (e *Extractor) scanChunk(
-	ctx context.Context,
-	workDir string,
-	chunkIdx int,
-	segIdx *storage.SegmentIndex,
-	chunk scanWindow,
-	layout StripLayout,
-) ([]Observation, int, int, error) {
-	firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(chunk.StartMS, chunk.EndMS)
-	if !ok {
-		return nil, 0, 0, nil
-	}
-
-	chunkDir := filepath.Join(workDir, fmt.Sprintf("chunk_%03d", chunkIdx))
-	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: mkdir chunk dir %q: %w", chunkDir, err)
-	}
-	defer func() { _ = os.RemoveAll(chunkDir) }()
-
-	segs := segIdx.Segments[firstIdx : lastIdx+1]
-	playlistPath, err := e.prepareLocalPlaylist(ctx, chunkDir, segIdx, segs)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("links: prepare chunk %d playlist: %w", chunkIdx, err)
-	}
-
-	leadMS := chunk.StartMS - segs[0].StartMS
-	if leadMS < 0 {
-		leadMS = 0
-	}
-	durMS := chunk.EndMS - chunk.StartMS
-	if durMS <= 0 {
-		return nil, 0, 0, nil
-	}
-
-	leadSec := float64(leadMS) / 1000.0
-	durSec := float64(durMS) / 1000.0
-
-	stripRect := layout.StripRect
-	relURLRect := layout.RelURLRect
-
-	// Single FFmpeg pass: stream 0.5 fps keyframe-only raw 1x RGB24 top-chrome strip
-	// covering both URL bar and tab title (zero scaling/upscaling).
-	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=rgb24", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
-	args := []string{
-		"-nostdin", "-hide_banner", "-loglevel", "error",
-		"-skip_frame", "nokey",
-		"-allowed_extensions", "ALL",
-		"-i", playlistPath,
-		"-ss", fmt.Sprintf("%.3f", leadSec),
-		"-t", fmt.Sprintf("%.3f", durSec),
-		"-an", "-sn", "-dn",
-		"-vf", vf,
-		"-f", "rawvideo",
-		"-pix_fmt", "rgb24",
-		"pipe:1",
-	}
-
-	cmd := exec.CommandContext(ctx, e.ffmpegBin(), args...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
-	}
-
-	frameSize := layout.FrameBytes()
-	curBuf := make([]byte, frameSize)
-	prevBuf := make([]byte, frameSize)
-
-	var (
-		totalFrames     int
-		changedFrames   int
-		lastVisionFrame = -periodicVisionIntervalFrames
-		points          []visionSamplePoint
-	)
-
-	for {
-		_, readErr := io.ReadFull(stdout, curBuf)
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-		if readErr != nil {
-			_ = cmd.Wait()
-			return nil, 0, 0, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
-		}
-
-		isChanged := totalFrames == 0 || meanAbsDiffRect(prevBuf, curBuf, stripRect.W, stripRect.H, relURLRect) > frameDiffThreshold
-		isPeriodic := totalFrames-lastVisionFrame >= periodicVisionIntervalFrames
-		if isChanged || isPeriodic {
-			if isChanged {
-				changedFrames++
-			}
-			stripCopy := make([]byte, len(curBuf))
-			copy(stripCopy, curBuf)
-			points = append(points, visionSamplePoint{
-				frameIdx: totalFrames,
-				offsetMS: chunk.StartMS + int64(totalFrames)*defaultSampleStepMS,
-				stripBuf: stripCopy,
-			})
-			lastVisionFrame = totalFrames
-		}
-
-		copy(prevBuf, curBuf)
-		totalFrames++
-	}
-
-	if err := cmd.Wait(); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: ffmpeg keyframe scan failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-	}
-
-	if totalFrames == 0 {
-		return nil, 0, 0, nil
-	}
-
-	obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, totalFrames, points, layout)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	return obs, totalFrames, changedFrames, nil
-}
-
-type stripBatchRange struct {
-	batchIdx   int
-	startIndex int
-	endIndex   int
-}
-
-// evaluateStripPoints batches sampled raw-1x RGB24 strips into vertical contact sheets of
-// up to visionStripBatchSize (8), runs up to visionBatchConcurrency (2) concurrent Vision
-// LLM calls, and expands results chronologically across all intervening static frames.
-func (e *Extractor) evaluateStripPoints(
-	ctx context.Context,
-	chunkIdx int,
-	chunkStartMS int64,
-	totalFrames int,
-	points []visionSamplePoint,
-	layout StripLayout,
-) ([]Observation, error) {
-	if e.Vision == nil {
-		return nil, fmt.Errorf("links: vision extractor is nil")
-	}
-	if totalFrames <= 0 {
-		return nil, nil
-	}
-
-	pointResults := make([]stripFrameResult, len(points))
-	if len(points) > 0 {
-		var batches []stripBatchRange
-		for start := 0; start < len(points); start += visionStripBatchSize {
-			end := start + visionStripBatchSize
-			if end > len(points) {
-				end = len(points)
-			}
-			batches = append(batches, stripBatchRange{
-				batchIdx:   len(batches),
-				startIndex: start,
-				endIndex:   end,
-			})
-		}
-
-		batchCh := make(chan stripBatchRange, len(batches))
-		for _, b := range batches {
-			batchCh <- b
-		}
-		close(batchCh)
-
-		workers := min(visionBatchConcurrency, len(batches))
-		var (
-			wg            sync.WaitGroup
-			errMu         sync.Mutex
-			visionWarns   int
-			failedBatches int
-			firstBatchErr error
-		)
-
-		logVisionWarn := func(msg string, b stripBatchRange, err error) {
-			errMu.Lock()
-			visionWarns++
-			count := visionWarns
-			if firstBatchErr == nil {
-				firstBatchErr = err
-			}
-			errMu.Unlock()
-			if count <= maxVisionWarnsPerChunk {
-				e.logger.Warn(msg,
-					"chunk", chunkIdx,
-					"batch", b.batchIdx,
-					"offset_ms", points[b.startIndex].offsetMS,
-					"rows", b.endIndex-b.startIndex,
-					"error", err,
-				)
-			}
-		}
-
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for b := range batchCh {
-					if ctx.Err() != nil {
-						return
-					}
-					rowCount := b.endIndex - b.startIndex
-					strips := make([][]byte, rowCount)
-					for k := 0; k < rowCount; k++ {
-						strips[k] = points[b.startIndex+k].stripBuf
-					}
-					sheetPNG, composeErr := composeContactSheetPNG(strips, layout.StripRect.W, layout.StripRect.H)
-					for k := 0; k < rowCount; k++ {
-						points[b.startIndex+k].stripBuf = nil
-					}
-					if composeErr != nil {
-						errMu.Lock()
-						failedBatches++
-						errMu.Unlock()
-						logVisionWarn("links compose strip contact sheet failed", b, composeErr)
-						continue
-					}
-
-					rows, visionErr := e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
-					if visionErr != nil {
-						if ctx.Err() != nil {
-							return
-						}
-						errMu.Lock()
-						failedBatches++
-						errMu.Unlock()
-						logVisionWarn("links vision batch strip extraction failed", b, visionErr)
-						continue
-					}
-
-					for _, row := range rows {
-						if row.Idx < 0 || row.Idx >= rowCount {
-							continue
-						}
-						pointResults[b.startIndex+row.Idx] = stripResultFromRow(row)
-					}
-				}
-			}()
-		}
-
-		wg.Wait()
-
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if visionWarns > maxVisionWarnsPerChunk {
-			e.logger.Warn("links vision batch errors suppressed in chunk",
-				"chunk", chunkIdx,
-				"total_errors", visionWarns,
-				"suppressed", visionWarns-maxVisionWarnsPerChunk,
-			)
-		}
-		if failedBatches == len(batches) {
-			return nil, fmt.Errorf("links: all %d vision strip batches failed in chunk %d: %w", len(batches), chunkIdx, firstBatchErr)
-		}
-	}
-
-	// Expand evaluated transition/periodic results across all consecutive static frames.
-	obs := make([]Observation, totalFrames)
-	ptCursor := 0
-	var active stripFrameResult
-	for f := 0; f < totalFrames; f++ {
-		if ptCursor < len(points) && points[ptCursor].frameIdx == f {
-			active = pointResults[ptCursor]
-			ptCursor++
-		}
-		obs[f] = Observation{
-			OffsetMS:     chunkStartMS + int64(f)*defaultSampleStepMS,
-			YouTubeID:    active.youtubeID,
-			YTStartSec:   active.ytStartSec,
-			TabTitleHint: active.tabTitleHint,
-		}
-	}
-	return obs, nil
-}
-
-type segDownloadTask struct {
-	key     string
-	dstPath string
-}
-
-func (e *Extractor) prepareLocalPlaylist(
-	ctx context.Context,
-	dir string,
-	segIdx *storage.SegmentIndex,
-	segs []storage.SegmentEntry,
-) (string, error) {
-	isFMP4 := strings.EqualFold(segIdx.Container, "fmp4")
-	ext := ".ts"
-	if isFMP4 {
-		ext = ".m4s"
-	}
-
-	tasks := make([]segDownloadTask, 0, len(segs)+1)
-	if isFMP4 {
-		if strings.TrimSpace(segIdx.InitKey) == "" {
-			return "", fmt.Errorf("fmp4 segment index missing init_key")
-		}
-		tasks = append(tasks, segDownloadTask{
-			key:     segIdx.InitKey,
-			dstPath: filepath.Join(dir, "init.mp4"),
-		})
-	}
-
-	localNames := make([]string, len(segs))
-	for i, seg := range segs {
-		name := fmt.Sprintf("seg_%06d%s", i, ext)
-		localNames[i] = name
-		tasks = append(tasks, segDownloadTask{
-			key:     seg.Key,
-			dstPath: filepath.Join(dir, name),
-		})
-	}
-
-	if err := e.downloadConcurrently(ctx, tasks, downloadConcurrency); err != nil {
-		return "", err
-	}
-
-	playlistPath := filepath.Join(dir, "playlist.m3u8")
-	if err := writeLocalHLSPlaylist(playlistPath, isFMP4, segs, localNames); err != nil {
-		return "", err
-	}
-	return playlistPath, nil
-}
-
-func (e *Extractor) downloadConcurrently(ctx context.Context, tasks []segDownloadTask, maxWorkers int) error {
-	if len(tasks) == 0 {
-		return nil
-	}
-	if maxWorkers < 1 {
-		maxWorkers = 1
-	}
-	if maxWorkers > len(tasks) {
-		maxWorkers = len(tasks)
-	}
-
-	dlCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	ch := make(chan segDownloadTask, len(tasks))
-	for _, t := range tasks {
-		ch <- t
-	}
-	close(ch)
-
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-
-	for range maxWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range ch {
-				if dlCtx.Err() != nil {
-					return
-				}
-				if _, err := e.storage.DownloadToFile(dlCtx, t.key, t.dstPath); err != nil {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("download %q: %w", t.key, err)
-						cancel()
-					})
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
-	return firstErr
-}
-
-func writeLocalHLSPlaylist(path string, isFMP4 bool, segs []storage.SegmentEntry, localNames []string) error {
-	maxDurSec := 2
-	for _, s := range segs {
-		d := int(math.Ceil(float64(s.DurationMS) / 1000.0))
-		if d > maxDurSec {
-			maxDurSec = d
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString("#EXTM3U\n")
-	if isFMP4 {
-		b.WriteString("#EXT-X-VERSION:7\n")
-	} else {
-		b.WriteString("#EXT-X-VERSION:3\n")
-	}
-	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", maxDurSec)
-	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
-	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
-	if isFMP4 {
-		b.WriteString("#EXT-X-MAP:URI=\"init.mp4\"\n")
-	}
-	for i, s := range segs {
-		if s.Discontinuity && i > 0 {
-			b.WriteString("#EXT-X-DISCONTINUITY\n")
-		}
-		durSec := float64(s.DurationMS) / 1000.0
-		if durSec <= 0 {
-			durSec = 2.0
-		}
-		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s\n", durSec, localNames[i])
-	}
-	b.WriteString("#EXT-X-ENDLIST\n")
-
-	if err := os.WriteFile(path, []byte(b.String()), 0o640); err != nil {
-		return fmt.Errorf("write local playlist %q: %w", path, err)
-	}
-	return nil
-}
-
 func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbURL string) (string, error) {
 	if e.storage == nil || strings.TrimSpace(videoID) == "" {
 		return "", nil
@@ -1405,49 +601,4 @@ func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbUR
 		return "", fmt.Errorf("links: upload thumbnail %q: %w", key, err)
 	}
 	return key, nil
-}
-
-// meanAbsDiffRect computes the mean L1 per-channel RGB difference strictly over rect
-// inside two strideW×strideH RGB24 frame buffers.
-func meanAbsDiffRect(a, b []byte, strideW, strideH int, rect cropRect) float64 {
-	frameBytes := strideW * strideH * stripBytesPerPixel
-	if strideW <= 0 || strideH <= 0 || len(a) != len(b) || len(a) < frameBytes {
-		return 255.0
-	}
-	x0 := max(0, rect.X)
-	y0 := max(0, rect.Y)
-	x1 := min(strideW, rect.X+rect.W)
-	y1 := min(strideH, rect.Y+rect.H)
-	if x1 <= x0 || y1 <= y0 {
-		return 255.0
-	}
-
-	rowStride := strideW * stripBytesPerPixel
-	x0Off := x0 * stripBytesPerPixel
-	x1Off := x1 * stripBytesPerPixel
-
-	var sum int64
-	for y := y0; y < y1; y++ {
-		rowOff := y * rowStride
-		aRow := a[rowOff+x0Off : rowOff+x1Off]
-		bRow := b[rowOff+x0Off : rowOff+x1Off]
-		for i := range aRow {
-			d := int(aRow[i]) - int(bRow[i])
-			if d < 0 {
-				d = -d
-			}
-			sum += int64(d)
-		}
-	}
-	return float64(sum) / float64(int64(x1-x0)*int64(y1-y0)*stripBytesPerPixel)
-}
-
-func runFFmpegCommand(ctx context.Context, ffmpegBin string, args []string) error {
-	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
 }

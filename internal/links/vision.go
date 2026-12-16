@@ -41,19 +41,21 @@ type VisionExtractor interface {
 
 // VisionClientConfig configures an OpenAI-compatible Vision LLM client (e.g. llama-server).
 type VisionClientConfig struct {
-	BaseURL    string
-	Model      string
-	APIKey     string
-	HTTPClient *http.Client
+	BaseURL         string
+	Model           string
+	APIKey          string
+	DisableThinking bool
+	HTTPClient      *http.Client
 }
 
 // VisionClient calls an OpenAI-compatible /chat/completions endpoint with strict json_schema
-// structured output and thinking disabled to extract YouTube watch-page metadata from frames.
+// structured output to extract YouTube watch-page metadata from frames.
 type VisionClient struct {
-	baseURL    string
-	model      string
-	apiKey     string
-	httpClient *http.Client
+	baseURL         string
+	model           string
+	apiKey          string
+	disableThinking bool
+	httpClient      *http.Client
 }
 
 // NewVisionClient constructs a VisionClient for an OpenAI-compatible Vision LLM server.
@@ -63,17 +65,18 @@ func NewVisionClient(cfg VisionClientConfig) *VisionClient {
 		hc = &http.Client{Timeout: 60 * time.Second}
 	}
 	return &VisionClient{
-		baseURL:    strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
-		model:      strings.TrimSpace(cfg.Model),
-		apiKey:     strings.TrimSpace(cfg.APIKey),
-		httpClient: hc,
+		baseURL:         strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		model:           strings.TrimSpace(cfg.Model),
+		apiKey:          strings.TrimSpace(cfg.APIKey),
+		disableThinking: cfg.DisableThinking,
+		httpClient:      hc,
 	}
 }
 
 type visionChatRequest struct {
 	Model              string           `json:"model"`
 	Temperature        float64          `json:"temperature"`
-	ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs"`
+	ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
 	ResponseFormat     visionRespFormat `json:"response_format"`
 	Messages           []visionChatMsg  `json:"messages"`
 }
@@ -251,11 +254,8 @@ func (c *VisionClient) postChatCompletion(
 ) (string, error) {
 	dataURL := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(imageBytes)
 	reqBody := visionChatRequest{
-		Model:       c.model,
-		Temperature: 0,
-		ChatTemplateKwargs: map[string]any{
-			"enable_thinking": false,
-		},
+		Model:          c.model,
+		Temperature:    0,
 		ResponseFormat: respFormat,
 		Messages: []visionChatMsg{
 			{
@@ -266,6 +266,11 @@ func (c *VisionClient) postChatCompletion(
 				},
 			},
 		},
+	}
+	if c.disableThinking {
+		reqBody.ChatTemplateKwargs = map[string]any{
+			"enable_thinking": false,
+		}
 	}
 
 	payload, err := json.Marshal(reqBody)

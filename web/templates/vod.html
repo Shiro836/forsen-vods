@@ -2,6 +2,22 @@
 {{define "body_class"}}page-vod{{end}}
 {{define "layout_mode"}}full{{end}}
 
+{{define "meta_tags"}}
+<meta property="og:site_name" content="BAJ VODS">
+<meta property="og:type" content="{{if .Meta.OGType}}{{.Meta.OGType}}{{else}}video.other{{end}}">
+<meta property="og:title" content="{{.Meta.Title}}">
+{{if .Meta.Description}}<meta property="og:description" content="{{.Meta.Description}}">
+<meta name="description" content="{{.Meta.Description}}">{{end}}
+{{if .Meta.URL}}<meta property="og:url" content="{{.Meta.URL}}">{{end}}
+{{if .Meta.Image}}<meta property="og:image" content="{{.Meta.Image}}">{{end}}
+<meta name="twitter:card" content="{{if .Meta.TwitterCard}}{{.Meta.TwitterCard}}{{else}}summary{{end}}">
+<meta name="twitter:title" content="{{.Meta.Title}}">
+{{if .Meta.Description}}<meta name="twitter:description" content="{{.Meta.Description}}">{{end}}
+{{if .Meta.Image}}<meta name="twitter:image" content="{{.Meta.Image}}">{{end}}
+<meta name="theme-color" content="#9147ff">
+{{if .Meta.CanonicalURL}}<link rel="canonical" href="{{.Meta.CanonicalURL}}">{{end}}
+{{end}}
+
 {{define "head_extra"}}
 <script defer src="/static/vendor/hls.min.js?v={{.AssetVersion}}"></script>
 {{end}}
@@ -28,7 +44,11 @@
 {{end}}
 
 {{define "content"}}
-<div id="vod-app" class="watch-shell">
+<div id="vod-app"
+     class="watch-shell"
+     data-mobile-tab="chat"
+     hx-ext="sse"
+     sse-connect="{{if eq .Archive.Status "recording"}}/sse?topic=archives,links,clips,chat&amp;archive_id={{.Archive.ID}}{{else}}/sse?topic=archives,links,clips&amp;archive_id={{.Archive.ID}}{{end}}">
   <div class="watch-primary">
     <section class="player-stage" aria-label="Video player">
       <div id="player-container" class="player-container" tabindex="0">
@@ -87,8 +107,8 @@
                 <svg class="icon-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" hidden><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
               </button>
 
-              <button id="btn-back-10" type="button" class="ctrl-btn ctrl-btn-text tabular-nums" aria-label="Rewind 10 seconds" title="Rewind 10s (J)">-10s</button>
-              <button id="btn-fwd-10" type="button" class="ctrl-btn ctrl-btn-text tabular-nums" aria-label="Forward 10 seconds" title="Forward 10s (L)">+10s</button>
+              <button id="btn-back-10" type="button" class="ctrl-btn ctrl-btn-text ctrl-btn-desktop tabular-nums" aria-label="Rewind 10 seconds" title="Rewind 10s (J)">-10s</button>
+              <button id="btn-fwd-10" type="button" class="ctrl-btn ctrl-btn-text ctrl-btn-desktop tabular-nums" aria-label="Forward 10 seconds" title="Forward 10s (L)">+10s</button>
 
               <div class="volume-control">
                 <button id="btn-mute" type="button" class="ctrl-btn" aria-label="Mute" title="Mute / Unmute (M)">
@@ -114,7 +134,7 @@
             </div>
 
             <div class="controls-group">
-              <button id="btn-share-ts" type="button" class="ctrl-btn ctrl-btn-text" title="Copy timestamp link">Share</button>
+              <button id="btn-share-ts" type="button" class="ctrl-btn ctrl-btn-text ctrl-btn-desktop" title="Copy timestamp link">Share</button>
 
               <label class="sr-only" for="playback-speed">Playback speed</label>
               <select id="playback-speed" class="ctrl-select tabular-nums" title="Playback speed (< / >)">
@@ -126,7 +146,7 @@
                 <option value="2">2x</option>
               </select>
 
-              <button id="btn-toggle-clip" type="button" class="ctrl-btn ctrl-btn-accent" aria-pressed="false" title="Toggle clip range selector on timeline">
+              <button id="btn-toggle-clip" type="button" class="ctrl-btn ctrl-btn-accent ctrl-btn-desktop" aria-pressed="false" title="Toggle clip range selector on timeline">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
                   <path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>
@@ -134,9 +154,23 @@
                 <span>Cut Clip</span>
               </button>
 
-              <button id="btn-shortcuts" type="button" class="ctrl-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+              <button id="btn-shortcuts" type="button" class="ctrl-btn ctrl-btn-desktop" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
 
-              <button id="btn-toggle-chat" type="button" class="ctrl-btn" aria-expanded="true" aria-controls="chat-sidebar" aria-label="Toggle chat panel" title="Toggle chat panel">
+              <button id="btn-pip" type="button" class="ctrl-btn ctrl-btn-desktop" aria-label="Picture in Picture" title="Picture in Picture">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2"/>
+                  <rect x="12" y="11" width="8" height="6" rx="1" fill="currentColor" stroke="none"/>
+                </svg>
+              </button>
+
+              <button id="btn-theater" type="button" class="ctrl-btn ctrl-btn-desktop" aria-pressed="false" aria-label="Theater mode" title="Theater mode (T)">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="2" y="5" width="20" height="14" rx="2"/>
+                  <path d="M2 15h20"/>
+                </svg>
+              </button>
+
+              <button id="btn-toggle-chat" type="button" class="ctrl-btn ctrl-btn-desktop" aria-expanded="true" aria-controls="chat-sidebar" aria-label="Toggle chat panel" title="Toggle chat panel (C)">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
                 </svg>
@@ -168,56 +202,33 @@
         </span>
       </div>
       <div class="segment-focus-actions">
+        <label class="segment-autoplay-toggle">
+          <input id="segment-autoplay-next" type="checkbox">
+          <span>Autoplay next</span>
+        </label>
         <button id="btn-segment-prev" type="button" class="btn btn-sm"{{if not .PrevLink}} disabled{{end}} title="Previous link/segment">&#9664; Prev</button>
         <button id="btn-segment-next" type="button" class="btn btn-sm"{{if not .NextLink}} disabled{{end}} title="Next link/segment">Next &#9654;</button>
         <a id="btn-segment-external"
            class="btn btn-sm"
-           href="{{if and .ActiveLink .ActiveLink.URL}}{{.ActiveLink.URL}}{{else}}#{{end}}"
+           href="{{if and .ActiveLink .ActiveLink.URL}}{{linkExternalURL .ActiveLink}}{{else}}#{{end}}"
            target="_blank"
            rel="noopener noreferrer"
-           {{if or (not .ActiveLink) (eq .ActiveLink.URL "")}}hidden{{end}}>YouTube &#8599;</a>
+           {{if or (not .ActiveLink) (eq .ActiveLink.URL "")}}hidden{{end}}>{{if and .ActiveLink (eq .ActiveLink.Kind "youtube")}}YouTube &#8599;{{else}}Open Link &#8599;{{end}}</a>
         <button id="btn-exit-segment-focus" type="button" class="btn btn-sm btn-full-vod">Full VOD</button>
       </div>
     </div>
 
-    <div class="watch-details"
-         hx-ext="sse"
-         sse-connect="/sse?topic=archives,links,clips&amp;archive_id={{.Archive.ID}}">
+    <nav class="watch-mobile-tabs" role="tablist" aria-label="Watch panels">
+      <button type="button" class="watch-mobile-tab" role="tab" data-tab="chat" aria-selected="true">Chat</button>
+      <button type="button" class="watch-mobile-tab" role="tab" data-tab="links" aria-selected="false">Links</button>
+      <button type="button" class="watch-mobile-tab" role="tab" data-tab="chapters" aria-selected="false">Chapters</button>
+      <button type="button" class="watch-mobile-tab" role="tab" data-tab="cut" aria-selected="false">Cut</button>
+    </nav>
+
+    <div class="watch-details">
       {{template "vod_header" .}}
 
-      {{if gt (len .Chapters) 0}}
-      <section class="chapters-section" aria-labelledby="chapters-heading">
-        <h2 id="chapters-heading" class="section-heading">Chapters ({{len .Chapters}})</h2>
-        <div class="chapters-strip" role="list">
-          {{range $i, $ch := .Chapters}}
-          <button type="button"
-                  class="chapter-card"
-                  role="listitem"
-                  data-chapter-index="{{$i}}"
-                  data-offset-ms="{{$ch.OffsetMS}}"
-                  data-duration-ms="{{$ch.DurationMS}}">
-            {{if $ch.BoxArtURL}}
-            <img class="chapter-art"
-                 src="{{boxArtURL $ch.BoxArtURL 80 106}}"
-                 alt=""
-                 width="40"
-                 height="53"
-                 loading="lazy"
-                 decoding="async">
-            {{else}}
-            <span class="chapter-art chapter-art-empty" aria-hidden="true"></span>
-            {{end}}
-            <span class="chapter-info">
-              <span class="chapter-game">{{if $ch.GameName}}{{$ch.GameName}}{{else}}Chapter {{add $i 1}}{{end}}</span>
-              <span class="chapter-times tabular-nums">
-                {{formatTimeHMS $ch.OffsetMS}}{{if gt $ch.DurationMS 0}} &middot; {{formatDuration $ch.DurationMS}}{{end}}
-              </span>
-            </span>
-          </button>
-          {{end}}
-        </div>
-      </section>
-      {{end}}
+      {{template "vod_chapters" .}}
 
       <section id="vod-links-panel" class="panel vod-links-panel" aria-labelledby="vod-links-heading"{{if and (eq (len .Links) 0) (not (and .User .User.IsMod))}} hidden{{end}}>
         {{template "vod_links" .}}
@@ -278,7 +289,7 @@
             <h2 id="cutter-heading" class="panel-title">Cut Clip</h2>
             <p class="panel-copy">Press <kbd>[</kbd> / <kbd>]</kbd> or drag handles on the timeline.</p>
           </div>
-          <button id="btn-preview-range" type="button" class="btn btn-secondary btn-sm">Jump to Start</button>
+          <button id="btn-preview-range" type="button" class="btn btn-secondary btn-sm" aria-pressed="false">Preview Loop</button>
         </div>
 
         <form id="clip-form"
@@ -337,8 +348,8 @@
                 <input type="radio" name="mode" value="copy" checked>
                 <span class="mode-body">
                   <span class="mode-title">
-                    {{upper .Archive.ActiveCodec}} MP4
-                    <span class="badge badge-av1">Instant</span>
+                    Instant Copy
+                    <span class="badge badge-av1">{{upper .Archive.ActiveCodec}}</span>
                   </span>
                   <span class="mode-desc">Lossless stream copy. Plays in Chrome, Firefox, VLC, Telegram &amp; Discord.</span>
                 </span>
@@ -348,8 +359,8 @@
                 <input type="radio" name="mode" value="h264">
                 <span class="mode-body">
                   <span class="mode-title">
-                    H.264 MP4
-                    <span class="badge badge-h264">Universal</span>
+                    Universal H.264
+                    <span class="badge badge-h264">H.264</span>
                   </span>
                   <span class="mode-desc">Frame-accurate 1080p GPU re-encode for Safari, iOS, X &amp; editors.</span>
                 </span>
@@ -360,11 +371,16 @@
           <p id="clip-validation-error" class="form-error" hidden role="alert"></p>
 
           <div class="cutter-submit-row">
+            {{if .User}}
             <button id="btn-submit-clip" type="submit" class="btn btn-primary" {{if eq .Archive.SegmentIndexKey ""}}disabled{{end}}>
               Export Clip
             </button>
             {{if eq .Archive.SegmentIndexKey ""}}
             <span class="text-muted">Waiting for media segments to be indexed&hellip;</span>
+            {{end}}
+            {{else}}
+            <a class="btn btn-primary" href="/login?next={{urlQuery (printf "/vod/%s" .Archive.ID)}}">Login with Twitch to Export Clip</a>
+            <span class="text-muted">Watching is public; Twitch login is required to cut clips.</span>
             {{end}}
           </div>
         </form>
@@ -378,7 +394,8 @@
       <section class="panel viewer-chart-panel" aria-labelledby="viewers-heading">
         <h2 id="viewers-heading" class="panel-title">Viewer Timeline</h2>
         <div class="viewer-sparkline-wrap">
-          <svg class="viewer-sparkline" viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Viewer count over broadcast duration">
+          <div id="viewer-tooltip" class="viewer-tooltip tabular-nums" hidden></div>
+          <svg id="viewer-sparkline" class="viewer-sparkline" viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Viewer count over broadcast duration — hover to inspect or click to seek">
             <defs>
               <linearGradient id="viewer-grad" x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stop-color="#9146ff" stop-opacity="0.38"/>
@@ -387,7 +404,10 @@
             </defs>
             <polygon points="{{.ViewerAreaPoints}}" fill="url(#viewer-grad)"/>
             <polyline points="{{.ViewerLinePoints}}" fill="none" stroke="#a970ff" stroke-width="2" vector-effect="non-scaling-stroke"/>
+            <line id="viewer-crosshair" class="viewer-crosshair" x1="0" y1="0" x2="0" y2="100" vector-effect="non-scaling-stroke" hidden/>
+            <circle id="viewer-crosshair-dot" class="viewer-crosshair-dot" cx="0" cy="0" r="3.5" hidden/>
           </svg>
+          <script id="vod-viewers-data" type="application/json">{{toJSON .ViewerSamples}}</script>
         </div>
       </section>
       {{end}}
@@ -406,6 +426,16 @@
             <path d="M18 6L6 18M6 6l12 12"/>
           </svg>
         </button>
+      </div>
+    </div>
+
+    <div class="chat-toolbar">
+      <label class="sr-only" for="chat-filter-input">Filter chat messages</label>
+      <input id="chat-filter-input" class="input chat-filter-input" type="search" placeholder="Filter user or text..." autocomplete="off">
+      <div class="chat-offset-control" title="Adjust chat sync offset">
+        <label class="chat-offset-label" for="chat-offset-slider">Sync</label>
+        <input id="chat-offset-slider" class="chat-offset-slider" type="range" min="-10" max="10" step="0.5" value="0" aria-label="Chat sync offset in seconds">
+        <span id="chat-offset-value" class="chat-offset-value tabular-nums">0s</span>
       </div>
     </div>
 
@@ -434,7 +464,10 @@
     <div class="shortcut-row"><dt><kbd>0</kbd>&ndash;<kbd>9</kbd></dt><dd>Seek to 0%&ndash;90%</dd></div>
     <div class="shortcut-row"><dt><kbd>&lt;</kbd> / <kbd>&gt;</kbd></dt><dd>Decrease / Increase speed</dd></div>
     <div class="shortcut-row"><dt><kbd>M</kbd></dt><dd>Mute / Unmute</dd></div>
+    <div class="shortcut-row"><dt><kbd>&uarr;</kbd> / <kbd>&darr;</kbd></dt><dd>Volume &plusmn;5% (Fullscreen)</dd></div>
     <div class="shortcut-row"><dt><kbd>F</kbd></dt><dd>Toggle Fullscreen</dd></div>
+    <div class="shortcut-row"><dt><kbd>T</kbd></dt><dd>Toggle Theater Mode</dd></div>
+    <div class="shortcut-row"><dt><kbd>C</kbd></dt><dd>Toggle Chat Panel</dd></div>
     <div class="shortcut-row"><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Set Clip Start / End</dd></div>
   </dl>
 </dialog>

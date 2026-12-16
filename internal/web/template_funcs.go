@@ -1,0 +1,399 @@
+package web
+
+import (
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+)
+
+// linkExternalURL builds the external URL for a link, appending &t=<YTStartSec>s
+// or ?t=<YTStartSec>s to YouTube URLs when YTStartSec > 0 and no t= parameter exists.
+// Accepts either (link) or (rawURL, ytStartSec).
+func linkExternalURL(args ...any) string {
+	var rawURL string
+	var ytStartSec int
+
+	switch len(args) {
+	case 1:
+		switch v := args[0].(type) {
+		case db.ArchiveLink:
+			rawURL, ytStartSec = v.URL, v.YTStartSec
+		case *db.ArchiveLink:
+			if v != nil {
+				rawURL, ytStartSec = v.URL, v.YTStartSec
+			}
+		case db.ArchiveLinkWithVOD:
+			rawURL, ytStartSec = v.URL, v.YTStartSec
+		case *db.ArchiveLinkWithVOD:
+			if v != nil {
+				rawURL, ytStartSec = v.URL, v.YTStartSec
+			}
+		case string:
+			rawURL = v
+		}
+	case 2:
+		if s, ok := args[0].(string); ok {
+			rawURL = s
+		}
+		if n, ok := args[1].(int); ok {
+			ytStartSec = n
+		}
+	}
+
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || ytStartSec <= 0 {
+		return rawURL
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	host := strings.ToLower(u.Hostname())
+	isYouTube := host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") || host == "youtu.be"
+	if !isYouTube {
+		return rawURL
+	}
+	if u.Query().Has("t") {
+		return rawURL
+	}
+	sep := "?"
+	if u.RawQuery != "" {
+		sep = "&"
+	}
+	return fmt.Sprintf("%s%st=%ds", rawURL, sep, ytStartSec)
+}
+
+func calcPercent(cur, total int) int {
+	if total <= 0 || cur <= 0 {
+		return 0
+	}
+	if cur >= total {
+		return 100
+	}
+	return (cur * 100) / total
+}
+
+func calcPctFloat(cur, total int) string {
+	if total <= 0 || cur <= 0 {
+		return "0%"
+	}
+	pct := (float64(cur) / float64(total)) * 100.0
+	if pct > 100 {
+		pct = 100
+	}
+	return fmt.Sprintf("%.2f%%", pct)
+}
+
+func shortID(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()[:8]
+}
+
+func shortIDPtr(id *uuid.UUID) string {
+	if id == nil {
+		return ""
+	}
+	return shortID(*id)
+}
+
+func statusBadgeClass(status string) string {
+	switch status {
+	case jobs.StatusCompleted, db.ClipReady:
+		return "badge-success"
+	case jobs.StatusRunning:
+		return "badge-accent"
+	case jobs.StatusPending, db.ClipQueued:
+		return "badge-info"
+	case jobs.StatusBlocked:
+		return "badge-warn"
+	case jobs.StatusFailed:
+		return "badge-danger"
+	case jobs.StatusCancelled:
+		return "badge-neutral"
+	default:
+		return "badge-neutral"
+	}
+}
+
+func statusLabel(status string) string {
+	switch status {
+	case jobs.StatusPending:
+		return "Pending"
+	case jobs.StatusBlocked:
+		return "Blocked"
+	case jobs.StatusRunning:
+		return "Running"
+	case jobs.StatusCompleted:
+		return "Completed"
+	case jobs.StatusFailed:
+		return "Failed"
+	case jobs.StatusCancelled:
+		return "Cancelled"
+	default:
+		if status == "" {
+			return "Unknown"
+		}
+		return strings.ToUpper(status[:1]) + status[1:]
+	}
+}
+
+func jobDepLabels(job *jobs.Job, jobMap map[uuid.UUID]*jobs.Job) []string {
+	if job == nil || len(job.DependsOn) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(job.DependsOn))
+	for _, depID := range job.DependsOn {
+		if parent, ok := jobMap[depID]; ok && parent != nil && strings.TrimSpace(parent.Label) != "" {
+			out = append(out, parent.Label)
+		} else {
+			out = append(out, shortID(depID))
+		}
+	}
+	return out
+}
+
+func formatJobType(jobType string) string {
+	switch jobType {
+	case jobs.TypeReconcileVOD:
+		return "Reconcile VOD"
+	case jobs.TypeStitchGaps:
+		return "Stitch Gaps"
+	case jobs.TypeBackfillVOD:
+		return "Backfill VOD"
+	case jobs.TypeImportChat:
+		return "Import Chat"
+	case jobs.TypeGenerateSprites:
+		return "Generate Sprites"
+	case jobs.TypeTranscodeAV1:
+		return "AV1 Transcode"
+	case jobs.TypeExtractLinks:
+		return "Extract Links"
+	default:
+		return jobType
+	}
+}
+
+func isIndeterminateJob(job *jobs.Job) bool {
+	if job == nil || job.Status != jobs.StatusRunning {
+		return false
+	}
+	if job.Progress == nil {
+		return true
+	}
+	return job.Progress.Total <= 0 && job.Progress.Pct <= 0
+}
+
+func formatDuration(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%dh %02dm", h, m)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%dm %02ds", m, s)
+	}
+	return fmt.Sprintf("%ds", s)
+}
+
+func formatBytes(b int64) string {
+	if b <= 0 {
+		return "0 B"
+	}
+	const (
+		kib = 1024.0
+		mib = 1024.0 * kib
+		gib = 1024.0 * mib
+		tib = 1024.0 * gib
+	)
+	fb := float64(b)
+	switch {
+	case fb >= tib:
+		return fmt.Sprintf("%.2f TiB", fb/tib)
+	case fb >= gib:
+		return fmt.Sprintf("%.2f GiB", fb/gib)
+	case fb >= mib:
+		return fmt.Sprintf("%.1f MiB", fb/mib)
+	case fb >= kib:
+		return fmt.Sprintf("%.1f KiB", fb/kib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.UTC().Format("Jan 2, 2006")
+}
+
+func formatDateTime(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
+func formatDateTimePtr(t *time.Time) string {
+	if t == nil {
+		return "—"
+	}
+	return formatDateTime(*t)
+}
+
+func formatTimeHMS(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
+func formatClockMS(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	totalSec := ms / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+func formatFPS(fps float64) string {
+	if fps <= 0 {
+		return "60"
+	}
+	return strconv.Itoa(int(math.Round(fps)))
+}
+
+func formatCount(n int) string {
+	if n < 0 {
+		return "0"
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
+	}
+	var out strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+		if len(s) > rem {
+			out.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
+}
+
+func boxArtURL(tmpl string, w, h int) string {
+	if tmpl == "" {
+		return ""
+	}
+	ws := strconv.Itoa(w)
+	hs := strconv.Itoa(h)
+	r := strings.NewReplacer(
+		"{width}", ws,
+		"{height}", hs,
+		"%7Bwidth%7D", ws,
+		"%7Bheight%7D", hs,
+	)
+	return r.Replace(tmpl)
+}
+
+func pctSaved(src, arch int64) int {
+	if src <= 0 || arch <= 0 || arch >= src {
+		return 0
+	}
+	return int(math.Round((1.0 - float64(arch)/float64(src)) * 100.0))
+}
+
+func toJSON(v any) template.JS {
+	// encoding/json escapes <, >, &, U+2028, U+2029 by default, making the
+	// output safe inside <script type="application/json">.
+	b, err := json.Marshal(v)
+	if err != nil {
+		return template.JS("{}")
+	}
+	return template.JS(b)
+}
+
+func buildVODPageURL(q, game, codec string, page int) string {
+	vals := url.Values{}
+	if q != "" {
+		vals.Set("q", q)
+	}
+	if game != "" {
+		vals.Set("game", game)
+	}
+	if codec != "" && codec != "all" {
+		vals.Set("codec", codec)
+	}
+	if page > 1 {
+		vals.Set("page", strconv.Itoa(page))
+	}
+	enc := vals.Encode()
+	if enc == "" {
+		return "/vods"
+	}
+	return "/vods?" + enc
+}
+
+func buildLinksPageURL(q, kind string, page int) string {
+	vals := url.Values{}
+	if q != "" {
+		vals.Set("q", q)
+	}
+	if kind != "" && kind != "all" {
+		vals.Set("kind", kind)
+	}
+	if page > 1 {
+		vals.Set("page", strconv.Itoa(page))
+	}
+	enc := vals.Encode()
+	if enc == "" {
+		return "/links"
+	}
+	return "/links?" + enc
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen]) + "…"
+}

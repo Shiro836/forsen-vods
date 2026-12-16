@@ -6,20 +6,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
+	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
 func makeLiveSegs(start time.Time, count int, segDurMS int64, startSeq int) []storage.SegmentEntry {
@@ -108,20 +114,20 @@ func TestDetectGaps_PrefixMiddleTailMultiGap(t *testing.T) {
 func TestDetectGaps_Errors(t *testing.T) {
 	vodStart := time.Date(2026, 6, 1, 17, 0, 0, 0, time.UTC)
 
-	if _, err := DetectGaps(vodStart, 60_000, nil, 15*time.Second); err == nil {
-		t.Errorf("expected error for empty liveSegs")
+	if _, err := DetectGaps(vodStart, 60_000, nil, 15*time.Second); !errors.Is(err, ErrEmptyH264Index) {
+		t.Errorf("expected ErrEmptyH264Index for empty liveSegs, got %v", err)
 	}
 
 	segsMissingPDT := makeLiveSegs(vodStart, 3, 2000, 0)
 	segsMissingPDT[1].PDT = ""
-	if _, err := DetectGaps(vodStart, 60_000, segsMissingPDT, 15*time.Second); err == nil {
-		t.Errorf("expected error for segment missing PDT")
+	if _, err := DetectGaps(vodStart, 60_000, segsMissingPDT, 15*time.Second); !errors.Is(err, ErrMissingPDT) {
+		t.Errorf("expected ErrMissingPDT for segment missing PDT, got %v", err)
 	}
 
 	segsBadPDT := makeLiveSegs(vodStart, 2, 2000, 0)
 	segsBadPDT[0].PDT = "not-a-timestamp"
-	if _, err := DetectGaps(vodStart, 60_000, segsBadPDT, 15*time.Second); err == nil {
-		t.Errorf("expected error for invalid PDT")
+	if _, err := DetectGaps(vodStart, 60_000, segsBadPDT, 15*time.Second); !errors.Is(err, ErrInvalidPDT) {
+		t.Errorf("expected ErrInvalidPDT for invalid PDT, got %v", err)
 	}
 }
 
@@ -593,4 +599,409 @@ func parseRationalFPS(s string) float64 {
 	}
 	v, _ := strconv.ParseFloat(s, 64)
 	return v
+}
+
+// --- Stitch ordering & QuotaGuard unit tests ---
+
+type fakeStitchTrace struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (tr *fakeStitchTrace) record(ev string) {
+	tr.mu.Lock()
+	tr.events = append(tr.events, ev)
+	tr.mu.Unlock()
+}
+
+func (tr *fakeStitchTrace) snapshot() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return append([]string(nil), tr.events...)
+}
+
+type fakeStitchDB struct {
+	trace      *fakeStitchTrace
+	archive    *db.Archive
+	chapters   []db.ArchiveChapter
+	shiftsGot  []db.OffsetShift
+	updateErr  error
+	updated    *db.StitchArchiveUpdateParams
+}
+
+func (f *fakeStitchDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {
+	if f.archive == nil || f.archive.ID != id {
+		return nil, db.ErrNotFound
+	}
+	cp := *f.archive
+	return &cp, nil
+}
+
+func (f *fakeStitchDB) UpdateArchiveVODLink(_ context.Context, _ uuid.UUID, _ string, _ []db.MutedSegment) error {
+	return nil
+}
+
+func (f *fakeStitchDB) ShiftArchiveTimelineOffsets(_ context.Context, _ uuid.UUID, shifts []db.OffsetShift) error {
+	f.trace.record("db:ShiftArchiveTimelineOffsets")
+	f.shiftsGot = append([]db.OffsetShift(nil), shifts...)
+	return nil
+}
+
+func (f *fakeStitchDB) ListChapters(_ context.Context, _ uuid.UUID) ([]db.ArchiveChapter, error) {
+	return append([]db.ArchiveChapter(nil), f.chapters...), nil
+}
+
+func (f *fakeStitchDB) InsertChapterIfAbsent(_ context.Context, ch db.ArchiveChapter) (bool, error) {
+	f.trace.record("db:InsertChapterIfAbsent")
+	f.chapters = append(f.chapters, ch)
+	return true, nil
+}
+
+func (f *fakeStitchDB) UpsertGame(_ context.Context, _ db.Game) error { return nil }
+
+func (f *fakeStitchDB) UpdateArchiveAfterStitch(_ context.Context, p db.StitchArchiveUpdateParams) error {
+	f.trace.record("db:UpdateArchiveAfterStitch")
+	if f.updateErr != nil {
+		return f.updateErr
+	}
+	cp := p
+	f.updated = &cp
+	return nil
+}
+
+func (f *fakeStitchDB) UpdateArchiveEmoteManifest(_ context.Context, _ uuid.UUID, _ string, _ int) error {
+	f.trace.record("db:UpdateArchiveEmoteManifest")
+	return nil
+}
+
+type fakeStitchStore struct {
+	mu      sync.Mutex
+	trace   *fakeStitchTrace
+	objects map[string][]byte
+	indexes map[string]*storage.SegmentIndex
+}
+
+func (f *fakeStitchStore) Exists(_ context.Context, key string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.objects[key]; ok {
+		return true, nil
+	}
+	_, ok := f.indexes[key]
+	return ok, nil
+}
+
+func (f *fakeStitchStore) GetBytes(_ context.Context, key string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.objects[key]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (f *fakeStitchStore) PutBytes(_ context.Context, key string, data []byte, _, _ string) error {
+	f.mu.Lock()
+	f.objects[key] = append([]byte(nil), data...)
+	f.mu.Unlock()
+	switch {
+	case strings.Contains(key, "/h264/stitch_"):
+		f.trace.record("store:PutStitchTS:" + filepath.Base(key))
+	case strings.HasSuffix(key, "/h264/playlist.m3u8"):
+		f.trace.record("store:PutH264Playlist")
+	case strings.Contains(key, "/chat/chunk_"):
+		f.trace.record("store:PutChatChunk")
+	case strings.HasSuffix(key, "/chat/manifest.json"):
+		f.trace.record("store:PutChatManifest")
+	}
+	return nil
+}
+
+func (f *fakeStitchStore) DeleteObject(_ context.Context, key string) error {
+	f.mu.Lock()
+	delete(f.objects, key)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeStitchStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx, ok := f.indexes[key]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	cp := *idx
+	cp.Segments = append([]storage.SegmentEntry(nil), idx.Segments...)
+	return &cp, nil
+}
+
+func (f *fakeStitchStore) PutSegmentIndex(_ context.Context, key string, idx *storage.SegmentIndex) error {
+	f.mu.Lock()
+	cp := *idx
+	cp.Segments = append([]storage.SegmentEntry(nil), idx.Segments...)
+	f.indexes[key] = &cp
+	f.mu.Unlock()
+	f.trace.record("store:PutH264SegmentIndex")
+	return nil
+}
+
+type fakeStitchHelix struct {
+	video *twitch.Video
+}
+
+func (f *fakeStitchHelix) GetVideoByID(_ context.Context, _ string) (*twitch.Video, error) {
+	cp := *f.video
+	return &cp, nil
+}
+
+func (f *fakeStitchHelix) GetArchiveVideos(_ context.Context, _ string, _ int) ([]twitch.Video, error) {
+	return []twitch.Video{*f.video}, nil
+}
+
+func (f *fakeStitchHelix) GetGames(_ context.Context, _ []string) ([]twitch.Game, error) {
+	return nil, nil
+}
+
+type fakeStitchGQL struct {
+	chapters []twitch.VODChapter
+}
+
+func (f *fakeStitchGQL) GetVODPlaybackToken(_ context.Context, _ string) (*twitch.PlaybackToken, error) {
+	return &twitch.PlaybackToken{Value: `{"expires":4102444800}`, Signature: "sig"}, nil
+}
+
+func (f *fakeStitchGQL) GetVODChapters(_ context.Context, _ string) ([]twitch.VODChapter, error) {
+	return f.chapters, nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func newStitchFixture(t *testing.T, quota *storage.QuotaGuard, dbUpdateErr error) (uuid.UUID, stitchDeps, *fakeStitchTrace, *fakeStitchDB, *fakeStitchStore) {
+	t.Helper()
+	archiveID := uuid.New()
+	vodID := "999888777"
+	vodStart := time.Date(2026, 6, 1, 18, 0, 0, 0, time.UTC)
+
+	// VOD has 6 x 10s segments = 60s [18:00:00 .. 18:01:00].
+	// Live recording started 20s late: 4 x 10s segments [18:00:20 .. 18:01:00].
+	// Prefix gap is exactly 20s -> matches VOD seg 0 (10s) + VOD seg 1 (10s) with ZERO FFmpeg trimming needed!
+	liveSegs := make([]storage.SegmentEntry, 4)
+	for i := 0; i < 4; i++ {
+		liveSegs[i] = storage.SegmentEntry{
+			Seq:        i,
+			Key:        h264SegmentKey(archiveID, i),
+			StartMS:    int64(i * 10_000),
+			DurationMS: 10_000,
+			Bytes:      500,
+			PDT:        vodStart.Add(time.Duration(20+i*10) * time.Second).Format(time.RFC3339Nano),
+		}
+	}
+
+	trace := &fakeStitchTrace{}
+	liveChunk, err := chat.EncodeChunkGzip(chat.Chunk{
+		ChunkIndex: 0,
+		StartMS:    0,
+		EndMS:      chat.DefaultBucketMS,
+		Messages: []chat.Message{
+			{ID: "live-1", OffsetMS: 5000, User: "baj", Text: "forsenE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode live chat chunk: %v", err)
+	}
+
+	origPlaylist := "#EXTM3U\nORIGINAL_PLAYLIST\n"
+	origIdx := &storage.SegmentIndex{
+		Version:         storage.SegmentIndexVersion,
+		ArchiveID:       archiveID.String(),
+		Codec:           db.CodecH264,
+		Container:       "mpegts",
+		Width:           1920,
+		Height:          1080,
+		FPS:             60,
+		TotalDurationMS: 40_000,
+		Segments:        liveSegs,
+	}
+
+	store := &fakeStitchStore{
+		trace: trace,
+		objects: map[string][]byte{
+			h264PlaylistKey(archiveID):  []byte(origPlaylist),
+			chat.ChunkKey(archiveID, 0): liveChunk,
+		},
+		indexes: map[string]*storage.SegmentIndex{
+			h264SegmentIndexKey(archiveID): origIdx,
+		},
+	}
+
+	fakeDB := &fakeStitchDB{
+		trace: trace,
+		archive: &db.Archive{
+			ID:             archiveID,
+			TwitchVODID:    &vodID,
+			StartedAt:      vodStart.Add(20 * time.Second),
+			DurationMS:     40_000,
+			ChatChunkCount: 1,
+		},
+		chapters: []db.ArchiveChapter{
+			{ArchiveID: archiveID, OffsetMS: 0, GameID: "509658", GameName: "Just Chatting", Title: "Intro"},
+		},
+		updateErr: dbUpdateErr,
+	}
+
+	masterM3U8 := strings.Join([]string{
+		"#EXTM3U",
+		`#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES`,
+		`#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000`,
+		"https://vod.example/media/index-dvr.m3u8",
+		"",
+	}, "\n")
+	mediaLines := []string{"#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:0"}
+	for i := 0; i < 6; i++ {
+		mediaLines = append(mediaLines, "#EXTINF:10.000,", fmt.Sprintf("https://vod.example/media/%d.ts", i))
+	}
+	mediaLines = append(mediaLines, "#EXT-X-ENDLIST", "")
+	mediaM3U8 := strings.Join(mediaLines, "\n")
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var body string
+			status := http.StatusOK
+			switch {
+			case strings.Contains(req.URL.Host, "usher.ttvnw.net"):
+				body = masterM3U8
+			case req.URL.Path == "/media/index-dvr.m3u8":
+				body = mediaM3U8
+			case strings.HasPrefix(req.URL.Path, "/media/") && strings.HasSuffix(req.URL.Path, ".ts"):
+				body = "fake-mpegts-bytes-" + filepath.Base(req.URL.Path)
+			case strings.Contains(req.URL.Host, "justlog.example"):
+				tsMS := vodStart.Add(5 * time.Second).UnixMilli()
+				body = fmt.Sprintf("@id=gap-1;display-name=PrefixBaj;tmi-sent-ts=%d :prefixbaj!prefixbaj@tmi.twitch.tv PRIVMSG #forsen :missed intro\r\n", tsMS)
+			default:
+				status = http.StatusNotFound
+			}
+			return &http.Response{
+				StatusCode: status,
+				Status:     http.StatusText(status),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	deps := stitchDeps{
+		cfg: config.Config{
+			TwitchChannelLogin:    "forsen",
+			TwitchBroadcasterID:   "22484632",
+			TwitchMinSourceHeight: 1080,
+			JustLogBaseURL:        "https://justlog.example",
+			ChatChunkDurationMS:   chat.DefaultBucketMS,
+		},
+		db:         fakeDB,
+		store:      store,
+		quota:      quota,
+		helix:      &fakeStitchHelix{video: &twitch.Video{ID: vodID, Title: "Stream", CreatedAt: vodStart, DurationMS: 60_000}},
+		gql:        &fakeStitchGQL{chapters: []twitch.VODChapter{{OffsetMS: 0, DurationMS: 20_000, GameID: "509658", GameName: "Just Chatting", Description: "Intro"}}},
+		httpClient: httpClient,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	return archiveID, deps, trace, fakeDB, store
+}
+
+func TestStitchArchiveGaps_RequiresQuotaGuard(t *testing.T) {
+	t.Run("nil QuotaGuard fails loudly without falling back to os.TempDir", func(t *testing.T) {
+		archiveID, deps, _, _, _ := newStitchFixture(t, nil, nil)
+		_, err := stitchArchiveGaps(context.Background(), deps, archiveID, nil)
+		if err == nil || !strings.Contains(err.Error(), "QuotaGuard") {
+			t.Fatalf("expected QuotaGuard error, got %v", err)
+		}
+	})
+
+	t.Run("insufficient scratch space fails with ErrInsufficientScratchSpace", func(t *testing.T) {
+		// Require 100 PiB free so Statfs always triggers ErrInsufficientScratchSpace.
+		quota, err := storage.NewQuotaGuard(t.TempDir(), 100_000_000)
+		if err != nil {
+			t.Fatalf("NewQuotaGuard: %v", err)
+		}
+		archiveID, deps, _, _, _ := newStitchFixture(t, quota, nil)
+		_, err = stitchArchiveGaps(context.Background(), deps, archiveID, nil)
+		if !errors.Is(err, storage.ErrInsufficientScratchSpace) {
+			t.Fatalf("expected storage.ErrInsufficientScratchSpace, got %v", err)
+		}
+	})
+}
+
+func TestStitchArchiveGaps_ManifestUploadedAfterChatAndDBCommit(t *testing.T) {
+	quota, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
+
+	t.Run("commits stitch blobs, chat merge, DB shifts, DB archive update, then H.264 manifest last", func(t *testing.T) {
+		archiveID, deps, trace, fakeDB, store := newStitchFixture(t, quota, nil)
+		res, err := stitchArchiveGaps(context.Background(), deps, archiveID, nil)
+		if err != nil {
+			t.Fatalf("stitchArchiveGaps failed: %v", err)
+		}
+		if res.GapsStitched != 1 || res.SegmentsAdded != 2 || res.PrefixShiftMS != 20_000 || res.NewDurationMS != 60_000 {
+			t.Fatalf("unexpected StitchResult: %+v", res)
+		}
+		if res.ChatMessagesAdded != 1 {
+			t.Fatalf("ChatMessagesAdded = %d, want 1", res.ChatMessagesAdded)
+		}
+		if len(fakeDB.shiftsGot) != 1 || fakeDB.shiftsGot[0].PreStitchOffsetMS != 0 || fakeDB.shiftsGot[0].DeltaMS != 20_000 {
+			t.Fatalf("ShiftArchiveTimelineOffsets got %+v, want [{0 20000}]", fakeDB.shiftsGot)
+		}
+
+		events := trace.snapshot()
+		idxOf := func(prefix string) int {
+			for i, ev := range events {
+				if strings.HasPrefix(ev, prefix) {
+					return i
+				}
+			}
+			return -1
+		}
+		iStitchTS := idxOf("store:PutStitchTS:")
+		iChat := idxOf("store:PutChatChunk")
+		iShift := idxOf("db:ShiftArchiveTimelineOffsets")
+		iDBUpdate := idxOf("db:UpdateArchiveAfterStitch")
+		iPlaylist := idxOf("store:PutH264Playlist")
+		iSegIdx := idxOf("store:PutH264SegmentIndex")
+
+		if iStitchTS < 0 || iChat < 0 || iShift < 0 || iDBUpdate < 0 || iPlaylist < 0 || iSegIdx < 0 {
+			t.Fatalf("missing expected trace steps: %v", events)
+		}
+		if !(iStitchTS < iChat && iChat < iShift && iShift < iDBUpdate && iDBUpdate < iPlaylist && iPlaylist < iSegIdx) {
+			t.Fatalf("invalid stitch commit ordering: %v", events)
+		}
+
+		finalIdx := store.indexes[h264SegmentIndexKey(archiveID)]
+		if len(finalIdx.Segments) != 6 || finalIdx.TotalDurationMS != 60_000 {
+			t.Fatalf("final segment index mismatch: len=%d dur=%d", len(finalIdx.Segments), finalIdx.TotalDurationMS)
+		}
+	})
+
+	t.Run("DB update failure prevents overwriting H.264 playlist and segments.json", func(t *testing.T) {
+		archiveID, deps, trace, _, store := newStitchFixture(t, quota, errors.New("simulated db failure"))
+		_, err := stitchArchiveGaps(context.Background(), deps, archiveID, nil)
+		if err == nil {
+			t.Fatal("expected error when DB update fails")
+		}
+		for _, ev := range trace.snapshot() {
+			if ev == "store:PutH264Playlist" || ev == "store:PutH264SegmentIndex" {
+				t.Fatalf("manifest/index must NOT be overwritten when DB commit fails; trace=%v", trace.snapshot())
+			}
+		}
+		if got := string(store.objects[h264PlaylistKey(archiveID)]); !strings.Contains(got, "ORIGINAL_PLAYLIST") {
+			t.Fatalf("original playlist was unexpectedly modified: %q", got)
+		}
+		if got := len(store.indexes[h264SegmentIndexKey(archiveID)].Segments); got != 4 {
+			t.Fatalf("original segment index was unexpectedly modified: len=%d, want 4", got)
+		}
+	})
 }

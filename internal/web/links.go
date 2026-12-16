@@ -1,22 +1,33 @@
 package web
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
-	"github.com/Shiro836/forsen-vods/internal/links"
 )
 
-const defaultLinksPerPage = 24
+const (
+	defaultLinksPerPage = 24
+	thumbCaptureTimeout = 30 * time.Second
+)
+
+var archiveOptionsTmpl = template.Must(template.New("archive_options").Funcs(templateFuncs()).Parse(
+	`<option value="">Select an archive&hellip;</option>` +
+		`{{range .Items}}<option value="{{.ID}}"{{if eq $.Selected .ID.String}} selected{{end}}>` +
+		`{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}` +
+		`</option>{{end}}`,
+))
 
 type linksViewData struct {
 	baseViewData
@@ -27,7 +38,7 @@ type linksViewData struct {
 
 func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
-		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		s.renderError(w, r, http.StatusServiceUnavailable, "Service Unavailable", "Database is currently unavailable.")
 		return
 	}
 
@@ -56,7 +67,7 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.logger.Error("list links feed failed", "error", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		s.renderError(w, r, http.StatusInternalServerError, "Internal Server Error", "Failed to load links feed.")
 		return
 	}
 	if res == nil {
@@ -100,8 +111,7 @@ func (s *Server) renderAdminNoticeErr(w http.ResponseWriter, r *http.Request, st
 }
 
 func (s *Server) publishLinksUpdated(archiveID uuid.UUID, reason string) {
-	bus := s.getEventBus()
-	if bus == nil {
+	if s.eventBus == nil {
 		return
 	}
 	var scope map[string]string
@@ -110,7 +120,7 @@ func (s *Server) publishLinksUpdated(archiveID uuid.UUID, reason string) {
 		scope = map[string]string{"archive_id": archiveID.String()}
 		data["archive_id"] = archiveID
 	}
-	bus.Publish(events.TopicLinks, events.Event{
+	s.eventBus.Publish(events.TopicLinks, events.Event{
 		Type:  events.LinksUpdated,
 		Scope: scope,
 		Data:  data,
@@ -118,8 +128,7 @@ func (s *Server) publishLinksUpdated(archiveID uuid.UUID, reason string) {
 }
 
 func (s *Server) publishArchiveUpdated(archiveID uuid.UUID, reason string) {
-	bus := s.getEventBus()
-	if bus == nil {
+	if s.eventBus == nil {
 		return
 	}
 	var scope map[string]string
@@ -128,11 +137,73 @@ func (s *Server) publishArchiveUpdated(archiveID uuid.UUID, reason string) {
 		scope = map[string]string{"archive_id": archiveID.String()}
 		data["archive_id"] = archiveID
 	}
-	bus.Publish(events.TopicArchives, events.Event{
+	s.eventBus.Publish(events.TopicArchives, events.Event{
 		Type:  events.ArchiveUpdated,
 		Scope: scope,
 		Data:  data,
 	})
+}
+
+func (s *Server) captureFrameThumbnailBounded(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (string, error) {
+	if s.linkHelper == nil {
+		return "", nil
+	}
+	select {
+	case s.thumbSem <- struct{}{}:
+		defer func() { <-s.thumbSem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	capCtx, cancel := context.WithTimeout(ctx, thumbCaptureTimeout)
+	defer cancel()
+	return s.linkHelper.CaptureFrameThumbnail(capCtx, archiveID, offsetMS)
+}
+
+func (s *Server) handleModArchiveOptionsPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	selected := strings.TrimSpace(r.URL.Query().Get("selected"))
+	if selected == "" {
+		selected = strings.TrimSpace(r.URL.Query().Get("archive_id"))
+	}
+
+	res, err := s.db.ListArchives(r.Context(), db.ArchiveFilter{
+		Query:   q,
+		Page:    1,
+		PerPage: adminArchiveDropdownLimit,
+	})
+	if err != nil {
+		s.logger.Error("mod archive options query failed", "query", q, "error", err)
+		http.Error(w, "Failed to load archives", http.StatusInternalServerError)
+		return
+	}
+
+	var items []db.ArchiveSummary
+	if res != nil {
+		items = res.Items
+	}
+
+	var buf bytes.Buffer
+	if err := archiveOptionsTmpl.Execute(&buf, struct {
+		Items    []db.ArchiveSummary
+		Selected string
+	}{
+		Items:    items,
+		Selected: selected,
+	}); err != nil {
+		s.logger.Error("render mod archive options failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = buf.WriteTo(w)
 }
 
 func (s *Server) handleModLinkDismiss(w http.ResponseWriter, r *http.Request) {
@@ -153,7 +224,7 @@ func (s *Server) handleModLinkDismiss(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logger.Error("mod dismiss link warning failed", "archive_id", archiveID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to dismiss warning: "+err.Error())
+		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to dismiss warning.")
 		return
 	}
 
@@ -174,8 +245,7 @@ func (s *Server) handleModLinkRescan(w http.ResponseWriter, r *http.Request) {
 	rawFull := strings.TrimSpace(r.FormValue("full_vod"))
 	fullVOD := rawFull == "1" || strings.EqualFold(rawFull, "true")
 
-	pc := s.getPipeline()
-	if pc == nil {
+	if s.pipeline == nil {
 		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Pipeline controller is not configured.")
 		return
 	}
@@ -186,12 +256,12 @@ func (s *Server) handleModLinkRescan(w http.ResponseWriter, r *http.Request) {
 		actorLogin = actor.Login
 	}
 
-	batch, err := pc.TriggerExtractLinksBatch(r.Context(), archiveID, fullVOD, actorLogin)
+	batch, err := s.pipeline.TriggerExtractLinksBatch(r.Context(), archiveID, fullVOD, actorLogin)
 	if err != nil {
 		s.logger.Error("mod link rescan trigger failed", "archive_id", archiveID, "full_vod", fullVOD, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
-			Message: err.Error(),
+			Message: pipelineUserError(err, "Failed to queue link extraction scan."),
 		})
 		return
 	}
@@ -207,202 +277,4 @@ func (s *Server) handleModLinkRescan(w http.ResponseWriter, r *http.Request) {
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 		Message: msg,
 	})
-}
-
-func (s *Server) handleModCreateSegment(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
-		return
-	}
-
-	if err := r.ParseForm(); err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid segment form parameters.")
-		return
-	}
-
-	archiveID, err := uuid.Parse(strings.TrimSpace(r.FormValue("archive_id")))
-	if err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Please select a valid archive.")
-		return
-	}
-
-	startMS, err := parseHMSString(r.FormValue("start_time"))
-	if err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid start time format (use HH:MM:SS, MM:SS, or seconds).")
-		return
-	}
-	endMS, err := parseHMSString(r.FormValue("end_time"))
-	if err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid end time format (use HH:MM:SS, MM:SS, or seconds).")
-		return
-	}
-
-	ctx := r.Context()
-	archive, err := s.db.GetArchiveByID(ctx, archiveID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Archive not found.")
-			return
-		}
-		s.logger.Error("admin create segment load archive failed", "archive_id", archiveID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to load archive.")
-		return
-	}
-
-	if startMS < 0 || endMS <= startMS {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Start and end times must satisfy 0 <= start < end.")
-		return
-	}
-	if archive.DurationMS > 0 && endMS > archive.DurationMS {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, fmt.Sprintf("End time (%s) exceeds VOD duration (%s).", formatTimeHMS(endMS), formatTimeHMS(archive.DurationMS)))
-		return
-	}
-
-	title := strings.TrimSpace(r.FormValue("title"))
-	rawURL := strings.TrimSpace(r.FormValue("url"))
-	tag := strings.TrimSpace(r.FormValue("tag"))
-
-	adminLogin := ""
-	if u := s.currentUser(r); u != nil {
-		adminLogin = u.Login
-	}
-
-	seg := db.ArchiveLink{
-		ArchiveID: archiveID,
-		Kind:      db.LinkKindCustom,
-		Source:    db.LinkSourceManual,
-		Tag:       tag,
-		StartMS:   startMS,
-		EndMS:     endMS,
-		WatchedMS: endMS - startMS,
-		CreatedBy: adminLogin,
-	}
-
-	lh := s.getLinkHelper()
-	ytID, parsedYTStart, isYT := links.ParseYouTubeURL(rawURL)
-	if !isYT && rawURL != "" && links.IsValidYouTubeID(rawURL) {
-		ytID = rawURL
-		isYT = true
-	}
-
-	if isYT && lh != nil {
-		meta, thumbKey, ytStartSec, resolveErr := lh.ResolveYouTubeLink(ctx, rawURL)
-		if resolveErr != nil {
-			s.logger.Warn("admin segment youtube resolve failed", "archive_id", archiveID, "url", rawURL, "error", resolveErr)
-			if title == "" {
-				s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Failed to resolve YouTube URL: "+resolveErr.Error())
-				return
-			}
-			seg.Kind = db.LinkKindYouTube
-			seg.YouTubeID = ytID
-			seg.URL = "https://www.youtube.com/watch?v=" + ytID
-			seg.Title = title
-			seg.YTStartSec = parsedYTStart
-		} else if meta != nil {
-			if title == "" {
-				title = strings.TrimSpace(meta.Title)
-			}
-			seg.Kind = db.LinkKindYouTube
-			seg.YouTubeID = meta.ID
-			seg.URL = "https://www.youtube.com/watch?v=" + meta.ID
-			seg.Title = title
-			seg.ChannelName = meta.ChannelName
-			seg.ChannelURL = meta.ChannelURL
-			seg.ThumbnailKey = thumbKey
-			seg.YTDurationMS = meta.DurationMS
-			seg.YTStartSec = ytStartSec
-		}
-	} else {
-		if rawURL != "" {
-			cleanURL, ok := sanitizeExternalURL(rawURL)
-			if !ok {
-				s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "URL must start with http:// or https://.")
-				return
-			}
-			seg.URL = cleanURL
-		}
-		seg.Title = title
-		if lh != nil {
-			thumbKey, thumbErr := lh.CaptureFrameThumbnail(ctx, archiveID, startMS)
-			if thumbErr != nil {
-				s.logger.Warn("admin segment capture frame thumbnail failed", "archive_id", archiveID, "start_ms", startMS, "error", thumbErr)
-			} else {
-				seg.ThumbnailKey = thumbKey
-			}
-		}
-	}
-
-	if strings.TrimSpace(seg.Title) == "" {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Title is required (or paste a valid YouTube URL to auto-fill).")
-		return
-	}
-
-	created, err := s.db.CreateArchiveLink(ctx, seg)
-	if err != nil {
-		s.logger.Error("admin create segment db insert failed", "archive_id", archiveID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to save segment: "+err.Error())
-		return
-	}
-
-	s.publishLinksUpdated(archiveID, "segment_created")
-	href := fmt.Sprintf("/vod/%s?link=%s", archiveID.String(), created.ID.String())
-	msg := template.HTML(fmt.Sprintf(
-		`Saved segment &ldquo;%s&rdquo;. <a class="admin-notice-link" href="%s">Watch segment &rarr;</a>`,
-		template.HTMLEscapeString(created.Title),
-		template.HTMLEscapeString(href),
-	))
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: msg,
-	})
-}
-
-func (s *Server) handleModDeleteSegment(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
-		return
-	}
-
-	id, err := uuid.Parse(r.PathValue("id"))
-	if err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid segment ID.")
-		return
-	}
-
-	var archiveID uuid.UUID
-	if existing, lookupErr := s.db.GetArchiveLinkByID(r.Context(), id); lookupErr == nil && existing != nil {
-		archiveID = existing.ArchiveID
-	}
-
-	if err := s.db.DeleteArchiveLink(r.Context(), id); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Segment not found.")
-			return
-		}
-		s.logger.Error("admin delete segment failed", "segment_id", id, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to delete segment: "+err.Error())
-		return
-	}
-
-	s.publishLinksUpdated(archiveID, "segment_deleted")
-	if r.Header.Get("HX-Request") == "true" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: "Segment deleted.",
-	})
-}
-
-func sanitizeExternalURL(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return "", false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", false
-	}
-	return u.String(), true
 }

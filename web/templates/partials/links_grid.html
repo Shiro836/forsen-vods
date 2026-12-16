@@ -102,7 +102,11 @@
 
         <div class="link-card-meta">
           {{- if $item.ChannelName -}}
-          <span class="link-meta-channel">{{$item.ChannelName}}</span>
+            {{- if $item.ChannelURL -}}
+            <a class="link-meta-channel" href="{{$item.ChannelURL}}" target="_blank" rel="noopener noreferrer">{{$item.ChannelName}}</a>
+            {{- else -}}
+            <span class="link-meta-channel">{{$item.ChannelName}}</span>
+            {{- end -}}
           {{- else if $item.Tag -}}
           <span class="link-tag-pill">{{$item.Tag}}</span>
           {{- else if eq $item.Kind "custom" -}}
@@ -111,7 +115,7 @@
           {{- if or $item.ChannelName $item.Tag (eq $item.Kind "custom") -}}
           <span aria-hidden="true">&middot;</span>
           {{- end -}}
-          <time datetime="{{$item.ArchiveStartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDate $item.ArchiveStartedAt}}</time>
+          <time datetime="{{$item.ArchiveStartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $item.ArchiveStartedAt}}</time>
           <span aria-hidden="true">&middot;</span>
           <a class="link-meta-vod" href="/vod/{{$item.ArchiveID}}">{{if $item.ArchiveTitle}}{{truncate $item.ArchiveTitle 40}}{{else}}VOD{{end}}</a>
         </div>
@@ -119,7 +123,7 @@
         <div class="link-card-actions">
           <a class="btn btn-sm" href="/vod/{{$item.ArchiveID}}?link={{$item.ID}}">Watch Reaction</a>
           {{if $item.URL}}
-          <a class="btn btn-sm" href="{{$item.URL}}" target="_blank" rel="noopener noreferrer">YouTube &#8599;</a>
+          <a class="btn btn-sm" href="{{linkExternalURL $item}}" target="_blank" rel="noopener noreferrer">{{if eq $item.Kind "youtube"}}YouTube &#8599;{{else}}Open Link &#8599;{{end}}</a>
           {{end}}
         </div>
       </div>

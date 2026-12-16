@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 // BenchOptions configures the empirical SVT-AV1 / av1_nvenc + libvmaf calibration suite.
@@ -53,27 +55,6 @@ type BenchRow struct {
 	VMAFHarmonic    float64 `json:"vmaf_harmonic_mean"`
 	VMAFP5          float64 `json:"vmaf_p5"`
 	VMAFP1          float64 `json:"vmaf_p1"`
-}
-
-type vmafStats struct {
-	Mean         float64
-	HarmonicMean float64
-	P5           float64
-	P1           float64
-}
-
-type vmafJSONReport struct {
-	Frames []struct {
-		Metrics struct {
-			VMAF float64 `json:"vmaf"`
-		} `json:"metrics"`
-	} `json:"frames"`
-	PooledMetrics struct {
-		VMAF struct {
-			Mean         float64 `json:"mean"`
-			HarmonicMean float64 `json:"harmonic_mean"`
-		} `json:"vmaf"`
-	} `json:"pooled_metrics"`
 }
 
 // RunBench executes the empirical codec sweep over sample clips in opts.SamplesDir,
@@ -177,7 +158,6 @@ func RunBench(ctx context.Context, opts BenchOptions) ([]BenchRow, error) {
 			}
 		}
 
-		// Sweep libsvtav1 matrix.
 		for _, preset := range opts.Presets {
 			for _, crf := range opts.CRFs {
 				for _, scm := range scms {
@@ -193,7 +173,6 @@ func RunBench(ctx context.Context, opts BenchOptions) ([]BenchRow, error) {
 			}
 		}
 
-		// Optional av1_nvenc comparison sweep.
 		if opts.CompareNVENC {
 			for _, crf := range opts.CRFs {
 				if err := ctx.Err(); err != nil {
@@ -271,7 +250,7 @@ func benchSVTAV1(
 	}
 
 	start := time.Now()
-	if err := runFFmpeg(ctx, opts.FFmpegBin, args); err != nil {
+	if err := mediautil.RunFFmpeg(ctx, opts.FFmpegBin, args); err != nil {
 		return BenchRow{}, fmt.Errorf("transcode: bench libsvtav1 sample=%s p=%d crf=%d scm=%d: %w",
 			sampleName, preset, crf, scm, err)
 	}
@@ -322,7 +301,7 @@ func benchAV1NVENC(
 
 	extraEnv := []string{fmt.Sprintf("CUDA_VISIBLE_DEVICES=%d", opts.NVENCGPU)}
 	start := time.Now()
-	if err := runFFmpeg(ctx, opts.FFmpegBin, args, extraEnv...); err != nil {
+	if err := mediautil.RunFFmpeg(ctx, opts.FFmpegBin, args, extraEnv...); err != nil {
 		return BenchRow{}, fmt.Errorf("transcode: bench av1_nvenc sample=%s cq=%d: %w", sampleName, cq, err)
 	}
 	wallSec := time.Since(start).Seconds()
@@ -402,100 +381,6 @@ func finalizeBenchRow(
 	}, nil
 }
 
-func computeVMAF(ctx context.Context, ffmpegBin, distortedPath, referencePath, logJSONPath string, threads int) (vmafStats, error) {
-	if threads <= 0 {
-		threads = 4
-	}
-	escapedLog := escapeFilterValue(logJSONPath)
-	filter := fmt.Sprintf(
-		"[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=log_path=%s:log_fmt=json:n_threads=%d:shortest=1",
-		escapedLog, threads,
-	)
-
-	args := []string{
-		"-hide_banner", "-loglevel", "error",
-		"-i", distortedPath,
-		"-i", referencePath,
-		"-lavfi", filter,
-		"-f", "null", "-",
-	}
-	if err := runFFmpeg(ctx, ffmpegBin, args); err != nil {
-		return vmafStats{}, err
-	}
-
-	raw, err := os.ReadFile(logJSONPath)
-	if err != nil {
-		return vmafStats{}, fmt.Errorf("read libvmaf report %q: %w", logJSONPath, err)
-	}
-	return parseVMAFReport(raw)
-}
-
-func parseVMAFReport(data []byte) (vmafStats, error) {
-	var rep vmafJSONReport
-	if err := json.Unmarshal(data, &rep); err != nil {
-		return vmafStats{}, fmt.Errorf("parse libvmaf json: %w", err)
-	}
-
-	scores := make([]float64, 0, len(rep.Frames))
-	for _, fr := range rep.Frames {
-		scores = append(scores, fr.Metrics.VMAF)
-	}
-	sort.Float64s(scores)
-
-	stats := vmafStats{
-		Mean:         rep.PooledMetrics.VMAF.Mean,
-		HarmonicMean: rep.PooledMetrics.VMAF.HarmonicMean,
-	}
-
-	if len(scores) > 0 {
-		if stats.Mean == 0 {
-			var sum float64
-			for _, s := range scores {
-				sum += s
-			}
-			stats.Mean = sum / float64(len(scores))
-		}
-		if stats.HarmonicMean == 0 {
-			var invSum float64
-			valid := true
-			for _, s := range scores {
-				if s <= 0 {
-					valid = false
-					break
-				}
-				invSum += 1.0 / s
-			}
-			if valid && invSum > 0 {
-				stats.HarmonicMean = float64(len(scores)) / invSum
-			}
-		}
-		stats.P5 = percentileSorted(scores, 0.05)
-		stats.P1 = percentileSorted(scores, 0.01)
-	}
-
-	return stats, nil
-}
-
-func percentileSorted(sorted []float64, p float64) float64 {
-	if len(sorted) == 0 {
-		return 0
-	}
-	if p <= 0 {
-		return sorted[0]
-	}
-	if p >= 1 {
-		return sorted[len(sorted)-1]
-	}
-	idx := int(math.Floor(p * float64(len(sorted)-1)))
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
-	}
-	return sorted[idx]
-}
-
 // FormatBenchMarkdown renders bench results as a GitHub-flavored Markdown table.
 func FormatBenchMarkdown(rows []BenchRow) string {
 	var b strings.Builder
@@ -541,15 +426,6 @@ func discoverBenchSamples(dir string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
-}
-
-func escapeFilterValue(val string) string {
-	r := strings.NewReplacer(
-		`\`, `\\`,
-		`:`, `\:`,
-		`'`, `\'`,
-	)
-	return r.Replace(val)
 }
 
 func round2(v float64) float64 {

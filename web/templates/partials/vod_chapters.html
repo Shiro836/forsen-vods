@@ -1,0 +1,41 @@
+{{define "vod_chapters"}}
+<div id="vod-chapters-dynamic"
+     hx-get="/vod/{{.Archive.ID}}/partials/chapters"
+     hx-trigger="sse:archive.updated delay:300ms"
+     hx-swap="outerHTML">
+  {{if gt (len .Chapters) 0}}
+  <section class="chapters-section" aria-labelledby="chapters-heading">
+    <h2 id="chapters-heading" class="section-heading">Chapters ({{len .Chapters}})</h2>
+    <div class="chapters-strip" role="list">
+      {{range $i, $ch := .Chapters}}
+      <button type="button"
+              class="chapter-card"
+              role="listitem"
+              data-chapter-index="{{$i}}"
+              data-offset-ms="{{$ch.OffsetMS}}"
+              data-duration-ms="{{$ch.DurationMS}}">
+        {{if $ch.BoxArtURL}}
+        <img class="chapter-art"
+             src="{{boxArtURL $ch.BoxArtURL 80 106}}"
+             alt=""
+             width="40"
+             height="53"
+             loading="lazy"
+             decoding="async">
+        {{else}}
+        <span class="chapter-art chapter-art-empty" aria-hidden="true"></span>
+        {{end}}
+        <span class="chapter-info">
+          <span class="chapter-game">{{if $ch.GameName}}{{$ch.GameName}}{{else}}Chapter {{add $i 1}}{{end}}</span>
+          <span class="chapter-times tabular-nums">
+            {{formatTimeHMS $ch.OffsetMS}}{{if gt $ch.DurationMS 0}} &middot; {{formatDuration $ch.DurationMS}}{{end}}
+          </span>
+        </span>
+      </button>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+  <script id="vod-chapters-data" type="application/json">{{toJSON .Chapters}}</script>
+</div>
+{{end}}

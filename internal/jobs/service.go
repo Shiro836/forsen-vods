@@ -120,6 +120,39 @@ func (s *Service) EnqueueBatch(ctx context.Context, params *CreateBatchParams) (
 	return batch, created, nil
 }
 
+// EnqueueBatchDedup atomically validates and enqueues a DAG batch only if no active jobs
+// (matching dedupJobTypes, or any type if empty) exist for params.ArchiveID.
+func (s *Service) EnqueueBatchDedup(ctx context.Context, params *CreateBatchParams, dedupJobTypes ...string) (*JobBatch, []*Job, error) {
+	batch, created, err := s.repo.EnqueueBatchDedupTx(ctx, params, dedupJobTypes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if s.bus != nil {
+		scope := map[string]string{
+			"batch_id": batch.ID.String(),
+		}
+		if batch.ArchiveID != nil {
+			scope["archive_id"] = batch.ArchiveID.String()
+		}
+		s.bus.Publish(events.TopicJobs, events.Event{
+			Type:  events.BatchCreated,
+			Scope: scope,
+			Data: map[string]any{
+				"batch":     batch,
+				"job_count": len(created),
+			},
+		})
+	}
+	s.notifyWakeup()
+	return batch, created, nil
+}
+
+// HasActiveArchiveJobs reports whether archiveID currently has any active jobs
+// (optionally filtered to jobTypes).
+func (s *Service) HasActiveArchiveJobs(ctx context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error) {
+	return s.repo.HasActiveArchiveJobs(ctx, archiveID, jobTypes...)
+}
+
 // GetJob fetches a single job by ID.
 func (s *Service) GetJob(ctx context.Context, id uuid.UUID) (*Job, error) {
 	return s.repo.GetJob(ctx, id)
@@ -145,10 +178,10 @@ func (s *Service) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error)
 	return s.repo.ListRecentJobs(ctx, limit)
 }
 
-// CancelJob cancels a pending, blocked, or running job and immediately triggers
-// local cancellation in the Pool if the job is currently executing.
+// CancelJob cancels a pending, blocked, or running job (cascading to transitive
+// blocked descendants) and immediately triggers local cancellation in the Pool.
 func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
-	cancelled, err := s.repo.CancelJob(ctx, id)
+	cancelled, cascaded, err := s.repo.CancelJob(ctx, id)
 	if err != nil || !cancelled {
 		return cancelled, err
 	}
@@ -158,6 +191,9 @@ func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
 	if s.bus != nil {
 		if job, getErr := s.repo.GetJob(ctx, id); getErr == nil {
 			publishJobStatus(s.bus, job)
+			for _, cj := range cascaded {
+				publishJobStatus(s.bus, cj)
+			}
 			if job.BatchID != nil {
 				publishBatchUpdated(s.bus, *job.BatchID, job.ArchiveID, "job_cancelled")
 			}
@@ -170,6 +206,9 @@ func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
 					"status": StatusCancelled,
 				},
 			})
+			for _, cj := range cascaded {
+				publishJobStatus(s.bus, cj)
+			}
 		}
 	}
 	return true, nil
@@ -178,7 +217,10 @@ func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
 // CancelBatch cancels all pending, blocked, and running jobs in batchID and
 // immediately signals the Pool to cancel any locally running jobs in the batch.
 func (s *Service) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error) {
-	batchJobs, _ := s.repo.ListJobsByBatch(ctx, batchID)
+	batchJobs, err := s.repo.ListJobsByBatch(ctx, batchID)
+	if err != nil {
+		return 0, err
+	}
 
 	count, err := s.repo.CancelBatch(ctx, batchID)
 	if err != nil {
@@ -245,9 +287,9 @@ func (s *Service) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, er
 	return retried, nil
 }
 
-// ResetOrphanedJobs resets any jobs left in 'running' state after an unclean shutdown.
-func (s *Service) ResetOrphanedJobs(ctx context.Context) (int, error) {
-	n, err := s.repo.ResetOrphanedJobs(ctx)
+// ResetOrphanedJobs resets any jobs left in 'running' state by workerPrefix after an unclean shutdown.
+func (s *Service) ResetOrphanedJobs(ctx context.Context, workerPrefix string) (int, error) {
+	n, err := s.repo.ResetOrphanedJobs(ctx, workerPrefix)
 	if err == nil && n > 0 {
 		s.notifyWakeup()
 	}

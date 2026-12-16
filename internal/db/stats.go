@@ -27,7 +27,7 @@ type PublicStats struct {
 }
 
 // GetPublicStats executes fast aggregate queries over archives, archive_links,
-// clip_jobs, and jobs. All aggregates coalesce NULLs to zero so empty tables
+// clips, and jobs. All aggregates coalesce NULLs to zero so empty tables
 // return clean zeroed counts without scan errors.
 func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 	stats := &PublicStats{}
@@ -70,12 +70,12 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		SELECT
 			COALESCE(COUNT(*), 0)::int,
 			COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int
-		FROM clip_jobs
+		FROM clips
 	`).Scan(
 		&stats.TotalClips,
 		&stats.ReadyClips,
 	); err != nil {
-		return nil, fmt.Errorf("db: public stats clip_jobs: %w", err)
+		return nil, fmt.Errorf("db: public stats clips: %w", err)
 	}
 
 	if err := s.pool.QueryRow(ctx, `

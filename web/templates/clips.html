@@ -1,5 +1,6 @@
 {{define "title"}}Recent Clips &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-clips{{end}}
+{{define "sse_url"}}/sse?topic=live,clips{{end}}
 
 {{define "content"}}
 <div class="page-head">
@@ -10,9 +11,7 @@
   <a class="btn btn-secondary btn-sm" href="/vods">Browse VODs</a>
 </div>
 
-<div id="clips-table-sse"
-     hx-ext="sse"
-     sse-connect="/sse?topic=clips">
+<div id="clips-table-sse">
   {{template "clips_table" .}}
 </div>
 {{end}}

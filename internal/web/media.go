@@ -18,7 +18,7 @@ import (
 var (
 	// Strict media key allowlist regexes matching ARCHITECTURE.md Section 9.2.
 	mediaArchiveStreamRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/(h264|av1)/(playlist\.m3u8|init\.mp4|segments\.json|(seg|stitch)_[0-9]{6}\.(ts|m4s))$`)
-	mediaArchiveThumbsRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/thumbs/(thumbs\.vtt|sprite_[0-9]{3}\.webp)$`)
+	mediaArchiveThumbsRe = regexp.MustCompile(`^archives/([0-9a-f-]{36})/thumbs/(thumbs\.vtt|poster\.webp|sprite_[0-9]{3}\.webp)$`)
 	mediaArchiveLinksRe  = regexp.MustCompile(`^archives/([0-9a-f-]{36})/links/custom_[0-9a-f-]{36}\.jpg$`)
 	mediaArchiveChatRe   = regexp.MustCompile(`^archives/([0-9a-f-]{36})/chat/(manifest\.json|chunk_([0-9]{4})\.json\.gz)$`)
 	mediaAssetsRe        = regexp.MustCompile(`^assets/(emotes|badges|yt)/[a-zA-Z0-9_./-]+$`)
@@ -169,41 +169,41 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := s.db.GetClipJob(r.Context(), clipID)
+	clip, err := s.db.GetClip(r.Context(), clipID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			http.Error(w, "Clip not found", http.StatusNotFound)
 			return
 		}
-		s.logger.Error("get clip job for download failed", "clip_id", clipID, "error", err)
+		s.logger.Error("get clip for download failed", "clip_id", clipID, "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
-	if job.Status != db.ClipReady || job.FilePath == "" {
+	if clip.Status != db.ClipReady || clip.FilePath == "" {
 		http.Error(w, "Clip is not ready for download", http.StatusConflict)
 		return
 	}
 
-	if !clipObjectKeyRe.MatchString(job.FilePath) {
-		s.logger.Error("clip job has unexpected file path", "clip_id", clipID, "file_path", job.FilePath)
+	if !clipObjectKeyRe.MatchString(clip.FilePath) {
+		s.logger.Error("clip has unexpected file path", "clip_id", clipID, "file_path", clip.FilePath)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
-	archive, err := s.db.GetArchiveByID(r.Context(), job.ArchiveID)
+	archive, err := s.db.GetArchiveByID(r.Context(), clip.ArchiveID)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		s.logger.Warn("failed to load archive for clip filename", "archive_id", job.ArchiveID, "error", err)
+		s.logger.Warn("failed to load archive for clip filename", "archive_id", clip.ArchiveID, "error", err)
 	}
 
 	var filename string
 	if s.cutter != nil {
-		filename = s.cutter.DownloadFilename(archive, job)
+		filename = s.cutter.DownloadFilename(archive, clip)
 	} else {
-		filename = cutter.DownloadFilename(archive, job)
+		filename = cutter.DownloadFilename(archive, clip)
 	}
 
-	s.serveMinIOObject(w, r, job.FilePath, false, "public, max-age=86400, immutable", filename)
+	s.serveMinIOObject(w, r, clip.FilePath, false, "public, max-age=86400, immutable", filename)
 }
 
 func (s *Server) serveMinIOObject(
@@ -267,8 +267,8 @@ func (s *Server) serveMinIOObject(
 	if info.ContentType != "" {
 		w.Header().Set("Content-Type", info.ContentType)
 	}
-	if enc := info.Metadata.Get("Content-Encoding"); enc != "" {
-		w.Header().Set("Content-Encoding", enc)
+	if info.ContentEncoding != "" {
+		w.Header().Set("Content-Encoding", info.ContentEncoding)
 	} else if strings.HasSuffix(key, ".json.gz") {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Encoding", "gzip")

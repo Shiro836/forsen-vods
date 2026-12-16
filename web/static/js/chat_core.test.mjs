@@ -2,17 +2,23 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CHAT_OFFSET_MAX_MS,
+  CHAT_OFFSET_MIN_MS,
   MAX_DOM_NODES,
   MAX_DOM_NODES_SCROLLED_UP,
   VodChatCore,
+  applyChatOffsetMs,
+  clampChatOffsetMs,
   computeAdjustedScrollTop,
   computeScrollTrimPlan,
   createChatTimeline,
   formatChatTime,
+  matchesChatFilter,
   mergeManifestEmotes,
   mergeSortedMessages,
   messageKey,
   resolveManifestUrl,
+  splitTextWithLinks,
 } from './chat_core.js';
 
 function msg(id, t, u = 'baj', m = 'LULE') {
@@ -322,5 +328,44 @@ describe('scroll-up drift preservation', () => {
   it('exports VodChatCore namespace cleanly', () => {
     assert.equal(typeof VodChatCore.createChatTimeline, 'function');
     assert.equal(typeof VodChatCore.computeScrollTrimPlan, 'function');
+    assert.equal(typeof VodChatCore.splitTextWithLinks, 'function');
+    assert.equal(typeof VodChatCore.matchesChatFilter, 'function');
+    assert.equal(typeof VodChatCore.applyChatOffsetMs, 'function');
+  });
+});
+
+describe('chat links, filtering, and sync offset helpers', () => {
+  it('splits safe http(s) URLs while stripping trailing punctuation and rejecting non-http schemes', () => {
+    const segs = splitTextWithLinks('watch https://youtu.be/dQw4w9WgXcQ?t=10s, also http://example.com/a! javascript:alert(1)');
+    assert.deepEqual(segs, [
+      { type: 'text', value: 'watch ' },
+      { type: 'link', value: 'https://youtu.be/dQw4w9WgXcQ?t=10s', href: 'https://youtu.be/dQw4w9WgXcQ?t=10s' },
+      { type: 'text', value: ', also ' },
+      { type: 'link', value: 'http://example.com/a', href: 'http://example.com/a' },
+      { type: 'text', value: '! javascript:alert(1)' },
+    ]);
+    assert.deepEqual(splitTextWithLinks('plain text only'), [{ type: 'text', value: 'plain text only' }]);
+    assert.deepEqual(splitTextWithLinks(''), []);
+  });
+
+  it('filters chat messages case-insensitively by author or message text', () => {
+    const sample = { id: '1', t: 1000, u: 'ForsenBaj', m: 'LULE good clip' };
+    assert.equal(matchesChatFilter(sample, ''), true);
+    assert.equal(matchesChatFilter(sample, '   '), true);
+    assert.equal(matchesChatFilter(sample, 'forsenbaj'), true);
+    assert.equal(matchesChatFilter(sample, 'CLIP'), true);
+    assert.equal(matchesChatFilter(sample, 'missing'), false);
+    assert.equal(matchesChatFilter(null, 'a'), false);
+  });
+
+  it('clamps and applies chat sync offset within [-10s, +10s] without going below 0', () => {
+    assert.equal(clampChatOffsetMs(2500), 2500);
+    assert.equal(clampChatOffsetMs(99999), CHAT_OFFSET_MAX_MS);
+    assert.equal(clampChatOffsetMs(-99999), CHAT_OFFSET_MIN_MS);
+    assert.equal(clampChatOffsetMs('bad'), 0);
+
+    assert.equal(applyChatOffsetMs(15000, -3500), 11500);
+    assert.equal(applyChatOffsetMs(2000, -5000), 0);
+    assert.equal(applyChatOffsetMs(10000, 4000), 14000);
   });
 });

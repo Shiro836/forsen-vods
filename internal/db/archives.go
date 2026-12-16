@@ -17,7 +17,7 @@ const archiveSelectColumns = `
 	duration_ms, source_size_bytes, archived_size_bytes,
 	hls_h264_key, hls_av1_key, segment_index_key, thumbs_vtt_key,
 	emote_manifest_key, chat_chunk_count, muted_segments, has_ad_warning,
-	h264_deleted_at, error_message, links_scan_status, links_scan_warning,
+	av1_promoted_at, h264_deleted_at, error_message, links_scan_status, links_scan_warning,
 	created_at, updated_at
 `
 
@@ -100,6 +100,7 @@ func scanArchive(row pgx.Row) (*Archive, error) {
 		&a.ChatChunkCount,
 		&mutedRaw,
 		&a.HasAdWarning,
+		&a.AV1PromotedAt,
 		&a.H264DeletedAt,
 		&a.ErrorMessage,
 		&a.LinksScanStatus,
@@ -283,6 +284,7 @@ func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
 		    segment_index_key = $3,
 		    archived_size_bytes = $4,
 		    status = 'ready',
+		    av1_promoted_at = NOW(),
 		    error_message = '',
 		    updated_at = NOW()
 		WHERE id = $1
@@ -292,6 +294,36 @@ func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("db: promote av1 archive %s: %w", p.ArchiveID, ErrNotFound)
+	}
+	return nil
+}
+
+// UpdateArchiveTitle updates the display title of an archive.
+func (s *Store) UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE archives
+		SET title = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, id, strings.TrimSpace(title))
+	if err != nil {
+		return fmt.Errorf("db: update archive title %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: update archive title %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteArchive permanently deletes an archive and cascades to its chapters,
+// viewer samples, links, and clips.
+func (s *Store) DeleteArchive(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM archives WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("db: delete archive %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: delete archive %s: %w", id, ErrNotFound)
 	}
 	return nil
 }
@@ -525,7 +557,7 @@ func (s *Store) ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]
 }
 
 // ListH264EligibleForCleanup returns AV1-ready archives whose raw H.264 source
-// has been retained past the given retention duration and not yet deleted.
+// has been retained past the given retention duration since AV1 promotion and not yet deleted.
 func (s *Store) ListH264EligibleForCleanup(ctx context.Context, retention time.Duration) ([]Archive, error) {
 	cutoff := time.Now().UTC().Add(-retention)
 	query := `
@@ -535,8 +567,9 @@ func (s *Store) ListH264EligibleForCleanup(ctx context.Context, retention time.D
 		  AND status = 'ready'
 		  AND hls_h264_key <> ''
 		  AND h264_deleted_at IS NULL
-		  AND updated_at <= $1
-		ORDER BY updated_at ASC
+		  AND av1_promoted_at IS NOT NULL
+		  AND av1_promoted_at <= $1
+		ORDER BY av1_promoted_at ASC
 	`
 	rows, err := s.pool.Query(ctx, query, cutoff)
 	if err != nil {

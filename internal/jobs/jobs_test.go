@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,9 +27,10 @@ type memRepo struct {
 	order   []uuid.UUID
 	deps    map[uuid.UUID][]uuid.UUID // job_id -> depends_on IDs
 
-	heartbeatCalls int
-	unclaimCalls   int
-	reapCalls      int
+	heartbeatCalls   int
+	unclaimCalls     int
+	reapCalls        int
+	listBatchJobsErr error
 }
 
 var _ Repository = (*memRepo)(nil)
@@ -73,6 +75,10 @@ func cloneJob(j *Job, deps []uuid.UUID) *Job {
 	if j.ClaimedAt != nil {
 		v := *j.ClaimedAt
 		cp.ClaimedAt = &v
+	}
+	if j.LeaseExpiresAt != nil {
+		v := *j.LeaseExpiresAt
+		cp.LeaseExpiresAt = &v
 	}
 	if j.CompletedAt != nil {
 		v := *j.CompletedAt
@@ -157,6 +163,53 @@ func (m *memRepo) EnqueueBatchTx(_ context.Context, params *CreateBatchParams) (
 	}
 	batchCopy := *batch
 	return &batchCopy, out, nil
+}
+
+func (m *memRepo) hasActiveArchiveJobsLocked(archiveID uuid.UUID, jobTypes []string) bool {
+	var allowed map[string]struct{}
+	if len(jobTypes) > 0 {
+		allowed = make(map[string]struct{}, len(jobTypes))
+		for _, jt := range jobTypes {
+			allowed[jt] = struct{}{}
+		}
+	}
+	for _, j := range m.jobs {
+		if j.ArchiveID == nil || *j.ArchiveID != archiveID {
+			continue
+		}
+		if j.Status != StatusPending && j.Status != StatusBlocked && j.Status != StatusRunning {
+			continue
+		}
+		if allowed != nil {
+			if _, ok := allowed[j.JobType]; !ok {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (m *memRepo) HasActiveArchiveJobs(_ context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasActiveArchiveJobsLocked(archiveID, jobTypes), nil
+}
+
+func (m *memRepo) EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchParams, dedupJobTypes []string) (*JobBatch, []*Job, error) {
+	if params == nil {
+		return nil, nil, errors.New("nil params")
+	}
+	if err := ValidateDAG(params.Jobs); err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	if params.ArchiveID != nil && m.hasActiveArchiveJobsLocked(*params.ArchiveID, dedupJobTypes) {
+		m.mu.Unlock()
+		return nil, nil, ErrBatchAlreadyActive
+	}
+	m.mu.Unlock()
+	return m.EnqueueBatchTx(ctx, params)
 }
 
 func (m *memRepo) CreateJob(_ context.Context, p *CreateJobParams, batchID *uuid.UUID) (*Job, error) {
@@ -267,6 +320,9 @@ func (m *memRepo) ListBatchSummaries(_ context.Context, limit int) ([]*BatchSumm
 func (m *memRepo) ListJobsByBatch(_ context.Context, batchID uuid.UUID) ([]*Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listBatchJobsErr != nil {
+		return nil, m.listBatchJobsErr
+	}
 	var out []*Job
 	for _, id := range m.order {
 		j := m.jobs[id]
@@ -349,24 +405,61 @@ func (m *memRepo) Claim(_ context.Context, workerID string, jobTypes []string) (
 
 	chosen := candidates[0]
 	wid := workerID
+	leaseExp := now.Add(DefaultLeaseDuration)
 	chosen.Status = StatusRunning
 	chosen.WorkerID = &wid
 	chosen.Attempts++
 	chosen.ClaimedAt = &now
+	chosen.LeaseExpiresAt = &leaseExp
 	chosen.UpdatedAt = now
 	return cloneJob(chosen, m.deps[chosen.ID]), nil
 }
 
-func (m *memRepo) Complete(_ context.Context, id uuid.UUID) (bool, []*Job, error) {
+func (m *memRepo) holdsLeaseLocked(j *Job, workerID string, attempts int) bool {
+	return j != nil &&
+		j.Status == StatusRunning &&
+		j.WorkerID != nil && *j.WorkerID == workerID &&
+		j.Attempts == attempts
+}
+
+func (m *memRepo) blockedDescendantsLocked(rootID uuid.UUID) []*Job {
+	visited := map[uuid.UUID]bool{rootID: true}
+	queue := []uuid.UUID{rootID}
+	var descendants []*Job
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, candID := range m.order {
+			if visited[candID] {
+				continue
+			}
+			for _, depID := range m.deps[candID] {
+				if depID == curr {
+					visited[candID] = true
+					queue = append(queue, candID)
+					if cand := m.jobs[candID]; cand != nil && cand.Status == StatusBlocked {
+						descendants = append(descendants, cand)
+					}
+					break
+				}
+			}
+		}
+	}
+	return descendants
+}
+
+func (m *memRepo) Complete(_ context.Context, id uuid.UUID, workerID string, attempts int) (bool, []*Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	j, ok := m.jobs[id]
-	if !ok || j.Status != StatusRunning {
-		return false, nil, nil
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return false, nil, ErrLeaseLost
 	}
 	now := time.Now().UTC()
 	j.Status = StatusCompleted
+	j.LeaseExpiresAt = nil
 	j.CompletedAt = &now
 	j.UpdatedAt = now
 	j.Error = nil
@@ -397,12 +490,12 @@ func (m *memRepo) Complete(_ context.Context, id uuid.UUID) (bool, []*Job, error
 	return true, promoted, nil
 }
 
-func (m *memRepo) Fail(_ context.Context, id uuid.UUID, errClass, errMsg string) error {
+func (m *memRepo) Fail(_ context.Context, id uuid.UUID, workerID string, attempts int, errClass, errMsg string) ([]*Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
-	if !ok || j.Status != StatusRunning {
-		return nil
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return nil, ErrLeaseLost
 	}
 	now := time.Now().UTC()
 	j.Status = StatusFailed
@@ -412,21 +505,44 @@ func (m *memRepo) Fail(_ context.Context, id uuid.UUID, errClass, errMsg string)
 	}
 	em := errMsg
 	j.Error = &em
+	j.LeaseExpiresAt = nil
 	j.CompletedAt = &now
 	j.UpdatedAt = now
-	return nil
+
+	var cascaded []*Job
+	for _, desc := range m.blockedDescendantsLocked(id) {
+		ec := ErrClassPermanent
+		em := "upstream job failed"
+		desc.Status = StatusFailed
+		desc.ErrorClass = &ec
+		desc.Error = &em
+		desc.LeaseExpiresAt = nil
+		desc.CompletedAt = &now
+		desc.UpdatedAt = now
+		cascaded = append(cascaded, cloneJob(desc, m.deps[desc.ID]))
+	}
+	return cascaded, nil
 }
 
-func (m *memRepo) RetryScheduled(_ context.Context, id uuid.UUID, scheduledAt time.Time) error {
+func (m *memRepo) RetryScheduled(_ context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
-	if !ok || j.Status != StatusRunning {
-		return nil
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return ErrLeaseLost
 	}
 	j.Status = StatusPending
 	j.WorkerID = nil
 	j.ClaimedAt = nil
+	j.LeaseExpiresAt = nil
+	ec := ErrClassTransient
+	j.ErrorClass = &ec
+	if errMsg != "" {
+		em := errMsg
+		j.Error = &em
+	} else {
+		j.Error = nil
+	}
 	j.ScheduledAt = scheduledAt
 	j.UpdatedAt = time.Now().UTC()
 	return nil
@@ -449,6 +565,7 @@ func (m *memRepo) RetryJob(_ context.Context, id uuid.UUID) (*Job, error) {
 	j.ScheduledAt = now
 	j.WorkerID = nil
 	j.ClaimedAt = nil
+	j.LeaseExpiresAt = nil
 	j.CompletedAt = nil
 	j.Error = nil
 	j.ErrorClass = nil
@@ -484,6 +601,7 @@ func (m *memRepo) RetryBatch(_ context.Context, batchID uuid.UUID) ([]*Job, erro
 		j.ScheduledAt = now
 		j.WorkerID = nil
 		j.ClaimedAt = nil
+		j.LeaseExpiresAt = nil
 		j.CompletedAt = nil
 		j.Error = nil
 		j.ErrorClass = nil
@@ -494,21 +612,31 @@ func (m *memRepo) RetryBatch(_ context.Context, batchID uuid.UUID) ([]*Job, erro
 	return retried, nil
 }
 
-func (m *memRepo) CancelJob(_ context.Context, id uuid.UUID) (bool, error) {
+func (m *memRepo) CancelJob(_ context.Context, id uuid.UUID) (bool, []*Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[id]
 	if !ok {
-		return false, nil
+		return false, nil, nil
 	}
 	if j.Status != StatusPending && j.Status != StatusBlocked && j.Status != StatusRunning {
-		return false, nil
+		return false, nil, nil
 	}
 	now := time.Now().UTC()
 	j.Status = StatusCancelled
+	j.LeaseExpiresAt = nil
 	j.CompletedAt = &now
 	j.UpdatedAt = now
-	return true, nil
+
+	var cascaded []*Job
+	for _, desc := range m.blockedDescendantsLocked(id) {
+		desc.Status = StatusCancelled
+		desc.LeaseExpiresAt = nil
+		desc.CompletedAt = &now
+		desc.UpdatedAt = now
+		cascaded = append(cascaded, cloneJob(desc, m.deps[desc.ID]))
+	}
+	return true, cascaded, nil
 }
 
 func (m *memRepo) CancelBatch(_ context.Context, batchID uuid.UUID) (int, error) {
@@ -520,6 +648,7 @@ func (m *memRepo) CancelBatch(_ context.Context, batchID uuid.UUID) (int, error)
 		if j.BatchID != nil && *j.BatchID == batchID &&
 			(j.Status == StatusPending || j.Status == StatusBlocked || j.Status == StatusRunning) {
 			j.Status = StatusCancelled
+			j.LeaseExpiresAt = nil
 			j.CompletedAt = &now
 			j.UpdatedAt = now
 			count++
@@ -528,33 +657,37 @@ func (m *memRepo) CancelBatch(_ context.Context, batchID uuid.UUID) (int, error)
 	return count, nil
 }
 
-func (m *memRepo) Heartbeat(_ context.Context, id uuid.UUID, progress *JobProgress) error {
+func (m *memRepo) Heartbeat(_ context.Context, id uuid.UUID, workerID string, attempts int, progress *JobProgress) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.heartbeatCalls++
 	j, ok := m.jobs[id]
-	if !ok || j.Status != StatusRunning {
-		return nil
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return ErrLeaseLost
 	}
+	now := time.Now().UTC()
+	leaseExp := now.Add(DefaultLeaseDuration)
 	if progress != nil {
 		cp := *progress
 		j.Progress = &cp
 	}
-	j.UpdatedAt = time.Now().UTC()
+	j.LeaseExpiresAt = &leaseExp
+	j.UpdatedAt = now
 	return nil
 }
 
-func (m *memRepo) Unclaim(_ context.Context, id uuid.UUID) error {
+func (m *memRepo) Unclaim(_ context.Context, id uuid.UUID, workerID string, attempts int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.unclaimCalls++
 	j, ok := m.jobs[id]
-	if !ok || j.Status != StatusRunning {
-		return nil
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return ErrLeaseLost
 	}
 	j.Status = StatusPending
 	j.WorkerID = nil
 	j.ClaimedAt = nil
+	j.LeaseExpiresAt = nil
 	if j.Attempts > 0 {
 		j.Attempts--
 	}
@@ -562,21 +695,29 @@ func (m *memRepo) Unclaim(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
-func (m *memRepo) ResetOrphanedJobs(_ context.Context) (int, error) {
+func (m *memRepo) ResetOrphanedJobs(_ context.Context, workerPrefix string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	prefix := strings.TrimSpace(workerPrefix)
 	count := 0
 	for _, j := range m.jobs {
-		if j.Status == StatusRunning {
-			j.Status = StatusPending
-			j.WorkerID = nil
-			j.ClaimedAt = nil
-			if j.Attempts > 0 {
-				j.Attempts--
-			}
-			j.UpdatedAt = time.Now().UTC()
-			count++
+		if j.Status != StatusRunning {
+			continue
 		}
+		if prefix != "" {
+			if j.WorkerID == nil || !strings.HasPrefix(*j.WorkerID, prefix+":") {
+				continue
+			}
+		}
+		j.Status = StatusPending
+		j.WorkerID = nil
+		j.ClaimedAt = nil
+		j.LeaseExpiresAt = nil
+		if j.Attempts > 0 {
+			j.Attempts--
+		}
+		j.UpdatedAt = time.Now().UTC()
+		count++
 	}
 	return count, nil
 }
@@ -588,22 +729,43 @@ func (m *memRepo) ReapStale(_ context.Context) (int, error) {
 	now := time.Now().UTC()
 	count := 0
 	for _, j := range m.jobs {
-		if j.Status == StatusRunning && j.UpdatedAt.Add(time.Duration(j.TimeoutSeconds)*time.Second).Before(now) {
-			if j.Attempts < j.MaxRetries {
-				j.Status = StatusPending
-			} else {
-				j.Status = StatusFailed
-				ec := ErrClassTransient
-				em := "job timed out (stale heartbeat)"
-				j.ErrorClass = &ec
-				j.Error = &em
-				j.CompletedAt = &now
-			}
-			j.WorkerID = nil
-			j.ClaimedAt = nil
-			j.UpdatedAt = now
-			count++
+		if j.Status != StatusRunning {
+			continue
 		}
+		var expired bool
+		if j.LeaseExpiresAt != nil {
+			expired = j.LeaseExpiresAt.Before(now)
+		} else {
+			expired = j.UpdatedAt.Add(time.Duration(j.TimeoutSeconds) * time.Second).Before(now)
+		}
+		if !expired {
+			continue
+		}
+		if j.Attempts < j.MaxRetries {
+			j.Status = StatusPending
+		} else {
+			j.Status = StatusFailed
+			ec := ErrClassTransient
+			em := "job timed out (stale lease)"
+			j.ErrorClass = &ec
+			j.Error = &em
+			j.CompletedAt = &now
+			for _, desc := range m.blockedDescendantsLocked(j.ID) {
+				dec := ErrClassPermanent
+				dem := "upstream job failed"
+				desc.Status = StatusFailed
+				desc.ErrorClass = &dec
+				desc.Error = &dem
+				desc.LeaseExpiresAt = nil
+				desc.CompletedAt = &now
+				desc.UpdatedAt = now
+			}
+		}
+		j.WorkerID = nil
+		j.ClaimedAt = nil
+		j.LeaseExpiresAt = nil
+		j.UpdatedAt = now
+		count++
 	}
 	return count, nil
 }
@@ -1221,5 +1383,341 @@ func TestPoolHeartbeatProgressPublishing(t *testing.T) {
 doneReading:
 	if len(progressPcts) != 3 || progressPcts[0] != 10 || progressPcts[1] != 60 || progressPcts[2] != 100 {
 		t.Fatalf("published JobProgress pcts = %v, want [10 60 100]", progressPcts)
+	}
+}
+
+func TestRepoFencingErrLeaseLost(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemRepo()
+
+	job, err := repo.CreateJob(ctx, &CreateJobParams{JobType: TypeBackfillVOD, MaxRetries: 3}, nil)
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	claimed, err := repo.Claim(ctx, "w1:lane:1", nil)
+	if err != nil || claimed == nil {
+		t.Fatalf("Claim = (%v, %v)", claimed, err)
+	}
+	if claimed.LeaseExpiresAt == nil || claimed.LeaseExpiresAt.Before(time.Now().UTC()) {
+		t.Fatalf("expected future LeaseExpiresAt on claim, got %v", claimed.LeaseExpiresAt)
+	}
+
+	// Wrong workerID or wrong attempts must fail with ErrLeaseLost.
+	if err := repo.Heartbeat(ctx, job.ID, "w2:lane:1", claimed.Attempts, nil); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Heartbeat wrong worker = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.Heartbeat(ctx, job.ID, "w1:lane:1", claimed.Attempts+1, nil); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Heartbeat wrong attempts = %v, want ErrLeaseLost", err)
+	}
+	if _, _, err := repo.Complete(ctx, job.ID, "w2:lane:1", claimed.Attempts); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Complete wrong worker = %v, want ErrLeaseLost", err)
+	}
+	if _, err := repo.Fail(ctx, job.ID, "w2:lane:1", claimed.Attempts, ErrClassPermanent, "boom"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Fail wrong worker = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.RetryScheduled(ctx, job.ID, "w2:lane:1", claimed.Attempts, "tmp", time.Now()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("RetryScheduled wrong worker = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.Unclaim(ctx, job.ID, "w2:lane:1", claimed.Attempts); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Unclaim wrong worker = %v, want ErrLeaseLost", err)
+	}
+
+	// Matching workerID + attempts succeeds.
+	if err := repo.RetryScheduled(ctx, job.ID, "w1:lane:1", claimed.Attempts, "twitch 503", time.Now().UTC()); err != nil {
+		t.Fatalf("RetryScheduled valid: %v", err)
+	}
+	stored, err := repo.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.Error == nil || *stored.Error != "twitch 503" {
+		t.Fatalf("RetryScheduled did not persist error message: %v", stored.Error)
+	}
+	if stored.ErrorClass == nil || *stored.ErrorClass != ErrClassTransient {
+		t.Fatalf("RetryScheduled error_class = %v, want transient", stored.ErrorClass)
+	}
+}
+
+func TestPoolAutoHeartbeatAndLeaseLostAbortsHandler(t *testing.T) {
+	repo := newMemRepo()
+	bus := events.NewBus()
+	defer bus.Close()
+
+	pool := NewPool(repo, bus, discardLogger(), PoolConfig{
+		PollInterval:      10 * time.Millisecond,
+		ReapInterval:      time.Hour,
+		HeartbeatInterval: 20 * time.Millisecond,
+	})
+	pool.AddLane("all", 1)
+
+	svc := NewService(repo, bus)
+	svc.AttachPool(pool)
+
+	started := make(chan uuid.UUID, 1)
+	aborted := make(chan struct{}, 1)
+	var sawAttempt AttemptInfo
+
+	pool.Handle(TypeTranscodeAV1, func(ctx context.Context, job *Job) error {
+		if info, ok := AttemptInfoFromContext(ctx); ok {
+			sawAttempt = info
+		}
+		started <- job.ID
+		<-ctx.Done()
+		aborted <- struct{}{}
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(done)
+	}()
+
+	job, err := svc.Enqueue(ctx, &CreateJobParams{JobType: TypeTranscodeAV1, MaxRetries: 3})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-started
+
+	// Wait for at least one automatic background heartbeat.
+	waitForCondition(t, time.Second, "auto heartbeat ticks", func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		return repo.heartbeatCalls >= 1
+	})
+
+	// Simulate another worker / reaper taking over the lease (bump attempts & worker).
+	repo.mu.Lock()
+	other := "other:lane:1"
+	repo.jobs[job.ID].WorkerID = &other
+	repo.jobs[job.ID].Attempts++
+	repo.mu.Unlock()
+
+	select {
+	case <-aborted:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not aborted when background heartbeat hit ErrLeaseLost")
+	}
+
+	cancel()
+	<-done
+
+	if sawAttempt.Attempt != 1 || sawAttempt.MaxRetries != 3 || !sawAttempt.WillRetry() {
+		t.Fatalf("AttemptInfoFromContext = %+v, want Attempt=1 MaxRetries=3 WillRetry=true", sawAttempt)
+	}
+	// Stale worker must NOT overwrite the new owner's running job!
+	got, err := svc.GetJob(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if got.Status != StatusRunning || got.WorkerID == nil || *got.WorkerID != other {
+		t.Fatalf("stale worker overwrote job state: status=%s worker=%v", got.Status, got.WorkerID)
+	}
+}
+
+func TestPoolTimeoutEnforcement(t *testing.T) {
+	repo := newMemRepo()
+	bus := events.NewBus()
+	defer bus.Close()
+
+	pool := NewPool(repo, bus, discardLogger(), PoolConfig{
+		PollInterval:      10 * time.Millisecond,
+		ReapInterval:      time.Hour,
+		HeartbeatInterval: time.Hour,
+		BackoffFunc:       func(int) time.Duration { return time.Millisecond },
+	})
+	pool.AddLane("all", 1)
+
+	svc := NewService(repo, bus)
+	svc.AttachPool(pool)
+
+	var sawDeadline atomic.Bool
+	pool.Handle(TypeCutClipH264, func(ctx context.Context, job *Job) error {
+		if _, ok := ctx.Deadline(); ok {
+			sawDeadline.Store(true)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(done)
+	}()
+
+	job, err := svc.Enqueue(ctx, &CreateJobParams{
+		JobType:        TypeCutClipH264,
+		MaxRetries:     1,
+		TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	waitForCondition(t, 3*time.Second, "job fails on timeout", func() bool {
+		j, _ := svc.GetJob(context.Background(), job.ID)
+		return j.Status == StatusFailed
+	})
+
+	cancel()
+	<-done
+
+	if !sawDeadline.Load() {
+		t.Fatal("handler context did not carry deadline from TimeoutSeconds")
+	}
+}
+
+func TestCascadingFailAndCancelBlockedDescendants(t *testing.T) {
+	repo := newMemRepo()
+	bus := events.NewBus()
+	defer bus.Close()
+
+	subCtx, subCancel := context.WithCancel(context.Background())
+	defer subCancel()
+	evCh := bus.Subscribe(subCtx, events.TopicJobs)
+
+	pool := NewPool(repo, bus, discardLogger(), PoolConfig{
+		PollInterval:      10 * time.Millisecond,
+		ReapInterval:      time.Hour,
+		HeartbeatInterval: time.Hour,
+	})
+	pool.AddLane("all", 2)
+
+	svc := NewService(repo, bus)
+	svc.AttachPool(pool)
+
+	pool.Handle(TypeReconcileVOD, func(ctx context.Context, job *Job) error {
+		return NewPermanentError(errors.New("vod deleted on twitch"))
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(done)
+	}()
+
+	// 1. Cascading failure: A -> B -> C
+	bFail := NewBatch("cascade-fail")
+	hA := bFail.Add(TypeReconcileVOD, "A", nil)
+	hB := bFail.Add(TypeStitchGaps, "B", nil).After(hA)
+	bFail.Add(TypeTranscodeAV1, "C", nil).After(hB)
+
+	_, failJobs, err := svc.EnqueueBatch(ctx, bFail.Params())
+	if err != nil {
+		t.Fatalf("EnqueueBatch fail: %v", err)
+	}
+
+	waitForCondition(t, 2*time.Second, "all descendants cascade-failed", func() bool {
+		jA, _ := svc.GetJob(context.Background(), failJobs[0].ID)
+		jB, _ := svc.GetJob(context.Background(), failJobs[1].ID)
+		jC, _ := svc.GetJob(context.Background(), failJobs[2].ID)
+		return jA.Status == StatusFailed && jB.Status == StatusFailed && jC.Status == StatusFailed
+	})
+
+	jC, _ := svc.GetJob(context.Background(), failJobs[2].ID)
+	if jC.Error == nil || *jC.Error != "upstream job failed" {
+		t.Fatalf("cascaded job C error = %v, want 'upstream job failed'", jC.Error)
+	}
+
+	cancel()
+	<-done
+
+	// Verify SSE events were emitted for all 3 failed jobs.
+	failedSeen := make(map[uuid.UUID]bool)
+	for {
+		select {
+		case evt := <-evCh:
+			if evt.Type == events.JobStatusChanged {
+				data := evt.Data.(map[string]any)
+				if data["status"] == StatusFailed {
+					failedSeen[data["job_id"].(uuid.UUID)] = true
+				}
+			}
+		default:
+			goto checkedFailEvents
+		}
+	}
+checkedFailEvents:
+	for i, j := range failJobs {
+		if !failedSeen[j.ID] {
+			t.Fatalf("missing JobStatusChanged(failed) SSE event for job[%d] %s", i, j.ID)
+		}
+	}
+
+	// 2. Cascading CancelJob: X -> Y -> Z (pool stopped so X stays pending)
+	bCancel := NewBatch("cascade-cancel")
+	hX := bCancel.Add(TypeReconcileVOD, "X", nil)
+	hY := bCancel.Add(TypeStitchGaps, "Y", nil).After(hX)
+	bCancel.Add(TypeTranscodeAV1, "Z", nil).After(hY)
+
+	_, cancelJobs, err := svc.EnqueueBatch(context.Background(), bCancel.Params())
+	if err != nil {
+		t.Fatalf("EnqueueBatch cancel: %v", err)
+	}
+	ok, err := svc.CancelJob(context.Background(), cancelJobs[0].ID)
+	if err != nil || !ok {
+		t.Fatalf("CancelJob = (%v, %v), want (true, nil)", ok, err)
+	}
+	for i, j := range cancelJobs {
+		got, _ := svc.GetJob(context.Background(), j.ID)
+		if got.Status != StatusCancelled {
+			t.Fatalf("cancelJobs[%d] status = %s, want cancelled", i, got.Status)
+		}
+	}
+}
+
+func TestResetOrphanedJobsWorkerPrefixAndBatchDedupAndCancelBatchErr(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemRepo()
+	svc := NewService(repo, nil)
+
+	// 1. Worker-prefix scoped orphan reset
+	j1, _ := repo.CreateJob(ctx, &CreateJobParams{JobType: TypeBackfillVOD}, nil)
+	j2, _ := repo.CreateJob(ctx, &CreateJobParams{JobType: TypeBackfillVOD}, nil)
+	if _, err := repo.Claim(ctx, "hostA:io:1", nil); err != nil {
+		t.Fatalf("claim j1: %v", err)
+	}
+	if _, err := repo.Claim(ctx, "hostB:io:1", nil); err != nil {
+		t.Fatalf("claim j2: %v", err)
+	}
+
+	n, err := svc.ResetOrphanedJobs(ctx, "hostA")
+	if err != nil || n != 1 {
+		t.Fatalf("ResetOrphanedJobs(hostA) = (%d, %v), want (1, nil)", n, err)
+	}
+	got1, _ := repo.GetJob(ctx, j1.ID)
+	got2, _ := repo.GetJob(ctx, j2.ID)
+	if got1.Status != StatusPending || got1.Attempts != 0 {
+		t.Fatalf("hostA job should be pending/attempts=0, got %s/%d", got1.Status, got1.Attempts)
+	}
+	if got2.Status != StatusRunning || got2.Attempts != 1 {
+		t.Fatalf("hostB job must remain running/attempts=1, got %s/%d", got2.Status, got2.Attempts)
+	}
+
+	// 2. EnqueueBatchDedup rejects duplicate active batch for same archive & job type
+	archID := uuid.New()
+	b := NewBatch("transcode").WithArchiveID(archID)
+	b.Add(TypeTranscodeAV1, "AV1", nil)
+	if _, _, err := svc.EnqueueBatchDedup(ctx, b.Params(), TypeTranscodeAV1); err != nil {
+		t.Fatalf("first EnqueueBatchDedup failed: %v", err)
+	}
+	if _, _, err := svc.EnqueueBatchDedup(ctx, b.Params(), TypeTranscodeAV1); !errors.Is(err, ErrBatchAlreadyActive) {
+		t.Fatalf("second EnqueueBatchDedup err = %v, want ErrBatchAlreadyActive", err)
+	}
+	// Different job type for same archive is allowed.
+	bLinks := NewBatch("links").WithArchiveID(archID)
+	bLinks.Add(TypeExtractLinks, "Links", nil)
+	if _, _, err := svc.EnqueueBatchDedup(ctx, bLinks.Params(), TypeExtractLinks); err != nil {
+		t.Fatalf("EnqueueBatchDedup different job type failed: %v", err)
+	}
+
+	// 3. CancelBatch propagates ListJobsByBatch errors instead of swallowing them
+	repo.listBatchJobsErr = errors.New("db connection dropped")
+	if _, err := svc.CancelBatch(ctx, uuid.New()); err == nil {
+		t.Fatal("CancelBatch must return ListJobsByBatch error instead of swallowing it")
 	}
 }

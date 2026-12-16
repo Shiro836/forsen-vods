@@ -129,12 +129,14 @@ func (s *Store) GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, 
 	}
 
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO permissions (twitch_user_id, twitch_login, role, status, granted_by)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO permissions (twitch_user_id, twitch_login, role, status, granted_by, revoked_by, revoked_at)
+		VALUES ($1, $2, $3, $4, $5, '', NULL)
 		ON CONFLICT (twitch_user_id, role) DO UPDATE SET
 			twitch_login = EXCLUDED.twitch_login,
 			status       = $4,
 			granted_by   = EXCLUDED.granted_by,
+			revoked_by   = '',
+			revoked_at   = NULL,
 			updated_at   = NOW()
 	`, twitchUserID, twitchLogin, normRole, PermissionStatusGranted, grantedBy)
 	if err != nil {
@@ -207,7 +209,8 @@ func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy st
 	tag, err := tx.Exec(ctx, `
 		UPDATE permissions
 		SET status     = $1,
-		    granted_by = $2,
+		    revoked_by = $2,
+		    revoked_at = NOW(),
 		    updated_at = NOW()
 		WHERE twitch_user_id = $3
 		  AND role = $4
@@ -235,7 +238,7 @@ func (s *Store) ListGrantedRoles(ctx context.Context, role string) ([]Permission
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, twitch_user_id, twitch_login, role, status, granted_by, created_at, updated_at
+		SELECT id, twitch_user_id, twitch_login, role, status, granted_by, revoked_by, revoked_at, created_at, updated_at
 		FROM permissions
 		WHERE role = $1
 		  AND status = $2
@@ -256,6 +259,8 @@ func (s *Store) ListGrantedRoles(ctx context.Context, role string) ([]Permission
 			&e.Role,
 			&e.Status,
 			&e.GrantedBy,
+			&e.RevokedBy,
+			&e.RevokedAt,
 			&e.CreatedAt,
 			&e.UpdatedAt,
 		); scanErr != nil {

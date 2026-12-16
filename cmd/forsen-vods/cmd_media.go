@@ -1,0 +1,196 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/transcode"
+)
+
+func runTranscode(args []string) error {
+	fs := flag.NewFlagSet("transcode", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Archive UUID to process (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rawID := strings.TrimSpace(*archiveIDStr)
+	if rawID == "" {
+		return errors.New("transcode: --archive-id is required")
+	}
+	archiveID, err := uuid.Parse(rawID)
+	if err != nil {
+		return fmt.Errorf("transcode: invalid --archive-id %q: %w", rawID, err)
+	}
+
+	cfg, err := config.LoadForMode(config.ModeTranscode)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "transcode", cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	quota, err := storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+	if err != nil {
+		return fmt.Errorf("transcode: init scratch quota guard: %w", err)
+	}
+
+	worker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
+	if err := worker.ProcessArchive(ctx, archiveID); err != nil {
+		return fmt.Errorf("transcode: process archive %s: %w", archiveID, err)
+	}
+
+	logger.Info("archive transcode completed", "archive_id", archiveID)
+	return nil
+}
+
+func runBench(args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	samplesDir := fs.String("samples", "", "Directory containing sample clips (.mp4/.ts/.mkv) (required)")
+	outDir := fs.String("out-dir", "", "Optional directory to write bench_report.json and bench_report.md")
+	outJSON := fs.String("out", "", "Optional explicit path to write JSON benchmark report")
+	presetsStr := fs.String("presets", "4,5,6", "Comma-separated SVT-AV1 presets to sweep")
+	crfsStr := fs.String("crfs", "24,26,28,30", "Comma-separated CRF/CQ values to sweep")
+	scmsStr := fs.String("scms", "", "Optional comma-separated SVT-AV1 scm values (default: auto by sample name)")
+	var compareNVENC bool
+	fs.BoolVar(&compareNVENC, "nvenc", false, "Also run av1_nvenc comparison sweep")
+	fs.BoolVar(&compareNVENC, "compare-nvenc", false, "Alias for --nvenc")
+	nvencGPU := fs.Int("gpu", 0, "CUDA GPU index for av1_nvenc sweep")
+	workers := fs.Int("workers", 0, "Worker count for projected 6h wall-clock calculation (defaults to TRANSCODE_WORKERS)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*samplesDir) == "" {
+		return errors.New("bench: --samples directory is required")
+	}
+
+	presets, err := parseCSVInts(*presetsStr)
+	if err != nil {
+		return fmt.Errorf("bench: invalid --presets: %w", err)
+	}
+	crfs, err := parseCSVInts(*crfsStr)
+	if err != nil {
+		return fmt.Errorf("bench: invalid --crfs: %w", err)
+	}
+	var scms []int
+	if strings.TrimSpace(*scmsStr) != "" {
+		scms, err = parseCSVInts(*scmsStr)
+		if err != nil {
+			return fmt.Errorf("bench: invalid --scms: %w", err)
+		}
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBench)
+	if err != nil {
+		return err
+	}
+
+	effectiveWorkers := *workers
+	if effectiveWorkers <= 0 {
+		effectiveWorkers = cfg.TranscodeWorkers
+	}
+
+	outJSONPath := strings.TrimSpace(*outJSON)
+	trimmedOutDir := strings.TrimSpace(*outDir)
+	if outJSONPath == "" && trimmedOutDir != "" {
+		outJSONPath = filepath.Join(trimmedOutDir, "bench_report.json")
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	rows, err := transcode.RunBench(ctx, transcode.BenchOptions{
+		SamplesDir:   *samplesDir,
+		Presets:      presets,
+		CRFs:         crfs,
+		SCMs:         scms,
+		CompareNVENC: compareNVENC,
+		NVENCGPU:     *nvencGPU,
+		Workers:      effectiveWorkers,
+		LP:           cfg.SVTAV1LP,
+		GOPSeconds:   cfg.SVTAV1GOPSeconds,
+		FFmpegBin:    cfg.FFmpegBin,
+		FFprobeBin:   cfg.FFprobeBin,
+		TmpDir:       cfg.TmpDir,
+		OutJSONPath:  outJSONPath,
+		Writer:       os.Stdout,
+	})
+	if err != nil {
+		return fmt.Errorf("bench: %w", err)
+	}
+
+	if trimmedOutDir != "" {
+		if err := os.MkdirAll(trimmedOutDir, 0o750); err != nil {
+			return fmt.Errorf("bench: create --out-dir %q: %w", trimmedOutDir, err)
+		}
+		mdPath := filepath.Join(trimmedOutDir, "bench_report.md")
+		if err := os.WriteFile(mdPath, []byte(transcode.FormatBenchMarkdown(rows)), 0o644); err != nil {
+			return fmt.Errorf("bench: write markdown report %q: %w", mdPath, err)
+		}
+	}
+	return nil
+}
+
+func runReap(args []string) error {
+	fs := flag.NewFlagSet("reap", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeReap)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "reap", cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	reaper := cutter.NewReaper(cfg, store, minioClient, logger.With("component", "reaper"))
+	stats, err := reaper.ReapOnce(ctx)
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if encErr := enc.Encode(stats); encErr != nil {
+		logger.Warn("failed to write reap stats JSON", "err", encErr)
+	}
+
+	logger.Info("reap completed",
+		"expired_clips_deleted", stats.ExpiredClipsDeleted,
+		"scratch_dirs_removed", stats.ScratchDirsRemoved,
+		"h264_archives_cleaned", stats.H264ArchivesCleaned,
+		"h264_objects_deleted", stats.H264ObjectsDeleted,
+	)
+	if err != nil {
+		return fmt.Errorf("reap: %w", err)
+	}
+	return nil
+}

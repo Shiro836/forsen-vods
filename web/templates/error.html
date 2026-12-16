@@ -1,0 +1,25 @@
+{{define "title"}}{{.Title}} &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-error{{end}}
+{{define "layout_mode"}}centered{{end}}
+
+{{define "shell"}}
+<div id="content" class="unauth-content-wrap">
+  <main id="main-content" class="centered-shell">
+    {{block "content" .}}{{end}}
+  </main>
+</div>
+{{end}}
+
+{{define "content"}}
+<section class="empty-state" aria-labelledby="error-heading">
+  <p class="badge badge-danger tabular-nums">{{.StatusCode}}</p>
+  <h1 id="error-heading" class="empty-title">{{.Title}}</h1>
+  <p class="empty-copy">{{.Message}}</p>
+  <div class="page-head-actions">
+    <a class="btn btn-primary" href="/vods">Back to VODs</a>
+    {{if and (eq .StatusCode 403) (not .User)}}
+    <a class="btn btn-secondary" href="/login">Login with Twitch</a>
+    {{end}}
+  </div>
+</section>
+{{end}}

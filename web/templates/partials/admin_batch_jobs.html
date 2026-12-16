@@ -131,9 +131,9 @@
           <span class="text-muted">Worker: {{derefStr $job.WorkerID}}</span>
           {{- end -}}
           {{- if $job.CompletedAt -}}
-          <span class="text-muted">Finished {{formatDateTimePtr $job.CompletedAt}}</span>
+          <span class="text-muted">Finished <time datetime="{{$job.CompletedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTimePtr $job.CompletedAt}}</time></span>
           {{- else if $job.ClaimedAt -}}
-          <span class="text-muted">Started {{formatDateTimePtr $job.ClaimedAt}}</span>
+          <span class="text-muted">Started <time datetime="{{$job.ClaimedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTimePtr $job.ClaimedAt}}</time></span>
           {{- end -}}
         </div>
 

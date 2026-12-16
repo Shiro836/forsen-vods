@@ -132,12 +132,13 @@ func NormalizeRoute(path string) string {
 		"/links",
 		"/clips",
 		"/sse",
+		"/mod",
 		"/admin",
 		"/admin/backfill",
 		"/admin/stitch",
-		"/admin/segments",
 		"/admin/partials/batches",
-		"/admin/partials/metrics",
+		"/admin/partials/permissions",
+		"/admin/partials/failed-archives",
 		"/partials/live-banner",
 		"/partials/clips-table":
 		return path
@@ -150,25 +151,29 @@ func NormalizeRoute(path string) string {
 		return "/media/*"
 	case strings.HasPrefix(path, "/vod/"):
 		rest := strings.TrimPrefix(path, "/vod/")
-		if strings.Contains(rest, "/chat") {
+		switch {
+		case strings.Contains(rest, "/chat"):
 			return "/vod/{id}/chat"
+		case strings.Contains(rest, "/partials/"):
+			return "/vod/{id}/partials/*"
+		default:
+			return "/vod/{id}"
 		}
-		return "/vod/{id}"
 	case strings.HasPrefix(path, "/clips/"):
 		if strings.HasSuffix(path, "/download") {
 			return "/clips/{id}/download"
 		}
 		return "/clips/{id}"
+	case strings.HasPrefix(path, "/mod/"):
+		return "/mod/*"
 	case strings.HasPrefix(path, "/admin/batches/"):
 		return "/admin/batches/{id}"
 	case strings.HasPrefix(path, "/admin/partials/batch/"):
 		return "/admin/partials/batch/{id}"
+	case strings.HasPrefix(path, "/admin/permissions/"):
+		return "/admin/permissions/*"
 	case strings.HasPrefix(path, "/admin/jobs/"):
 		return "/admin/jobs/{id}"
-	case strings.HasPrefix(path, "/admin/links/"):
-		return "/admin/links/{id}"
-	case strings.HasPrefix(path, "/admin/segments/"):
-		return "/admin/segments/{id}"
 	case strings.HasPrefix(path, "/admin/stitch/"):
 		return "/admin/stitch/{id}"
 	case strings.HasPrefix(path, "/admin/transcode/"):
@@ -178,6 +183,42 @@ func NormalizeRoute(path string) string {
 	default:
 		return "/other"
 	}
+}
+
+// normalizePattern converts a Go 1.22+ ServeMux r.Pattern into a low-cardinality
+// Prometheus route label compatible with existing Grafana dashboards.
+func normalizePattern(pattern string) string {
+	pat := strings.TrimSpace(pattern)
+	if pat == "" {
+		return ""
+	}
+	// Strip leading HTTP method prefix (e.g. "GET /vod/{id}" -> "/vod/{id}").
+	if _, rest, ok := strings.Cut(pat, " "); ok {
+		pat = strings.TrimSpace(rest)
+	}
+	// Strip optional host prefix before the leading slash.
+	if idx := strings.IndexByte(pat, '/'); idx > 0 {
+		pat = pat[idx:]
+	}
+
+	switch pat {
+	case "/{$}":
+		return "/"
+	case "/static/{path...}":
+		return "/static/*"
+	case "/media/{key...}":
+		return "/media/*"
+	case "/vod/{id}/chat/{chunk}":
+		return "/vod/{id}/chat"
+	}
+
+	if strings.HasSuffix(pat, "/{$}") {
+		pat = strings.TrimSuffix(pat, "/{$}")
+		if pat == "" {
+			return "/"
+		}
+	}
+	return pat
 }
 
 type responseWriter struct {
@@ -227,7 +268,10 @@ func Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(rw, r)
 
-		route := NormalizeRoute(r.URL.Path)
+		route := normalizePattern(r.Pattern)
+		if route == "" {
+			route = NormalizeRoute(r.URL.Path)
+		}
 		HTTPRequestsTotal.WithLabelValues(r.Method, route, strconv.Itoa(rw.status)).Inc()
 		if route != "/sse" {
 			HTTPRequestDuration.WithLabelValues(r.Method, route).Observe(time.Since(start).Seconds())

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -25,9 +24,6 @@ const (
 	backfillSegmentTimeout     = 30 * time.Second
 	maxBackfillErrLen          = 1000
 )
-
-// ErrBackfillInProgress is returned when Backfill is called while another backfill run is active.
-var ErrBackfillInProgress = errors.New("ingest: VOD backfill is already in progress")
 
 // BackfillReport summarizes the outcome of a VOD backfill run.
 type BackfillReport struct {
@@ -217,89 +213,24 @@ func (m *Manager) backfillOneVOD(
 	)
 	reportProgress(0, 1, fmt.Sprintf("Fetching 1080p60 playlist for VOD %s", video.ID))
 
-	// 1. Acquire VOD playback token & Usher master playlist; strictly assert >=1080p chunked source.
-	tok, err := m.gql.GetVODPlaybackToken(ctx, video.ID)
+	// 1. Acquire VOD playback token, Usher master playlist, and >=1080p source media segments.
+	vodSrc, err := fetchVOD1080pSegments(ctx, m.gql, m.httpClient, m.cfg.TwitchMinSourceHeight, &video)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("ingest: get VOD playback token for %s: %w", video.ID, err)
-	}
-
-	masterURL := twitch.VODMasterPlaylistURL(video.ID, tok)
-	masterCtx, cancelMaster := context.WithTimeout(ctx, playlistFetchTimeout)
-	masterBody, statusCode, err := fetchPlaylist(masterCtx, m.httpClient, masterURL)
-	cancelMaster()
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("ingest: fetch VOD master playlist for %s: %w", video.ID, err)
-	}
-	if statusCode != http.StatusOK {
-		return uuid.Nil, &httpStatusError{URL: masterURL, StatusCode: statusCode, Status: http.StatusText(statusCode)}
-	}
-
-	variants, err := twitch.ParseMasterPlaylist(masterBody)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("ingest: parse VOD master playlist for %s: %w", video.ID, err)
-	}
-
-	minHeight := m.cfg.TwitchMinSourceHeight
-	if minHeight < 1080 {
-		minHeight = 1080
-	}
-	variant, err := twitch.SelectSourceVariant(variants, minHeight)
-	if err != nil {
-		m.logger.Error("backfill: REFUSING VOD without >=1080p chunked source variant",
-			"twitch_vod_id", video.ID,
-			"min_height", minHeight,
-			"err", err,
-		)
+		if errors.Is(err, twitch.ErrNo1080pSource) {
+			m.logger.Error("backfill: REFUSING VOD without >=1080p chunked source variant",
+				"twitch_vod_id", video.ID,
+				"err", err,
+			)
+		}
 		return uuid.Nil, err
 	}
-	if variant.Width < minSourceWidth {
-		return uuid.Nil, fmt.Errorf("%w: VOD %s chunked source width %d < %d (%dx%d)",
-			twitch.ErrNo1080pSource, video.ID, variant.Width, minSourceWidth, variant.Width, variant.Height)
-	}
+	variant := vodSrc.Variant
+	segments := vodSrc.Segments
 
-	// 2. Fetch and parse the VOD media playlist.
-	mediaCtx, cancelMedia := context.WithTimeout(ctx, playlistFetchTimeout)
-	mediaBody, statusCode, err := fetchPlaylist(mediaCtx, m.httpClient, variant.URL)
-	cancelMedia()
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("ingest: fetch VOD media playlist for %s: %w", video.ID, err)
-	}
-	if statusCode != http.StatusOK {
-		return uuid.Nil, &httpStatusError{URL: variant.URL, StatusCode: statusCode, Status: http.StatusText(statusCode)}
-	}
-
-	pl, err := twitch.ParseMediaPlaylist(mediaBody, variant.URL)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("ingest: parse VOD media playlist for %s: %w", video.ID, err)
-	}
-
-	segments := make([]twitch.Segment, 0, len(pl.Segments))
-	for _, seg := range pl.Segments {
-		if seg.IsAd {
-			continue
-		}
-		segments = append(segments, seg)
-	}
-	if len(segments) == 0 {
-		return uuid.Nil, fmt.Errorf("ingest: VOD %s media playlist has 0 playable segments", video.ID)
-	}
-
-	// Hard guard against Twitch 30-second anti-bot/slate playlists: never silently import a truncated VOD.
-	var playlistDurMS int64
-	for _, seg := range segments {
-		playlistDurMS += seg.DurationMS
-	}
-	if video.DurationMS >= 60_000 && playlistDurMS < (video.DurationMS*80)/100 {
-		return uuid.Nil, fmt.Errorf(
-			"ingest: REFUSING truncated/slate VOD playlist for %s: playlist duration %dms < 80%% of Helix duration %dms (segments=%d)",
-			video.ID, playlistDurMS, video.DurationMS, len(segments),
-		)
-	}
-
-	// 3. Reconcile Helix muted_segments with playlist -muted.ts detection.
+	// 2. Reconcile Helix muted_segments with playlist -muted.ts detection.
 	mergedMuted := mergeMutedSegments(video.MutedSegments, segments)
 
-	// 4. Allocate/reuse archive row WITHOUT using status='recording' so idx_archives_single_active_recording
+	// 3. Allocate/reuse archive row WITHOUT using status='recording' so idx_archives_single_active_recording
 	// never conflicts even if a live stream starts during backfill.
 	fps := sanitizeFPS(variant.FrameRate)
 	startedAt := video.CreatedAt.UTC()
@@ -344,7 +275,7 @@ func (m *Manager) backfillOneVOD(
 		return uuid.Nil, cause
 	}
 
-	// 5. Download all .ts segments concurrently via bounded worker pool directly to MinIO (zero disk staging).
+	// 4. Download all .ts segments concurrently via bounded worker pool directly to MinIO (zero disk staging).
 	reportProgress(0, len(segments), fmt.Sprintf("Downloading VOD %s segments (0/%d)", video.ID, len(segments)))
 	segBytes, err := m.downloadVODSegmentsToMinIO(ctx, archive.ID, segments, func(done, total int) {
 		reportProgress(done, total, fmt.Sprintf("Downloading VOD %s segments (%d/%d)", video.ID, done, total))
@@ -353,7 +284,7 @@ func (m *Manager) backfillOneVOD(
 		return failArchive(fmt.Errorf("ingest: download VOD %s segments: %w", video.ID, err))
 	}
 
-	// 6. Build SegmentIndex, upload finalized VOD playlist.m3u8 and segments.json.
+	// 5. Build SegmentIndex, upload finalized VOD playlist.m3u8 and segments.json.
 	entries := make([]storage.SegmentEntry, len(segments))
 	var cursorMS int64
 	var totalBytes int64
@@ -404,7 +335,7 @@ func (m *Manager) backfillOneVOD(
 		return failArchive(fmt.Errorf("ingest: upload VOD %s segments.json: %w", video.ID, err))
 	}
 
-	// 7. Fetch chapters via GQL, cache game metadata, and persist archive_chapters.
+	// 6. Fetch chapters via GQL, cache game metadata, and persist archive_chapters.
 	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing chapters for VOD %s", video.ID))
 	if err := m.importVODChapters(ctx, archive.ID, video, cursorMS); err != nil {
 		if ctx.Err() != nil {
@@ -417,11 +348,14 @@ func (m *Manager) backfillOneVOD(
 		)
 	}
 
-	// 8. Import historical VOD chat replay via JustLog (raw IRCv3 logs with full tags).
+	// 7. Import historical VOD chat replay via JustLog (raw IRCv3 logs with full tags).
 	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing JustLog chat for VOD %s", video.ID))
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	chatChunks := 0
-	importer := chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
+	importer := m.chatImporter
+	if importer == nil {
+		importer = chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
+	}
 	if _, chunks, chatErr := importer.ImportFromJustLog(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, startedAt, endedAt, m.cfg.JustLogBaseURL); chatErr != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
@@ -436,7 +370,7 @@ func (m *Manager) backfillOneVOD(
 		chatChunks = chunks
 	}
 
-	// 9. Transition archive to status='recorded' (downstream DAG jobs handle sprites/links/AV1).
+	// 8. Transition archive to status='recorded' (downstream DAG jobs handle sprites/links/AV1).
 	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
@@ -525,7 +459,7 @@ func (m *Manager) downloadVODSegmentsToMinIO(
 				}
 
 				key := h264SegmentKey(archiveID, job.index)
-				if err := m.putBytesWithRetry(segCtx, key, data, "video/mp2t"); err != nil {
+				if err := putBytesWithRetry(segCtx, m.store, key, data, "video/mp2t"); err != nil {
 					cancelSeg()
 					recordErr(fmt.Errorf("upload segment %d (%s): %w", job.index, key, err))
 					return
@@ -559,26 +493,6 @@ enqueueLoop:
 		return nil, err
 	}
 	return segBytes, nil
-}
-
-func (m *Manager) putBytesWithRetry(ctx context.Context, key string, data []byte, contentType string) error {
-	var lastErr error
-	for attempt := 0; attempt < segmentDownloadAttempts; attempt++ {
-		if err := m.store.PutBytes(ctx, key, data, contentType, ""); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if attempt+1 < segmentDownloadAttempts {
-			if !sleepContext(ctx, segmentRetryBaseWait<<attempt) {
-				return ctx.Err()
-			}
-		}
-	}
-	return lastErr
 }
 
 func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, video twitch.Video, totalDurationMS int64) error {
@@ -703,92 +617,4 @@ func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, vi
 	}
 
 	return m.db.ReplaceArchiveChapters(ctx, archiveID, chapters)
-}
-
-type timeInterval struct {
-	start int64
-	end   int64
-}
-
-// mergeMutedSegments combines Helix API MutedRange intervals with muted segments
-// detected in the HLS media playlist (-muted.ts / -muted.m4s), sorting and coalescing
-// any overlapping or adjacent ranges into canonical db.MutedSegment entries.
-func mergeMutedSegments(helixMuted []twitch.MutedRange, segments []twitch.Segment) []db.MutedSegment {
-	var intervals []timeInterval
-
-	for _, r := range helixMuted {
-		if r.DurationMS <= 0 {
-			continue
-		}
-		start := r.OffsetMS
-		if start < 0 {
-			start = 0
-		}
-		intervals = append(intervals, timeInterval{
-			start: start,
-			end:   start + r.DurationMS,
-		})
-	}
-
-	var cursorMS int64
-	for _, seg := range segments {
-		durMS := seg.DurationMS
-		if durMS < 0 {
-			durMS = 0
-		}
-		if seg.Muted && durMS > 0 {
-			intervals = append(intervals, timeInterval{
-				start: cursorMS,
-				end:   cursorMS + durMS,
-			})
-		}
-		cursorMS += durMS
-	}
-
-	if len(intervals) == 0 {
-		return []db.MutedSegment{}
-	}
-
-	sort.Slice(intervals, func(i, j int) bool {
-		if intervals[i].start != intervals[j].start {
-			return intervals[i].start < intervals[j].start
-		}
-		return intervals[i].end < intervals[j].end
-	})
-
-	merged := make([]timeInterval, 0, len(intervals))
-	cur := intervals[0]
-	for _, next := range intervals[1:] {
-		if next.start <= cur.end {
-			if next.end > cur.end {
-				cur.end = next.end
-			}
-			continue
-		}
-		merged = append(merged, cur)
-		cur = next
-	}
-	merged = append(merged, cur)
-
-	out := make([]db.MutedSegment, len(merged))
-	for i, iv := range merged {
-		out[i] = db.MutedSegment{
-			OffsetMS:   iv.start,
-			DurationMS: iv.end - iv.start,
-		}
-	}
-	return out
-}
-
-func overlapsMutedRange(startMS, endMS int64, muted []db.MutedSegment) bool {
-	if endMS <= startMS {
-		return false
-	}
-	for _, m := range muted {
-		mEnd := m.OffsetMS + m.DurationMS
-		if m.OffsetMS < endMS && mEnd > startMS {
-			return true
-		}
-	}
-	return false
 }

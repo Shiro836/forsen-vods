@@ -179,8 +179,8 @@ func ValidateAV1Probe(res *ProbeResult, expectedWidth, expectedHeight int, expec
 		return fmt.Errorf("expected audio codec \"aac\", got %q", res.AudioCodec)
 	}
 	if res.Height < MinArchivalHeight {
-		return fmt.Errorf("1080p invariant violated: output height %d < %d (resolution %dx%d)",
-			res.Height, MinArchivalHeight, res.Width, res.Height)
+		return fmt.Errorf("%w: output height %d < %d (resolution %dx%d)",
+			ErrResolutionInvariant, res.Height, MinArchivalHeight, res.Width, res.Height)
 	}
 	if expectedWidth > 0 && res.Width != expectedWidth {
 		return fmt.Errorf("width mismatch: got %d, expected %d", res.Width, expectedWidth)

@@ -415,7 +415,7 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     assert.equal(radioRight.preventDefault, false);
   });
 
-  it('never hijacks vertical scrolling keys (ArrowUp, ArrowDown, PageUp, PageDown) anywhere', () => {
+  it('never hijacks vertical scrolling keys outside fullscreen, but steps volume on ArrowUp/ArrowDown in fullscreen', () => {
     const targets = [
       { tagName: 'BODY' },
       { tagName: 'DIV', id: 'player-container', inPlayer: true },
@@ -424,11 +424,22 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     ];
     for (const target of targets) {
       for (const key of ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']) {
-        const act = resolveKeyAction(baseState, makeKey(key, { target }));
-        assert.equal(act.type, 'noop', `vertical scroll key ${key} must not be hijacked`);
+        const act = resolveKeyAction(baseState, makeKey(key, { target, isFullscreen: false }));
+        assert.equal(act.type, 'noop', `vertical scroll key ${key} must not be hijacked outside fullscreen`);
         assert.equal(act.preventDefault, false);
       }
     }
+
+    // Inside fullscreen, ArrowUp / ArrowDown step volume cleanly.
+    const up = resolveKeyAction(baseState, makeKey('ArrowUp', { isFullscreen: true }));
+    assert.deepEqual(up, { type: 'step_volume', delta: 0.05, preventDefault: true, stopPropagation: true });
+    const down = resolveKeyAction(baseState, makeKey('ArrowDown', { isFullscreen: true }));
+    assert.deepEqual(down, { type: 'step_volume', delta: -0.05, preventDefault: true, stopPropagation: true });
+
+    // PageUp / PageDown remain noop even in fullscreen; range input preserves native arrow keys.
+    assert.equal(resolveKeyAction(baseState, makeKey('PageUp', { isFullscreen: true })).type, 'noop');
+    const volTarget = { tagName: 'INPUT', id: 'volume-slider', type: 'range', inPlayer: true };
+    assert.equal(resolveKeyAction(baseState, makeKey('ArrowUp', { isFullscreen: true, target: volTarget })).type, 'noop');
   });
 
   it('Home / End seek timeline ONLY on #scrub-container and scroll natively everywhere else', () => {
@@ -448,7 +459,7 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     }
   });
 
-  it('routes all other player shortcuts accurately (K, J, L, M, F, 0-9, <, >, [, ], ?)', () => {
+  it('routes all other player shortcuts accurately (K, J, L, M, F, T, C, 0-9, <, >, [, ], ?)', () => {
     assert.equal(resolveKeyAction(baseState, makeKey('k')).type, 'toggle_play');
     assert.equal(resolveKeyAction(baseState, makeKey('K')).type, 'toggle_play');
     assert.deepEqual(resolveKeyAction(baseState, makeKey('j')), {
@@ -461,6 +472,12 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     assert.equal(resolveKeyAction(baseState, makeKey('M')).type, 'toggle_mute');
     assert.equal(resolveKeyAction(baseState, makeKey('f')).type, 'toggle_fullscreen');
     assert.equal(resolveKeyAction(baseState, makeKey('F')).type, 'toggle_fullscreen');
+    assert.equal(resolveKeyAction(baseState, makeKey('t')).type, 'toggle_theater');
+    assert.equal(resolveKeyAction(baseState, makeKey('T')).type, 'toggle_theater');
+    assert.equal(resolveKeyAction(baseState, makeKey('t', { repeat: true })).type, 'noop');
+    assert.equal(resolveKeyAction(baseState, makeKey('c')).type, 'toggle_chat');
+    assert.equal(resolveKeyAction(baseState, makeKey('C')).type, 'toggle_chat');
+    assert.equal(resolveKeyAction(baseState, makeKey('c', { repeat: true })).type, 'noop');
     assert.deepEqual(resolveKeyAction(baseState, makeKey('5')), {
       type: 'seek_percent', percent: 0.5, preventDefault: true, stopPropagation: false,
     });
@@ -755,5 +772,100 @@ describe('Direct pure reducer smoke check', () => {
     const res = reducePlayerState(state, { type: 'UNKNOWN_NOOP' });
     assert.equal(res.state, state);
     assert.deepEqual(res.effects, []);
+  });
+});
+
+describe('Resume position, saved speed, fullscreen volume step, live-to-offline & segment autoplay', () => {
+  it('enforces seek priority ?link= > ?t= > resumePosSec and ignores resumePosSec for live streams', () => {
+    const withResumeOnly = createPlayerState({ durationSec: 3600, resumePosSec: 512 });
+    assert.deepEqual(computeInitialSeekTarget(withResumeOnly), {
+      startPosition: 512,
+      targetSec: 512,
+      kind: 'resume',
+    });
+
+    const withDeepLink = createPlayerState({ durationSec: 3600, deepLinkSec: 120, resumePosSec: 512 });
+    assert.deepEqual(computeInitialSeekTarget(withDeepLink), {
+      startPosition: 120,
+      targetSec: 120,
+      kind: 'deeplink',
+    });
+
+    const withLink = createPlayerState({
+      durationSec: 3600,
+      links: SAMPLE_LINKS,
+      initialLinkId: 'link-1',
+      deepLinkSec: 120,
+      resumePosSec: 512,
+    });
+    assert.deepEqual(computeInitialSeekTarget(withLink), {
+      startPosition: 95,
+      targetSec: 95,
+      kind: 'segment',
+    });
+
+    const liveStream = createPlayerState({ isLive: true, durationSec: 3600, resumePosSec: 512 });
+    assert.deepEqual(computeInitialSeekTarget(liveStream), {
+      startPosition: -1,
+      targetSec: null,
+      kind: 'live',
+    });
+  });
+
+  it('restores savedSpeed and steps volume cleanly via STEP_VOLUME', () => {
+    const ctrl = createPlayerController({ durationSec: 1000, savedVolume: 0.5, savedSpeed: 1.5 });
+    assert.equal(ctrl.getState().playbackRate, 1.5);
+
+    const up = ctrl.dispatch({ type: 'STEP_VOLUME', delta: 0.05 });
+    assert.equal(ctrl.getState().volume, 0.55);
+    assert.equal(ctrl.getState().muted, false);
+    assert.equal(up.effects.some((e) => e.type === 'show_status' && e.message === 'Volume 55%'), true);
+
+    const downToZero = ctrl.dispatch({ type: 'STEP_VOLUME', delta: -1 });
+    assert.equal(ctrl.getState().volume, 0);
+    assert.equal(ctrl.getState().muted, true);
+    assert.equal(downToZero.effects.some((e) => e.type === 'persist_audio' && e.muted === true), true);
+  });
+
+  it('auto-advances to next segment when segmentAutoplay is enabled, and pauses on the last segment', () => {
+    const ctrl = createPlayerController({
+      durationSec: 1200,
+      links: SAMPLE_LINKS,
+      initialLinkId: 'link-1',
+      segmentAutoplay: true,
+    });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+
+    const end1 = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 170.2, paused: false });
+    assert.equal(ctrl.getState().activeLink.id, 'link-2');
+    assert.equal(ctrl.getState().zoomStartSec, 295);
+    assert.equal(end1.effects.some((e) => e.type === 'seek_video' && e.seconds === 295), true);
+    assert.equal(end1.effects.some((e) => e.type === 'play_video'), true);
+
+    // Jump to last segment and reach end -> pauses because no next segment exists.
+    ctrl.dispatch({ type: 'ENTER_SEGMENT_FOCUS', linkId: 'link-3', seekNow: true, play: true });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    const endLast = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 661, paused: false });
+    assert.equal(ctrl.getState().activeLink.id, 'link-3');
+    assert.equal(ctrl.getState().segmentAutoPaused, true);
+    assert.equal(endLast.effects.some((e) => e.type === 'pause_video'), true);
+
+    // Turning off segmentAutoplay pauses on next segment boundary instead of advancing.
+    ctrl.dispatch({ type: 'SET_SEGMENT_AUTOPLAY', enabled: false });
+    ctrl.dispatch({ type: 'ENTER_SEGMENT_FOCUS', linkId: 'link-1', seekNow: true, play: true });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    const pausedEnd = ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 170.2, paused: false });
+    assert.equal(ctrl.getState().activeLink.id, 'link-1');
+    assert.equal(pausedEnd.effects.some((e) => e.type === 'pause_video'), true);
+  });
+
+  it('transitions live stream to offline via SET_LIVE_STATUS', () => {
+    const ctrl = createPlayerController({ isLive: true, durationSec: 1000 });
+    assert.equal(ctrl.getState().isLive, true);
+    assert.equal(ctrl.getState().atLiveEdge, true);
+
+    ctrl.dispatch({ type: 'SET_LIVE_STATUS', isLive: false });
+    assert.equal(ctrl.getState().isLive, false);
+    assert.equal(ctrl.getState().atLiveEdge, false);
   });
 });

@@ -162,10 +162,11 @@ func TestVisionClientExtractYouTubeStrips(t *testing.T) {
 		defer srv.Close()
 
 		client := NewVisionClient(VisionClientConfig{
-			BaseURL:    srv.URL + "/v1/",
-			Model:      "qwen36-hauhau",
-			APIKey:     "token-123",
-			HTTPClient: srv.Client(),
+			BaseURL:         srv.URL + "/v1/",
+			Model:           "qwen36-hauhau",
+			APIKey:          "token-123",
+			DisableThinking: true,
+			HTTPClient:      srv.Client(),
 		})
 
 		rows, err := client.ExtractYouTubeStrips(context.Background(), samplePNG, 1)
@@ -331,10 +332,11 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 		defer srv.Close()
 
 		client := NewVisionClient(VisionClientConfig{
-			BaseURL:    srv.URL + "/v1/",
-			Model:      "qwen36-hauhau",
-			APIKey:     "secret-token",
-			HTTPClient: srv.Client(),
+			BaseURL:         srv.URL + "/v1/",
+			Model:           "qwen36-hauhau",
+			APIKey:          "secret-token",
+			DisableThinking: true,
+			HTTPClient:      srv.Client(),
 		})
 
 		meta, err := client.ExtractYouTubeFrameMeta(context.Background(), sampleJPEG, "Creeping Out the Cheeseca - YouTube")
@@ -496,6 +498,40 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 		cNoURL := NewVisionClient(VisionClientConfig{Model: "m"})
 		if _, err := cNoURL.ExtractYouTubeFrameMeta(context.Background(), sampleJPEG, ""); err == nil {
 			t.Error("expected error on empty BaseURL")
+		}
+	})
+
+	t.Run("omits chat_template_kwargs when DisableThinking is false for OpenAI/Gemini/Anthropic gateways", func(t *testing.T) {
+		var rawPayload map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&rawPayload); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{"youtube_id":"dQw4w9WgXcQ","title_present":true,"title":"Test","channel_name":"Chan"}`,
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewVisionClient(VisionClientConfig{
+			BaseURL:         srv.URL,
+			Model:           "gpt-4o",
+			DisableThinking: false,
+			HTTPClient:      srv.Client(),
+		})
+		if _, err := client.ExtractYouTubeFrameMeta(context.Background(), sampleJPEG, ""); err != nil {
+			t.Fatalf("ExtractYouTubeFrameMeta failed: %v", err)
+		}
+		if _, exists := rawPayload["chat_template_kwargs"]; exists {
+			t.Fatalf("expected chat_template_kwargs to be omitted when DisableThinking=false, got %v", rawPayload["chat_template_kwargs"])
 		}
 	})
 }

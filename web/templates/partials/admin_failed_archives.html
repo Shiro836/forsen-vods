@@ -20,7 +20,7 @@
           {{range .FailedArchives}}
           <tr>
             <td class="cell-title"><a href="/vod/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}}</a></td>
-            <td class="tabular-nums">{{formatDateTime .StartedAt}}</td>
+            <td class="tabular-nums"><time datetime="{{.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .StartedAt}}</time></td>
             <td class="text-danger">{{truncate .ErrorMessage 120}}</td>
             <td>
               <button type="button"

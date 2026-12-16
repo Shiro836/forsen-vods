@@ -10,50 +10,6 @@ import (
 	"strings"
 )
 
-// StripLayout holds the raw 1x RGB24 top-chrome bounding strip and relative URL/tab
-// crop rectangles scaled to a stream's video resolution.
-type StripLayout struct {
-	FrameW     int
-	FrameH     int
-	StripRect  cropRect
-	RelURLRect cropRect
-	RelTabRect cropRect
-}
-
-// NewStripLayout computes the top-chrome strip and relative URL/tab crop rectangles
-// for a video of resolution frameW x frameH (defaulting to 1920x1080 when zero).
-func NewStripLayout(frameW, frameH int) StripLayout {
-	if frameW <= 0 || frameH <= 0 {
-		frameW = baseFrameWidth
-		frameH = baseFrameHeight
-	}
-	urlRect := scaledCropRect(frameW, frameH, urlCropX, urlCropY, urlCropW, urlCropH)
-	tabRect := scaledCropRect(frameW, frameH, tabCropX, tabCropY, tabCropW, tabCropH)
-	stripRect := computeStripRect(frameW, frameH, urlRect, tabRect)
-	return StripLayout{
-		FrameW:    frameW,
-		FrameH:    frameH,
-		StripRect: stripRect,
-		RelURLRect: cropRect{
-			X: urlRect.X - stripRect.X,
-			Y: urlRect.Y - stripRect.Y,
-			W: urlRect.W,
-			H: urlRect.H,
-		},
-		RelTabRect: cropRect{
-			X: tabRect.X - stripRect.X,
-			Y: tabRect.Y - stripRect.Y,
-			W: tabRect.W,
-			H: tabRect.H,
-		},
-	}
-}
-
-// FrameBytes returns the expected raw RGB24 byte length of one top-chrome strip frame.
-func (l StripLayout) FrameBytes() int {
-	return l.StripRect.W * l.StripRect.H * stripBytesPerPixel
-}
-
 func stripResultFromRow(row VisionStripRow) stripFrameResult {
 	norm := normalizeVisionStripRow(row)
 	if !norm.IsYouTube || norm.YouTubeID == "" {
@@ -106,7 +62,7 @@ func NewStripTracker(layout StripLayout, vision VisionExtractor, logger *slog.Lo
 // check interval, and returns the resulting Observation.
 func (t *StripTracker) ObserveStrip(ctx context.Context, offsetMS int64, stripBuf []byte) (Observation, bool, error) {
 	if t.vision == nil {
-		return Observation{}, false, fmt.Errorf("links: vision extractor is nil")
+		return Observation{}, false, ErrVisionNotConfigured
 	}
 	wantLen := t.layout.FrameBytes()
 	if len(stripBuf) != wantLen {

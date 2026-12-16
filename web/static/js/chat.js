@@ -1,12 +1,14 @@
-// 60fps windowed Twitch + 7TV/BTTV/FFZ synced chat replay & real-time live SSE engine.
-// Uses pure DOM APIs (ZERO innerHTML) to eliminate XSS risk, streams live IRC messages
-// smoothly over /sse?topic=chat&archive_id=... in sync with the video playhead, and
-// preserves 5-minute gzip chunk loading for DVR rewind and VOD archival.
+// 60fps windowed Twitch + 7TV/BTTV/FFZ synced chat replay & real-time live SSE orchestrator.
+// Shares the page's single HTMX-managed EventSource (zero duplicate SSE connections).
+
+import { VodChatCore } from './chat_core.js';
+import { createChatRenderer } from './chat_render.js';
 
 const LIVE_TICK_MS = 100;
 const CHUNK_RETRY_BACKOFF_MS = 5000;
 const MANIFEST_RETRY_MS = 5000;
 const LIVE_MANIFEST_REFRESH_MS = 60000;
+const STORAGE_KEY_OFFSET = 'forsen_vods_chat_offset_ms';
 
 function readConfig() {
   const el = document.getElementById('vod-config');
@@ -18,6 +20,31 @@ function readConfig() {
   }
 }
 
+function loadSavedOffsetMs(core) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_OFFSET);
+    if (raw === null) return 0;
+    return core.clampChatOffsetMs(Number(raw));
+  } catch {
+    return 0;
+  }
+}
+
+function saveOffsetMs(ms) {
+  try {
+    localStorage.setItem(STORAGE_KEY_OFFSET, String(ms));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function formatOffsetLabel(ms) {
+  const sec = ms / 1000;
+  if (sec === 0) return '0s';
+  const sign = sec > 0 ? '+' : '';
+  return `${sign}${sec.toFixed(1)}s`;
+}
+
 function initChat(core) {
   const cfg = readConfig();
   const shell = document.getElementById('vod-app');
@@ -27,11 +54,13 @@ function initChat(core) {
   const resumeBtn = document.getElementById('btn-chat-resume');
   const toggleChatBtn = document.getElementById('btn-toggle-chat');
   const closeChatBtn = document.getElementById('btn-close-chat');
+  const filterInput = document.getElementById('chat-filter-input');
+  const offsetSlider = document.getElementById('chat-offset-slider');
+  const offsetValueEl = document.getElementById('chat-offset-value');
   const video = document.getElementById('vod-video');
 
   if (!cfg || !viewport || !listEl || !core) return;
 
-  // Sidebar collapse toggle works even if chat manifest is unavailable.
   const setChatCollapsed = (collapsed) => {
     shell?.classList.toggle('is-chat-collapsed', collapsed);
     toggleChatBtn?.setAttribute('aria-expanded', String(!collapsed));
@@ -40,9 +69,13 @@ function initChat(core) {
     setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
   });
   closeChatBtn?.addEventListener('click', () => setChatCollapsed(true));
+  window.addEventListener('vod:togglechat', () => {
+    setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
+  });
 
+  let isLive = Boolean(cfg.isLive);
   const manifestUrl = core.resolveManifestUrl(cfg);
-  if (!manifestUrl && !cfg.isLive) {
+  if (!manifestUrl && !isLive) {
     const empty = document.createElement('p');
     empty.className = 'chat-empty-note';
     empty.textContent = 'No chat archive is available for this VOD.';
@@ -55,21 +88,40 @@ function initChat(core) {
   let manifestLoaded = false;
   let lastManifestAttemptAt = 0;
   let liveConnected = false;
-  let liveConnecting = Boolean(cfg.isLive && cfg.archiveId);
-  let manifest = cfg.isLive
+  let liveConnecting = Boolean(isLive && cfg.archiveId);
+  let manifest = isLive
     ? { version: 1, bucket_ms: bucketMs, chunk_count: chunkCount, badges: {}, emotes: {} }
     : null;
+
+  let filterQuery = '';
+  let syncOffsetMs = loadSavedOffsetMs(core);
+
+  if (offsetSlider) {
+    offsetSlider.value = String(syncOffsetMs / 1000);
+  }
+  if (offsetValueEl) {
+    offsetValueEl.textContent = formatOffsetLabel(syncOffsetMs);
+  }
 
   const twitchEmoteById = new Map();
   const timeline = core.createChatTimeline({
     bucketMs,
-    isLive: Boolean(cfg.isLive),
+    isLive,
+  });
+
+  const renderer = createChatRenderer({
+    core,
+    getManifest: () => manifest,
+    twitchEmoteById,
+    listEl,
+    viewport,
+    getFilterQuery: () => filterQuery,
   });
 
   const inFlight = new Map();
   const chunkRetryAfter = new Map();
   let activeAbort = null;
-  let liveEventSource = null;
+  let boundSseSource = null;
   let liveTickTimer = 0;
   let manifestIntervalId = 0;
 
@@ -78,20 +130,24 @@ function initChat(core) {
   let rafId = 0;
   let dirty = true;
 
+  function effectiveTimeMs() {
+    return core.applyChatOffsetMs(currentTimeMs, syncOffsetMs);
+  }
+
   function updateStatusBadge() {
     if (!statusEl) return;
-    if (cfg.isLive) {
+    if (isLive) {
       if (liveConnected) {
         statusEl.textContent = 'Live';
       } else if (liveConnecting) {
-        statusEl.textContent = 'Connecting…';
+        statusEl.textContent = 'Connecting\u2026';
       } else {
-        statusEl.textContent = 'Reconnecting…';
+        statusEl.textContent = 'Reconnecting\u2026';
       }
       return;
     }
     if (manifestLoaded) {
-      statusEl.textContent = `${chunkCount} chunk${chunkCount === 1 ? '' : 's'}`;
+      statusEl.textContent = 'Synced';
     } else if (!manifest) {
       statusEl.textContent = 'Unavailable';
     }
@@ -106,7 +162,10 @@ function initChat(core) {
       version: incoming.version || 1,
       bucket_ms: incoming.bucket_ms > 0 ? incoming.bucket_ms : bucketMs,
       chunk_count: typeof incoming.chunk_count === 'number' ? incoming.chunk_count : chunkCount,
-      badges: { ...prevBadges, ...(incoming.badges && typeof incoming.badges === 'object' ? incoming.badges : {}) },
+      badges: {
+        ...prevBadges,
+        ...(incoming.badges && typeof incoming.badges === 'object' ? incoming.badges : {}),
+      },
       emotes: prevEmotes,
     };
 
@@ -119,7 +178,6 @@ function initChat(core) {
     }
 
     twitchEmoteById.clear();
-    // Re-index existing emotes first, then overlay freshly fetched manifest emotes.
     core.mergeManifestEmotes(manifest, twitchEmoteById, prevEmotes);
     if (incoming.emotes && typeof incoming.emotes === 'object') {
       core.mergeManifestEmotes(manifest, twitchEmoteById, incoming.emotes);
@@ -129,11 +187,13 @@ function initChat(core) {
     updateStatusBadge();
   }
 
-  async function fetchManifest() {
+  async function fetchManifest(forceNoStore = false) {
     if (!manifestUrl) return;
     lastManifestAttemptAt = Date.now();
     try {
-      const res = await fetch(manifestUrl, { cache: cfg.isLive ? 'no-store' : 'default' });
+      const res = await fetch(manifestUrl, {
+        cache: isLive || forceNoStore ? 'no-store' : 'default',
+      });
       if (!res.ok) {
         updateStatusBadge();
         return;
@@ -148,7 +208,7 @@ function initChat(core) {
 
   function chunkURL(idx) {
     const base = `/vod/${encodeURIComponent(cfg.archiveId)}/chat/${idx}`;
-    if (!cfg.isLive && cfg.chatVersion) {
+    if (!isLive && cfg.chatVersion) {
       return `${base}?v=${encodeURIComponent(String(cfg.chatVersion))}`;
     }
     return base;
@@ -156,11 +216,11 @@ function initChat(core) {
 
   async function loadChunk(idx, signal, forceReload = false) {
     if (idx < 0) return null;
-    if (!cfg.isLive && chunkCount > 0 && idx >= chunkCount) return null;
+    if (!isLive && chunkCount > 0 && idx >= chunkCount) return null;
 
     if (!forceReload && timeline.hasChunk(idx)) {
       const cached = timeline.getChunk(idx);
-      const isLiveTail = cfg.isLive && idx >= Math.max(0, chunkCount - 1);
+      const isLiveTail = isLive && idx >= Math.max(0, chunkCount - 1);
       if (!isLiveTail || Date.now() - cached.fetchedAt < core.LIVE_TAIL_REFRESH_MS) {
         return cached;
       }
@@ -178,7 +238,7 @@ function initChat(core) {
       try {
         const res = await fetch(chunkURL(idx), {
           signal,
-          cache: cfg.isLive ? 'no-store' : 'default',
+          cache: isLive ? 'no-store' : 'default',
         });
         if (!res.ok) {
           chunkRetryAfter.set(idx, Date.now() + CHUNK_RETRY_BACKOFF_MS);
@@ -190,9 +250,7 @@ function initChat(core) {
         const entry = timeline.setChunk(idx, messages, Date.now());
         chunkRetryAfter.delete(idx);
 
-        // If the first chunk load completes shortly after a live SSE message already rendered,
-        // backfill the preceding seek context cleanly while preserving SSE dedup.
-        const currentChunkIdx = Math.max(0, Math.floor(currentTimeMs / bucketMs));
+        const currentChunkIdx = Math.max(0, Math.floor(effectiveTimeMs() / bucketMs));
         if (
           wasUncached &&
           idx === currentChunkIdx &&
@@ -217,252 +275,23 @@ function initChat(core) {
     return req;
   }
 
-  function createEmoteImg(url, code, provider, width, height, isZeroWidth) {
-    const img = document.createElement('img');
-    img.className = isZeroWidth ? 'chat-emote emote-zw' : 'chat-emote';
-    img.src = url;
-    img.alt = code;
-    img.title = provider ? `${code} (${provider})` : code;
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    if (width > 0 && height > 0) {
-      img.width = Math.min(112, width);
-      img.height = Math.min(56, height);
-    }
-    return img;
-  }
-
-  function appendWordTokens(parent, textSegment, emotesMap) {
-    if (!textSegment) return;
-    // Preserve exact spacing between tokens.
-    const tokens = textSegment.split(/(\s+)/);
-    let lastNonSpaceNode = parent.lastElementChild;
-
-    for (let i = 0; i < tokens.length; i += 1) {
-      const tok = tokens[i];
-      if (!tok) continue;
-      if (/^\s+$/.test(tok)) {
-        // Defer single space if next token is a zero-width emote.
-        const nextTok = tokens[i + 1];
-        const nextMeta = nextTok && emotesMap ? emotesMap[nextTok] : null;
-        if (
-          nextMeta &&
-          nextMeta.zero_width &&
-          lastNonSpaceNode &&
-          lastNonSpaceNode.classList.contains('chat-emote-unit')
-        ) {
-          continue;
-        }
-        parent.appendChild(document.createTextNode(tok));
-        continue;
-      }
-
-      const meta = emotesMap ? emotesMap[tok] : null;
-      if (meta && meta.url) {
-        if (
-          meta.zero_width &&
-          lastNonSpaceNode &&
-          lastNonSpaceNode.classList.contains('chat-emote-unit')
-        ) {
-          // Wrap previous base emote in a relative stack container if not already stacked.
-          let stack = lastNonSpaceNode;
-          if (!stack.classList.contains('emote-stack')) {
-            const wrapper = document.createElement('span');
-            wrapper.className = 'emote-stack chat-emote-unit';
-            stack.replaceWith(wrapper);
-            wrapper.appendChild(stack);
-            stack = wrapper;
-            lastNonSpaceNode = stack;
-          }
-          const zwImg = createEmoteImg(meta.url, tok, meta.provider, meta.width, meta.height, true);
-          stack.appendChild(zwImg);
-        } else {
-          const img = createEmoteImg(meta.url, tok, meta.provider, meta.width, meta.height, false);
-          img.classList.add('chat-emote-unit');
-          parent.appendChild(img);
-          lastNonSpaceNode = img;
-        }
-      } else {
-        parent.appendChild(document.createTextNode(tok));
-        lastNonSpaceNode = null;
-      }
-    }
-  }
-
-  function renderMessageNode(msg) {
-    const row = document.createElement('div');
-    row.className = msg.sys ? 'chat-msg is-system' : 'chat-msg';
-
-    if (msg.sys) {
-      const sysEl = document.createElement('span');
-      sysEl.className = 'chat-msg-sys-banner';
-      sysEl.textContent = msg.sys;
-      row.appendChild(sysEl);
-    }
-
-    const offsetMs = core.messageOffsetMs(msg);
-    const tsBtn = document.createElement('button');
-    tsBtn.type = 'button';
-    tsBtn.className = 'chat-ts';
-    tsBtn.textContent = core.formatChatTime(offsetMs);
-    tsBtn.setAttribute('aria-label', `Seek to ${core.formatChatTime(offsetMs)}`);
-    tsBtn.dataset.seekMs = String(offsetMs);
-    row.appendChild(tsBtn);
-
-    const badgesMap = manifest?.badges || {};
-    if (Array.isArray(msg.b) && msg.b.length > 0) {
-      const badgesSpan = document.createElement('span');
-      badgesSpan.className = 'chat-badges';
-      for (const bKey of msg.b) {
-        const bUrl = badgesMap[bKey];
-        if (!bUrl) continue;
-        const img = document.createElement('img');
-        img.className = 'chat-badge';
-        img.src = bUrl;
-        img.alt = bKey.split('/')[0] || 'badge';
-        img.title = bKey;
-        img.width = 18;
-        img.height = 18;
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        badgesSpan.appendChild(img);
-      }
-      if (badgesSpan.childNodes.length > 0) {
-        row.appendChild(badgesSpan);
-      }
-    }
-
-    const userSpan = document.createElement('span');
-    userSpan.className = 'chat-user';
-    userSpan.style.color = core.safeUserColor(msg.c, msg.u);
-    userSpan.textContent = msg.u || 'anonymous';
-    row.appendChild(userSpan);
-
-    const isAction = msg.type === 'action';
-    const sep = document.createElement('span');
-    sep.className = 'chat-sep';
-    sep.textContent = isAction ? ' ' : ':';
-    row.appendChild(sep);
-
-    const textSpan = document.createElement('span');
-    textSpan.className = isAction ? 'chat-text is-action' : 'chat-text';
-    if (isAction) {
-      textSpan.style.color = core.safeUserColor(msg.c, msg.u);
-    }
-
-    const rawText = typeof msg.m === 'string' ? msg.m : '';
-    const emotesMap = manifest?.emotes || {};
-    const te = Array.isArray(msg.te) && msg.te.length > 0 ? msg.te : null;
-
-    if (!te) {
-      appendWordTokens(textSpan, rawText, emotesMap);
-    } else {
-      // Go uses Unicode rune indices for te ranges; Array.from aligns JS code points 1:1.
-      const chars = Array.from(rawText);
-      const sorted = te
-        .filter((r) => Array.isArray(r) && r.length === 3 && r[0] >= 0 && r[1] >= r[0] && r[1] < chars.length)
-        .sort((a, b) => a[0] - b[0]);
-
-      let cursor = 0;
-      for (const [start, end, emoteId] of sorted) {
-        if (start < cursor) continue;
-        if (start > cursor) {
-          appendWordTokens(textSpan, chars.slice(cursor, start).join(''), emotesMap);
-        }
-        const code = chars.slice(start, end + 1).join('');
-        const mirrored = emotesMap[code] || twitchEmoteById.get(String(emoteId));
-        if (mirrored && mirrored.url) {
-          const img = createEmoteImg(
-            mirrored.url,
-            code,
-            mirrored.provider || 'twitch',
-            mirrored.width,
-            mirrored.height,
-            false,
-          );
-          img.classList.add('chat-emote-unit');
-          textSpan.appendChild(img);
-        } else {
-          textSpan.appendChild(document.createTextNode(code));
-        }
-        cursor = end + 1;
-      }
-      if (cursor < chars.length) {
-        appendWordTokens(textSpan, chars.slice(cursor).join(''), emotesMap);
-      }
-    }
-
-    row.appendChild(textSpan);
-    return row;
-  }
-
-  function trimToNormalCapAndPin() {
-    while (listEl.childElementCount > core.MAX_DOM_NODES) {
-      listEl.removeChild(listEl.firstElementChild);
-    }
-    viewport.scrollTop = viewport.scrollHeight;
-  }
-
-  function appendMessages(messages) {
-    if (!Array.isArray(messages) || messages.length === 0) return;
-
-    const cap = isUserScrolledUp ? core.MAX_DOM_NODES_SCROLLED_UP : core.MAX_DOM_NODES;
-    const start = Math.max(0, messages.length - cap);
-    const frag = document.createDocumentFragment();
-    for (let i = start; i < messages.length; i += 1) {
-      frag.appendChild(renderMessageNode(messages[i]));
-    }
-    listEl.appendChild(frag);
-
-    const plan = core.computeScrollTrimPlan({
-      isUserScrolledUp,
-      currentNodeCount: listEl.childElementCount,
-    });
-
-    if (plan.trimCount > 0) {
-      if (isUserScrolledUp) {
-        // Measure scroll height before and after removing oldest top nodes so reading never jumps.
-        const heightBeforeTrim = viewport.scrollHeight;
-        const scrollTopBeforeTrim = viewport.scrollTop;
-        for (let i = 0; i < plan.trimCount && listEl.firstElementChild; i += 1) {
-          listEl.removeChild(listEl.firstElementChild);
-        }
-        const heightAfterTrim = viewport.scrollHeight;
-        viewport.scrollTop = core.computeAdjustedScrollTop({
-          scrollTop: scrollTopBeforeTrim,
-          heightBeforeTrim,
-          heightAfterTrim,
-        });
-      } else {
-        for (let i = 0; i < plan.trimCount && listEl.firstElementChild; i += 1) {
-          listEl.removeChild(listEl.firstElementChild);
-        }
-      }
-    }
-
-    if (plan.pinToBottom) {
-      viewport.scrollTop = viewport.scrollHeight;
-    }
-  }
-
   function ensureChunksForTime(timeMs) {
     const chunkIdx = Math.max(0, Math.floor(timeMs / bucketMs));
     const signal = activeAbort ? activeAbort.signal : undefined;
 
     if (!timeline.hasChunk(chunkIdx)) {
       loadChunk(chunkIdx, signal);
-    } else if (cfg.isLive && chunkIdx >= Math.max(0, chunkCount - 1)) {
+    } else if (isLive && chunkIdx >= Math.max(0, chunkCount - 1)) {
       const cached = timeline.getChunk(chunkIdx);
       if (cached && Date.now() - cached.fetchedAt >= core.LIVE_TAIL_REFRESH_MS) {
         loadChunk(chunkIdx, signal, true);
       }
     }
 
-    // Prefetch next chunk within 45s of chunk boundary.
     const posInBucket = timeMs - chunkIdx * bucketMs;
     if (posInBucket >= bucketMs - core.PREFETCH_LEAD_MS) {
       const nextIdx = chunkIdx + 1;
-      if (cfg.isLive || chunkCount === 0 || nextIdx < chunkCount) {
+      if (isLive || chunkCount === 0 || nextIdx < chunkCount) {
         if (!timeline.hasChunk(nextIdx)) {
           loadChunk(nextIdx, signal);
         }
@@ -485,17 +314,18 @@ function initChat(core) {
   function renderFrame() {
     rafId = 0;
     if (!dirty) return;
-    if (!manifest && !cfg.isLive) return;
+    if (!manifest && !isLive) return;
     dirty = false;
 
-    ensureChunksForTime(currentTimeMs);
+    const targetMs = effectiveTimeMs();
+    ensureChunksForTime(targetMs);
 
-    const step = timeline.advance(currentTimeMs);
+    const step = timeline.advance(targetMs);
     if (step.mode === 'reset') {
       listEl.textContent = '';
-      appendMessages(step.messages);
+      renderer.appendMessages(step.messages, isUserScrolledUp);
     } else if (step.mode === 'append') {
-      appendMessages(step.messages);
+      renderer.appendMessages(step.messages, isUserScrolledUp);
     }
   }
 
@@ -507,14 +337,14 @@ function initChat(core) {
   }
 
   function startLiveTicker() {
-    if (!cfg.isLive || liveTickTimer || document.hidden) return;
+    if (!isLive || liveTickTimer || document.hidden) return;
     liveTickTimer = window.setInterval(() => {
-      if (document.hidden || (video && (video.paused || video.ended))) {
+      if (!isLive || document.hidden || (video && (video.paused || video.ended))) {
         stopLiveTicker();
         return;
       }
       const moved = syncPlayheadFromVideo();
-      if (moved || timeline.hasPendingLiveAfter(Math.max(0, currentTimeMs - 200))) {
+      if (moved || timeline.hasPendingLiveAfter(Math.max(0, effectiveTimeMs() - 200))) {
         scheduleRender();
       }
     }, LIVE_TICK_MS);
@@ -526,33 +356,33 @@ function initChat(core) {
     liveTickTimer = 0;
   }
 
-  function connectLiveChatSSE() {
-    if (!cfg.isLive || !cfg.archiveId || typeof EventSource !== 'function') return;
-    if (liveEventSource) {
-      liveEventSource.close();
-      liveEventSource = null;
+  function transitionLiveToOffline() {
+    if (!isLive) return;
+    isLive = false;
+    liveConnected = false;
+    liveConnecting = false;
+    stopLiveTicker();
+    if (manifestIntervalId) {
+      window.clearInterval(manifestIntervalId);
+      manifestIntervalId = 0;
     }
+    fetchManifest(true).then(() => {
+      if (statusEl) statusEl.textContent = 'Synced';
+    });
+  }
 
-    liveConnecting = true;
-    updateStatusBadge();
+  function bindSharedSseSource(source) {
+    if (!source || source === boundSseSource) return;
+    boundSseSource = source;
 
-    const url = `/sse?topic=chat&archive_id=${encodeURIComponent(cfg.archiveId)}`;
-    const es = new EventSource(url);
-    liveEventSource = es;
-
-    es.addEventListener('open', () => {
+    if (isLive) {
       liveConnected = true;
       liveConnecting = false;
       updateStatusBadge();
-    });
+    }
 
-    es.addEventListener('error', () => {
-      liveConnected = false;
-      liveConnecting = false;
-      updateStatusBadge();
-    });
-
-    es.addEventListener('chat.messages', (evt) => {
+    source.addEventListener('chat.messages', (evt) => {
+      if (!isLive) return;
       let payload;
       try {
         payload = JSON.parse(evt.data || '{}');
@@ -571,20 +401,63 @@ function initChat(core) {
       }
 
       if (!manifestLoaded && Date.now() - lastManifestAttemptAt >= MANIFEST_RETRY_MS) {
-        fetchManifest();
+        fetchManifest(true);
+      }
+    });
+
+    source.addEventListener('archive.updated', (evt) => {
+      let payload;
+      try {
+        payload = JSON.parse(evt.data || '{}');
+      } catch {
+        return;
+      }
+      if (payload.status === 'recorded' && isLive) {
+        transitionLiveToOffline();
+        return;
+      }
+      if (isLive && !manifestLoaded && Date.now() - lastManifestAttemptAt >= MANIFEST_RETRY_MS) {
+        fetchManifest(true);
       }
     });
   }
+
+  window.addEventListener('baj:sse-open', (evt) => {
+    bindSharedSseSource(evt.detail?.source);
+  });
+
+  window.addEventListener('baj:sse-error', () => {
+    if (isLive) {
+      liveConnected = false;
+      liveConnecting = false;
+      updateStatusBadge();
+    }
+  });
+
+  if (window.__bajSseSource) {
+    bindSharedSseSource(window.__bajSseSource);
+  }
+
+  // Filter input & sync offset slider.
+  filterInput?.addEventListener('input', () => {
+    filterQuery = filterInput.value || '';
+    renderer.applyFilterToRendered(filterQuery);
+  });
+
+  offsetSlider?.addEventListener('input', () => {
+    const sec = Number(offsetSlider.value);
+    syncOffsetMs = core.clampChatOffsetMs(Math.round((Number.isFinite(sec) ? sec : 0) * 1000));
+    if (offsetValueEl) offsetValueEl.textContent = formatOffsetLabel(syncOffsetMs);
+    saveOffsetMs(syncOffsetMs);
+    timeline.markSeekReset();
+    scheduleRender();
+  });
 
   function cleanup() {
     stopLiveTicker();
     if (manifestIntervalId) {
       window.clearInterval(manifestIntervalId);
       manifestIntervalId = 0;
-    }
-    if (liveEventSource) {
-      liveEventSource.close();
-      liveEventSource = null;
     }
     if (activeAbort) {
       activeAbort.abort();
@@ -596,7 +469,6 @@ function initChat(core) {
     }
   }
 
-  // Event delegation for clicking any chat timestamp to seek the video.
   listEl.addEventListener('click', (evt) => {
     const btn = evt.target instanceof HTMLElement ? evt.target.closest('.chat-ts') : null;
     if (!btn) return;
@@ -606,7 +478,6 @@ function initChat(core) {
     }
   });
 
-  // Track user scroll position passively so we never fight manual reading.
   viewport.addEventListener(
     'scroll',
     () => {
@@ -616,7 +487,7 @@ function initChat(core) {
         isUserScrolledUp = scrolledUp;
         if (resumeBtn) resumeBtn.hidden = !scrolledUp;
         if (!scrolledUp) {
-          trimToNormalCapAndPin();
+          renderer.trimToNormalCapAndPin();
         }
       }
     },
@@ -626,7 +497,7 @@ function initChat(core) {
   resumeBtn?.addEventListener('click', () => {
     isUserScrolledUp = false;
     resumeBtn.hidden = true;
-    trimToNormalCapAndPin();
+    renderer.trimToNormalCapAndPin();
   });
 
   window.addEventListener('vod:timeupdate', (evt) => {
@@ -647,12 +518,14 @@ function initChat(core) {
     scheduleRender();
   });
 
-  if (cfg.isLive) {
+  if (isLive) {
     video?.addEventListener('play', () => {
+      if (!isLive) return;
       syncPlayheadFromVideo();
       startLiveTicker();
     });
     video?.addEventListener('playing', () => {
+      if (!isLive) return;
       syncPlayheadFromVideo();
       startLiveTicker();
     });
@@ -661,20 +534,10 @@ function initChat(core) {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         stopLiveTicker();
-      } else if (video && !video.paused && !video.ended) {
+      } else if (isLive && video && !video.paused && !video.ended) {
         syncPlayheadFromVideo();
         startLiveTicker();
         scheduleRender();
-      }
-    });
-    // Retry manifest if the page's archive SSE fires before initial manifest was ready.
-    document.addEventListener('htmx:sseMessage', (evt) => {
-      if (
-        !manifestLoaded &&
-        evt.detail?.type === 'archive.updated' &&
-        Date.now() - lastManifestAttemptAt >= MANIFEST_RETRY_MS
-      ) {
-        fetchManifest();
       }
     });
   }
@@ -682,23 +545,26 @@ function initChat(core) {
   window.addEventListener('pagehide', cleanup);
   window.addEventListener('beforeunload', cleanup);
 
-  // Boot chat engine.
   activeAbort = new AbortController();
   syncPlayheadFromVideo();
   updateStatusBadge();
 
-  if (cfg.isLive) {
-    connectLiveChatSSE();
+  if (isLive) {
     if (video && !video.paused && !video.ended) {
       startLiveTicker();
     }
     manifestIntervalId = window.setInterval(() => {
+      if (!isLive) {
+        window.clearInterval(manifestIntervalId);
+        manifestIntervalId = 0;
+        return;
+      }
       if (!manifestLoaded) {
         if (Date.now() - lastManifestAttemptAt >= MANIFEST_RETRY_MS) {
-          fetchManifest();
+          fetchManifest(true);
         }
       } else if (Date.now() - lastManifestAttemptAt >= LIVE_MANIFEST_REFRESH_MS) {
-        fetchManifest();
+        fetchManifest(true);
       }
     }, MANIFEST_RETRY_MS);
   }
@@ -708,20 +574,10 @@ function initChat(core) {
   });
 }
 
-async function bootChat() {
-  const coreSearch = new URL(import.meta.url).search;
-  const core =
-    (typeof window !== 'undefined' && window.VodChatCore) ||
-    (await import(`./chat_core.js${coreSearch}`)).VodChatCore;
-  initChat(core);
-}
-
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      bootChat().catch(() => {});
-    });
+    document.addEventListener('DOMContentLoaded', () => initChat(VodChatCore));
   } else {
-    bootChat().catch(() => {});
+    initChat(VodChatCore);
   }
 }

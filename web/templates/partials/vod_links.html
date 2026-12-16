@@ -11,38 +11,93 @@
   <ul id="vod-links-list" class="vod-links-list">
     {{range .Links}}
     <li class="vod-link-row{{if eq $.ActiveLinkID .ID.String}} is-active{{end}}" id="vod-link-row-{{.ID}}" data-link-id="{{.ID}}">
-      <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
-        <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
-        <span class="vod-link-body">
-          <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
-          <span class="vod-link-sub">
-            {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
-            &nbsp;&middot;&nbsp;
-            <span class="tabular-nums">
-              {{- if gt .YTDurationMS 0 -}}
-                Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
-              {{- else -}}
-                Watched {{formatClockMS .WatchedMS}}
+      <div class="vod-link-row-main">
+        <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
+          <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
+          <span class="vod-link-body">
+            <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
+            <span class="vod-link-sub">
+              {{- if not .ChannelURL -}}
+                {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
+                &nbsp;&middot;&nbsp;
               {{- end -}}
+              <span class="tabular-nums">
+                {{- if gt .YTDurationMS 0 -}}
+                  Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
+                {{- else -}}
+                  Watched {{formatClockMS .WatchedMS}}
+                {{- end -}}
+              </span>
             </span>
           </span>
-        </span>
-      </button>
-      <div class="vod-link-row-actions">
-        {{if .URL}}
-        <a class="btn btn-sm" href="{{.URL}}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">YouTube &#8599;</a>
-        {{end}}
-        {{if and $.User $.User.IsMod}}
-        <button type="button"
-                class="btn btn-danger btn-sm"
-                title="Delete segment"
-                aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
-                hx-post="/mod/segments/{{.ID}}/delete"
-                hx-target="#vod-link-row-{{.ID}}"
-                hx-swap="outerHTML"
-                hx-confirm="Delete this link/segment?">&times;</button>
-        {{end}}
+        </button>
+
+        <div class="vod-link-row-actions">
+          {{if and .ChannelName .ChannelURL}}
+          <a class="vod-link-channel-link" href="{{.ChannelURL}}" target="_blank" rel="noopener noreferrer" title="Open channel">{{.ChannelName}}</a>
+          {{end}}
+          {{if .URL}}
+          <a class="btn btn-sm" href="{{linkExternalURL .}}" target="_blank" rel="noopener noreferrer" title="{{if eq .Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq .Kind "youtube"}}YouTube &#8599;{{else}}Open Link &#8599;{{end}}</a>
+          {{end}}
+          {{if and $.User $.User.IsMod}}
+          <button type="button"
+                  class="btn btn-danger btn-sm"
+                  title="Delete segment"
+                  aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
+                  hx-post="/mod/segments/{{.ID}}/delete"
+                  hx-target="#vod-link-row-{{.ID}}"
+                  hx-swap="outerHTML"
+                  hx-confirm="Delete this link/segment?">&times;</button>
+          {{end}}
+        </div>
       </div>
+
+      {{if and $.User $.User.IsMod}}
+      <details class="vod-link-edit-details">
+        <summary>Edit Segment</summary>
+        <form class="segment-edit-form"
+              action="/mod/segments/{{.ID}}/edit"
+              method="POST"
+              hx-post="/mod/segments/{{.ID}}/edit"
+              hx-target="#vod-links-dynamic"
+              hx-swap="outerHTML">
+          <input type="hidden" name="active_link_id" value="{{$.ActiveLinkID}}">
+          <div class="segment-form-grid">
+            <div class="form-group">
+              <label class="label" for="edit-seg-title-{{.ID}}">Title</label>
+              <input id="edit-seg-title-{{.ID}}" class="input" type="text" name="title" value="{{.Title}}" required>
+            </div>
+            <div class="form-group">
+              <label class="label" for="edit-seg-url-{{.ID}}">URL</label>
+              <input id="edit-seg-url-{{.ID}}" class="input" type="url" name="url" value="{{.URL}}" placeholder="https://...">
+            </div>
+            <div class="form-group form-group-tag">
+              <label class="label" for="edit-seg-tag-{{.ID}}">Tag</label>
+              <input id="edit-seg-tag-{{.ID}}" class="input" type="text" name="tag" value="{{.Tag}}" placeholder="Tag">
+            </div>
+          </div>
+          <div class="segment-time-row">
+            <div class="bound-group">
+              <label class="label" for="edit-seg-start-{{.ID}}">Start</label>
+              <div class="bound-input-row">
+                <input id="edit-seg-start-{{.ID}}" class="input tabular-nums" type="text" name="start_time" value="{{formatTimeHMS .StartMS}}" required>
+                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-start-{{.ID}}">Use current</button>
+              </div>
+            </div>
+            <div class="bound-group">
+              <label class="label" for="edit-seg-end-{{.ID}}">End</label>
+              <div class="bound-input-row">
+                <input id="edit-seg-end-{{.ID}}" class="input tabular-nums" type="text" name="end_time" value="{{formatTimeHMS .EndMS}}" required>
+                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-end-{{.ID}}">Use current</button>
+              </div>
+            </div>
+            <div class="form-group-btn">
+              <button type="submit" class="btn btn-sm">Save Changes</button>
+            </div>
+          </div>
+        </form>
+      </details>
+      {{end}}
     </li>
     {{end}}
   </ul>

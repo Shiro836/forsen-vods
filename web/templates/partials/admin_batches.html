@@ -28,7 +28,7 @@
             {{- if .CreatedBy -}}
             <span>&middot; by {{.CreatedBy}}</span>
             {{- end -}}
-            <span>&middot; {{formatDateTime .CreatedAt}}</span>
+            <span>&middot; <time datetime="{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .CreatedAt}}</time></span>
             {{- if .ArchiveID -}}
             <span>&middot; <a href="/vod/{{.ArchiveID}}">VOD {{shortIDPtr .ArchiveID}}</a></span>
             {{- end -}}

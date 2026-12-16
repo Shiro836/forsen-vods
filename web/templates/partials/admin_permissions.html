@@ -20,12 +20,7 @@
           <label class="perm-label" for="perm-mod-login">Twitch Username</label>
           <input id="perm-mod-login" class="input" type="text" name="twitch_login" placeholder="forsen" autocomplete="off" required>
           <div class="perm-btn-row">
-            <button type="submit"
-                    class="btn perm-action-btn"
-                    hx-post="/admin/permissions/grant"
-                    hx-include="closest form"
-                    hx-target="#admin-permissions-panel"
-                    hx-swap="outerHTML">Grant</button>
+            <button type="submit" class="btn perm-action-btn">Grant</button>
             <button type="button"
                     class="btn perm-action-btn"
                     hx-post="/admin/permissions/revoke"
@@ -50,12 +45,7 @@
           <label class="perm-label" for="perm-admin-login">Twitch Username</label>
           <input id="perm-admin-login" class="input" type="text" name="twitch_login" placeholder="forsen" autocomplete="off" required>
           <div class="perm-btn-row">
-            <button type="submit"
-                    class="btn perm-action-btn"
-                    hx-post="/admin/permissions/grant"
-                    hx-include="closest form"
-                    hx-target="#admin-permissions-panel"
-                    hx-swap="outerHTML">Grant</button>
+            <button type="submit" class="btn perm-action-btn">Grant</button>
             <button type="button"
                     class="btn perm-action-btn"
                     hx-post="/admin/permissions/revoke"
@@ -68,6 +58,12 @@
     </div>
   </div>
 
+  <div id="admin-permissions-lists"
+       hx-get="/admin/partials/permissions"
+       hx-select="#admin-permissions-lists"
+       hx-target="this"
+       hx-swap="outerHTML"
+       hx-trigger="sse:permissions.updated delay:250ms">
   <div class="permissions-lists-grid">
     <div class="perm-col">
       <div class="perm-heading">Current Moderators ({{len .Mods}})</div>
@@ -134,6 +130,7 @@
         {{end}}
       </div>
     </div>
+  </div>
   </div>
 </section>
 {{end}}

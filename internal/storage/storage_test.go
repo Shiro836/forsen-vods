@@ -3,12 +3,18 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 )
 
 func TestSegmentIndexRoundTrip(t *testing.T) {
@@ -218,5 +224,129 @@ func TestPresignGetURI(t *testing.T) {
 	// Empty key rejected.
 	if _, err := c.PresignGetURI(ctx, "", 60*time.Second, ""); err == nil {
 		t.Errorf("expected error for empty key")
+	}
+}
+
+func TestIsNotFoundAndObjectInfo(t *testing.T) {
+	if IsNotFound(nil) {
+		t.Fatal("nil error must not be NotFound")
+	}
+	if !IsNotFound(ErrNotFound) {
+		t.Fatal("ErrNotFound must be NotFound")
+	}
+	if !IsNotFound(fmt.Errorf("wrapped: %w", ErrNotFound)) {
+		t.Fatal("wrapped ErrNotFound must be NotFound")
+	}
+
+	noSuchKey := minio.ErrorResponse{Code: "NoSuchKey", StatusCode: http.StatusNotFound}
+	mapped := mapMinIOError("head", "foo/bar", noSuchKey)
+	if !errors.Is(mapped, ErrNotFound) || !IsNotFound(mapped) {
+		t.Fatalf("mapMinIOError(NoSuchKey) = %v, want ErrNotFound", mapped)
+	}
+
+	noSuchObj := minio.ErrorResponse{Code: "NoSuchObject", StatusCode: http.StatusNotFound}
+	if !IsNotFound(mapMinIOError("delete", "foo/bar", noSuchObj)) {
+		t.Fatal("NoSuchObject should map to ErrNotFound")
+	}
+
+	forbidden := minio.ErrorResponse{Code: "AccessDenied", StatusCode: http.StatusForbidden}
+	mappedForbidden := mapMinIOError("head", "foo/bar", forbidden)
+	if errors.Is(mappedForbidden, ErrNotFound) || IsNotFound(mappedForbidden) {
+		t.Fatalf("AccessDenied must not map to ErrNotFound: %v", mappedForbidden)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	meta := make(http.Header)
+	meta.Set("Content-Encoding", "gzip")
+	oi := objectInfoFromMinIO(minio.ObjectInfo{
+		Key:          "archives/a/chat/chunk_0000.json.gz",
+		Size:         4096,
+		ContentType:  "application/json",
+		ETag:         "abc123",
+		LastModified: now,
+		Metadata:     meta,
+	})
+	if oi.Key != "archives/a/chat/chunk_0000.json.gz" || oi.Size != 4096 || oi.ContentType != "application/json" ||
+		oi.ContentEncoding != "gzip" || oi.ETag != "abc123" || !oi.LastModified.Equal(now) {
+		t.Fatalf("unexpected ObjectInfo: %+v", oi)
+	}
+}
+
+func TestMinIOClientNotFoundAndDeletePrefixRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		// ListObjectsV2
+		if r.Method == http.MethodGet && q.Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>forsen-vods</Name>
+  <Prefix>archives/test/</Prefix>
+  <KeyCount>2</KeyCount>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>archives/test/seg_000000.ts</Key>
+    <Size>1024</Size>
+    <ETag>"etag1"</ETag>
+  </Contents>
+  <Contents>
+    <Key>archives/test/seg_000001.ts</Key>
+    <Size>2048</Size>
+    <ETag>"etag2"</ETag>
+  </Contents>
+</ListBucketResult>`)
+			return
+		}
+		// Multi-object delete (POST ?delete=)
+		if r.Method == http.MethodPost && q.Has("delete") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Deleted><Key>archives/test/seg_000000.ts</Key></Deleted>
+  <Deleted><Key>archives/test/seg_000001.ts</Key></Deleted>
+</DeleteResult>`)
+			return
+		}
+		// Missing object for Head / GetStream / DeleteObject
+		if strings.HasSuffix(r.URL.Path, "/missing.ts") {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>`)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	c, err := NewWithParams(endpoint, "access", "secret", "forsen-vods", "us-east-1", false)
+	if err != nil {
+		t.Fatalf("NewWithParams: %v", err)
+	}
+
+	ctx := context.Background()
+
+	if _, err := c.Head(ctx, "missing.ts"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Head(missing.ts) err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := c.GetStream(ctx, "missing.ts"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetStream(missing.ts) err = %v, want ErrNotFound", err)
+	}
+	if err := c.DeleteObject(ctx, "missing.ts"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteObject(missing.ts) err = %v, want ErrNotFound", err)
+	}
+	if exists, err := c.Exists(ctx, "missing.ts"); err != nil || exists {
+		t.Fatalf("Exists(missing.ts) = (%v, %v), want (false, nil)", exists, err)
+	}
+
+	// Exercise DeletePrefix under -race including cancellation safety.
+	deleted, err := c.DeletePrefix(ctx, "archives/test/")
+	if err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("DeletePrefix deleted = %d, want 2", deleted)
 	}
 }

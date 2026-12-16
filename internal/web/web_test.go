@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/minio/minio-go/v7"
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
@@ -28,6 +27,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -36,11 +36,13 @@ import (
 type fakeDB struct {
 	mu            sync.Mutex
 	pingErr       error
+	pingCalls     int
+	roleCalls     int
 	archives      map[uuid.UUID]*db.Archive
 	chapters      map[uuid.UUID][]db.ArchiveChapter
 	viewerSamples map[uuid.UUID][]db.ViewerSample
 	games         []db.GameOption
-	clips         map[uuid.UUID]*db.ClipJob
+	clips         map[uuid.UUID]*db.Clip
 	links         map[uuid.UUID]*db.ArchiveLink
 	linkOrder     []uuid.UUID
 	retriedIDs    []uuid.UUID
@@ -48,15 +50,26 @@ type fakeDB struct {
 	permissions   map[string]map[string]*db.PermissionEntry
 }
 
-func (f *fakeDB) Ping(_ context.Context) error { return f.pingErr }
+func (f *fakeDB) Ping(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pingCalls++
+	return f.pingErr
+}
 
 func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(filter.Query))
 	items := make([]db.ArchiveSummary, 0, len(f.archives))
 	for _, a := range f.archives {
 		if filter.Status != "" && a.Status != filter.Status {
 			continue
 		}
 		if filter.Codec != "" && a.ActiveCodec != filter.Codec {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(a.Title), q) {
 			continue
 		}
 		chs := f.chapters[a.ID]
@@ -91,12 +104,35 @@ func (f *fakeDB) ListDistinctGames(_ context.Context) ([]db.GameOption, error) {
 }
 
 func (f *fakeDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	a, ok := f.archives[id]
 	if !ok {
 		return nil, db.ErrNotFound
 	}
 	cp := *a
 	return &cp, nil
+}
+
+func (f *fakeDB) UpdateArchiveTitle(_ context.Context, id uuid.UUID, title string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.archives[id]
+	if !ok {
+		return db.ErrNotFound
+	}
+	a.Title = strings.TrimSpace(title)
+	return nil
+}
+
+func (f *fakeDB) DeleteArchive(_ context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.archives[id]; !ok {
+		return db.ErrNotFound
+	}
+	delete(f.archives, id)
+	return nil
 }
 
 func (f *fakeDB) ListChapters(_ context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error) {
@@ -107,21 +143,70 @@ func (f *fakeDB) ListViewerSamples(_ context.Context, archiveID uuid.UUID) ([]db
 	return f.viewerSamples[archiveID], nil
 }
 
-func (f *fakeDB) ListRecentClips(_ context.Context, _ int) ([]db.ClipJob, error) {
-	out := make([]db.ClipJob, 0, len(f.clips))
-	for _, j := range f.clips {
-		out = append(out, *j)
+func (f *fakeDB) GetViewerSampleStats(_ context.Context, archiveID uuid.UUID) (int, int, error) {
+	peak, avg := computeViewerStats(f.viewerSamples[archiveID])
+	return peak, avg, nil
+}
+
+func (f *fakeDB) ListRecentClips(_ context.Context, limit int) ([]db.ClipWithArchive, error) {
+	out := make([]db.ClipWithArchive, 0, len(f.clips))
+	for _, c := range f.clips {
+		var title string
+		if arch, ok := f.archives[c.ArchiveID]; ok {
+			title = arch.Title
+		}
+		out = append(out, db.ClipWithArchive{
+			Clip:         *c,
+			ArchiveTitle: title,
+		})
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
 
-func (f *fakeDB) GetClipJob(_ context.Context, id uuid.UUID) (*db.ClipJob, error) {
-	j, ok := f.clips[id]
+func (f *fakeDB) ListClipsByArchive(_ context.Context, archiveID uuid.UUID, limit int) ([]db.Clip, error) {
+	var out []db.Clip
+	for _, c := range f.clips {
+		if c.ArchiveID == archiveID {
+			out = append(out, *c)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDB) GetClip(_ context.Context, id uuid.UUID) (*db.Clip, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.clips[id]
 	if !ok {
 		return nil, db.ErrNotFound
 	}
-	cp := *j
+	cp := *c
 	return &cp, nil
+}
+
+func (f *fakeDB) CountActiveClipsByUser(_ context.Context, createdBy string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.clips {
+		if strings.EqualFold(c.CreatedBy, createdBy) && (c.Status == db.ClipQueued || c.Status == db.ClipRunning) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeDB) DeleteClip(_ context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.clips, id)
+	return nil
 }
 
 func (f *fakeDB) MarkArchiveRecordedForRetry(_ context.Context, id uuid.UUID) error {
@@ -226,6 +311,33 @@ func (f *fakeDB) CreateArchiveLink(_ context.Context, link db.ArchiveLink) (*db.
 	return &ret, nil
 }
 
+func (f *fakeDB) UpdateArchiveLink(_ context.Context, id uuid.UUID, p db.UpdateArchiveLinkParams) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	l, ok := f.links[id]
+	if !ok {
+		return nil, db.ErrNotFound
+	}
+	l.Title = strings.TrimSpace(p.Title)
+	l.URL = strings.TrimSpace(p.URL)
+	l.ChannelName = strings.TrimSpace(p.ChannelName)
+	l.ChannelURL = strings.TrimSpace(p.ChannelURL)
+	l.Tag = strings.TrimSpace(p.Tag)
+	l.StartMS = p.StartMS
+	l.EndMS = p.EndMS
+	if p.WatchedMS > 0 {
+		l.WatchedMS = p.WatchedMS
+	} else if p.EndMS > p.StartMS {
+		l.WatchedMS = p.EndMS - p.StartMS
+	}
+	l.YTStartSec = p.YTStartSec
+	if p.UpdateThumbnail {
+		l.ThumbnailKey = strings.TrimSpace(p.ThumbnailKey)
+	}
+	cp := *l
+	return &cp, nil
+}
+
 func (f *fakeDB) DeleteArchiveLink(_ context.Context, id uuid.UUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -290,6 +402,7 @@ func (f *fakeDB) UpsertUser(_ context.Context, twitchUserID, login, displayName,
 func (f *fakeDB) GetUserRoles(_ context.Context, twitchUserID string) (bool, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.roleCalls++
 	roles := f.permissions[twitchUserID]
 	var isMod, isAdmin bool
 	if e := roles[db.RoleMod]; e != nil && e.Status == db.PermissionStatusGranted {
@@ -401,11 +514,21 @@ func (f *fakeTwitchUserResolver) GetUserByLogin(_ context.Context, login string)
 }
 
 type fakeStore struct {
-	bucketErr error
-	objects   map[string][]byte
+	mu              sync.Mutex
+	bucketErr       error
+	bucketCalls     int
+	objects         map[string][]byte
+	deletedKeys     []string
+	deletedPrefixes []string
+	deletePrefixErr error
 }
 
-func (f *fakeStore) EnsureBucket(_ context.Context) error { return f.bucketErr }
+func (f *fakeStore) EnsureBucket(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bucketCalls++
+	return f.bucketErr
+}
 
 func (f *fakeStore) PresignGetURI(_ context.Context, key string, _ time.Duration, downloadFilename string) (string, error) {
 	uri := "/forsen-vods/" + strings.TrimLeft(key, "/") + "?X-Amz-Signature=deadbeef"
@@ -415,16 +538,43 @@ func (f *fakeStore) PresignGetURI(_ context.Context, key string, _ time.Duration
 	return uri, nil
 }
 
-func (f *fakeStore) GetStream(_ context.Context, key string) (io.ReadCloser, minio.ObjectInfo, error) {
+func (f *fakeStore) GetStream(_ context.Context, key string) (io.ReadCloser, storage.ObjectInfo, error) {
+	f.mu.Lock()
 	data, ok := f.objects[key]
+	f.mu.Unlock()
 	if !ok {
-		return nil, minio.ObjectInfo{}, errors.New("not found")
+		return nil, storage.ObjectInfo{}, storage.ErrNotFound
 	}
-	return io.NopCloser(bytes.NewReader(data)), minio.ObjectInfo{
+	return io.NopCloser(bytes.NewReader(data)), storage.ObjectInfo{
 		Key:         key,
 		Size:        int64(len(data)),
 		ContentType: "application/octet-stream",
 	}, nil
+}
+
+func (f *fakeStore) DeleteObject(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedKeys = append(f.deletedKeys, key)
+	delete(f.objects, key)
+	return nil
+}
+
+func (f *fakeStore) DeletePrefix(_ context.Context, prefix string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deletePrefixErr != nil {
+		return 0, f.deletePrefixErr
+	}
+	f.deletedPrefixes = append(f.deletedPrefixes, prefix)
+	removed := 0
+	for k := range f.objects {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.objects, k)
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 type fakeQuota struct {
@@ -438,30 +588,32 @@ func (f *fakeQuota) MinFreeGiB() int           { return f.minGiB }
 func (f *fakeQuota) BaseDir() string           { return "/tmp/forsen-vods" }
 
 type fakeCutter struct {
-	running   int
-	submitFn  func(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, mode string) (*db.ClipJob, error)
+	running  int
+	submitFn func(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format, createdBy string) (*db.Clip, error)
 }
 
-func (f *fakeCutter) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, mode string) (*db.ClipJob, error) {
+func (f *fakeCutter) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format, createdBy string) (*db.Clip, error) {
 	if f.submitFn != nil {
-		return f.submitFn(ctx, archiveID, startMS, endMS, mode)
+		return f.submitFn(ctx, archiveID, startMS, endMS, format, createdBy)
 	}
-	return &db.ClipJob{
+	return &db.Clip{
 		ID:        uuid.New(),
 		ArchiveID: archiveID,
+		CreatedBy: createdBy,
 		StartMS:   startMS,
 		EndMS:     endMS,
-		Mode:      mode,
+		Format:    format,
 		Status:    db.ClipQueued,
 		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 		ExpiresAt: time.Now().UTC().Add(24 * time.Hour),
 	}, nil
 }
 
 func (f *fakeCutter) RunningCount() int { return f.running }
 
-func (f *fakeCutter) DownloadFilename(archive *db.Archive, job *db.ClipJob) string {
-	return cutter.DownloadFilename(archive, job)
+func (f *fakeCutter) DownloadFilename(archive *db.Archive, clip *db.Clip) string {
+	return cutter.DownloadFilename(archive, clip)
 }
 
 type fakeIngest struct {
@@ -478,10 +630,25 @@ func (f *fakeTranscode) RunningCount() int { return f.running }
 
 func newTestServer(t *testing.T, cfg config.Config, fdb *fakeDB, fstore *fakeStore, fq *fakeQuota, fc *fakeCutter, fi *fakeIngest, ft *fakeTranscode) *Server {
 	t.Helper()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := newServerWithDeps(cfg, fdb, fstore, fq, fc, fi, ft, logger)
+	return newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     fstore,
+		Quota:     fq,
+		Cutter:    fc,
+		Ingest:    fi,
+		Transcode: ft,
+	})
+}
+
+func newTestServerWithDeps(t *testing.T, deps Deps) *Server {
+	t.Helper()
+	if deps.Logger == nil {
+		deps.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	srv, err := NewServer(deps)
 	if err != nil {
-		t.Fatalf("newServerWithDeps failed: %v", err)
+		t.Fatalf("NewServer failed: %v", err)
 	}
 	return srv
 }
@@ -569,19 +736,20 @@ func sampleFixtures() (uuid.UUID, uuid.UUID, *fakeDB) {
 			{GameID: "509658", GameName: "Just Chatting", ArchiveCount: 42},
 			{GameID: "27471", GameName: "Minecraft", ArchiveCount: 18},
 		},
-		clips: map[uuid.UUID]*db.ClipJob{
+		clips: map[uuid.UUID]*db.Clip{
 			clipReadyID: {
 				ID:             clipReadyID,
 				ArchiveID:      archID,
 				StartMS:        62000,
 				EndMS:          90000,
-				Mode:           db.ClipModeCopy,
+				Format:         db.ClipModeCopy,
 				Status:         db.ClipReady,
 				SnappedStartMS: &snapStart,
 				SnappedEndMS:   &snapEnd,
 				FilePath:       "archives/" + archID.String() + "/clips/" + clipReadyID.String() + ".mp4",
 				FileSizeBytes:  14_200_000,
 				CreatedAt:      started.Add(2 * time.Hour),
+				UpdatedAt:      started.Add(2 * time.Hour),
 				ExpiresAt:      started.Add(26 * time.Hour),
 			},
 			clipQueuedID: {
@@ -589,9 +757,10 @@ func sampleFixtures() (uuid.UUID, uuid.UUID, *fakeDB) {
 				ArchiveID: archID,
 				StartMS:   120000,
 				EndMS:     150000,
-				Mode:      db.ClipModeH264,
+				Format:    db.ClipModeH264,
 				Status:    db.ClipQueued,
 				CreatedAt: started.Add(3 * time.Hour),
+				UpdatedAt: started.Add(3 * time.Hour),
 				ExpiresAt: started.Add(27 * time.Hour),
 			},
 			clipFailedID: {
@@ -599,10 +768,11 @@ func sampleFixtures() (uuid.UUID, uuid.UUID, *fakeDB) {
 				ArchiveID:    archID,
 				StartMS:      10000,
 				EndMS:        20000,
-				Mode:         db.ClipModeH264,
+				Format:       db.ClipModeH264,
 				Status:       db.ClipFailed,
 				ErrorMessage: "nvenc timeout",
 				CreatedAt:    started.Add(4 * time.Hour),
+				UpdatedAt:    started.Add(4 * time.Hour),
 				ExpiresAt:    started.Add(28 * time.Hour),
 			},
 		},
@@ -623,6 +793,7 @@ func TestValidateMediaKey(t *testing.T) {
 		"archives/" + validUUID + "/av1/segments.json",
 		"archives/" + validUUID + "/av1/seg_012345.m4s",
 		"archives/" + validUUID + "/thumbs/thumbs.vtt",
+		"archives/" + validUUID + "/thumbs/poster.webp",
 		"archives/" + validUUID + "/thumbs/sprite_000.webp",
 		"archives/" + validUUID + "/thumbs/sprite_042.webp",
 		"archives/" + validUUID + "/chat/manifest.json",
@@ -755,20 +926,23 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Unauthenticated media requests must be rejected with 401.
-			unauthRec := httptest.NewRecorder()
-			srv.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
-			if unauthRec.Code != http.StatusUnauthorized {
-				t.Fatalf("unauthenticated GET %s status = %d, want 401", tc.path, unauthRec.Code)
-			}
+			// Media, chat chunks, and clip downloads are public with ZERO DB role queries.
+			fdb.mu.Lock()
+			fdb.roleCalls = 0
+			fdb.mu.Unlock()
 
 			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-			req.AddCookie(mustSessionCookie(t, srv, "viewer1"))
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("GET %s status = %d, want %d (body: %s)", tc.path, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			fdb.mu.Lock()
+			rc := fdb.roleCalls
+			fdb.mu.Unlock()
+			if rc != 0 {
+				t.Errorf("GET %s made %d DB GetUserRoles calls, want 0", tc.path, rc)
 			}
 			if tc.wantPrefix != "" {
 				accel := rec.Header().Get("X-Accel-Redirect")
@@ -876,6 +1050,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 72.4, minGiB: 15}, &fakeCutter{running: 1}, ingest, &fakeTranscode{running: 1})
+	srv.healthCacheTTL = 0
 	userCookie := mustSessionCookie(t, srv, "viewer1")
 	authedGet := func(target string) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, target, nil)
@@ -883,31 +1058,32 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		return r
 	}
 
-	// 0. Unauthenticated GET / and /login render BAJ VODS login page without VOD grid, sidebar, or footer, and /vods redirects to /login.
+	// 0. Public viewing: unauthenticated GET / and GET /vods render VOD catalog with sidebar and Login link; GET /login renders centered Twitch login page.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	publicBody := rec.Body.String()
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(publicBody, "BAJ VODS") ||
+		!strings.Contains(publicBody, `id="vod-grid-partial"`) ||
+		!strings.Contains(publicBody, `id="tabs"`) ||
+		!strings.Contains(publicBody, `href="/login"`) ||
+		strings.Contains(publicBody, "<footer") {
+		t.Fatalf("unauthenticated GET / should render public VOD catalog with sidebar and Login link: status=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
 	loginBody := rec.Body.String()
 	if rec.Code != http.StatusOK ||
 		!strings.Contains(loginBody, "BAJ VODS") ||
 		!strings.Contains(loginBody, "Login with Twitch") ||
-		!strings.Contains(loginBody, "/static/img/logo.png") ||
 		!strings.Contains(loginBody, `data-layout="centered"`) ||
-		strings.Contains(loginBody, `id="vod-grid-partial"`) ||
-		strings.Contains(loginBody, `id="tabs"`) ||
-		strings.Contains(loginBody, "<footer") {
-		t.Fatalf("unauthenticated GET / should render BAJ VODS centered login page without VOD grid/sidebar/footer: status=%d", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
-	if rec.Code != http.StatusOK ||
-		!strings.Contains(rec.Body.String(), "BAJ VODS") ||
-		!strings.Contains(rec.Body.String(), "Login with Twitch") {
-		t.Fatalf("GET /login should render BAJ VODS login page: status=%d", rec.Code)
+		strings.Contains(loginBody, `id="tabs"`) {
+		t.Fatalf("GET /login should render centered BAJ VODS login page: status=%d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods", nil))
-	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
-		t.Fatalf("unauthenticated GET /vods = %d loc=%q, want 302 /login", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="vod-grid-partial"`) {
+		t.Fatalf("unauthenticated GET /vods = %d, want 200 public catalog", rec.Code)
 	}
 
 	// 1. Authenticated Index full page
@@ -992,15 +1168,17 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Fatalf("GET /clips failed: status=%d", rec.Code)
 	}
 
-	// 5. Clip status partials: queued connects via SSE, ready stops SSE & shows download
+	// 5. Clip status partials: queued listens on page's single SSE (no nested sse-connect or polling), ready stops trigger & shows download
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/clips/"+clipQueuedID.String()))
 	queuedBody := rec.Body.String()
 	if rec.Code != http.StatusOK ||
-		!strings.Contains(queuedBody, `sse-connect="/sse?topic=clips&amp;clip_id=`+clipQueuedID.String()+`"`) ||
+		strings.Contains(queuedBody, `sse-connect`) ||
+		!strings.Contains(queuedBody, `data-clip-id="`+clipQueuedID.String()+`"`) ||
+		!strings.Contains(queuedBody, `data-clip-status="queued"`) ||
 		!strings.Contains(queuedBody, `hx-trigger="sse:clip.status_changed"`) ||
 		strings.Contains(queuedBody, `every 1s`) {
-		t.Errorf("queued clip partial should subscribe via SSE (no polling): %s", queuedBody)
+		t.Errorf("queued clip partial should listen on page SSE without nested sse-connect or polling: %s", queuedBody)
 	}
 
 	rec = httptest.NewRecorder()
@@ -1156,8 +1334,16 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 		backfillBatch:  &jobs.JobBatch{ID: uuid.New(), Name: "backfill"},
 		transcodeBatch: &jobs.JobBatch{ID: uuid.New(), Name: "transcode"},
 	}
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 65, minGiB: 15}, &fakeCutter{}, ingest, tc)
-	srv.SetPipelineController(pc)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 65, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    ingest,
+		Transcode: tc,
+		Pipeline:  pc,
+	})
 	srv.oauthAuthURL = oauthSrv.URL + "/oauth2/authorize"
 	srv.oauthTokURL = oauthSrv.URL + "/oauth2/token"
 	srv.oauthUserURL = oauthSrv.URL + "/helix/users"
@@ -1449,6 +1635,8 @@ type fakePipelineController struct {
 	stitchBatch      *jobs.JobBatch
 	transcodeBatch   *jobs.JobBatch
 	extractLinkBatch *jobs.JobBatch
+	importChatBatch  *jobs.JobBatch
+	triggerErr       error
 	lastVODID        string
 	lastLimit        int
 	lastArchive      uuid.UUID
@@ -1462,6 +1650,9 @@ func (f *fakePipelineController) TriggerBackfillBatch(_ context.Context, vodID s
 	f.lastVODID = vodID
 	f.lastLimit = limit
 	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
 	return f.backfillBatch, nil
 }
 
@@ -1470,6 +1661,9 @@ func (f *fakePipelineController) TriggerStitchBatch(_ context.Context, archiveID
 	defer f.mu.Unlock()
 	f.lastArchive = archiveID
 	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
 	return f.stitchBatch, nil
 }
 
@@ -1478,6 +1672,9 @@ func (f *fakePipelineController) TriggerTranscodeBatch(_ context.Context, archiv
 	defer f.mu.Unlock()
 	f.lastArchive = archiveID
 	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
 	return f.transcodeBatch, nil
 }
 
@@ -1487,7 +1684,21 @@ func (f *fakePipelineController) TriggerExtractLinksBatch(_ context.Context, arc
 	f.lastArchive = archiveID
 	f.lastFullVOD = fullVOD
 	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
 	return f.extractLinkBatch, nil
+}
+
+func (f *fakePipelineController) TriggerImportChatBatch(_ context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastArchive = archiveID
+	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
+	return f.importChatBatch, nil
 }
 
 type fakeLinkHelper struct {
@@ -1560,11 +1771,21 @@ func TestSSEAuthScopeAndStreaming(t *testing.T) {
 	modCookie := mustSessionCookie(t, srv, "moduser")
 	adminCookie := mustSessionCookie(t, srv, "shirogopher")
 
-	// 1. Unauthenticated GET /sse -> 401
+	// 1. Unauthenticated GET /sse?topic=jobs -> 401 (admin topic); public topic=live with nil bus -> 503 (no 401)
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=live", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil))
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /sse = %d, want 401", rec.Code)
+		t.Fatalf("unauthenticated GET /sse?topic=jobs = %d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=permissions", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /sse?topic=permissions = %d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=live", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unauthenticated GET /sse?topic=live (nil bus) = %d, want 503", rec.Code)
 	}
 
 	// 2. Missing or unknown topic -> 400
@@ -1576,7 +1797,7 @@ func TestSSEAuthScopeAndStreaming(t *testing.T) {
 		t.Fatalf("invalid topic GET /sse = %d, want 400", rec.Code)
 	}
 
-	// 3. Non-admin (viewer and mod) on topic=jobs -> 403
+	// 3. Non-admin (viewer and mod) on topic=jobs and topic=permissions -> 403
 	for _, tc := range []struct {
 		name   string
 		cookie *http.Cookie
@@ -1584,12 +1805,14 @@ func TestSSEAuthScopeAndStreaming(t *testing.T) {
 		{"viewer", userCookie},
 		{"mod", modCookie},
 	} {
-		req = httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil)
-		req.AddCookie(tc.cookie)
-		rec = httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%s GET /sse?topic=jobs = %d, want 403", tc.name, rec.Code)
+		for _, topic := range []string{"jobs", "permissions"} {
+			req = httptest.NewRequest(http.MethodGet, "/sse?topic="+topic, nil)
+			req.AddCookie(tc.cookie)
+			rec = httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s GET /sse?topic=%s = %d, want 403", tc.name, topic, rec.Code)
+			}
 		}
 	}
 
@@ -1602,10 +1825,21 @@ func TestSSEAuthScopeAndStreaming(t *testing.T) {
 		t.Fatalf("nil eventBus GET /sse = %d, want 503", rec.Code)
 	}
 
-	// Attach event bus and test live HTTP streaming via httptest.Server
+	// Construct server with event bus and test live HTTP streaming via httptest.Server
 	bus := events.NewBus()
 	defer bus.Close()
-	srv.SetEventBus(bus)
+	srv = newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{state: LiveState{State: "idle"}},
+		Transcode: &fakeTranscode{},
+		EventBus:  bus,
+	})
+	userCookie = mustSessionCookie(t, srv, "viewer1")
+	adminCookie = mustSessionCookie(t, srv, "shirogopher")
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -1779,9 +2013,17 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 		transcodeBatch: transcodeBatch,
 	}
 
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 55, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
-	srv.SetJobController(fjc)
-	srv.SetPipelineController(fpc)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 55, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{state: LiveState{State: "idle"}},
+		Transcode: &fakeTranscode{},
+		Jobs:      fjc,
+		Pipeline:  fpc,
+	})
 	mustGrantRole(t, fdb, "shirogopher", db.RoleAdmin)
 
 	adminCookie := mustSessionCookie(t, srv, "shirogopher")
@@ -1799,18 +2041,22 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	}
 	adminBody := rec.Body.String()
 	for _, want := range []string{
-		`sse-connect="/sse?topic=jobs,archives,links,clips,live"`,
-		`sse-connect="/sse?topic=live"`,
+		`sse-connect="/sse?topic=jobs,archives,links,clips,live,permissions"`,
 		"Post-Live Pipeline",
 		"/admin/batches/" + batchID.String(),
 		"Stitch Archive Gaps",
 		`id="admin-permissions-panel"`,
+		`id="admin-permissions-lists"`,
+		`id="admin-archive-manage-panel"`,
 		`id="admin-batches-panel"`,
 		`id="admin-failed-archives-panel"`,
 	} {
 		if !strings.Contains(adminBody, want) {
 			t.Errorf("GET /admin missing %q", want)
 		}
+	}
+	if strings.Count(adminBody, "sse-connect=") != 1 {
+		t.Errorf("GET /admin should open exactly 1 SSE connection, got %d", strings.Count(adminBody, "sse-connect="))
 	}
 	if strings.Contains(adminBody, `id="admin-metrics-panel"`) {
 		t.Errorf("GET /admin should not contain removed admin-metrics-panel")
@@ -1823,8 +2069,11 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 		t.Fatalf("GET /admin/batches/{id} status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	batchBody := rec.Body.String()
-	if !strings.Contains(batchBody, `sse-connect="/sse?topic=jobs&amp;batch_id=`+batchID.String()+`"`) {
+	if !strings.Contains(batchBody, `sse-connect="/sse?topic=live,jobs&amp;batch_id=`+batchID.String()+`"`) {
 		t.Errorf("batch detail missing scoped SSE connect")
+	}
+	if strings.Count(batchBody, "sse-connect=") != 1 {
+		t.Errorf("GET /admin/batches/{id} should open exactly 1 SSE connection, got %d", strings.Count(batchBody, "sse-connect="))
 	}
 	if !strings.Contains(batchBody, "after: Reconcile VOD") {
 		t.Errorf("batch detail missing dependency pill 'after: Reconcile VOD'")
@@ -1984,11 +2233,11 @@ func TestLinksFeedAndVODSegmentFocusMode(t *testing.T) {
 	modCookie := mustSessionCookie(t, srv, "moduser")
 	adminCookie := mustSessionCookie(t, srv, "shirogopher")
 
-	// 1. Unauthenticated GET /links -> redirect to login
+	// 1. Unauthenticated GET /links -> public 200 OK with links feed and Login button
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/links", nil))
-	if rec.Code != http.StatusFound {
-		t.Fatalf("unauthenticated GET /links = %d, want 302", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Daily Dose of Internet") {
+		t.Fatalf("unauthenticated GET /links = %d, want 200 public links feed", rec.Code)
 	}
 
 	// 2. Full page GET /links for regular viewer
@@ -2114,9 +2363,17 @@ func TestModLinksWarningsAndCustomSegments(t *testing.T) {
 		captureKey:   "archives/" + archID.String() + "/links/custom_frame.jpg",
 	}
 
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
-	srv.SetPipelineController(fpc)
-	srv.SetLinkHelper(flh)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:     cfg,
+		DB:         fdb,
+		Store:      &fakeStore{},
+		Quota:      &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:     &fakeCutter{},
+		Ingest:     &fakeIngest{state: LiveState{State: "idle"}},
+		Transcode:  &fakeTranscode{},
+		Pipeline:   fpc,
+		LinkHelper: flh,
+	})
 	mustGrantRole(t, fdb, "moduser", db.RoleMod)
 	mustGrantRole(t, fdb, "shirogopher", db.RoleAdmin)
 
@@ -2160,7 +2417,7 @@ func TestModLinksWarningsAndCustomSegments(t *testing.T) {
 		"Full VOD Scan",
 		"Add Custom Segment",
 		`action="/mod/segments"`,
-		`sse-connect="/sse?topic=archives,links"`,
+		`sse-connect="/sse?topic=live,archives,links"`,
 	} {
 		if !strings.Contains(modBody, want) {
 			t.Errorf("GET /mod missing %q", want)
@@ -2307,7 +2564,7 @@ func TestPublicMetricsPage(t *testing.T) {
 		},
 	}
 
-	// 1. Unauthenticated GET /metrics without GrafanaDashboardURL -> 200 OK, wide layout, clean empty state, ZERO duplicate telemetry strip.
+	// 1. Unauthenticated GET /metrics without GrafanaDashboardURL -> 200 OK, sidebar nav, clean empty state, ZERO duplicate telemetry strip.
 	cfgNoGrafana := config.Defaults()
 	cfgNoGrafana.SessionSecret = "test-session-secret-0123456789abcdef"
 	srvNoGrafana := newTestServer(t, cfgNoGrafana, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, ingest, &fakeTranscode{})
@@ -2319,8 +2576,7 @@ func TestPublicMetricsPage(t *testing.T) {
 	}
 	body := rec.Body.String()
 	for _, want := range []string{
-		`data-layout="public-wide"`,
-		`class="public-wide-shell"`,
+		`id="tabs"`,
 		"Grafana dashboard is not configured yet",
 		`href="/login"`,
 	} {
@@ -2329,7 +2585,6 @@ func TestPublicMetricsPage(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		`id="tabs"`,
 		`id="grafana-metrics-frame"`,
 		`id="metrics-telemetry-strip"`,
 		"/partials/metrics-strip",
@@ -2362,7 +2617,7 @@ func TestPublicMetricsPage(t *testing.T) {
 		t.Error("GET /metrics must not render duplicated UI telemetry strip")
 	}
 
-	// 3. Authenticated GET /metrics -> 200 OK with normal sidebar layout + active Metrics tab.
+	// 3. Authenticated GET /metrics -> 200 OK with normal sidebar layout; Metrics nav link appears for Mod/Admin (hidden for regular viewers).
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	req.AddCookie(mustSessionCookie(t, srvWithGrafana, "viewer1"))
 	rec = httptest.NewRecorder()
@@ -2374,15 +2629,29 @@ func TestPublicMetricsPage(t *testing.T) {
 	for _, want := range []string{
 		`data-layout="sidebar"`,
 		`id="tabs"`,
-		`class="side-tab tab-active" href="/metrics" aria-current="page"`,
 		`id="grafana-metrics-frame"`,
 	} {
 		if !strings.Contains(authedBody, want) {
 			t.Errorf("authenticated GET /metrics missing %q", want)
 		}
 	}
+	if strings.Contains(authedBody, `href="/metrics"`) {
+		t.Error("regular viewer sidebar should not include /metrics tab")
+	}
 	if strings.Contains(authedBody, `class="public-wide-shell"`) {
 		t.Error("authenticated GET /metrics should use sidebar layout, not public-wide-shell")
+	}
+
+	mustGrantRole(t, fdb, "modmetrics", db.RoleMod)
+	modReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	modReq.AddCookie(mustSessionCookie(t, srvWithGrafana, "modmetrics"))
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, modReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mod GET /metrics status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `class="side-tab tab-active" href="/metrics" aria-current="page"`) {
+		t.Error("mod GET /metrics should show active Metrics tab in Mod/Admin nav section")
 	}
 
 	// 4. GET /login header must NOT show Metrics link or Login link.
@@ -2399,7 +2668,7 @@ func TestPublicMetricsPage(t *testing.T) {
 		t.Error("GET /login header should not show Login link on /login itself")
 	}
 
-	// 5. Removed endpoints: /partials/metrics-strip -> 404, /sse?topic=metrics -> 401 (unauth) / 400 (authed).
+	// 5. Removed /partials/metrics-strip -> 404; public /sse?topic=metrics -> 503 when bus is nil (no login required).
 	rec = httptest.NewRecorder()
 	srvWithGrafana.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/partials/metrics-strip", nil))
 	if rec.Code != http.StatusNotFound {
@@ -2407,15 +2676,8 @@ func TestPublicMetricsPage(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	srvWithGrafana.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=metrics", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("unauth GET /sse?topic=metrics status = %d, want 401", rec.Code)
-	}
-	sseReq := httptest.NewRequest(http.MethodGet, "/sse?topic=metrics", nil)
-	sseReq.AddCookie(mustSessionCookie(t, srvWithGrafana, "viewer1"))
-	rec = httptest.NewRecorder()
-	srvWithGrafana.ServeHTTP(rec, sseReq)
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("authed GET /sse?topic=metrics status = %d, want 400 (removed topic)", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("unauth GET /sse?topic=metrics (nil bus) status = %d, want 503", rec.Code)
 	}
 }
 
@@ -2427,8 +2689,16 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 	bus := events.NewBus()
 	defer bus.Close()
 
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
-	srv.SetEventBus(bus)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{state: LiveState{State: "idle"}},
+		Transcode: &fakeTranscode{},
+		EventBus:  bus,
+	})
 	mustGrantRole(t, fdb, "shirogopher", db.RoleAdmin)
 
 	viewerCookie := mustSessionCookie(t, srv, "viewer1")
@@ -2443,12 +2713,17 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 		{
 			path:   "/vods",
 			cookie: viewerCookie,
-			wants:  []string{`sse-connect="/sse?topic=archives"`, `hx-trigger="sse:archive.updated delay:300ms"`, `id="vods-current-page"`},
+			wants:  []string{`sse-connect="/sse?topic=live,archives"`, `hx-trigger="sse:archive.updated delay:300ms"`, `id="vods-current-page"`},
 		},
 		{
 			path:   "/links",
 			cookie: viewerCookie,
-			wants:  []string{`sse-connect="/sse?topic=links"`, `hx-trigger="sse:links.updated delay:250ms"`, `id="links-current-page"`},
+			wants:  []string{`sse-connect="/sse?topic=live,links"`, `hx-trigger="sse:links.updated delay:250ms"`, `id="links-current-page"`},
+		},
+		{
+			path:   "/clips",
+			cookie: viewerCookie,
+			wants:  []string{`sse-connect="/sse?topic=live,clips"`, `hx-trigger="sse:clip.status_changed delay:200ms"`},
 		},
 		{
 			path:   "/vod/" + archID.String(),
@@ -2456,6 +2731,7 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 			wants: []string{
 				`sse-connect="/sse?topic=archives,links,clips&amp;archive_id=` + archID.String() + `"`,
 				`hx-get="/vod/` + archID.String() + `/partials/header"`,
+				`hx-get="/vod/` + archID.String() + `/partials/chapters"`,
 				`hx-get="/vod/` + archID.String() + `/partials/links"`,
 				`hx-get="/vod/` + archID.String() + `/partials/clips"`,
 			},
@@ -2463,7 +2739,7 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 		{
 			path:   "/mod",
 			cookie: adminCookie,
-			wants:  []string{`sse-connect="/sse?topic=archives,links"`, `hx-get="/mod/partials/link-warnings"`},
+			wants:  []string{`sse-connect="/sse?topic=live,archives,links"`, `hx-get="/mod/partials/link-warnings"`},
 		},
 	}
 
@@ -2478,6 +2754,9 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
 		}
 		body := rec.Body.String()
+		if strings.Count(body, "sse-connect=") != 1 {
+			t.Errorf("GET %s should have exactly 1 sse-connect, got %d", tc.path, strings.Count(body, "sse-connect="))
+		}
 		for _, w := range tc.wants {
 			if !strings.Contains(body, w) {
 				t.Errorf("GET %s missing %q", tc.path, w)
@@ -2519,11 +2798,11 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 		t.Fatalf("GET /sse?topic=links,jobs as viewer status = %d, want 403", rec.Code)
 	}
 
-	// 4. Unauthenticated GET /sse?topic=links -> 401 Unauthorized.
+	// 4. Unauthenticated GET /sse?topic=jobs -> 401 Unauthorized (while public topic=links is allowed).
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=links", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil))
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /sse?topic=links unauthenticated status = %d, want 401", rec.Code)
+		t.Fatalf("GET /sse?topic=jobs unauthenticated status = %d, want 401", rec.Code)
 	}
 
 	// 5. Multiplexed scoped stream (?topic=archives,links&archive_id=archID) receives both topics and drops other archives.
@@ -2625,8 +2904,16 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 		},
 	}
 
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
-	srv.SetTwitchUserResolver(resolver)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:      cfg,
+		DB:          fdb,
+		Store:       &fakeStore{},
+		Quota:       &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:      &fakeCutter{},
+		Ingest:      &fakeIngest{state: LiveState{State: "idle"}},
+		Transcode:   &fakeTranscode{},
+		TwitchUsers: resolver,
+	})
 
 	adminCookie := mustSessionCookieFor(t, srv, "1001", "bossadmin")
 	helperCookie := mustSessionCookieFor(t, srv, "2002", "helpermod")
@@ -2763,18 +3050,26 @@ func TestSSEChatTopicAuthScopeAndStreaming(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
 
-	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "recording"}}, &fakeTranscode{})
 	bus := events.NewBus()
 	defer bus.Close()
-	srv.SetEventBus(bus)
+	srv := newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{state: LiveState{State: "recording"}},
+		Transcode: &fakeTranscode{},
+		EventBus:  bus,
+	})
 
 	viewerCookie := mustSessionCookieFor(t, srv, "4242", "regularbaj")
 
-	// 1. Unauthenticated GET /sse?topic=chat&archive_id=... -> 401 Unauthorized.
+	// 1. Missing archive_id on GET /sse?topic=chat -> 400 Bad Request (even unauthenticated).
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=chat&archive_id="+archID.String(), nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /sse?topic=chat status = %d, want 401", rec.Code)
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sse?topic=chat", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /sse?topic=chat missing archive_id status = %d, want 400", rec.Code)
 	}
 
 	// 2. Authenticated GET /sse?topic=chat without archive_id -> 400 Bad Request.

@@ -1,0 +1,304 @@
+package cutter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+)
+
+const (
+	containerFMP4   = "fmp4"
+	containerMPEGTS = "mpegts"
+
+	defaultDownloadConcurrency = 6
+	endClampToleranceMS        = 5000
+	minOutputHeight            = 1080
+	maxErrorMessageLen         = 1024
+	concatCopyBufSize          = 256 * 1024
+	clipJobPriority            = 10
+)
+
+// ErrInvalidCutRequest is returned when a clip submission fails input validation.
+var ErrInvalidCutRequest = errors.New("cutter: invalid cut request")
+
+// ClipJobPayload is the JSON payload stored on cut_clip_copy / cut_clip_h264 DAG jobs.
+type ClipJobPayload struct {
+	ClipID    uuid.UUID `json:"clip_id"`
+	ArchiveID uuid.UUID `json:"archive_id"`
+}
+
+// Service manages user-requested VOD clip exports in Mode A (keyframe-snapped
+// stream copy) and Mode B (frame-accurate full-1080p Ada h264_nvenc export),
+// executing strictly through the unified PostgreSQL DAG job pool.
+type Service struct {
+	cfg    config.Config
+	db     *db.Store
+	store  *storage.Client
+	quota  *storage.QuotaGuard
+	logger *slog.Logger
+
+	nvencGPUs []int
+	gpuRR     atomic.Uint64
+	running   atomic.Int32
+	eventBus  atomic.Pointer[events.Bus]
+
+	wakeupMu sync.RWMutex
+	wakeup   jobs.WakeupNotifier
+}
+
+// NewService constructs a configured VOD cutter Service.
+func NewService(
+	cfg config.Config,
+	database *db.Store,
+	store *storage.Client,
+	quota *storage.QuotaGuard,
+	logger *slog.Logger,
+) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	gpus := make([]int, len(cfg.CutNVENCGPUs))
+	copy(gpus, cfg.CutNVENCGPUs)
+	if len(gpus) == 0 {
+		gpus = []int{0}
+	}
+
+	return &Service{
+		cfg:       cfg,
+		db:        database,
+		store:     store,
+		quota:     quota,
+		logger:    logger,
+		nvencGPUs: gpus,
+	}
+}
+
+// SetEventBus configures the optional in-process event bus for clip status notifications.
+func (s *Service) SetEventBus(bus *events.Bus) {
+	s.eventBus.Store(bus)
+}
+
+// SetWakeupNotifier wires an immediate wakeup notifier (typically *jobs.Pool)
+// invoked whenever SubmitClip inserts a new clip DAG job.
+func (s *Service) SetWakeupNotifier(w jobs.WakeupNotifier) {
+	s.wakeupMu.Lock()
+	s.wakeup = w
+	s.wakeupMu.Unlock()
+}
+
+// RegisterJobHandlers registers cut_clip_copy and cut_clip_h264 handlers on pool
+// and wires pool as the wakeup notifier for newly submitted clips.
+func (s *Service) RegisterJobHandlers(pool *jobs.Pool) {
+	if pool == nil {
+		return
+	}
+	pool.Handle(jobs.TypeCutClipCopy, s.processClipJob)
+	pool.Handle(jobs.TypeCutClipH264, s.processClipJob)
+	s.SetWakeupNotifier(pool)
+}
+
+func (s *Service) notifyWakeup() {
+	s.wakeupMu.RLock()
+	w := s.wakeup
+	s.wakeupMu.RUnlock()
+	if w != nil {
+		w.Notify()
+	}
+}
+
+func (s *Service) publishClipStatus(clip *db.Clip, status, errMsg string) {
+	bus := s.eventBus.Load()
+	if bus == nil || clip == nil {
+		return
+	}
+	bus.Publish(events.TopicClips, events.Event{
+		Type: events.ClipStatusChanged,
+		Scope: map[string]string{
+			"clip_id":    clip.ID.String(),
+			"archive_id": clip.ArchiveID.String(),
+		},
+		Data: map[string]any{
+			"clip_id":    clip.ID,
+			"archive_id": clip.ArchiveID,
+			"status":     status,
+			"error":      errMsg,
+		},
+	})
+}
+
+// RunningCount returns the number of clip export jobs currently executing.
+func (s *Service) RunningCount() int {
+	return int(s.running.Load())
+}
+
+// SubmitClip validates a clip cut request, atomically persists both the clips row
+// and its backing DAG job in PostgreSQL, publishes an SSE clip event, and wakes
+// the DAG worker pool.
+func (s *Service) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format, createdBy string) (*db.Clip, error) {
+	if format != db.ClipModeCopy && format != db.ClipModeH264 {
+		return nil, fmt.Errorf("%w: unsupported format %q (must be %q or %q)",
+			ErrInvalidCutRequest, format, db.ClipModeCopy, db.ClipModeH264)
+	}
+	if startMS < 0 {
+		return nil, fmt.Errorf("%w: start_ms (%d) must be >= 0", ErrInvalidCutRequest, startMS)
+	}
+	if endMS <= startMS {
+		return nil, fmt.Errorf("%w: end_ms (%d) must be greater than start_ms (%d)", ErrInvalidCutRequest, endMS, startMS)
+	}
+
+	archive, err := s.db.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		return nil, err
+	}
+
+	clampedEndMS, err := validateAndClampCutRequest(
+		archive,
+		startMS,
+		endMS,
+		format,
+		s.cfg.CutMaxDurationCopySec,
+		s.cfg.CutMaxDurationH264Sec,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	jobType := jobs.TypeCutClipCopy
+	label := fmt.Sprintf("Cut clip (copy) %s-%s", formatTimestampHMS(startMS), formatTimestampHMS(clampedEndMS))
+	if format == db.ClipModeH264 {
+		jobType = jobs.TypeCutClipH264
+		label = fmt.Sprintf("Cut clip (h264) %s-%s", formatTimestampHMS(startMS), formatTimestampHMS(clampedEndMS))
+	}
+
+	timeoutSec := int(s.cutTimeout().Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 300
+	}
+
+	clip, err := s.db.CreateClipWithJob(ctx, db.CreateClipWithJobParams{
+		ArchiveID:      archiveID,
+		CreatedBy:      strings.TrimSpace(createdBy),
+		StartMS:        startMS,
+		EndMS:          clampedEndMS,
+		Format:         format,
+		ExpiresAt:      time.Now().UTC().Add(s.clipRetention()),
+		JobType:        jobType,
+		JobLabel:       label,
+		Priority:       clipJobPriority,
+		MaxRetries:     2,
+		TimeoutSeconds: timeoutSec,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cutter: create clip: %w", err)
+	}
+
+	s.publishClipStatus(clip, db.ClipQueued, "")
+	s.notifyWakeup()
+	return clip, nil
+}
+
+func validateAndClampCutRequest(
+	archive *db.Archive,
+	startMS, endMS int64,
+	format string,
+	maxCopySec, maxH264Sec int,
+) (int64, error) {
+	if format != db.ClipModeCopy && format != db.ClipModeH264 {
+		return 0, fmt.Errorf("%w: unsupported format %q (must be %q or %q)",
+			ErrInvalidCutRequest, format, db.ClipModeCopy, db.ClipModeH264)
+	}
+	if startMS < 0 {
+		return 0, fmt.Errorf("%w: start_ms (%d) must be >= 0", ErrInvalidCutRequest, startMS)
+	}
+	if endMS <= startMS {
+		return 0, fmt.Errorf("%w: end_ms (%d) must be greater than start_ms (%d)", ErrInvalidCutRequest, endMS, startMS)
+	}
+	if archive == nil {
+		return 0, fmt.Errorf("%w: archive is required", ErrInvalidCutRequest)
+	}
+	if archive.SegmentIndexKey == "" || archive.DurationMS <= 0 {
+		return 0, fmt.Errorf("%w: archive %s has no indexed media segments yet", ErrInvalidCutRequest, archive.ID)
+	}
+	if startMS >= archive.DurationMS {
+		return 0, fmt.Errorf("%w: start_ms (%d) is beyond archive duration (%d ms)",
+			ErrInvalidCutRequest, startMS, archive.DurationMS)
+	}
+	if endMS > archive.DurationMS+endClampToleranceMS {
+		return 0, fmt.Errorf("%w: end_ms (%d) exceeds archive duration (%d ms)",
+			ErrInvalidCutRequest, endMS, archive.DurationMS)
+	}
+
+	clampedEnd := endMS
+	if clampedEnd > archive.DurationMS {
+		clampedEnd = archive.DurationMS
+	}
+	if clampedEnd <= startMS {
+		return 0, fmt.Errorf("%w: clamped end_ms (%d) must be greater than start_ms (%d)",
+			ErrInvalidCutRequest, clampedEnd, startMS)
+	}
+
+	durMS := clampedEnd - startMS
+	switch format {
+	case db.ClipModeCopy:
+		if maxCopySec > 0 && durMS > int64(maxCopySec)*1000 {
+			return 0, fmt.Errorf("%w: clip duration (%.1fs) exceeds max for copy mode (%ds)",
+				ErrInvalidCutRequest, float64(durMS)/1000.0, maxCopySec)
+		}
+	case db.ClipModeH264:
+		if maxH264Sec > 0 && durMS > int64(maxH264Sec)*1000 {
+			return 0, fmt.Errorf("%w: clip duration (%.1fs) exceeds max for h264 mode (%ds)",
+				ErrInvalidCutRequest, float64(durMS)/1000.0, maxH264Sec)
+		}
+	}
+
+	return clampedEnd, nil
+}
+
+func (s *Service) cutTimeout() time.Duration {
+	if d := s.cfg.CutTimeout(); d > 0 {
+		return d
+	}
+	return 300 * time.Second
+}
+
+func (s *Service) clipRetention() time.Duration {
+	if d := s.cfg.ClipRetention(); d > 0 {
+		return d
+	}
+	return 24 * time.Hour
+}
+
+func (s *Service) minFreeGiB() int {
+	if s.cfg.TmpMinFreeGiB > 0 {
+		return s.cfg.TmpMinFreeGiB
+	}
+	return 15
+}
+
+func (s *Service) ffmpegBin() string {
+	if strings.TrimSpace(s.cfg.FFmpegBin) != "" {
+		return s.cfg.FFmpegBin
+	}
+	return "ffmpeg"
+}
+
+func (s *Service) ffprobeBin() string {
+	if strings.TrimSpace(s.cfg.FFprobeBin) != "" {
+		return s.cfg.FFprobeBin
+	}
+	return "ffprobe"
+}

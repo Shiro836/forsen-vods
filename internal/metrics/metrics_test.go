@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,13 +54,24 @@ func TestNormalizeRoute(t *testing.T) {
 		{"/media/archives/550e8400-e29b-41d4-a716-446655440000/av1/seg_000001.m4s", "/media/*"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000", "/vod/{id}"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000/chat/12", "/vod/{id}/chat"},
+		{"/vod/550e8400-e29b-41d4-a716-446655440000/partials/links", "/vod/{id}/partials/*"},
+		{"/vod/550e8400-e29b-41d4-a716-446655440000/partials/header", "/vod/{id}/partials/*"},
 		{"/clips/550e8400-e29b-41d4-a716-446655440000", "/clips/{id}"},
 		{"/clips/550e8400-e29b-41d4-a716-446655440000/download", "/clips/{id}/download"},
+		{"/mod", "/mod"},
+		{"/mod/partials/link-warnings", "/mod/*"},
+		{"/mod/links/550e8400-e29b-41d4-a716-446655440000/rescan", "/mod/*"},
+		{"/mod/segments/550e8400-e29b-41d4-a716-446655440000/delete", "/mod/*"},
 		{"/admin/batches/550e8400-e29b-41d4-a716-446655440000", "/admin/batches/{id}"},
 		{"/admin/batches/550e8400-e29b-41d4-a716-446655440000/cancel", "/admin/batches/{id}"},
 		{"/admin/jobs/550e8400-e29b-41d4-a716-446655440000/retry", "/admin/jobs/{id}"},
-		{"/admin/links/550e8400-e29b-41d4-a716-446655440000/rescan", "/admin/links/{id}"},
-		{"/admin/segments/550e8400-e29b-41d4-a716-446655440000/delete", "/admin/segments/{id}"},
+		{"/admin/permissions/grant", "/admin/permissions/*"},
+		{"/admin/permissions/revoke", "/admin/permissions/*"},
+		{"/admin/partials/permissions", "/admin/partials/permissions"},
+		{"/admin/partials/failed-archives", "/admin/partials/failed-archives"},
+		{"/admin/links/550e8400-e29b-41d4-a716-446655440000/rescan", "/other"},
+		{"/admin/segments/550e8400-e29b-41d4-a716-446655440000/delete", "/other"},
+		{"/admin/partials/metrics", "/other"},
 		{"/wp-login.php", "/other"},
 	}
 
@@ -126,6 +138,56 @@ func TestMiddlewarePreservesFlusherAndRecordsMetrics(t *testing.T) {
 	}
 	if activeAfter := metricValue(t, HTTPActiveConnections); activeAfter != 0 {
 		t.Errorf("HTTPActiveConnections after requests = %v, want 0", activeAfter)
+	}
+}
+
+func TestMiddlewareServeMuxPatternExtraction(t *testing.T) {
+	mux := http.NewServeMux()
+	okHandler := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+	mux.HandleFunc("GET /{$}", okHandler)
+	mux.HandleFunc("GET /vod/{id}", okHandler)
+	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", okHandler)
+	mux.HandleFunc("GET /static/{path...}", okHandler)
+	mux.HandleFunc("GET /media/{key...}", okHandler)
+	mux.HandleFunc("POST /mod/links/{id}/rescan", okHandler)
+	mux.HandleFunc("GET /custom/{slug}/detail", okHandler)
+
+	handler := Middleware(mux)
+
+	cases := []struct {
+		method    string
+		target    string
+		wantCode  int
+		wantRoute string
+	}{
+		{http.MethodGet, "/", http.StatusOK, "/"},
+		{http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000", http.StatusOK, "/vod/{id}"},
+		{http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000/chat/0003", http.StatusOK, "/vod/{id}/chat"},
+		{http.MethodGet, "/static/js/player.js", http.StatusOK, "/static/*"},
+		{http.MethodGet, "/media/archives/abc/av1/seg_000001.m4s", http.StatusOK, "/media/*"},
+		{http.MethodPost, "/mod/links/550e8400-e29b-41d4-a716-446655440000/rescan", http.StatusOK, "/mod/links/{id}/rescan"},
+		{http.MethodGet, "/custom/hello/detail", http.StatusOK, "/custom/{slug}/detail"},
+		// Unmatched route leaves r.Pattern empty and falls back to NormalizeRoute -> /other.
+		{http.MethodGet, "/does-not-exist", http.StatusNotFound, "/other"},
+	}
+
+	for _, tc := range cases {
+		statusLabel := strconv.Itoa(tc.wantCode)
+		before := metricValue(t, HTTPRequestsTotal.WithLabelValues(tc.method, tc.wantRoute, statusLabel))
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s %s status = %d, want %d", tc.method, tc.target, rec.Code, tc.wantCode)
+		}
+
+		after := metricValue(t, HTTPRequestsTotal.WithLabelValues(tc.method, tc.wantRoute, statusLabel))
+		if after != before+1 {
+			t.Errorf("%s %s did not increment route=%q status=%s (before=%v after=%v)",
+				tc.method, tc.target, tc.wantRoute, statusLabel, before, after)
+		}
 	}
 }
 

@@ -1,0 +1,259 @@
+package web
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+func (s *Server) renderPage(w http.ResponseWriter, name string, status int, data any) {
+	tmpl, ok := s.pages[name]
+	if !ok {
+		s.logger.Error("unknown page template", "template", name)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "base", data); err != nil {
+		s.logger.Error("render page template failed", "template", name, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) renderPartial(w http.ResponseWriter, name string, status int, data any) {
+	tmpl, ok := s.partials[name]
+	if !ok {
+		s.logger.Error("unknown partial template", "template", name)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+		s.logger.Error("render partial template failed", "template", name, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials map[string]*template.Template, err error) {
+	funcs := templateFuncs()
+
+	pageSpecs := map[string][]string{
+		"login": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/login.html",
+		},
+		"error": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/error.html",
+		},
+		"index": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/vod_grid.html",
+			"templates/index.html",
+		},
+		"links": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/links_grid.html",
+			"templates/links.html",
+		},
+		"vod": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/clip_status.html",
+			"templates/partials/vod_header.html",
+			"templates/partials/vod_chapters.html",
+			"templates/partials/vod_links.html",
+			"templates/partials/vod_clips.html",
+			"templates/vod.html",
+		},
+		"clips": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/clips_table.html",
+			"templates/clips.html",
+		},
+		"metrics": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/metrics.html",
+		},
+		"mod": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/mod_link_warnings.html",
+			"templates/mod.html",
+		},
+		"admin": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/admin_permissions.html",
+			"templates/partials/admin_batches.html",
+			"templates/partials/admin_failed_archives.html",
+			"templates/admin.html",
+		},
+		"admin_batch": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/admin_batch_jobs.html",
+			"templates/admin_batch.html",
+		},
+	}
+
+	pages = make(map[string]*template.Template, len(pageSpecs))
+	for name, files := range pageSpecs {
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("page %s: %w", name, parseErr)
+		}
+		pages[name] = t
+	}
+
+	partialSpecs := map[string]string{
+		"vod_grid":              "templates/partials/vod_grid.html",
+		"links_grid":            "templates/partials/links_grid.html",
+		"live_banner":           "templates/partials/live_banner.html",
+		"clip_status":           "templates/partials/clip_status.html",
+		"clips_table":           "templates/partials/clips_table.html",
+		"vod_header":            "templates/partials/vod_header.html",
+		"vod_chapters":          "templates/partials/vod_chapters.html",
+		"vod_links":             "templates/partials/vod_links.html",
+		"vod_clips":             "templates/partials/vod_clips.html",
+		"admin_notice":          "templates/partials/admin_notice.html",
+		"admin_permissions":     "templates/partials/admin_permissions.html",
+		"admin_batches":         "templates/partials/admin_batches.html",
+		"admin_batch_jobs":      "templates/partials/admin_batch_jobs.html",
+		"admin_failed_archives": "templates/partials/admin_failed_archives.html",
+		"mod_link_warnings":     "templates/partials/mod_link_warnings.html",
+	}
+
+	partials = make(map[string]*template.Template, len(partialSpecs))
+	for name, file := range partialSpecs {
+		files := []string{file}
+		if name == "admin_permissions" {
+			files = append(files, "templates/partials/admin_notice.html")
+		}
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("partial %s: %w", name, parseErr)
+		}
+		partials[name] = t
+	}
+
+	return pages, partials, nil
+}
+
+func computeAssetVersion(fsys fs.FS) (string, error) {
+	h := sha256.New()
+	err := fs.WalkDir(fsys, "static", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		_, _ = io.WriteString(h, path)
+		_, _ = h.Write(data)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil))[:10], nil
+}
+
+func templateFuncs() template.FuncMap {
+	return template.FuncMap{
+		"formatDuration":    formatDuration,
+		"formatBytes":       formatBytes,
+		"formatDate":        formatDate,
+		"formatDateTime":    formatDateTime,
+		"formatDateTimePtr": formatDateTimePtr,
+		"formatTimeHMS":     formatTimeHMS,
+		"formatClockMS":     formatClockMS,
+		"formatFPS":         formatFPS,
+		"formatCount":       formatCount,
+		"boxArtURL":         boxArtURL,
+		"linkExternalURL":   linkExternalURL,
+		"pctSaved":          pctSaved,
+		"toJSON":            toJSON,
+		"add":               func(a, b int) int { return a + b },
+		"sub":               func(a, b int) int { return a - b },
+		"sub64":             func(a, b int64) int64 { return a - b },
+		"div": func(a, b int) int {
+			if b == 0 {
+				return 0
+			}
+			return a / b
+		},
+		"div64": func(a, b int64) int64 {
+			if b == 0 {
+				return 0
+			}
+			return a / b
+		},
+		"upper":        strings.ToUpper,
+		"urlQuery":     url.QueryEscape,
+		"pageURL":      buildVODPageURL,
+		"linksPageURL": buildLinksPageURL,
+		"truncate":     truncateRunes,
+		"derefInt64": func(p *int64) int64 {
+			if p == nil {
+				return 0
+			}
+			return *p
+		},
+		"derefFloat32": func(p *float32) float32 {
+			if p == nil {
+				return 0
+			}
+			return *p
+		},
+		"derefStr": func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		},
+		"percent":            calcPercent,
+		"pctFloat":           calcPctFloat,
+		"shortID":            shortID,
+		"shortIDPtr":         shortIDPtr,
+		"statusBadgeClass":   statusBadgeClass,
+		"statusLabel":        statusLabel,
+		"jobDepLabels":       jobDepLabels,
+		"formatJobType":      formatJobType,
+		"isIndeterminateJob": isIndeterminateJob,
+	}
+}

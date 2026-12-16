@@ -124,7 +124,7 @@ func (v *VODImporter) ImportFromJustLog(
 	}
 
 	// 3. Mirror any native Twitch emotes observed in logs.
-	v.mirrorSeenTwitchEmotes(ctx, seenTwitchEmotes, manifest)
+	mirrorTwitchEmotesMap(ctx, v.mirror, seenTwitchEmotes, manifest, v.logger)
 
 	// 4. Write all 5-minute gzipped chunks to MinIO (including empty gap chunks for O(1) seek).
 	if maxChunkIdx >= 0 {

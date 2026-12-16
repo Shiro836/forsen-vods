@@ -70,6 +70,30 @@ func TestDefaultsAndServeValidation(t *testing.T) {
 	if !reflect.DeepEqual(cfg.CutNVENCGPUs, []int{0, 1}) {
 		t.Errorf("CutNVENCGPUs = %v, want [0 1]", cfg.CutNVENCGPUs)
 	}
+	if cfg.CutEncoder != "nvenc" {
+		t.Errorf("CutEncoder = %q, want nvenc", cfg.CutEncoder)
+	}
+	if cfg.CutMaxDurationCopySec != 600 {
+		t.Errorf("CutMaxDurationCopySec = %d, want 600", cfg.CutMaxDurationCopySec)
+	}
+	if cfg.CutMaxDurationH264Sec != 180 {
+		t.Errorf("CutMaxDurationH264Sec = %d, want 180", cfg.CutMaxDurationH264Sec)
+	}
+	if !cfg.VisionDisableThinking {
+		t.Errorf("VisionDisableThinking = false, want true")
+	}
+	if cfg.LinksURLCropX != 154 || cfg.LinksURLCropY != 44 || cfg.LinksURLCropW != 586 || cfg.LinksURLCropH != 32 {
+		t.Errorf("LinksURLCrop = (%d,%d,%d,%d), want (154,44,586,32)",
+			cfg.LinksURLCropX, cfg.LinksURLCropY, cfg.LinksURLCropW, cfg.LinksURLCropH)
+	}
+	if cfg.LinksTabCropX != 68 || cfg.LinksTabCropY != 8 || cfg.LinksTabCropW != 184 || cfg.LinksTabCropH != 24 {
+		t.Errorf("LinksTabCrop = (%d,%d,%d,%d), want (68,8,184,24)",
+			cfg.LinksTabCropX, cfg.LinksTabCropY, cfg.LinksTabCropW, cfg.LinksTabCropH)
+	}
+	// Embedded sub-configs expose the same values directly.
+	if cfg.ServerConfig.HTTPAddr != cfg.HTTPAddr || cfg.CutterConfig.CutEncoder != cfg.CutEncoder {
+		t.Errorf("embedded sub-config mismatch")
+	}
 }
 
 func TestValidateModeScoping(t *testing.T) {
@@ -139,16 +163,52 @@ func TestValidateInvariants(t *testing.T) {
 			want:   "MINIO_SECRET_KEY",
 		},
 		{
-			name:   "reject empty GPU list",
+			name:   "reject empty GPU list when CUT_ENCODER=nvenc",
 			mode:   ModeServe,
 			mutate: func(c *Config) { c.CutNVENCGPUs = nil },
 			want:   "CUT_NVENC_GPUS",
+		},
+		{
+			name:   "reject invalid CUT_ENCODER",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.CutEncoder = "quicksync" },
+			want:   "CUT_ENCODER",
 		},
 		{
 			name:   "reject bad nginx prefix",
 			mode:   ModeServe,
 			mutate: func(c *Config) { c.NginxAccelCachePrefix = "_minio_cache" },
 			want:   "NGINX_ACCEL_CACHE_PREFIX",
+		},
+		{
+			name:   "reject empty nginx cache prefix in production",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.NginxAccelCachePrefix = "" },
+			want:   "NGINX_ACCEL_CACHE_PREFIX",
+		},
+		{
+			name:   "reject empty nginx nocache prefix in production",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.NginxAccelNoCachePrefix = "" },
+			want:   "NGINX_ACCEL_NOCACHE_PREFIX",
+		},
+		{
+			name:   "reject non-positive link crop width",
+			mode:   ModeExtractLinks,
+			mutate: func(c *Config) { c.LinksURLCropW = 0 },
+			want:   "LINKS_URL_CROP_W",
+		},
+		{
+			name:   "reject non-positive link tab crop height",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.LinksTabCropH = -4 },
+			want:   "LINKS_TAB_CROP_H",
+		},
+		{
+			name:   "reject negative link crop X",
+			mode:   ModeExtractLinks,
+			mutate: func(c *Config) { c.LinksURLCropX = -1 },
+			want:   "LINKS_URL_CROP_X",
 		},
 		{
 			name:   "reject invalid grafana dashboard url",
@@ -274,5 +334,61 @@ func TestValidateVisionOptionalWhenLinksDisabled(t *testing.T) {
 	}
 	if err := cfg.Validate(ModeExtractLinks); err != nil {
 		t.Fatalf("expected ModeExtractLinks to pass when LinksExtractEnabled=false without Vision LLM, got: %v", err)
+	}
+}
+
+func TestValidateCutterLibx264AndDurationOverrides(t *testing.T) {
+	env := validServeEnv()
+	env["CUT_ENCODER"] = "libx264"
+	env["CUT_NVENC_GPUS"] = ""
+	env["CUT_MAX_DURATION_COPY_SEC"] = "0"
+	env["CUT_MAX_DURATION_H264_SEC"] = "0"
+	env["VISION_DISABLE_THINKING"] = "false"
+	env["LINKS_URL_CROP_X"] = "0"
+	env["LINKS_URL_CROP_Y"] = "36"
+	env["LINKS_URL_CROP_W"] = "600"
+	env["LINKS_URL_CROP_H"] = "30"
+
+	cfg, err := LoadFromLookup(mapLookup(env))
+	if err != nil {
+		t.Fatalf("LoadFromLookup: %v", err)
+	}
+	cfg.CutNVENCGPUs = nil
+	if err := cfg.Validate(ModeServe); err != nil {
+		t.Fatalf("expected libx264 without GPUs and 0 duration caps to pass, got: %v", err)
+	}
+	if cfg.CutEncoder != "libx264" {
+		t.Errorf("CutEncoder = %q, want libx264", cfg.CutEncoder)
+	}
+	if cfg.CutMaxDurationCopySec != 0 || cfg.CutMaxDurationH264Sec != 0 {
+		t.Errorf("duration caps = (%d, %d), want (0, 0)", cfg.CutMaxDurationCopySec, cfg.CutMaxDurationH264Sec)
+	}
+	if cfg.VisionDisableThinking {
+		t.Errorf("VisionDisableThinking = true, want false")
+	}
+	if cfg.LinksURLCropX != 0 || cfg.LinksURLCropY != 36 || cfg.LinksURLCropW != 600 || cfg.LinksURLCropH != 30 {
+		t.Errorf("LinksURLCrop = (%d,%d,%d,%d), want (0,36,600,30)",
+			cfg.LinksURLCropX, cfg.LinksURLCropY, cfg.LinksURLCropW, cfg.LinksURLCropH)
+	}
+}
+
+func TestValidateEmptyNginxPrefixAllowedInDevelopment(t *testing.T) {
+	env := validServeEnv()
+	env["APP_ENV"] = "development"
+	env["NGINX_ACCEL_CACHE_PREFIX"] = ""
+	env["NGINX_ACCEL_NOCACHE_PREFIX"] = ""
+
+	cfg, err := LoadFromLookup(mapLookup(env))
+	if err != nil {
+		t.Fatalf("LoadFromLookup: %v", err)
+	}
+	if err := cfg.Validate(ModeServe); err != nil {
+		t.Fatalf("expected empty nginx prefixes to be allowed in development, got: %v", err)
+	}
+
+	// Non-empty prefix without leading slash is still rejected in development.
+	cfg.NginxAccelCachePrefix = "bad-prefix"
+	if err := cfg.Validate(ModeServe); err == nil || !strings.Contains(err.Error(), "NGINX_ACCEL_CACHE_PREFIX") {
+		t.Fatalf("expected invalid prefix error in development, got: %v", err)
 	}
 }

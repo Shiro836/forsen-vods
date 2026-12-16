@@ -4,6 +4,8 @@
   var boundSources = new WeakSet();
   var skippedContainers = new WeakSet();
   var pendingProgress = new Map();
+  var recentClipStatuses = new Map();
+  var MAX_RECENT_CLIP_STATUSES = 20;
   var flushScheduled = false;
 
   function cssEscape(val) {
@@ -21,6 +23,44 @@
       return JSON.parse(raw);
     } catch (_err) {
       return null;
+    }
+  }
+
+  function recordClipStatus(rawData) {
+    var payload = typeof rawData === 'string' ? safeParseJSON(rawData) : rawData;
+    if (!payload || !payload.clip_id || !payload.status) {
+      return;
+    }
+    var clipId = String(payload.clip_id);
+    var status = String(payload.status);
+    recentClipStatuses.delete(clipId);
+    recentClipStatuses.set(clipId, status);
+    while (recentClipStatuses.size > MAX_RECENT_CLIP_STATUSES) {
+      var oldest = recentClipStatuses.keys().next().value;
+      recentClipStatuses.delete(oldest);
+    }
+  }
+
+  function reconcileSwappedClipCard(root) {
+    if (!root || typeof window.htmx === 'undefined') return;
+    var card = null;
+    if (root.id === 'clip-status-card') {
+      card = root;
+    } else if (typeof root.querySelector === 'function') {
+      card = root.querySelector('#clip-status-card');
+    }
+    if (!card) return;
+    var clipId = card.getAttribute('data-clip-id');
+    var status = card.getAttribute('data-clip-status');
+    if (!clipId || (status !== 'queued' && status !== 'running')) {
+      return;
+    }
+    var seenStatus = recentClipStatuses.get(clipId);
+    if (seenStatus && seenStatus !== status) {
+      window.htmx.ajax('GET', '/clips/' + encodeURIComponent(clipId), {
+        target: card,
+        swap: 'outerHTML',
+      });
     }
   }
 
@@ -101,7 +141,7 @@
     }
     var entries = Array.from(pendingProgress.entries());
     pendingProgress.clear();
-    for (var i = 0; i < entries.length; i++) {
+    for (var i = 0; i < entries.length; i += 1) {
       applyJobProgress(entries[i][1]);
     }
   }
@@ -123,7 +163,6 @@
     if (!region || !message) {
       return;
     }
-    // Clear first so consecutive announcements with similar text still trigger assistive tech.
     region.textContent = '';
     window.setTimeout(function () {
       region.textContent = message;
@@ -156,49 +195,50 @@
     }
   }
 
-  function bindEventSource(source) {
+  function bindEventSource(source, target) {
     if (!source || boundSources.has(source)) {
       return;
     }
     boundSources.add(source);
 
-    source.addEventListener('job.progress', function (evt) {
-      handleJobProgressMessage(evt.data);
+    source.addEventListener('clip.status_changed', function (evt) {
+      recordClipStatus(evt.data);
     });
 
-    source.addEventListener('job.status_changed', function (evt) {
-      handleJobStatusMessage(evt.data);
+    if (target && target.matches && target.matches('[data-sse-job-progress]')) {
+      source.addEventListener('job.progress', function (evt) {
+        handleJobProgressMessage(evt.data);
+      });
+
+      source.addEventListener('job.status_changed', function (evt) {
+        handleJobStatusMessage(evt.data);
+      });
+    }
+
+    source.addEventListener('error', function () {
+      window.dispatchEvent(new CustomEvent('baj:sse-error', { detail: { source: source } }));
     });
   }
 
-  // Hook into HTMX SSE extension lifecycle to attach high-frequency progress handlers
-  // directly to the managed EventSource without triggering full DOM swaps.
+  // Expose the page's single HTMX-managed EventSource so player.js & chat.js
+  // can attach listeners directly without opening a second SSE connection.
   document.addEventListener('htmx:sseOpen', function (evt) {
     var target = evt.target;
     var source = evt.detail && evt.detail.source;
     if (!source) {
       return;
     }
-    if (target && target.matches && target.matches('[data-sse-job-progress]')) {
-      bindEventSource(source);
-    }
+    window.__bajSseSource = source;
+    bindEventSource(source, target);
+    window.dispatchEvent(new CustomEvent('baj:sse-open', { detail: { source: source, target: target } }));
   });
 
-  // Also support synthetic or HTMX-relayed htmx:sseMessage events.
-  document.addEventListener('htmx:sseMessage', function (evt) {
-    var detail = evt.detail;
-    if (!detail) {
-      return;
-    }
-    if (detail.type === 'job.progress') {
-      handleJobProgressMessage(detail.data);
-    } else if (detail.type === 'job.status_changed') {
-      handleJobStatusMessage(detail.data);
-    }
+  document.addEventListener('htmx:sseError', function (evt) {
+    var source = evt.detail && evt.detail.source;
+    window.dispatchEvent(new CustomEvent('baj:sse-error', { detail: { source: source || window.__bajSseSource } }));
   });
 
   // Pause rendering-heavy updates for off-screen content-visibility: auto containers.
-  // Use capture: true because contentvisibilityautostatechange does not bubble in all browsers.
   document.addEventListener(
     'contentvisibilityautostatechange',
     function (event) {
@@ -218,7 +258,6 @@
     { capture: true }
   );
 
-  // Fallback for older browsers without content-visibility support.
   var fallbackObserver = null;
   function observeFallbackPanels() {
     if ('contentVisibility' in document.documentElement.style) {
@@ -230,7 +269,7 @@
     if (!fallbackObserver) {
       fallbackObserver = new IntersectionObserver(
         function (entries) {
-          for (var i = 0; i < entries.length; i++) {
+          for (var i = 0; i < entries.length; i += 1) {
             var entry = entries[i];
             if (entry.isIntersecting) {
               skippedContainers.delete(entry.target);
@@ -246,7 +285,7 @@
       );
     }
     var panels = document.querySelectorAll('.batches-panel');
-    for (var i = 0; i < panels.length; i++) {
+    for (var i = 0; i < panels.length; i += 1) {
       fallbackObserver.observe(panels[i]);
     }
   }
@@ -259,5 +298,8 @@
   });
 
   document.addEventListener('DOMContentLoaded', observeFallbackPanels);
-  document.addEventListener('htmx:afterSwap', observeFallbackPanels);
+  document.addEventListener('htmx:afterSwap', function (evt) {
+    observeFallbackPanels();
+    reconcileSwappedClipCard(evt.target);
+  });
 })();

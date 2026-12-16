@@ -34,19 +34,35 @@ const (
 	TypeGenerateSprites = "generate_sprites"
 	TypeTranscodeAV1    = "transcode_av1"
 	TypeExtractLinks    = "extract_links"
+	TypeCutClipCopy     = "cut_clip_copy"
+	TypeCutClipH264     = "cut_clip_h264"
 )
 
 // Default retry and timeout settings applied when callers omit them.
 const (
 	DefaultMaxRetries     = 3
 	DefaultTimeoutSeconds = 600
+	DefaultLeaseDuration  = 120 * time.Second
 )
 
 // Sentinel errors returned by the jobs package.
 var (
-	ErrNotFound      = errors.New("jobs: not found")
-	ErrCycleDetected = errors.New("jobs: dependency cycle detected")
+	ErrNotFound           = errors.New("jobs: not found")
+	ErrCycleDetected      = errors.New("jobs: dependency cycle detected")
+	ErrLeaseLost          = errors.New("jobs: lease lost")
+	ErrBatchAlreadyActive = errors.New("jobs: active batch already exists for archive")
 )
+
+// AttemptInfo exposes the current execution attempt and retry budget to job handlers.
+type AttemptInfo struct {
+	Attempt    int
+	MaxRetries int
+}
+
+// WillRetry reports whether a transient error on this attempt will be automatically retried.
+func (a AttemptInfo) WillRetry() bool {
+	return a.Attempt < a.MaxRetries
+}
 
 // TransientError wraps a retryable error (e.g. network blip, rate limit, temporary IO failure).
 type TransientError struct {
@@ -140,6 +156,7 @@ type Job struct {
 	TimeoutSeconds int             `json:"timeout_seconds"`
 	ScheduledAt    time.Time       `json:"scheduled_at"`
 	ClaimedAt      *time.Time      `json:"claimed_at,omitempty"`
+	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty"`
 	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 	Error          *string         `json:"error,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`

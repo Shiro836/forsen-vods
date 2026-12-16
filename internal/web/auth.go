@@ -142,12 +142,9 @@ func withCurrentUser(r *http.Request, u *SessionUser) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), ctxKeyUser{}, u))
 }
 
-func (s *Server) currentUser(r *http.Request) *SessionUser {
+func (s *Server) verifySessionCookie(r *http.Request) *SessionUser {
 	if r == nil {
 		return nil
-	}
-	if cached, ok := r.Context().Value(ctxKeyUser{}).(*SessionUser); ok {
-		return cached
 	}
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
@@ -164,6 +161,20 @@ func (s *Server) currentUser(r *http.Request) *SessionUser {
 	if u.TwitchID == "" || u.Login == "" || time.Now().UTC().Unix() >= u.ExpiresAt {
 		return nil
 	}
+	return &u
+}
+
+func (s *Server) currentUser(r *http.Request) *SessionUser {
+	if r == nil {
+		return nil
+	}
+	if cached, ok := r.Context().Value(ctxKeyUser{}).(*SessionUser); ok {
+		return cached
+	}
+	u := s.verifySessionCookie(r)
+	if u == nil {
+		return nil
+	}
 	// Always hydrate live roles from PostgreSQL so grants and revocations take effect immediately.
 	if s.db != nil {
 		isMod, isAdmin, roleErr := s.db.GetUserRoles(r.Context(), u.TwitchID)
@@ -174,7 +185,14 @@ func (s *Server) currentUser(r *http.Request) *SessionUser {
 			u.IsMod = isMod || isAdmin
 		}
 	}
-	return &u
+	return u
+}
+
+func (s *Server) optionalUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := s.currentUser(r)
+		next.ServeHTTP(w, withCurrentUser(r, user))
+	})
 }
 
 func sanitizeNextPath(raw string) string {
@@ -469,14 +487,6 @@ type loginViewData struct {
 	Next string
 }
 
-func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
-	if s.currentUser(r) == nil {
-		s.handleLoginPage(w, r)
-		return
-	}
-	s.handleIndex(w, r)
-}
-
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	next := sanitizeNextPath(r.URL.Query().Get("next"))
 	if s.currentUser(r) != nil {
@@ -495,6 +505,21 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func nextPathFromRequest(r *http.Request) string {
+	if currentURL := strings.TrimSpace(r.Header.Get("HX-Current-URL")); currentURL != "" {
+		if u, err := url.Parse(currentURL); err == nil {
+			cand := u.Path
+			if u.RawQuery != "" {
+				cand += "?" + u.RawQuery
+			}
+			if clean := sanitizeNextPath(cand); clean != "" {
+				return clean
+			}
+		}
+	}
+	return sanitizeNextPath(r.URL.RequestURI())
+}
+
 func (s *Server) requireLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := s.currentUser(r)
@@ -503,7 +528,7 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 			return
 		}
 		loginURL := "/login"
-		if nextPath := sanitizeNextPath(r.URL.RequestURI()); nextPath != "" {
+		if nextPath := nextPathFromRequest(r); nextPath != "" {
 			loginURL += "?next=" + url.QueryEscape(nextPath)
 		}
 		if r.Header.Get("HX-Request") == "true" {
@@ -511,11 +536,7 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		isMediaOrAsset := strings.HasPrefix(r.URL.Path, "/media/") ||
-			strings.HasPrefix(r.URL.Path, "/partials/") ||
-			strings.HasSuffix(r.URL.Path, "/download") ||
-			strings.Contains(r.URL.Path, "/chat/")
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isMediaOrAsset {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			http.Redirect(w, r, loginURL, http.StatusFound)
 			return
 		}
@@ -531,7 +552,8 @@ func (s *Server) requireModAuth(next http.Handler) http.Handler {
 			return
 		}
 		if !user.HasMod() {
-			http.Error(w, fmt.Sprintf("Forbidden: Twitch account %q does not have moderator access", user.Login), http.StatusForbidden)
+			s.renderError(w, withCurrentUser(r, user), http.StatusForbidden, "Access Denied",
+				fmt.Sprintf("Forbidden: Twitch account %q does not have moderator access.", user.Login))
 			return
 		}
 		next.ServeHTTP(w, withCurrentUser(r, user))
@@ -546,7 +568,8 @@ func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
 			return
 		}
 		if !user.HasAdmin() {
-			http.Error(w, fmt.Sprintf("Forbidden: Twitch account %q does not have admin access", user.Login), http.StatusForbidden)
+			s.renderError(w, withCurrentUser(r, user), http.StatusForbidden, "Access Denied",
+				fmt.Sprintf("Forbidden: Twitch account %q does not have admin access.", user.Login))
 			return
 		}
 		next.ServeHTTP(w, withCurrentUser(r, user))

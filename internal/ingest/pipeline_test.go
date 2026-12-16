@@ -19,6 +19,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 // mockJobRepo is an in-memory jobs.Repository used to verify DAG batch construction
@@ -286,12 +287,12 @@ func (r *mockJobRepo) Claim(_ context.Context, workerID string, jobTypes []strin
 	return nil, nil
 }
 
-func (r *mockJobRepo) Complete(_ context.Context, id uuid.UUID) (bool, []*jobs.Job, error) {
+func (r *mockJobRepo) Complete(_ context.Context, id uuid.UUID, _ string, _ int) (bool, []*jobs.Job, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j, ok := r.jobs[id]
 	if !ok || j.Status != jobs.StatusRunning {
-		return false, nil, nil
+		return false, nil, jobs.ErrLeaseLost
 	}
 	now := time.Now().UTC()
 	j.Status = jobs.StatusCompleted
@@ -320,7 +321,7 @@ func (r *mockJobRepo) Complete(_ context.Context, id uuid.UUID) (bool, []*jobs.J
 	return true, promoted, nil
 }
 
-func (r *mockJobRepo) Fail(_ context.Context, id uuid.UUID, errClass, errMsg string) error {
+func (r *mockJobRepo) Fail(_ context.Context, id uuid.UUID, _ string, _ int, errClass, errMsg string) ([]*jobs.Job, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if j, ok := r.jobs[id]; ok {
@@ -330,15 +331,19 @@ func (r *mockJobRepo) Fail(_ context.Context, id uuid.UUID, errClass, errMsg str
 		j.ErrorClass = &c
 		j.Error = &m
 	}
-	return nil
+	return nil, nil
 }
 
-func (r *mockJobRepo) RetryScheduled(_ context.Context, id uuid.UUID, scheduledAt time.Time) error {
+func (r *mockJobRepo) RetryScheduled(_ context.Context, id uuid.UUID, _ string, _ int, errMsg string, scheduledAt time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if j, ok := r.jobs[id]; ok {
 		j.Status = jobs.StatusPending
 		j.ScheduledAt = scheduledAt
+		if errMsg != "" {
+			m := errMsg
+			j.Error = &m
+		}
 	}
 	return nil
 }
@@ -351,15 +356,15 @@ func (r *mockJobRepo) RetryBatch(_ context.Context, _ uuid.UUID) ([]*jobs.Job, e
 	return nil, nil
 }
 
-func (r *mockJobRepo) CancelJob(_ context.Context, _ uuid.UUID) (bool, error) {
-	return false, nil
+func (r *mockJobRepo) CancelJob(_ context.Context, _ uuid.UUID) (bool, []*jobs.Job, error) {
+	return false, nil, nil
 }
 
 func (r *mockJobRepo) CancelBatch(_ context.Context, _ uuid.UUID) (int, error) {
 	return 0, nil
 }
 
-func (r *mockJobRepo) Heartbeat(_ context.Context, id uuid.UUID, progress *jobs.JobProgress) error {
+func (r *mockJobRepo) Heartbeat(_ context.Context, id uuid.UUID, _ string, _ int, progress *jobs.JobProgress) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if j, ok := r.jobs[id]; ok {
@@ -372,7 +377,7 @@ func (r *mockJobRepo) Heartbeat(_ context.Context, id uuid.UUID, progress *jobs.
 	return nil
 }
 
-func (r *mockJobRepo) Unclaim(_ context.Context, id uuid.UUID) error {
+func (r *mockJobRepo) Unclaim(_ context.Context, id uuid.UUID, _ string, _ int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if j, ok := r.jobs[id]; ok {
@@ -384,24 +389,52 @@ func (r *mockJobRepo) Unclaim(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
-func (r *mockJobRepo) ResetOrphanedJobs(_ context.Context) (int, error) { return 0, nil }
-func (r *mockJobRepo) ReapStale(_ context.Context) (int, error)         { return 0, nil }
-func (r *mockJobRepo) CountRunning(_ context.Context) (int, error)      { return 0, nil }
+func (r *mockJobRepo) hasActiveArchiveJobsLocked(archiveID uuid.UUID, jobTypes []string) bool {
+	typeSet := make(map[string]struct{}, len(jobTypes))
+	for _, jt := range jobTypes {
+		typeSet[jt] = struct{}{}
+	}
+	for _, j := range r.jobs {
+		if j.ArchiveID == nil || *j.ArchiveID != archiveID {
+			continue
+		}
+		if j.Status != jobs.StatusPending && j.Status != jobs.StatusBlocked && j.Status != jobs.StatusRunning {
+			continue
+		}
+		if len(typeSet) > 0 {
+			if _, ok := typeSet[j.JobType]; !ok {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (r *mockJobRepo) HasActiveArchiveJobs(_ context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hasActiveArchiveJobsLocked(archiveID, jobTypes), nil
+}
+
+func (r *mockJobRepo) EnqueueBatchDedupTx(ctx context.Context, params *jobs.CreateBatchParams, dedupJobTypes []string) (*jobs.JobBatch, []*jobs.Job, error) {
+	if params != nil && params.ArchiveID != nil {
+		r.mu.Lock()
+		active := r.hasActiveArchiveJobsLocked(*params.ArchiveID, dedupJobTypes)
+		r.mu.Unlock()
+		if active {
+			return nil, nil, jobs.ErrBatchAlreadyActive
+		}
+	}
+	return r.EnqueueBatchTx(ctx, params)
+}
+
+func (r *mockJobRepo) ResetOrphanedJobs(_ context.Context, _ string) (int, error) { return 0, nil }
+func (r *mockJobRepo) ReapStale(_ context.Context) (int, error)                   { return 0, nil }
+func (r *mockJobRepo) CountRunning(_ context.Context) (int, error)                { return 0, nil }
 
 func newTestPipelineManager(transcodeEnabled bool) (*Manager, *mockJobRepo, *events.Bus) {
-	repo := newMockJobRepo()
-	bus := events.NewBus()
-	svc := jobs.NewService(repo, bus)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	mgr := NewManager(
-		config.Config{TranscodeEnabled: transcodeEnabled},
-		nil, nil, nil, nil, nil,
-		logger,
-	)
-	mgr.SetEventBus(bus)
-	mgr.SetJobService(svc)
-	return mgr, repo, bus
+	return newTestPipelineManagerWithConfig(config.Config{TranscodeEnabled: transcodeEnabled})
 }
 
 func TestEnqueuePostStreamBatch_TranscodeEnabled(t *testing.T) {
@@ -685,7 +718,10 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 
 func TestEnqueueBatches_RequiresJobService(t *testing.T) {
 	ctx := context.Background()
-	mgr := NewManager(config.Config{TranscodeEnabled: true}, nil, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	mgr := NewManager(ManagerDeps{
+		Config: config.Config{TranscodeEnabled: true},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
 	id := uuid.New()
 
 	if _, err := mgr.EnqueuePostStreamBatch(ctx, id, "s1", "t"); err == nil {
@@ -702,6 +738,9 @@ func TestEnqueueBatches_RequiresJobService(t *testing.T) {
 	}
 	if _, err := mgr.EnqueueExtractLinksBatch(ctx, id, false, "u"); err == nil {
 		t.Error("expected error from EnqueueExtractLinksBatch when jobSvc is nil")
+	}
+	if _, err := mgr.EnqueueImportChatBatch(ctx, id, "u"); err == nil {
+		t.Error("expected error from EnqueueImportChatBatch when jobSvc is nil")
 	}
 }
 
@@ -742,7 +781,7 @@ func TestRegisterJobHandlers_TranscodeBatchExecutionOrder(t *testing.T) {
 		ReapInterval: time.Minute,
 	})
 	pool.AddLane("transcode", 1, jobs.TypeGenerateSprites, jobs.TypeTranscodeAV1)
-	mgr.jobSvc.Load().AttachPool(pool)
+	mgr.jobSvc.AttachPool(pool)
 
 	stubW := &stubTranscodeWorker{}
 	mgr.RegisterJobHandlers(pool, stubW)
@@ -786,14 +825,23 @@ func TestClassifyStitchError(t *testing.T) {
 	if !jobs.IsTransient(classifyStitchError(fmt.Errorf("wrapped: %w", ErrVODNotPublishedYet))) {
 		t.Error("expected ErrVODNotPublishedYet to be classified as transient")
 	}
-	if !jobs.IsPermanent(classifyStitchError(fmt.Errorf("load: %w", db.ErrNotFound))) {
-		t.Error("expected db.ErrNotFound to be classified as permanent")
+	permanentCases := []struct {
+		name string
+		err  error
+	}{
+		{"db.ErrNotFound", fmt.Errorf("load: %w", db.ErrNotFound)},
+		{"ErrArchiveNotFound", fmt.Errorf("stitch: %w", ErrArchiveNotFound)},
+		{"ErrH264Deleted", fmt.Errorf("%w: archive X", ErrH264Deleted)},
+		{"ErrMissingPDT", fmt.Errorf("%w: seq=0", ErrMissingPDT)},
+		{"ErrInvalidPDT", fmt.Errorf("%w: seq=0", ErrInvalidPDT)},
+		{"ErrNoTwitchIdentity", fmt.Errorf("%w: archive X", ErrNoTwitchIdentity)},
+		{"ErrEmptyH264Index", fmt.Errorf("%w: archive X", ErrEmptyH264Index)},
+		{"storage.ErrNotFound", fmt.Errorf("index: %w", storage.ErrNotFound)},
 	}
-	if !jobs.IsPermanent(classifyStitchError(errors.New("ingest: cannot stitch archive X because H.264 source segments were deleted at 2026-01-01T00:00:00Z"))) {
-		t.Error("expected deleted H.264 error to be classified as permanent")
-	}
-	if !jobs.IsPermanent(classifyStitchError(errors.New("ingest: live segment seq=0 (idx=0) is missing PDT timestamp"))) {
-		t.Error("expected missing PDT error to be classified as permanent")
+	for _, tc := range permanentCases {
+		if !jobs.IsPermanent(classifyStitchError(tc.err)) {
+			t.Errorf("expected %s to be classified as permanent", tc.name)
+		}
 	}
 	if jobs.IsPermanent(classifyStitchError(errors.New("temporary network timeout"))) {
 		t.Error("expected transient network error NOT to be classified as permanent")
@@ -844,13 +892,12 @@ func newTestPipelineManagerWithConfig(cfg config.Config) (*Manager, *mockJobRepo
 	svc := jobs.NewService(repo, bus)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	mgr := NewManager(
-		cfg,
-		nil, nil, nil, nil, nil,
-		logger,
-	)
-	mgr.SetEventBus(bus)
-	mgr.SetJobService(svc)
+	mgr := NewManager(ManagerDeps{
+		Config:     cfg,
+		EventBus:   bus,
+		JobService: svc,
+		Logger:     logger,
+	})
 	return mgr, repo, bus
 }
 
@@ -947,9 +994,9 @@ func TestEnqueueBackfillFollowUpBatch(t *testing.T) {
 		defer bus.Close()
 
 		archiveID := uuid.New()
-		batch, err := mgr.enqueueBackfillFollowUpBatch(ctx, archiveID, "admin")
+		batch, err := mgr.EnqueueBackfillPostProcessBatch(ctx, archiveID, "admin")
 		if err != nil {
-			t.Fatalf("enqueueBackfillFollowUpBatch failed: %v", err)
+			t.Fatalf("EnqueueBackfillPostProcessBatch failed: %v", err)
 		}
 		if batch == nil {
 			t.Fatal("expected non-nil batch")
@@ -984,9 +1031,9 @@ func TestEnqueueBackfillFollowUpBatch(t *testing.T) {
 		defer bus.Close()
 
 		archiveID := uuid.New()
-		batch, err := mgr.enqueueBackfillFollowUpBatch(ctx, archiveID, "")
+		batch, err := mgr.EnqueueBackfillPostProcessBatch(ctx, archiveID, "")
 		if err != nil {
-			t.Fatalf("enqueueBackfillFollowUpBatch failed: %v", err)
+			t.Fatalf("EnqueueBackfillPostProcessBatch failed: %v", err)
 		}
 		if batch == nil || batch.CreatedBy != "system" {
 			t.Fatalf("unexpected batch: %+v", batch)
@@ -1006,10 +1053,9 @@ func TestEnqueueExtractLinksBatch(t *testing.T) {
 	mgr, repo, bus := newTestPipelineManager(true)
 	defer bus.Close()
 
-	archiveID := uuid.New()
-	shortID := archiveID.String()[:8]
-
 	t.Run("just chatting default scan", func(t *testing.T) {
+		archiveID := uuid.New()
+		shortID := archiveID.String()[:8]
 		batch, err := mgr.EnqueueExtractLinksBatch(ctx, archiveID, false, "admin_user")
 		if err != nil {
 			t.Fatalf("EnqueueExtractLinksBatch failed: %v", err)
@@ -1049,6 +1095,8 @@ func TestEnqueueExtractLinksBatch(t *testing.T) {
 	})
 
 	t.Run("full VOD scan", func(t *testing.T) {
+		archiveID := uuid.New()
+		shortID := archiveID.String()[:8]
 		batch, err := mgr.EnqueueExtractLinksBatch(ctx, archiveID, true, "")
 		if err != nil {
 			t.Fatalf("EnqueueExtractLinksBatch(fullVOD=true) failed: %v", err)
@@ -1122,7 +1170,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 			ReapInterval: time.Minute,
 		})
 		pool.AddLane("links", 1, jobs.TypeExtractLinks)
-		mgr.jobSvc.Load().AttachPool(pool)
+		mgr.jobSvc.AttachPool(pool)
 
 		archiveID := uuid.New()
 		stubExt := &stubLinkExtractor{
@@ -1211,7 +1259,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 			ReapInterval: time.Minute,
 		})
 		pool.AddLane("links", 1, jobs.TypeExtractLinks)
-		mgr.jobSvc.Load().AttachPool(pool)
+		mgr.jobSvc.AttachPool(pool)
 
 		archiveID := uuid.New()
 		warningMsg := "0 YouTube links detected in 45m Just Chatting segment"
@@ -1274,7 +1322,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 			ReapInterval: time.Minute,
 		})
 		pool.AddLane("links", 1, jobs.TypeExtractLinks)
-		mgr.jobSvc.Load().AttachPool(pool)
+		mgr.jobSvc.AttachPool(pool)
 
 		archiveID := uuid.New()
 		stubExt := &stubLinkExtractor{
@@ -1323,19 +1371,268 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 }
 
 func TestClassifyExtractLinksError(t *testing.T) {
-	if !jobs.IsPermanent(classifyExtractLinksError(fmt.Errorf("links: load archive X: %w", db.ErrNotFound))) {
-		t.Error("expected db.ErrNotFound to be classified as permanent")
+	permanentCases := []struct {
+		name string
+		err  error
+	}{
+		{"db.ErrNotFound", fmt.Errorf("links: load archive X: %w", db.ErrNotFound)},
+		{"storage.ErrNotFound", fmt.Errorf("links: load segment index: %w", storage.ErrNotFound)},
+		{"links.ErrMissingDependency", fmt.Errorf("wrap: %w", links.ErrMissingDependency)},
+		{"links.ErrEmptySegmentIndex", fmt.Errorf("wrap: %w", links.ErrEmptySegmentIndex)},
+		{"links.ErrNoH264Segments", fmt.Errorf("wrap: %w", links.ErrNoH264Segments)},
+		{"links.ErrArchiveNotFound", fmt.Errorf("wrap: %w", links.ErrArchiveNotFound)},
+		{"links.ErrVisionNotConfigured", fmt.Errorf("wrap: %w", links.ErrVisionNotConfigured)},
 	}
-	if !jobs.IsPermanent(classifyExtractLinksError(errors.New("links: load segment index for archive X: The specified key does not exist."))) {
-		t.Error("expected missing segment index (does not exist) to be classified as permanent")
-	}
-	if !jobs.IsPermanent(classifyExtractLinksError(errors.New("links: load segment index for archive X: NoSuchKey"))) {
-		t.Error("expected missing segment index (NoSuchKey) to be classified as permanent")
-	}
-	if !jobs.IsPermanent(classifyExtractLinksError(errors.New("links: archive X has no indexed segments"))) {
-		t.Error("expected empty segment index error to be classified as permanent")
+	for _, tc := range permanentCases {
+		if !jobs.IsPermanent(classifyExtractLinksError(tc.err)) {
+			t.Errorf("expected %s to be classified as permanent", tc.name)
+		}
 	}
 	if jobs.IsPermanent(classifyExtractLinksError(errors.New("links: load segment index for archive X: dial tcp 127.0.0.1:9000: i/o timeout"))) {
 		t.Error("expected transient storage timeout NOT to be classified as permanent")
+	}
+}
+
+func TestEnqueueBatches_DedupActiveArchive(t *testing.T) {
+	ctx := context.Background()
+	mgr, _, bus := newTestPipelineManagerWithConfig(config.Config{
+		TranscodeEnabled:    true,
+		LinksExtractEnabled: true,
+	})
+	defer bus.Close()
+
+	t.Run("EnqueuePostStreamBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueuePostStreamBatch(ctx, id, "s1", "Stream 1"); err != nil {
+			t.Fatalf("first EnqueuePostStreamBatch: %v", err)
+		}
+		if _, err := mgr.EnqueuePostStreamBatch(ctx, id, "s1", "Stream 1"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueuePostStreamBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+
+	t.Run("EnqueueBackfillPostProcessBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueueBackfillPostProcessBatch(ctx, id, "admin"); err != nil {
+			t.Fatalf("first EnqueueBackfillPostProcessBatch: %v", err)
+		}
+		if _, err := mgr.EnqueueBackfillPostProcessBatch(ctx, id, "admin"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueueBackfillPostProcessBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+
+	t.Run("EnqueueStitchBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueueStitchBatch(ctx, id, "admin"); err != nil {
+			t.Fatalf("first EnqueueStitchBatch: %v", err)
+		}
+		if _, err := mgr.EnqueueStitchBatch(ctx, id, "admin"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueueStitchBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+
+	t.Run("EnqueueTranscodeBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueueTranscodeBatch(ctx, id, "admin"); err != nil {
+			t.Fatalf("first EnqueueTranscodeBatch: %v", err)
+		}
+		if _, err := mgr.EnqueueTranscodeBatch(ctx, id, "admin"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueueTranscodeBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+
+	t.Run("EnqueueExtractLinksBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueueExtractLinksBatch(ctx, id, false, "admin"); err != nil {
+			t.Fatalf("first EnqueueExtractLinksBatch: %v", err)
+		}
+		if _, err := mgr.EnqueueExtractLinksBatch(ctx, id, true, "admin"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueueExtractLinksBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+
+	t.Run("EnqueueImportChatBatch deduplicates active batch", func(t *testing.T) {
+		id := uuid.New()
+		if _, err := mgr.EnqueueImportChatBatch(ctx, id, "admin"); err != nil {
+			t.Fatalf("first EnqueueImportChatBatch: %v", err)
+		}
+		if _, err := mgr.EnqueueImportChatBatch(ctx, id, "admin"); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
+			t.Fatalf("second EnqueueImportChatBatch err = %v, want ErrBatchAlreadyActive", err)
+		}
+	})
+}
+
+type stubArchiveReader struct {
+	archives map[uuid.UUID]*db.Archive
+}
+
+func (s *stubArchiveReader) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {
+	if a, ok := s.archives[id]; ok {
+		cp := *a
+		return &cp, nil
+	}
+	return nil, db.ErrNotFound
+}
+
+type stubChatImporter struct {
+	mu          sync.Mutex
+	called      bool
+	archiveID   uuid.UUID
+	channel     string
+	broadcaster string
+	startedAt   time.Time
+	endedAt     time.Time
+	baseURL     string
+	manifestKey string
+	chunks      int
+	err         error
+}
+
+func (s *stubChatImporter) ImportFromJustLog(
+	_ context.Context,
+	archiveID uuid.UUID,
+	channel, broadcasterID string,
+	startedAt, endedAt time.Time,
+	baseURL string,
+) (string, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.called = true
+	s.archiveID = archiveID
+	s.channel = channel
+	s.broadcaster = broadcasterID
+	s.startedAt = startedAt
+	s.endedAt = endedAt
+	s.baseURL = baseURL
+	return s.manifestKey, s.chunks, s.err
+}
+
+func TestEnqueueImportChatBatch_AndHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := newMockJobRepo()
+	bus := events.NewBus()
+	defer bus.Close()
+	svc := jobs.NewService(repo, bus)
+
+	archiveID := uuid.New()
+	startedAt := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	endedAt := startedAt.Add(3 * time.Hour)
+
+	importer := &stubChatImporter{
+		manifestKey: fmt.Sprintf("archives/%s/chat/manifest.json", archiveID),
+		chunks:      36,
+	}
+	mgr := NewManager(ManagerDeps{
+		Config: config.Config{
+			TwitchChannelLogin:  "forsen",
+			TwitchBroadcasterID: "22484632",
+			JustLogBaseURL:      "https://logs.ivr.fi",
+		},
+		EventBus:     bus,
+		JobService:   svc,
+		ChatImporter: importer,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	mgr.archiveReader = &stubArchiveReader{
+		archives: map[uuid.UUID]*db.Archive{
+			archiveID: {
+				ID:         archiveID,
+				StartedAt:  startedAt,
+				EndedAt:    &endedAt,
+				DurationMS: int64((3 * time.Hour).Milliseconds()),
+			},
+		},
+	}
+
+	archiveEvCh := bus.Subscribe(ctx, events.TopicArchives)
+
+	pool := jobs.NewPool(repo, bus, slog.New(slog.NewTextHandler(io.Discard, nil)), jobs.PoolConfig{
+		PollInterval: 10 * time.Millisecond,
+		ReapInterval: time.Minute,
+	})
+	pool.AddLane("io_ingest", 1, jobs.TypeImportChat)
+	svc.AttachPool(pool)
+	mgr.RegisterJobHandlers(pool, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.Run(ctx)
+	}()
+
+	batch, err := mgr.EnqueueImportChatBatch(ctx, archiveID, "admin_user")
+	if err != nil {
+		t.Fatalf("EnqueueImportChatBatch failed: %v", err)
+	}
+	if batch.CreatedBy != "admin_user" {
+		t.Fatalf("created_by = %q, want admin_user", batch.CreatedBy)
+	}
+
+	var finalJob *jobs.Job
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch: %v", err)
+		}
+		if len(bJobs) == 1 && bJobs[0].Status == jobs.StatusCompleted {
+			finalJob = bJobs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if finalJob == nil {
+		t.Fatal("timed out waiting for import_chat job completion")
+	}
+	if finalJob.Progress == nil || finalJob.Progress.Pct != 100 {
+		t.Fatalf("final progress = %+v, want pct=100", finalJob.Progress)
+	}
+
+	importer.mu.Lock()
+	if !importer.called || importer.archiveID != archiveID || importer.channel != "forsen" || importer.broadcaster != "22484632" {
+		t.Fatalf("importer call mismatch: %+v", importer)
+	}
+	importer.mu.Unlock()
+
+	select {
+	case evt := <-archiveEvCh:
+		data, ok := evt.Data.(map[string]any)
+		if !ok || data["reason"] != "chat_imported" || data["chat_chunk_count"] != 36 {
+			t.Fatalf("unexpected ArchiveUpdated event: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ArchiveUpdated chat_imported event")
+	}
+
+	// Missing archive should fail permanently without retrying.
+	missingID := uuid.New()
+	missingBatch, err := mgr.EnqueueImportChatBatch(ctx, missingID, "admin_user")
+	if err != nil {
+		t.Fatalf("EnqueueImportChatBatch(missing): %v", err)
+	}
+	var failedJob *jobs.Job
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bJobs, _ := repo.ListJobsByBatch(ctx, missingBatch.ID)
+		if len(bJobs) == 1 && bJobs[0].Status == jobs.StatusFailed {
+			failedJob = bJobs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if failedJob == nil {
+		t.Fatal("timed out waiting for missing archive import_chat failure")
+	}
+	if failedJob.ErrorClass == nil || *failedJob.ErrorClass != jobs.ErrClassPermanent {
+		t.Fatalf("error_class = %v, want permanent", failedJob.ErrorClass)
+	}
+	if failedJob.Attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", failedJob.Attempts)
 	}
 }

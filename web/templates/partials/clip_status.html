@@ -10,9 +10,9 @@
 {{- else if .Job -}}
 <div id="clip-status-card"
      class="clip-status-card is-{{.Job.Status}}"
+     data-clip-id="{{.Job.ID}}"
+     data-clip-status="{{.Job.Status}}"
      {{- if or (eq .Job.Status "queued") (eq .Job.Status "running") }}
-     hx-ext="sse"
-     sse-connect="/sse?topic=clips&amp;clip_id={{.Job.ID}}"
      hx-get="/clips/{{.Job.ID}}"
      hx-trigger="sse:clip.status_changed"
      hx-swap="outerHTML"
@@ -36,7 +36,7 @@
     <span class="clip-status-title">Clip export failed</span>
     {{- end -}}
     <span class="badge {{if eq .Job.Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">
-      {{if eq .Job.Mode "h264"}}Exact H.264{{else}}Fast Copy{{end}}
+      {{if eq .Job.Mode "h264"}}Universal H.264{{else}}Instant Copy{{end}}
     </span>
   </div>
 
@@ -58,7 +58,7 @@
       </svg>
       Download MP4 ({{formatBytes .Job.FileSizeBytes}})
     </a>
-    <span class="clip-expiry">Expires {{formatDateTime .Job.ExpiresAt}}</span>
+    <span class="clip-expiry">Expires <time datetime="{{.Job.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .Job.ExpiresAt}}</time></span>
   </div>
   {{- else if and (eq .Job.Status "failed") .Job.ErrorMessage -}}
   <p class="clip-status-msg">{{.Job.ErrorMessage}}</p>

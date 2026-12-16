@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,8 +14,10 @@ import (
 )
 
 const (
-	liveSegmentQueueCap = 6
-	liveOpTimeout       = 20 * time.Second
+	liveSegmentQueueCap    = 6
+	liveOpTimeout          = 20 * time.Second
+	liveDrainTimeoutFast   = 5 * time.Second
+	liveDrainTimeoutFinish = 20 * time.Second
 )
 
 type liveQueueItem struct {
@@ -49,11 +52,16 @@ type LiveSession struct {
 	metaCache         map[string]*VideoMeta
 	extractStripFn    func(ctx context.Context, tsBytes []byte, layout StripLayout) ([]byte, error)
 
-	queue chan liveQueueItem
-	wg    sync.WaitGroup
+	queue     chan liveQueueItem
+	runCtx    context.Context
+	cancelRun context.CancelFunc
+	wg        sync.WaitGroup
 
-	stateMu        sync.Mutex
-	inJustChatting bool
+	drainTimeoutFast   time.Duration
+	drainTimeoutFinish time.Duration
+
+	stateMu        sync.RWMutex
+	inJustChatting atomic.Bool
 	closed         bool
 
 	persistMu     sync.Mutex
@@ -65,10 +73,10 @@ type LiveSession struct {
 // Call OnSegment for each committed 2s MPEG-TS segment and Close when recording ends.
 func (e *Extractor) StartLiveSession(archiveID uuid.UUID, frameW, frameH int) (*LiveSession, error) {
 	if e == nil {
-		return nil, fmt.Errorf("links: extractor is nil")
+		return nil, fmt.Errorf("%w: extractor is nil", ErrMissingDependency)
 	}
 	if e.Vision == nil {
-		return nil, fmt.Errorf("links: vision extractor is nil")
+		return nil, ErrVisionNotConfigured
 	}
 	var linkStore LiveLinkStore
 	if e.store != nil {
@@ -84,13 +92,13 @@ func (e *Extractor) startLiveSessionWithStore(
 	extractStripFn func(ctx context.Context, tsBytes []byte, layout StripLayout) ([]byte, error),
 ) (*LiveSession, error) {
 	if e == nil {
-		return nil, fmt.Errorf("links: extractor is nil")
+		return nil, fmt.Errorf("%w: extractor is nil", ErrMissingDependency)
 	}
 	if e.Vision == nil {
-		return nil, fmt.Errorf("links: vision extractor is nil")
+		return nil, ErrVisionNotConfigured
 	}
 
-	layout := NewStripLayout(frameW, frameH)
+	layout := e.stripLayout(frameW, frameH)
 	minPresenceMS, hideMergeWindowMS := e.coalesceParams()
 	if extractStripFn == nil {
 		ffmpegBin := e.ffmpegBin()
@@ -99,17 +107,23 @@ func (e *Extractor) startLiveSessionWithStore(
 		}
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.Background())
+
 	s := &LiveSession{
-		extractor:         e,
-		store:             linkStore,
-		archiveID:         archiveID,
-		layout:            layout,
-		tracker:           NewStripTracker(layout, e.Vision, e.logger),
-		coalescer:         NewSpanCoalescer(minPresenceMS, hideMergeWindowMS),
-		hideMergeWindowMS: hideMergeWindowMS,
-		metaCache:         make(map[string]*VideoMeta),
-		extractStripFn:    extractStripFn,
-		queue:             make(chan liveQueueItem, liveSegmentQueueCap),
+		extractor:          e,
+		store:              linkStore,
+		archiveID:          archiveID,
+		layout:             layout,
+		tracker:            NewStripTracker(layout, e.Vision, e.logger),
+		coalescer:          NewSpanCoalescer(minPresenceMS, hideMergeWindowMS),
+		hideMergeWindowMS:  hideMergeWindowMS,
+		metaCache:          make(map[string]*VideoMeta),
+		extractStripFn:     extractStripFn,
+		queue:              make(chan liveQueueItem, liveSegmentQueueCap),
+		runCtx:             runCtx,
+		cancelRun:          cancelRun,
+		drainTimeoutFast:   liveDrainTimeoutFast,
+		drainTimeoutFinish: liveDrainTimeoutFinish,
 	}
 
 	// Pre-load the most recent auto link when resuming an existing live archive so
@@ -148,15 +162,18 @@ func (s *LiveSession) OnSegment(offsetMS int64, _ int64, tsBytes []byte, gameNam
 
 	justChatting := isJustChattingGame(gameName)
 
-	s.stateMu.Lock()
+	// Hold RLock across both the closed check and the non-blocking channel send so
+	// Close(finalize) holding exclusive Lock can never close s.queue concurrently
+	// with a send (preventing send-on-closed-channel panics). Safe because default
+	// guarantees the select never blocks.
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+
 	if s.closed {
-		s.stateMu.Unlock()
 		return
 	}
-	wasJustChatting := s.inJustChatting
-	s.inJustChatting = justChatting
-	s.stateMu.Unlock()
 
+	wasJustChatting := s.inJustChatting.Swap(justChatting)
 	if !justChatting {
 		if wasJustChatting {
 			// Streamer switched out of Just Chatting: flush any open link immediately.
@@ -187,8 +204,9 @@ func (s *LiveSession) OnSegment(offsetMS int64, _ int64, tsBytes []byte, gameNam
 	}
 }
 
-// Close stops the background worker, drains queued segments, and optionally flushes the
-// final open link span (true when broadcast finalized, false on restart checkpoint).
+// Close stops the background worker, drains queued segments within a bounded timeout,
+// and optionally flushes the final open link span (true when broadcast finalized,
+// false on restart checkpoint).
 func (s *LiveSession) Close(finalize bool) {
 	if s == nil {
 		return
@@ -200,12 +218,47 @@ func (s *LiveSession) Close(finalize bool) {
 		return
 	}
 	s.closed = true
+	close(s.queue)
 	s.stateMu.Unlock()
 
-	close(s.queue)
-	s.wg.Wait()
+	drainTimeout := s.drainTimeoutFinish
+	if drainTimeout <= 0 {
+		drainTimeout = liveDrainTimeoutFinish
+	}
+	if !finalize {
+		s.cancelRun()
+		drainTimeout = s.drainTimeoutFast
+		if drainTimeout <= 0 {
+			drainTimeout = liveDrainTimeoutFast
+		}
+	}
 
-	if finalize {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+
+	timedOut := false
+	select {
+	case <-done:
+	case <-timer.C:
+		timedOut = true
+		s.cancelRun()
+		s.extractor.logger.Warn("live links session drain timed out; cancelling worker",
+			"archive_id", s.archiveID,
+			"finalize", finalize,
+			"timeout", drainTimeout,
+		)
+		<-done
+	}
+
+	s.cancelRun()
+
+	if finalize && !timedOut {
 		if seg := s.coalescer.Flush(); seg != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), liveOpTimeout)
 			s.persistFinalizedSegment(ctx, *seg)
@@ -218,7 +271,10 @@ func (s *LiveSession) run() {
 	defer s.wg.Done()
 
 	for item := range s.queue {
-		ctx, cancel := context.WithTimeout(context.Background(), liveOpTimeout)
+		if s.runCtx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.runCtx, liveOpTimeout)
 		if item.flushSpan {
 			if seg := s.coalescer.Flush(); seg != nil {
 				s.persistFinalizedSegment(ctx, *seg)
@@ -278,14 +334,8 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 		prev.YouTubeID != "" &&
 		prev.YouTubeID == resolved.YouTubeID &&
 		resolved.StartMS-prev.EndMS <= s.hideMergeWindowMS {
-		newEndMS := resolved.EndMS
-		if prev.EndMS > newEndMS {
-			newEndMS = prev.EndMS
-		}
-		newWatchedMS := newEndMS - prev.StartMS
-		if newWatchedMS < 0 {
-			newWatchedMS = 0
-		}
+		newEndMS := max(resolved.EndMS, prev.EndMS)
+		newWatchedMS := max(int64(0), newEndMS-prev.StartMS)
 		updated, err := s.store.UpdateArchiveLinkSpan(ctx, prev.ID, newEndMS, newWatchedMS, resolved.YTStartSec)
 		if err != nil {
 			s.extractor.logger.Warn("live links failed to extend existing archive link",

@@ -10,7 +10,7 @@
       {{range .RecentClips}}
       <li class="mini-clip-item">
         <span class="tabular-nums">{{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}</span>
-        <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{.Mode}}</span>
+        <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{if eq .Mode "h264"}}Universal H.264{{else}}Instant Copy{{end}}</span>
         {{if eq .Status "ready"}}
         <a class="btn btn-secondary btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
         {{else}}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,15 +15,102 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
+const (
+	defaultSSEGlobalLimit = 500
+	defaultSSEUserLimit   = 16
+	defaultSSEIPLimit     = 12
+)
+
 var sseKeepaliveInterval = 15 * time.Second
+
+type sseDelivery struct {
+	topic string
+	evt   events.Event
+}
+
+// sseConnLimiter caps concurrent SSE streams globally, per authenticated user, and per unauthenticated IP.
+type sseConnLimiter struct {
+	mu          sync.Mutex
+	globalMax   int
+	userMax     int
+	ipMax       int
+	globalCount int
+	byUser      map[string]int
+	byIP        map[string]int
+}
+
+func newSSEConnLimiter(globalMax, userMax, ipMax int) *sseConnLimiter {
+	return &sseConnLimiter{
+		globalMax: globalMax,
+		userMax:   userMax,
+		ipMax:     ipMax,
+		byUser:    make(map[string]int),
+		byIP:      make(map[string]int),
+	}
+}
+
+func (l *sseConnLimiter) Acquire(userID, clientIP string) (release func(), ok bool) {
+	if l == nil {
+		return func() {}, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.globalMax > 0 && l.globalCount >= l.globalMax {
+		return nil, false
+	}
+	if userID != "" {
+		if l.userMax > 0 && l.byUser[userID] >= l.userMax {
+			return nil, false
+		}
+		l.byUser[userID]++
+	} else if clientIP != "" {
+		if l.ipMax > 0 && l.byIP[clientIP] >= l.ipMax {
+			return nil, false
+		}
+		l.byIP[clientIP]++
+	}
+	l.globalCount++
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.globalCount--
+			if userID != "" {
+				l.byUser[userID]--
+				if l.byUser[userID] <= 0 {
+					delete(l.byUser, userID)
+				}
+			} else if clientIP != "" {
+				l.byIP[clientIP]--
+				if l.byIP[clientIP] <= 0 {
+					delete(l.byIP, clientIP)
+				}
+			}
+		})
+	}, true
+}
 
 func isValidSSETopic(topic string) bool {
 	switch topic {
-	case events.TopicJobs, events.TopicLive, events.TopicClips, events.TopicArchives, events.TopicLinks, events.TopicChat:
+	case events.TopicJobs,
+		events.TopicLive,
+		events.TopicClips,
+		events.TopicArchives,
+		events.TopicLinks,
+		events.TopicChat,
+		events.TopicMetrics,
+		events.TopicPermissions:
 		return true
 	default:
 		return false
 	}
+}
+
+func isAdminSSETopic(topic string) bool {
+	return topic == events.TopicJobs || topic == events.TopicPermissions
 }
 
 // parseSSETopics parses a comma-separated list of valid, deduplicated SSE topics.
@@ -52,27 +140,52 @@ func parseSSETopics(raw string) ([]string, bool) {
 	return topics, true
 }
 
-func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	user := s.currentUser(r)
-	if user == nil {
-		http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
-		return
+func clientIPFromRequest(r *http.Request) string {
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		return realIP
 	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
 
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	topics, ok := parseSSETopics(r.URL.Query().Get("topic"))
 	if !ok {
 		http.Error(w, "Invalid or missing SSE topic", http.StatusBadRequest)
 		return
 	}
 
+	hasAdminTopic := false
+	subscribedPermissions := false
 	for _, t := range topics {
-		if t == events.TopicJobs && !user.HasAdmin() {
-			http.Error(w, "Forbidden: admin access required for jobs stream", http.StatusForbidden)
-			return
+		if isAdminSSETopic(t) {
+			hasAdminTopic = true
+		}
+		if t == events.TopicPermissions {
+			subscribedPermissions = true
 		}
 	}
 
-	bus := s.getEventBus()
+	var user *SessionUser
+	if hasAdminTopic {
+		// Admin topics hydrate live roles from PostgreSQL.
+		user = s.currentUser(r)
+		if user == nil {
+			http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
+			return
+		}
+		if !user.HasAdmin() {
+			http.Error(w, "Forbidden: admin access required for requested stream", http.StatusForbidden)
+			return
+		}
+	} else {
+		// Public topics verify the HMAC session cookie in memory only (zero DB queries).
+		user = s.verifySessionCookie(r)
+	}
+
+	bus := s.eventBus
 	if bus == nil {
 		http.Error(w, "Event stream unavailable", http.StatusServiceUnavailable)
 		return
@@ -95,21 +208,35 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var limitUserID, limitIP string
+	if user != nil {
+		limitUserID = user.TwitchID
+	} else {
+		limitIP = clientIPFromRequest(r)
+	}
+	releaseConn, allowed := s.sseLimiter.Acquire(limitUserID, limitIP)
+	if !allowed {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "Too many concurrent event streams", http.StatusTooManyRequests)
+		return
+	}
+	defer releaseConn()
+
 	ctx := r.Context()
 	for _, t := range topics {
 		metrics.SSEActiveClients.WithLabelValues(t).Inc()
 		defer metrics.SSEActiveClients.WithLabelValues(t).Dec()
 	}
 
-	var ch <-chan events.Event
-	if len(topics) == 1 {
-		ch = bus.Subscribe(ctx, topics[0])
-	} else {
-		ch = subscribeMultiTopics(ctx, bus, topics)
+	subTopics := topics
+	if hasAdminTopic && !subscribedPermissions {
+		subTopics = append(append([]string(nil), topics...), events.TopicPermissions)
 	}
+	ch := subscribeTopics(ctx, bus, subTopics)
 
 	rc := http.NewResponseController(w)
-	// Disable any server WriteTimeout on long-lived SSE streams where supported.
+	// Disable server deadlines on long-lived SSE streams where supported.
+	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -135,15 +262,27 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flushSSE(w, rc)
-		case evt, ok := <-ch:
+		case msg, ok := <-ch:
 			if !ok {
 				return
 			}
+			evt := msg.evt
 
-			if evt.UserID != "" && !strings.EqualFold(evt.UserID, user.Login) {
-				continue
+			if hasAdminTopic && msg.topic == events.TopicPermissions {
+				if s.shouldDisconnectAdminOnPermissionChange(ctx, user, evt) {
+					return
+				}
+				if !subscribedPermissions {
+					continue
+				}
 			}
-			if !matchScope(scope, evt.Scope) {
+
+			if evt.UserID != "" {
+				if user == nil || !strings.EqualFold(evt.UserID, user.Login) {
+					continue
+				}
+			}
+			if !matchScope(msg.topic, scope, evt.Scope) {
 				continue
 			}
 			dataBytes, err := marshalSSEData(evt.Data)
@@ -159,17 +298,37 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func subscribeMultiTopics(ctx context.Context, bus *events.Bus, topics []string) <-chan events.Event {
-	merged := make(chan events.Event, 64)
+func (s *Server) shouldDisconnectAdminOnPermissionChange(ctx context.Context, user *SessionUser, evt events.Event) bool {
+	if user == nil || s.db == nil {
+		return false
+	}
+	targetID := ""
+	if evt.Scope != nil {
+		targetID = strings.TrimSpace(evt.Scope["user_id"])
+	}
+	if targetID != "" && targetID != user.TwitchID {
+		return false
+	}
+	_, isAdmin, err := s.db.GetUserRoles(ctx, user.TwitchID)
+	if err != nil {
+		s.logger.Warn("sse re-verify admin role failed", "twitch_id", user.TwitchID, "error", err)
+		return false
+	}
+	return !isAdmin
+}
+
+func subscribeTopics(ctx context.Context, bus *events.Bus, topics []string) <-chan sseDelivery {
+	merged := make(chan sseDelivery, 64)
 	var wg sync.WaitGroup
 	for _, topic := range topics {
-		sub := bus.Subscribe(ctx, topic)
+		t := topic
+		sub := bus.Subscribe(ctx, t)
 		wg.Add(1)
 		go func(src <-chan events.Event) {
 			defer wg.Done()
 			for evt := range src {
 				select {
-				case merged <- evt:
+				case merged <- sseDelivery{topic: t, evt: evt}:
 				case <-ctx.Done():
 					return
 				}
@@ -183,11 +342,32 @@ func subscribeMultiTopics(ctx context.Context, bus *events.Bus, topics []string)
 	return merged
 }
 
-func matchScope(reqScope, evtScope map[string]string) bool {
+func scopeKeyAppliesToTopic(topic, key string) bool {
+	switch key {
+	case "batch_id":
+		return topic == events.TopicJobs
+	case "clip_id":
+		return topic == events.TopicClips
+	case "archive_id":
+		switch topic {
+		case events.TopicArchives, events.TopicLinks, events.TopicClips, events.TopicChat:
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func matchScope(eventTopic string, reqScope, evtScope map[string]string) bool {
 	if len(reqScope) == 0 {
 		return true
 	}
 	for k, want := range reqScope {
+		if !scopeKeyAppliesToTopic(eventTopic, k) {
+			continue
+		}
 		got, ok := evtScope[k]
 		if !ok || got != want {
 			return false

@@ -166,7 +166,7 @@ func TestBusCloseIdempotentAndClosesSubscribers(t *testing.T) {
 
 func TestBusConcurrentPublishSubscribeUnsubscribeClose(t *testing.T) {
 	bus := NewBusWithBuffer(16)
-	topics := []string{TopicJobs, TopicLive, TopicClips, TopicArchives}
+	topics := []string{TopicJobs, TopicLive, TopicClips, TopicArchives, TopicPermissions}
 
 	var wg sync.WaitGroup
 
@@ -214,4 +214,35 @@ func TestBusConcurrentPublishSubscribeUnsubscribeClose(t *testing.T) {
 
 	wg.Wait()
 	bus.Close()
+}
+
+func TestBusPermissionsTopic(t *testing.T) {
+	bus := NewBus()
+	defer bus.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	permCh := bus.Subscribe(ctx, TopicPermissions)
+	jobsCh := bus.Subscribe(ctx, TopicJobs)
+
+	bus.Publish(TopicPermissions, Event{
+		Type: PermissionsUpdated,
+		Data: map[string]string{"role": "mod"},
+	})
+
+	select {
+	case got := <-permCh:
+		if got.Type != PermissionsUpdated {
+			t.Fatalf("got event type %q, want %q", got.Type, PermissionsUpdated)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for permissions event")
+	}
+
+	select {
+	case unexpected := <-jobsCh:
+		t.Fatalf("jobs subscriber received permissions event: %+v", unexpected)
+	default:
+	}
 }

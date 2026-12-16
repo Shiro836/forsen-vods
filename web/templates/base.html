@@ -4,8 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <script>try{var s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){}</script>
+  <script src="/static/js/theme_init.js?v={{.AssetVersion}}"></script>
   <title>{{block "title" .}}BAJ VODS{{end}}</title>
+  {{block "meta_tags" .}}
+  <meta property="og:site_name" content="BAJ VODS">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#9147ff">
+  {{end}}
   <link rel="icon" type="image/png" href="/static/img/logo.png?v={{.AssetVersion}}">
   <link rel="apple-touch-icon" href="/static/img/logo.png?v={{.AssetVersion}}">
   <link rel="stylesheet" href="/static/style.css?v={{.AssetVersion}}">
@@ -13,6 +18,8 @@
   <script defer src="/static/vendor/htmx.min.js?v={{.AssetVersion}}"></script>
   <script defer src="/static/vendor/htmx-ext-sse.js?v={{.AssetVersion}}"></script>
   <script defer src="/static/js/sse.js?v={{.AssetVersion}}"></script>
+  <script defer src="/static/js/time_local.js?v={{.AssetVersion}}"></script>
+  <script defer src="/static/js/poster_fallback.js?v={{.AssetVersion}}"></script>
   {{block "head_extra" .}}{{end}}
 </head>
 <body class="{{block "body_class" .}}{{end}}" data-layout="{{block "layout_mode" .}}sidebar{{end}}">
@@ -66,7 +73,6 @@
   </header>
 
   {{block "shell" .}}
-  {{if .User}}
   <div id="content" class="app-shell">
     <div class="app-shell-inner">
       <nav id="tabs" class="side-tabs" aria-label="Primary">
@@ -79,46 +85,39 @@
         <div class="side-tab-item">
           <a class="side-tab{{if eq .ActiveNav "clips"}} tab-active{{end}}" href="/clips"{{if eq .ActiveNav "clips"}} aria-current="page"{{end}}>Clips</a>
         </div>
-        <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
-        </div>
-        {{if .User.IsMod}}
+        {{if and .User (or .User.IsMod .User.IsAdmin)}}
         <div class="side-tabs-section">
+          <div class="side-tab-item">
+            <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
+          </div>
+          {{if .User.IsMod}}
           <div class="side-tab-item">
             <a class="side-tab{{if eq .ActiveNav "mod"}} tab-active{{end}}" href="/mod"{{if eq .ActiveNav "mod"}} aria-current="page"{{end}}>Mod Page</a>
           </div>
-        </div>
-        {{end}}
-        {{if .User.IsAdmin}}
-        <div class="side-tabs-section">
+          {{end}}
+          {{if .User.IsAdmin}}
           <div class="side-tab-item">
             <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
           </div>
+          {{end}}
         </div>
         {{end}}
       </nav>
 
-      <main id="main-content" class="tab-content">
+      <main id="main-content"
+            class="tab-content"
+            hx-ext="sse"
+            sse-connect="{{block "sse_url" .}}/sse?topic=live{{end}}"{{block "main_attrs" .}}{{end}}>
         <div id="live-banner-slot"
-             hx-ext="sse"
-             sse-connect="/sse?topic=live"
              hx-get="/partials/live-banner"
-             hx-trigger="load, sse:live.state_changed, sse:live.telemetry"
-             hx-swap="innerHTML"
-             aria-live="polite">
+             hx-trigger="sse:live.state_changed, sse:live.telemetry delay:250ms"
+             hx-swap="innerHTML">
           {{if and .Live (ne .Live.State "idle")}}{{template "live_banner" .Live}}{{end}}
         </div>
         {{block "content" .}}{{end}}
       </main>
     </div>
   </div>
-  {{else}}
-  <div id="content" class="unauth-content-wrap">
-    <main id="main-content" class="{{block "unauth_shell_class" .}}centered-shell{{end}}">
-      {{block "content" .}}{{end}}
-    </main>
-  </div>
-  {{end}}
   {{end}}
 
   {{block "scripts_extra" .}}{{end}}

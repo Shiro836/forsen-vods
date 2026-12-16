@@ -1,5 +1,7 @@
 {{define "title"}}Admin Page &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-admin{{end}}
+{{define "sse_url"}}/sse?topic=jobs,archives,links,clips,live,permissions{{end}}
+{{define "main_attrs"}} data-sse-job-progress="true"{{end}}
 
 {{define "content"}}
 <div class="page-head">
@@ -12,10 +14,7 @@
 
   <div id="sse-live-status" class="sr-only" role="status" aria-live="polite"></div>
 
-  <div id="admin-jobs-sse"
-       hx-ext="sse"
-       sse-connect="/sse?topic=jobs,archives,links,clips,live"
-       data-sse-job-progress="true">
+  <div id="admin-jobs-sse">
     {{template "admin_permissions" .Permissions}}
 
     <div class="admin-actions-grid">
@@ -69,8 +68,103 @@
       </section>
     </div>
 
+    <section id="admin-archive-manage-panel" class="panel" aria-labelledby="manage-archive-heading">
+      <div class="panel-head">
+        <h2 id="manage-archive-heading" class="panel-title">Manage Archive</h2>
+        <a id="manage-archive-view-link" class="btn btn-secondary btn-sm" href="#" hidden>Open VOD &rarr;</a>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label class="label" for="manage-archive-search">Search Archives</label>
+          <input id="manage-archive-search"
+                 class="input"
+                 type="search"
+                 name="q"
+                 placeholder="Filter by title or date..."
+                 hx-get="/mod/partials/archive-options"
+                 hx-trigger="input changed delay:250ms, search"
+                 hx-target="#manage-archive-id"
+                 hx-swap="innerHTML">
+        </div>
+        <div class="form-group">
+          <label class="label" for="manage-archive-id">Selected Archive</label>
+          <select id="manage-archive-id" class="select" name="archive_id">
+            <option value="">Select an archive&hellip;</option>
+            {{range .RecentArchives}}
+            <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>
+            {{end}}
+          </select>
+        </div>
+      </div>
+
+      <form id="admin-archive-title-form"
+            class="admin-form admin-archive-title-form"
+            action="#"
+            method="POST"
+            hx-post=""
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="label" for="manage-archive-title">Update Archive Title</label>
+            <input id="manage-archive-title" class="input" type="text" name="title" maxlength="200" placeholder="New broadcast title..." disabled required>
+          </div>
+          <div class="form-group form-group-btn">
+            <button id="btn-manage-archive-title" type="submit" class="btn btn-secondary" disabled>Save Title</button>
+          </div>
+        </div>
+      </form>
+
+      <div class="admin-archive-actions-row">
+        <button id="btn-manage-import-chat"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                hx-post=""
+                hx-target="#admin-archive-manage-result"
+                hx-swap="innerHTML"
+                disabled>
+          Re-import Chat
+        </button>
+        <button id="btn-manage-extract-links"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                hx-post=""
+                hx-target="#admin-archive-manage-result"
+                hx-swap="innerHTML"
+                disabled>
+          Re-scan Links
+        </button>
+        <button id="btn-manage-extract-links-full"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                hx-post=""
+                hx-vals='{"full_vod":"1"}'
+                hx-target="#admin-archive-manage-result"
+                hx-swap="innerHTML"
+                disabled>
+          Full VOD Link Scan
+        </button>
+        <button id="btn-manage-delete-archive"
+                type="button"
+                class="btn btn-danger-ghost btn-sm"
+                hx-post=""
+                hx-target="#admin-archive-manage-result"
+                hx-swap="innerHTML"
+                hx-confirm="Permanently delete this archive and all its media files from storage? This cannot be undone."
+                disabled>
+          Delete Archive
+        </button>
+      </div>
+      <div id="admin-archive-manage-result"></div>
+    </section>
+
     {{template "admin_batches" .BatchesView}}
 
     {{template "admin_failed_archives" .}}
   </div>
+{{end}}
+
+{{define "scripts_extra"}}
+<script defer src="/static/js/admin_archives.js?v={{.AssetVersion}}"></script>
 {{end}}

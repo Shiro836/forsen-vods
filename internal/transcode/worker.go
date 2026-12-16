@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -23,16 +23,29 @@ const (
 	maxErrorMessageLen = 2000
 )
 
+// workerStore defines the narrow DB persistence methods required by Worker,
+// satisfied by *db.Store and cleanly mockable in unit tests.
+type workerStore interface {
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
+	UpdateArchiveThumbs(ctx context.Context, id uuid.UUID, thumbsVTTKey string) error
+	MarkArchiveTranscoding(ctx context.Context, id uuid.UUID) error
+	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
+	MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg string) error
+	PromoteAV1(ctx context.Context, params db.PromoteAV1Params) error
+}
+
 // Worker executes post-stream WebP sprite generation and chapter-adaptive AV1 transcoding
 // invoked by the unified DAG job pool and the `forsen-vods transcode` CLI command.
 type Worker struct {
-	cfg      config.Config
-	store    *db.Store
-	storage  *storage.Client
-	quota    *storage.QuotaGuard
-	logger   *slog.Logger
-	running  atomic.Int32
-	eventBus atomic.Pointer[events.Bus]
+	cfg           config.Config
+	store         workerStore
+	storage       *storage.Client
+	quota         *storage.QuotaGuard
+	logger        *slog.Logger
+	running       atomic.Int32
+	eventBus      atomic.Pointer[events.Bus]
+	attemptInfoFn func(context.Context) (jobs.AttemptInfo, bool)
 }
 
 // NewWorker constructs a transcode Worker with all required dependencies.
@@ -46,12 +59,17 @@ func NewWorker(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var ws workerStore
+	if store != nil {
+		ws = store
+	}
 	return &Worker{
-		cfg:     cfg,
-		store:   store,
-		storage: storageClient,
-		quota:   quota,
-		logger:  logger.With("component", "transcode"),
+		cfg:           cfg,
+		store:         ws,
+		storage:       storageClient,
+		quota:         quota,
+		logger:        logger.With("component", "transcode"),
+		attemptInfoFn: jobs.AttemptInfoFromContext,
 	}
 }
 
@@ -83,8 +101,8 @@ func (w *Worker) RunningCount() int {
 }
 
 // RunSpritesJob is the DAG job entrypoint for generating hover-scrubbing WebP sprite
-// sheets and thumbs.vtt for an archive. It is idempotent when sprites already exist,
-// reports live sheet progress through jobs.HeartbeatFromContext, and emits
+// sheets, poster.webp, and thumbs.vtt for an archive. It is idempotent when sprites already
+// exist, reports live sheet progress through jobs.HeartbeatFromContext, and emits
 // events.ArchiveUpdated on completion.
 func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 	hb, hasHB := jobs.HeartbeatFromContext(ctx)
@@ -92,12 +110,7 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 		if !hasHB {
 			return
 		}
-		if pct < 0 {
-			pct = 0
-		}
-		if pct > 100 {
-			pct = 100
-		}
+		pct = max(0, min(100, pct))
 		if err := hb(&jobs.JobProgress{
 			Current: current,
 			Total:   total,
@@ -123,15 +136,15 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 
 	segIdxKey := sourceSegmentIndexKey(archive)
 	if segIdxKey == "" {
-		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s has no source segment_index_key", archive.ID))
+		return jobs.NewPermanentError(fmt.Errorf("%w: archive %s", ErrMissingSegmentIndexKey, archive.ID))
 	}
 
 	segIdx, err := w.storage.GetSegmentIndex(ctx, segIdxKey)
 	if err != nil {
-		return fmt.Errorf("transcode: load segment index %q: %w", segIdxKey, err)
+		return classifyTranscodeError(fmt.Errorf("transcode: load segment index %q: %w", segIdxKey, err))
 	}
 	if segIdx == nil || len(segIdx.Segments) == 0 {
-		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s has empty segment index", archive.ID))
+		return jobs.NewPermanentError(fmt.Errorf("%w: archive %s", ErrEmptySegmentIndex, archive.ID))
 	}
 
 	w.running.Add(1)
@@ -144,10 +157,7 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 		}
 		pct := 0
 		if total > 0 {
-			pct = (done * 100) / total
-		}
-		if pct > 99 {
-			pct = 99
+			pct = min(99, (done*100)/total)
 		}
 		reportHB(done, total, pct, msg)
 	})
@@ -158,10 +168,7 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 		return classifyTranscodeError(err)
 	}
 
-	totalSheets := int(lastTotal.Load())
-	if totalSheets <= 0 {
-		totalSheets = 1
-	}
+	totalSheets := max(1, int(lastTotal.Load()))
 	reportHB(totalSheets, totalSheets, 100, "Hover sprites ready")
 	w.publishArchiveUpdated(archiveID, map[string]any{
 		"thumbs_vtt_key": vttKey,
@@ -180,12 +187,7 @@ func (w *Worker) RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) er
 		if !hasHB {
 			return
 		}
-		if pct < 0 {
-			pct = 0
-		}
-		if pct > 100 {
-			pct = 100
-		}
+		pct = max(0, min(100, pct))
 		if err := hb(&jobs.JobProgress{
 			Current: current,
 			Total:   total,
@@ -215,20 +217,20 @@ func (w *Worker) RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) er
 		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s H.264 source segments were deleted", archiveID))
 	}
 	if archive.Height < MinArchivalHeight {
-		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s violates 1080p source invariant (height=%d)", archiveID, archive.Height))
+		return jobs.NewPermanentError(fmt.Errorf("%w: archive %s (height=%d)", ErrResolutionInvariant, archiveID, archive.Height))
 	}
 
 	segIdxKey := sourceSegmentIndexKey(archive)
 	if segIdxKey == "" {
-		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s has no source segment_index_key", archive.ID))
+		return jobs.NewPermanentError(fmt.Errorf("%w: archive %s", ErrMissingSegmentIndexKey, archive.ID))
 	}
 
 	segIdx, err := w.storage.GetSegmentIndex(ctx, segIdxKey)
 	if err != nil {
-		return fmt.Errorf("transcode: load segment index %q: %w", segIdxKey, err)
+		return classifyTranscodeError(fmt.Errorf("transcode: load segment index %q: %w", segIdxKey, err))
 	}
 	if segIdx == nil || len(segIdx.Segments) == 0 {
-		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s has empty segment index", archive.ID))
+		return jobs.NewPermanentError(fmt.Errorf("%w: archive %s", ErrEmptySegmentIndex, archive.ID))
 	}
 
 	chapters, err := w.store.ListChapters(ctx, archive.ID)
@@ -248,14 +250,37 @@ func (w *Worker) RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) er
 	defer w.running.Add(-1)
 
 	if err := w.TranscodeArchiveAV1(ctx, archive, segIdx, chapters); err != nil {
-		if ctx.Err() != nil {
-			w.resetInterruptedArchive(archive.ID)
-			return ctx.Err()
-		}
-		w.markArchiveFailed(archive.ID, err)
-		return classifyTranscodeError(err)
+		return w.handleTranscodeFailure(ctx, archive.ID, err)
 	}
 	return nil
+}
+
+func (w *Worker) handleTranscodeFailure(ctx context.Context, archiveID uuid.UUID, err error) error {
+	if ctx.Err() != nil {
+		w.resetArchiveForRetry(archiveID, "transcode_interrupted")
+		return ctx.Err()
+	}
+
+	classifiedErr := classifyTranscodeError(err)
+	attemptFn := w.attemptInfoFn
+	if attemptFn == nil {
+		attemptFn = jobs.AttemptInfoFromContext
+	}
+	attempt, hasAttempt := attemptFn(ctx)
+	willRetry := !jobs.IsPermanent(classifiedErr) && hasAttempt && attempt.WillRetry()
+	if willRetry {
+		w.logger.Warn("AV1 transcode failed with retryable error; restoring archive status to recorded for retry",
+			"archive_id", archiveID,
+			"attempt", attempt.Attempt,
+			"max_retries", attempt.MaxRetries,
+			"err", classifiedErr,
+		)
+		w.resetArchiveForRetry(archiveID, "transcode_retry_scheduled")
+		return classifiedErr
+	}
+
+	w.markArchiveFailed(archiveID, classifiedErr)
+	return classifiedErr
 }
 
 // ProcessArchive runs Stage 1 (WebP sprites if missing) and Stage 2/3 (AV1 + CMAF + promotion)
@@ -281,23 +306,23 @@ func sourceSegmentIndexKey(archive *db.Archive) string {
 	return archive.SegmentIndexKey
 }
 
-func (w *Worker) resetInterruptedArchive(archiveID uuid.UUID) {
+func (w *Worker) resetArchiveForRetry(archiveID uuid.UUID, reason string) {
 	resetCtx, cancel := context.WithTimeout(context.Background(), shutdownDBTimeout)
 	defer cancel()
 	if err := w.store.MarkArchiveRecordedForRetry(resetCtx, archiveID); err != nil {
-		w.logger.Error("failed to reset interrupted archive to recorded", "archive_id", archiveID, "err", err)
+		w.logger.Error("failed to reset archive status to recorded", "archive_id", archiveID, "reason", reason, "err", err)
 		return
 	}
 	w.publishArchiveUpdated(archiveID, map[string]any{
 		"status": db.StatusRecorded,
-		"reason": "transcode_interrupted",
+		"reason": reason,
 	})
 }
 
 func (w *Worker) markArchiveFailed(archiveID uuid.UUID, jobErr error) {
 	failCtx, cancel := context.WithTimeout(context.Background(), shutdownDBTimeout)
 	defer cancel()
-	msg := truncateError(jobErr.Error(), maxErrorMessageLen)
+	msg := mediautil.TruncateError(jobErr.Error(), maxErrorMessageLen)
 	if err := w.store.MarkArchiveFailed(failCtx, archiveID, msg); err != nil {
 		w.logger.Error("failed to mark archive failed after transcode error", "archive_id", archiveID, "err", err)
 		return
@@ -312,25 +337,15 @@ func classifyTranscodeError(err error) error {
 	if err == nil || jobs.IsPermanent(err) || jobs.IsTransient(err) {
 		return err
 	}
-	if errors.Is(err, db.ErrNotFound) {
-		return jobs.NewPermanentError(err)
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "violates 1080p source invariant") ||
-		strings.Contains(msg, "empty segment index") ||
-		strings.Contains(msg, "segment index is empty") ||
-		strings.Contains(msg, "missing init_key") ||
-		strings.Contains(msg, "invalid total duration") ||
-		strings.Contains(msg, "produced zero chunks") ||
-		strings.Contains(msg, "no source segment_index_key") {
+	if errors.Is(err, db.ErrNotFound) ||
+		storage.IsNotFound(err) ||
+		errors.Is(err, ErrResolutionInvariant) ||
+		errors.Is(err, ErrEmptySegmentIndex) ||
+		errors.Is(err, ErrMissingInitKey) ||
+		errors.Is(err, ErrInvalidDuration) ||
+		errors.Is(err, ErrZeroChunks) ||
+		errors.Is(err, ErrMissingSegmentIndexKey) {
 		return jobs.NewPermanentError(err)
 	}
 	return err
-}
-
-func truncateError(msg string, maxLen int) string {
-	if maxLen <= 0 || len(msg) <= maxLen {
-		return msg
-	}
-	return msg[:maxLen]
 }

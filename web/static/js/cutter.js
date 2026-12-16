@@ -1,5 +1,5 @@
 // Interactive A/B VOD Cutter synchronized bidirectionally with timeline handles,
-// keyboard hotkeys ([ / ]), HH:MM:SS inputs, and the HTMX /clips export form.
+// keyboard hotkeys ([ / ]), HH:MM:SS inputs, Preview Loop toggle, and the HTMX /clips form.
 
 function readConfig() {
   const el = document.getElementById('vod-config');
@@ -75,6 +75,8 @@ function initCutter() {
   let startMs = Number(startMsHidden?.value || 0);
   let endMs = Number(endMsHidden?.value || Math.min(30000, durationMs));
   let clipOverlayVisible = false;
+  let hasUserEditedRange = false;
+  let isPreviewLooping = false;
 
   const maxCopyMs = cfg.maxCopySec > 0 ? cfg.maxCopySec * 1000 : 0;
   const maxH264Ms = cfg.maxH264Sec > 0 ? cfg.maxH264Sec * 1000 : 0;
@@ -84,8 +86,34 @@ function initCutter() {
     return checked ? checked.value : 'copy';
   }
 
+  function setPreviewLoop(active) {
+    isPreviewLooping = Boolean(active);
+    if (btnPreviewRange) {
+      btnPreviewRange.setAttribute('aria-pressed', String(isPreviewLooping));
+      btnPreviewRange.textContent = isPreviewLooping ? 'Stop Preview' : 'Preview Loop';
+    }
+  }
+
+  function centerSelectionAroundPlayhead() {
+    const curMs = Math.max(0, Math.floor((video.currentTime || 0) * 1000));
+    const halfWindow = 15000;
+    let s = Math.max(0, curMs - halfWindow);
+    let e = s + 30000;
+    if (durationMs > 0) {
+      if (e > durationMs) {
+        e = durationMs;
+        s = Math.max(0, e - 30000);
+      }
+    }
+    startMs = s;
+    endMs = e;
+  }
+
   function showClipOverlay(visible) {
     clipOverlayVisible = visible;
+    if (!visible && isPreviewLooping) {
+      setPreviewLoop(false);
+    }
     if (clipRangeEl) clipRangeEl.hidden = !visible;
     if (scrubContainer) scrubContainer.classList.toggle('is-clip-active', visible);
     if (btnToggleClip) btnToggleClip.setAttribute('aria-pressed', String(visible));
@@ -100,10 +128,10 @@ function initCutter() {
     const selMs = endMs - startMs;
     const mode = selectedMode();
     if (mode === 'copy' && maxCopyMs > 0 && selMs > maxCopyMs) {
-      return `Stream copy clips are capped at ${Math.floor(maxCopyMs / 60000)} minutes.`;
+      return `Instant Copy clips are capped at ${Math.floor(maxCopyMs / 60000)} minutes.`;
     }
     if (mode === 'h264' && maxH264Ms > 0 && selMs > maxH264Ms) {
-      return `H.264 clips are capped at ${Math.floor(maxH264Ms / 60000)} minutes.`;
+      return `Universal H.264 clips are capped at ${Math.floor(maxH264Ms / 60000)} minutes.`;
     }
     return '';
   }
@@ -133,9 +161,9 @@ function initCutter() {
 
     if (rangeSummary) {
       if (selectedMode() === 'copy' && selMs > 0) {
-        rangeSummary.textContent = `MP4 edit-list trim (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
+        rangeSummary.textContent = `Instant Copy (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
       } else if (selMs > 0) {
-        rangeSummary.textContent = `GPU H.264 exact cut (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
+        rangeSummary.textContent = `Universal H.264 (${formatHMS(startMs)} – ${formatHMS(endMs)})`;
       } else {
         rangeSummary.textContent = '';
       }
@@ -159,6 +187,7 @@ function initCutter() {
   }
 
   function setStartFromMs(ms) {
+    hasUserEditedRange = true;
     startMs = Math.max(0, Math.round(ms));
     if (endMs <= startMs) {
       const fallbackEnd = startMs + 30000;
@@ -168,6 +197,7 @@ function initCutter() {
   }
 
   function setEndFromMs(ms) {
+    hasUserEditedRange = true;
     endMs = Math.max(0, Math.round(ms));
     if (endMs <= startMs) {
       startMs = Math.max(0, endMs - 30000);
@@ -187,10 +217,10 @@ function initCutter() {
 
   btnToggleClip?.addEventListener('click', (evt) => {
     const next = !clipOverlayVisible;
-    if (next && durationMs > 0 && endMs <= startMs) {
-      const curMs = Math.floor((video.currentTime || 0) * 1000);
-      startMs = curMs;
-      endMs = Math.min(durationMs, curMs + 30000);
+    if (next && !hasUserEditedRange) {
+      centerSelectionAroundPlayhead();
+    } else if (next && durationMs > 0 && endMs <= startMs) {
+      centerSelectionAroundPlayhead();
     }
     showClipOverlay(next);
     if (next) {
@@ -200,14 +230,39 @@ function initCutter() {
   });
 
   btnPreviewRange?.addEventListener('click', (evt) => {
-    window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
-    video.play().catch(() => {});
+    if (isPreviewLooping) {
+      setPreviewLoop(false);
+    } else {
+      if (!clipOverlayVisible) {
+        if (!hasUserEditedRange) centerSelectionAroundPlayhead();
+        showClipOverlay(true);
+      }
+      if (endMs > startMs) {
+        setPreviewLoop(true);
+        window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+        video.play().catch(() => {});
+      }
+    }
     if (evt.detail > 0) btnPreviewRange.blur();
+  });
+
+  video.addEventListener('pause', () => {
+    if (isPreviewLooping) setPreviewLoop(false);
+  });
+
+  window.addEventListener('vod:timeupdate', (evt) => {
+    if (!isPreviewLooping) return;
+    const ms = evt.detail?.currentTimeMs;
+    if (Number.isFinite(ms) && endMs > startMs && ms >= endMs) {
+      window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+    }
   });
 
   startInput?.addEventListener('change', () => {
     const parsed = parseTimeToMS(startInput.value);
     if (parsed !== null) {
+      hasUserEditedRange = true;
+      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
       startMs = parsed;
       showClipOverlay(true);
     } else {
@@ -218,6 +273,8 @@ function initCutter() {
   endInput?.addEventListener('change', () => {
     const parsed = parseTimeToMS(endInput.value);
     if (parsed !== null) {
+      hasUserEditedRange = true;
+      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
       endMs = parsed;
       showClipOverlay(true);
     } else {
@@ -247,7 +304,6 @@ function initCutter() {
     }
   });
 
-  // Draggable timeline A/B handles with pointer capture.
   function attachHandleDrag(handleEl, which) {
     if (!handleEl || !scrubContainer) return;
     let dragging = false;
@@ -257,6 +313,7 @@ function initCutter() {
       if (rect.width <= 0 || durationMs <= 0) return;
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const ms = Math.round(ratio * durationMs);
+      hasUserEditedRange = true;
       if (which === 'in') {
         startMs = Math.min(ms, Math.max(0, endMs - 1000));
       } else {
@@ -295,7 +352,6 @@ function initCutter() {
   attachHandleDrag(handleIn, 'in');
   attachHandleDrag(handleOut, 'out');
 
-  // Ensure text edits are flushed and validated right before HTMX submits.
   form.addEventListener('htmx:configRequest', (evt) => {
     const sParsed = parseTimeToMS(startInput?.value);
     const eParsed = parseTimeToMS(endInput?.value);

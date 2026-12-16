@@ -1,5 +1,6 @@
 {{define "title"}}VODs &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-index{{end}}
+{{define "sse_url"}}/sse?topic=live,archives{{end}}
 
 {{define "content"}}
 <search class="filter-bar">
@@ -42,9 +43,7 @@
   </form>
 </search>
 
-<div id="vods-sse-wrap"
-     hx-ext="sse"
-     sse-connect="/sse?topic=archives">
+<div id="vods-sse-wrap">
   {{template "vod_grid" .}}
 </div>
 {{end}}

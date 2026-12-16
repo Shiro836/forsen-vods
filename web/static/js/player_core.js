@@ -128,6 +128,13 @@ export function computeInitialSeekTarget(state) {
       kind: 'deeplink',
     };
   }
+  if (!state.isLive && state.resumePosSec !== null && Number.isFinite(state.resumePosSec) && state.resumePosSec > 0) {
+    return {
+      startPosition: state.resumePosSec,
+      targetSec: state.resumePosSec,
+      kind: 'resume',
+    };
+  }
   return {
     startPosition: -1,
     targetSec: null,
@@ -290,6 +297,11 @@ export function describeKeyEvent(domEvent, context = {}) {
     dialogOpen = Boolean(document.querySelector('dialog[open]'));
   }
 
+  let isFullscreen = Boolean(context.isFullscreen);
+  if (!isFullscreen && typeof document !== 'undefined') {
+    isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
   return {
     key: domEvent ? String(domEvent.key || '') : '',
     code: domEvent ? String(domEvent.code || '') : '',
@@ -300,6 +312,7 @@ export function describeKeyEvent(domEvent, context = {}) {
     repeat: Boolean(domEvent && domEvent.repeat),
     isComposing: Boolean(domEvent && domEvent.isComposing),
     dialogOpen,
+    isFullscreen,
     target: {
       tagName,
       id,
@@ -329,8 +342,20 @@ export function resolveKeyAction(state, keyEvent) {
   const isSpace = key === ' ' || key === 'Spacebar' || keyEvent.code === 'Space';
   const repeat = Boolean(keyEvent.repeat);
 
-  // Never intercept vertical scrolling keys globally.
-  if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'PageUp' || key === 'PageDown') {
+  // Never intercept vertical scrolling keys outside fullscreen.
+  // In fullscreen, ArrowUp / ArrowDown step volume cleanly.
+  if (key === 'PageUp' || key === 'PageDown') {
+    return noop;
+  }
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
+    if (keyEvent.isFullscreen && !isRangeInputTarget(target)) {
+      return {
+        type: 'step_volume',
+        delta: key === 'ArrowUp' ? 0.05 : -0.05,
+        preventDefault: true,
+        stopPropagation: true,
+      };
+    }
     return noop;
   }
 
@@ -404,6 +429,16 @@ export function resolveKeyAction(state, keyEvent) {
     return { type: 'toggle_fullscreen', preventDefault: true, stopPropagation: false };
   }
 
+  if (key === 't' || key === 'T') {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    return { type: 'toggle_theater', preventDefault: true, stopPropagation: false };
+  }
+
+  if (key === 'c' || key === 'C') {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    return { type: 'toggle_chat', preventDefault: true, stopPropagation: false };
+  }
+
   if (key.length === 1 && key >= '0' && key <= '9') {
     const pctTarget = computePercentSeekTarget(state, Number(key) / 10);
     if (pctTarget !== null) {
@@ -471,13 +506,21 @@ export function createPlayerState(options = {}) {
       ? Math.max(0, options.deepLinkSec)
       : null;
 
+  const resumePosSec =
+    options.resumePosSec !== undefined && options.resumePosSec !== null && Number.isFinite(options.resumePosSec) && options.resumePosSec > 0
+      ? options.resumePosSec
+      : null;
+
+  const rawSpeed = Number(options.savedSpeed);
+  const playbackRate = Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 1;
+
   return {
     playbackState: 'idle',
     isLive,
     atLiveEdge: isLive,
     durationSec,
     currentTimeSec: 0,
-    playbackRate: 1,
+    playbackRate,
 
     volume,
     muted: savedMuted,
@@ -485,6 +528,7 @@ export function createPlayerState(options = {}) {
     policyMuted: false,
 
     deepLinkSec,
+    resumePosSec,
     appliedInitialSeek: false,
 
     mode,
@@ -493,6 +537,7 @@ export function createPlayerState(options = {}) {
     activeLinkIndex,
     zoomStartSec,
     zoomEndSec,
+    segmentAutoplay: Boolean(options.segmentAutoplay),
     segmentAutoPaused: false,
     segmentNextReady: false,
 
@@ -701,6 +746,29 @@ export function reducePlayerState(state, action) {
       return { state: nextState, effects };
     }
 
+    case 'STEP_VOLUME': {
+      const baseVol = state.muted ? 0 : state.volume;
+      const nextVolume = Math.round(clampVolume(baseVol + (Number(action.delta) || 0)) * 100) / 100;
+      const nextMuted = nextVolume === 0;
+      const nextPlaybackState =
+        !nextMuted && state.playbackState === 'playing_muted_fallback'
+          ? 'playing'
+          : state.playbackState;
+
+      const nextState = {
+        ...state,
+        volume: nextVolume,
+        muted: nextMuted,
+        savedMuted: nextMuted,
+        policyMuted: false,
+        playbackState: nextPlaybackState,
+      };
+      effects.push({ type: 'apply_audio', volume: nextVolume, muted: nextMuted });
+      effects.push({ type: 'persist_audio', volume: nextVolume, muted: nextMuted, persistMuted: true });
+      effects.push({ type: 'show_status', message: `Volume ${Math.round(nextVolume * 100)}%`, persist: false });
+      return { state: nextState, effects };
+    }
+
     case 'VIDEO_VOLUMECHANGE': {
       const nextVolume = clampVolume(action.volume);
       const nextMuted = Boolean(action.muted);
@@ -830,6 +898,9 @@ export function reducePlayerState(state, action) {
           if (!nextState.segmentAutoPaused) {
             const hasNext =
               nextState.activeLinkIndex >= 0 && nextState.activeLinkIndex < nextState.links.length - 1;
+            if (nextState.segmentAutoplay && hasNext) {
+              return reducePlayerState(nextState, { type: 'NEXT_SEGMENT' });
+            }
             nextState.segmentAutoPaused = true;
             nextState.segmentNextReady = hasNext;
             nextState.playbackState = 'paused';
@@ -967,6 +1038,25 @@ export function reducePlayerState(state, action) {
         type: 'EXIT_SEGMENT_FOCUS',
         currentTimeSec: action.currentTimeSec,
       });
+    }
+
+    case 'SET_SEGMENT_AUTOPLAY': {
+      return {
+        state: { ...state, segmentAutoplay: Boolean(action.enabled) },
+        effects,
+      };
+    }
+
+    case 'SET_LIVE_STATUS': {
+      const nextLive = Boolean(action.isLive);
+      return {
+        state: {
+          ...state,
+          isLive: nextLive,
+          atLiveEdge: nextLive ? state.atLiveEdge : false,
+        },
+        effects,
+      };
     }
 
     case 'JUMP_TO_LIVE': {

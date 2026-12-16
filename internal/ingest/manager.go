@@ -1,0 +1,238 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/chat"
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/twitch"
+)
+
+// LiveSnapshot represents the current live capture state for /partials/live-banner and /api/health.
+type LiveSnapshot struct {
+	State       string    `json:"state"`
+	ArchiveID   uuid.UUID `json:"archive_id,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	GameName    string    `json:"game_name,omitempty"`
+	ViewerCount int       `json:"viewer_count"`
+	DurationMS  int64     `json:"duration_ms"`
+	HasAdWarn   bool      `json:"has_ad_warning"`
+}
+
+// ChatImporter imports historical JustLog chat replay for an existing archive.
+// Satisfied by *chat.VODImporter.
+type ChatImporter interface {
+	ImportFromJustLog(
+		ctx context.Context,
+		archiveID uuid.UUID,
+		channel, broadcasterID string,
+		startedAt, endedAt time.Time,
+		baseURL string,
+	) (manifestKey string, chunkCount int, err error)
+}
+
+var _ ChatImporter = (*chat.VODImporter)(nil)
+
+// archiveReader abstracts the minimal DB read needed by DAG handlers such as import_chat.
+type archiveReader interface {
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+}
+
+// ManagerDeps bundles all dependencies for constructing an ingest Manager.
+type ManagerDeps struct {
+	Config           config.Config
+	DB               *db.Store
+	Store            *storage.Client
+	Quota            *storage.QuotaGuard
+	Helix            *twitch.HelixClient
+	GQL              *twitch.GQLClient
+	EmoteMirror      *chat.EmoteMirror
+	HTTPClient       *http.Client
+	EventBus         *events.Bus
+	JobService       *jobs.Service
+	LiveLinkObserver LiveLinkObserver
+	ChatImporter     ChatImporter
+	Logger           *slog.Logger
+}
+
+// Manager orchestrates Helix live stream polling, LiveRecorder + Live Chat Recorder lifecycle,
+// chapter/viewer telemetry tracking, post-stream VOD reconciliation, gap stitching, and VOD backfill.
+type Manager struct {
+	cfg           config.Config
+	db            *db.Store
+	archiveReader archiveReader
+	store         *storage.Client
+	quota         *storage.QuotaGuard
+	helix         *twitch.HelixClient
+	gql           *twitch.GQLClient
+	emoteMirror   *chat.EmoteMirror
+	httpClient    *http.Client
+	eventBus      *events.Bus
+	jobSvc        *jobs.Service
+	liveLinkObs   LiveLinkObserver
+	chatImporter  ChatImporter
+	logger        *slog.Logger
+
+	broadcasterMu sync.Mutex
+	broadcasterID string
+
+	snapMu sync.RWMutex
+	snap   LiveSnapshot
+
+	activeMu  sync.Mutex
+	active    *activeSession
+	sessionWG sync.WaitGroup
+
+	backfillRunning atomic.Bool
+}
+
+// NewManager constructs an ingest Manager with explicit constructor-injected dependencies.
+func NewManager(deps ManagerDeps) *Manager {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	httpClient := deps.HTTPClient
+	if httpClient == nil {
+		httpClient = newIngestHTTPClient()
+	}
+	chatImporter := deps.ChatImporter
+	if chatImporter == nil && deps.DB != nil && deps.Store != nil {
+		chatImporter = chat.NewVODImporter(deps.Config, deps.DB, deps.Store, deps.EmoteMirror, logger.With("component", "chat"))
+	}
+
+	m := &Manager{
+		cfg:           deps.Config,
+		db:            deps.DB,
+		store:         deps.Store,
+		quota:         deps.Quota,
+		helix:         deps.Helix,
+		gql:           deps.GQL,
+		emoteMirror:   deps.EmoteMirror,
+		httpClient:    httpClient,
+		eventBus:      deps.EventBus,
+		jobSvc:        deps.JobService,
+		liveLinkObs:   deps.LiveLinkObserver,
+		chatImporter:  chatImporter,
+		logger:        logger.With("component", "ingest"),
+		broadcasterID: strings.TrimSpace(deps.Config.TwitchBroadcasterID),
+		snap: LiveSnapshot{
+			State: StateOffline,
+		},
+	}
+	if deps.DB != nil {
+		m.archiveReader = deps.DB
+	}
+	return m
+}
+
+func (m *Manager) publishLiveEvent(eventType string, snap LiveSnapshot) {
+	if m.eventBus == nil {
+		return
+	}
+	var scope map[string]string
+	if snap.ArchiveID != uuid.Nil {
+		scope = map[string]string{"archive_id": snap.ArchiveID.String()}
+	}
+	m.eventBus.Publish(events.TopicLive, events.Event{
+		Type:  eventType,
+		Scope: scope,
+		Data:  snap,
+	})
+}
+
+func (m *Manager) publishArchiveUpdated(archiveID uuid.UUID, data map[string]any) {
+	if m.eventBus == nil || archiveID == uuid.Nil {
+		return
+	}
+	payload := make(map[string]any, len(data)+1)
+	for k, v := range data {
+		payload[k] = v
+	}
+	payload["archive_id"] = archiveID
+	m.eventBus.Publish(events.TopicArchives, events.Event{
+		Type:  events.ArchiveUpdated,
+		Scope: map[string]string{"archive_id": archiveID.String()},
+		Data:  payload,
+	})
+}
+
+// LiveSnapshot returns a thread-safe snapshot of the current live recording state.
+func (m *Manager) LiveSnapshot() LiveSnapshot {
+	m.snapMu.RLock()
+	snap := m.snap
+	m.snapMu.RUnlock()
+
+	m.activeMu.Lock()
+	sess := m.active
+	m.activeMu.Unlock()
+
+	if sess != nil && sess.liveRec != nil {
+		snap.State = sess.liveRec.State()
+		snap.ArchiveID = sess.archiveID
+		snap.DurationMS = sess.liveRec.CurrentOffsetMS()
+		snap.HasAdWarn = sess.liveRec.HasAdWarning()
+	}
+	return snap
+}
+
+func (m *Manager) resolveBroadcasterID(ctx context.Context) (string, error) {
+	m.broadcasterMu.Lock()
+	cached := m.broadcasterID
+	m.broadcasterMu.Unlock()
+	if cached != "" {
+		return cached, nil
+	}
+
+	if m.helix == nil {
+		return "", errors.New("ingest: helix client is required to resolve broadcaster ID")
+	}
+	user, err := m.helix.GetUserByLogin(ctx, m.cfg.TwitchChannelLogin)
+	if err != nil {
+		return "", fmt.Errorf("ingest: resolve broadcaster ID for %q: %w", m.cfg.TwitchChannelLogin, err)
+	}
+
+	m.broadcasterMu.Lock()
+	m.broadcasterID = user.ID
+	m.broadcasterMu.Unlock()
+	m.logger.Info("resolved twitch broadcaster ID",
+		"login", m.cfg.TwitchChannelLogin,
+		"broadcaster_id", user.ID,
+	)
+	return user.ID, nil
+}
+
+func helixMutedToDB(ranges []twitch.MutedRange) []db.MutedSegment {
+	if len(ranges) == 0 {
+		return []db.MutedSegment{}
+	}
+	out := make([]db.MutedSegment, 0, len(ranges))
+	for _, r := range ranges {
+		if r.DurationMS <= 0 {
+			continue
+		}
+		offset := r.OffsetMS
+		if offset < 0 {
+			offset = 0
+		}
+		out = append(out, db.MutedSegment{
+			OffsetMS:   offset,
+			DurationMS: r.DurationMS,
+		})
+	}
+	return out
+}

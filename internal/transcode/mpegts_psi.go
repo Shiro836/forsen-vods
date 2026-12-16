@@ -29,14 +29,6 @@ type mpegtsSegmentInfo struct {
 	FirstAudioPTS int64
 }
 
-// segmentRun represents a contiguous slice of segments that share an identical
-// MPEG-TS stream layout and monotonic timestamps, safe for a single FFmpeg concat.
-type segmentRun struct {
-	StartIdx int // inclusive index in the input slice
-	EndIdx   int // exclusive index in the input slice
-	Paths    []string
-}
-
 // psiAssembler reassembles single- or multi-packet MPEG-TS PSI sections (PAT/PMT)
 // across 188-byte TS packets while honoring pointer_field and section_length.
 type psiAssembler struct {
@@ -372,10 +364,7 @@ func inspectMPEGTSSegment(path string) mpegtsSegmentInfo {
 	totalRead := 0
 
 	for totalRead < tsMaxProbeSize {
-		toRead := len(chunk)
-		if left := tsMaxProbeSize - totalRead; left < toRead {
-			toRead = left
-		}
+		toRead := min(len(chunk), tsMaxProbeSize-totalRead)
 		n, readErr := f.Read(chunk[:toRead])
 		if n > 0 {
 			totalRead += n
@@ -390,7 +379,6 @@ func inspectMPEGTSSegment(path string) mpegtsSegmentInfo {
 			if !synced {
 				syncPos := findTSSyncOffset(data)
 				if syncPos < 0 {
-					// Keep trailing bytes in case sync straddles the chunk boundary.
 					if len(data) > tsPacketSize*2 {
 						rem = append(rem[:0], data[len(data)-tsPacketSize*2:]...)
 					} else {
@@ -466,136 +454,4 @@ func detectMPEGTSStreamSignature(path string) string {
 
 func parseMPEGTSStreamSignature(buf []byte) string {
 	return parseMPEGTSInfo(buf).Signature
-}
-
-func isPTSDiscontinuous(prevPTS, curPTS int64, prevDurMS int64) bool {
-	delta := curPTS - prevPTS
-	if delta < -ptsHalfMod {
-		delta += ptsMod
-	} else if delta >= ptsHalfMod {
-		delta -= ptsMod
-	}
-	deltaSec := float64(delta) / float64(ptsClockHz)
-	if deltaSec < -ptsMaxBackwardSec {
-		return true
-	}
-	expectedSec := 0.0
-	if prevDurMS > 0 {
-		expectedSec = float64(prevDurMS) / 1000.0
-	}
-	return deltaSec > expectedSec+ptsMaxForwardPadSec
-}
-
-func segmentsPTSDiscontinuous(prev, cur mpegtsSegmentInfo, prevDurMS int64) bool {
-	if prev.HasVideoPTS != cur.HasVideoPTS || prev.HasAudioPTS != cur.HasAudioPTS {
-		return true
-	}
-	if prev.HasVideoPTS && isPTSDiscontinuous(prev.FirstVideoPTS, cur.FirstVideoPTS, prevDurMS) {
-		return true
-	}
-	if prev.HasAudioPTS && isPTSDiscontinuous(prev.FirstAudioPTS, cur.FirstAudioPTS, prevDurMS) {
-		return true
-	}
-	return false
-}
-
-// groupSegmentsForConcat splits local MPEG-TS paths into contiguous uniform runs
-// safe for FFmpeg -f concat. It splits whenever:
-//   - a segment has an empty/unparseable signature (isolated into its own 1-segment run)
-//   - the PAT/PMT stream layout changes (order, PID, codec, or stream count including 0x15)
-//   - video or audio PTS jumps backward > 1s or forward > (prevDur + 30s)
-func groupSegmentsForConcat(
-	paths []string,
-	durationsMS []int64,
-	inspectFn func(string) mpegtsSegmentInfo,
-) []segmentRun {
-	if len(paths) == 0 {
-		return nil
-	}
-	if inspectFn == nil {
-		inspectFn = inspectMPEGTSSegment
-	}
-
-	var runs []segmentRun
-	var curRun *segmentRun
-	var prevInfo mpegtsSegmentInfo
-	var prevDurMS int64
-
-	flush := func() {
-		if curRun != nil {
-			runs = append(runs, *curRun)
-			curRun = nil
-		}
-	}
-
-	for i, p := range paths {
-		info := inspectFn(p)
-		var segDurMS int64
-		if i < len(durationsMS) && durationsMS[i] > 0 {
-			segDurMS = durationsMS[i]
-		}
-
-		// Never silently merge an unparseable segment into a neighboring run.
-		if info.Signature == "" {
-			flush()
-			runs = append(runs, segmentRun{
-				StartIdx: i,
-				EndIdx:   i + 1,
-				Paths:    []string{p},
-			})
-			prevInfo = mpegtsSegmentInfo{}
-			prevDurMS = 0
-			continue
-		}
-
-		if curRun == nil {
-			curRun = &segmentRun{
-				StartIdx: i,
-				EndIdx:   i + 1,
-				Paths:    []string{p},
-			}
-			prevInfo = info
-			prevDurMS = segDurMS
-			continue
-		}
-
-		if info.Signature != prevInfo.Signature || segmentsPTSDiscontinuous(prevInfo, info, prevDurMS) {
-			flush()
-			curRun = &segmentRun{
-				StartIdx: i,
-				EndIdx:   i + 1,
-				Paths:    []string{p},
-			}
-			prevInfo = info
-			prevDurMS = segDurMS
-			continue
-		}
-
-		curRun.EndIdx = i + 1
-		curRun.Paths = append(curRun.Paths, p)
-		prevInfo = info
-		prevDurMS = segDurMS
-	}
-
-	flush()
-	return runs
-}
-
-// groupSegmentsBySignature splits local MPEG-TS paths into contiguous uniform runs
-// based on signature alone. Empty signatures are always isolated into single-segment runs.
-func groupSegmentsBySignature(paths []string, sigFn func(string) string) [][]string {
-	if len(paths) == 0 {
-		return nil
-	}
-	if sigFn == nil {
-		sigFn = detectMPEGTSStreamSignature
-	}
-	runs := groupSegmentsForConcat(paths, nil, func(p string) mpegtsSegmentInfo {
-		return mpegtsSegmentInfo{Signature: sigFn(p)}
-	})
-	out := make([][]string, len(runs))
-	for i, r := range runs {
-		out[i] = r.Paths
-	}
-	return out
 }

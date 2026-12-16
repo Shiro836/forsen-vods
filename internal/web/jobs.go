@@ -42,14 +42,13 @@ type adminBatchPageViewData struct {
 }
 
 func (s *Server) buildAdminBatchesView(ctx context.Context, limit int) adminBatchesViewData {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		return adminBatchesViewData{HasJobController: false}
 	}
 	if limit <= 0 {
 		limit = defaultAdminBatchesLimit
 	}
-	batches, err := jc.ListBatches(ctx, limit)
+	batches, err := s.jobs.ListBatches(ctx, limit)
 	if err != nil {
 		s.logger.Error("admin list job batches failed", "error", err)
 		return adminBatchesViewData{
@@ -64,17 +63,16 @@ func (s *Server) buildAdminBatchesView(ctx context.Context, limit int) adminBatc
 }
 
 func (s *Server) buildAdminBatchJobsView(ctx context.Context, batchID uuid.UUID) (*adminBatchJobsViewData, error) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		return nil, errJobControllerUnavailable
 	}
 
-	batch, err := jc.GetBatch(ctx, batchID)
+	batch, err := s.jobs.GetBatch(ctx, batchID)
 	if err != nil {
 		return nil, err
 	}
 
-	rawJobs, err := jc.ListJobsByBatch(ctx, batchID)
+	rawJobs, err := s.jobs.ListJobsByBatch(ctx, batchID)
 	if err != nil {
 		return nil, err
 	}
@@ -294,12 +292,8 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pc := s.getPipeline()
-	if pc == nil {
-		s.renderPartial(w, "admin_notice", http.StatusServiceUnavailable, adminNoticeViewData{
-			IsError: true,
-			Message: "Pipeline controller is not configured.",
-		})
+	if s.pipeline == nil {
+		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Pipeline controller is not configured.")
 		return
 	}
 
@@ -308,12 +302,12 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 		adminLogin = u.Login
 	}
 
-	batch, err := pc.TriggerStitchBatch(r.Context(), archiveID, adminLogin)
+	batch, err := s.pipeline.TriggerStitchBatch(r.Context(), archiveID, adminLogin)
 	if err != nil {
 		s.logger.Error("admin stitch trigger failed", "archive_id", archiveID, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
-			Message: err.Error(),
+			Message: pipelineUserError(err, "Failed to queue stitch gaps batch."),
 		})
 		return
 	}
@@ -327,8 +321,7 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -339,7 +332,7 @@ func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	count, err := jc.CancelBatch(r.Context(), batchID)
+	count, err := s.jobs.CancelBatch(r.Context(), batchID)
 	if err != nil {
 		s.logger.Error("admin cancel batch failed", "batch_id", batchID, "error", err)
 		http.Error(w, "Failed to cancel batch", http.StatusInternalServerError)
@@ -364,8 +357,7 @@ func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -376,7 +368,7 @@ func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	retried, err := jc.RetryBatch(r.Context(), batchID)
+	retried, err := s.jobs.RetryBatch(r.Context(), batchID)
 	if err != nil {
 		s.logger.Error("admin retry batch failed", "batch_id", batchID, "error", err)
 		http.Error(w, "Failed to retry batch", http.StatusInternalServerError)
@@ -401,8 +393,7 @@ func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -414,11 +405,11 @@ func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var batchID *uuid.UUID
-	if existing, gErr := jc.GetJob(r.Context(), jobID); gErr == nil && existing != nil {
+	if existing, gErr := s.jobs.GetJob(r.Context(), jobID); gErr == nil && existing != nil {
 		batchID = existing.BatchID
 	}
 
-	cancelled, err := jc.CancelJob(r.Context(), jobID)
+	cancelled, err := s.jobs.CancelJob(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			http.Error(w, "Job not found", http.StatusNotFound)
@@ -447,8 +438,7 @@ func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminJobRetry(w http.ResponseWriter, r *http.Request) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -459,7 +449,7 @@ func (s *Server) handleAdminJobRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := jc.RetryJob(r.Context(), jobID)
+	job, err := s.jobs.RetryJob(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			http.Error(w, "Job not found", http.StatusNotFound)
@@ -492,8 +482,7 @@ func (s *Server) handleAdminJobRetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIBatches(w http.ResponseWriter, r *http.Request) {
-	jc := s.getJobs()
-	if jc == nil {
+	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -508,7 +497,7 @@ func (s *Server) handleAPIBatches(w http.ResponseWriter, r *http.Request) {
 		limit = maxAPIBatchesLimit
 	}
 
-	batches, err := jc.ListBatches(r.Context(), limit)
+	batches, err := s.jobs.ListBatches(r.Context(), limit)
 	if err != nil {
 		s.logger.Error("api list batches failed", "error", err)
 		http.Error(w, "Failed to list batches", http.StatusInternalServerError)

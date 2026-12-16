@@ -12,6 +12,80 @@ export const LIVE_BUFFER_MAX_MESSAGES = 2000;
 export const RENDERED_KEY_CAP = 2000;
 export const LATE_LIVE_WINDOW_MS = 10000;
 export const BACKWARD_SEEK_TOLERANCE_MS = 1500;
+export const CHAT_OFFSET_MIN_MS = -10000;
+export const CHAT_OFFSET_MAX_MS = 10000;
+
+const URL_TOKEN_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
+const TRAILING_PUNCT_RE = /[.,!?;:'")\]}]+$/;
+
+// Split plain text into safe text and http(s) link segments (zero HTML string building).
+export function splitTextWithLinks(text) {
+  if (typeof text !== 'string' || text.length === 0) return [];
+  const out = [];
+  const pushText = (val) => {
+    if (!val) return;
+    if (out.length > 0 && out[out.length - 1].type === 'text') {
+      out[out.length - 1].value += val;
+    } else {
+      out.push({ type: 'text', value: val });
+    }
+  };
+
+  URL_TOKEN_RE.lastIndex = 0;
+  let cursor = 0;
+  let match;
+  while ((match = URL_TOKEN_RE.exec(text)) !== null) {
+    const start = match.index;
+    const rawMatch = match[0];
+    if (start > cursor) {
+      pushText(text.slice(cursor, start));
+    }
+    const cleanUrl = rawMatch.replace(TRAILING_PUNCT_RE, '');
+    const trailing = rawMatch.slice(cleanUrl.length);
+    let validHref = '';
+    try {
+      const parsed = new URL(cleanUrl);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+        validHref = parsed.href;
+      }
+    } catch {
+      validHref = '';
+    }
+    if (validHref) {
+      out.push({ type: 'link', value: cleanUrl, href: validHref });
+      if (trailing) {
+        pushText(trailing);
+      }
+    } else {
+      pushText(rawMatch);
+    }
+    cursor = start + rawMatch.length;
+  }
+  if (cursor < text.length) {
+    pushText(text.slice(cursor));
+  }
+  return out;
+}
+
+export function matchesChatFilter(msg, rawQuery) {
+  const q = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  if (!q) return true;
+  if (!msg || typeof msg !== 'object') return false;
+  const user = String(msg.u || msg.display_name || msg.login || '').toLowerCase();
+  const text = String(msg.m || msg.text || '').toLowerCase();
+  return user.includes(q) || text.includes(q);
+}
+
+export function clampChatOffsetMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(CHAT_OFFSET_MIN_MS, Math.min(CHAT_OFFSET_MAX_MS, Math.round(n)));
+}
+
+export function applyChatOffsetMs(playheadMs, offsetMs) {
+  const base = Number.isFinite(playheadMs) ? playheadMs : 0;
+  return Math.max(0, Math.floor(base + clampChatOffsetMs(offsetMs)));
+}
 
 export const FALLBACK_COLORS = Object.freeze([
   '#ff6b6b',
@@ -515,7 +589,13 @@ export const VodChatCore = Object.freeze({
   RENDERED_KEY_CAP,
   LATE_LIVE_WINDOW_MS,
   BACKWARD_SEEK_TOLERANCE_MS,
+  CHAT_OFFSET_MIN_MS,
+  CHAT_OFFSET_MAX_MS,
   FALLBACK_COLORS,
+  splitTextWithLinks,
+  matchesChatFilter,
+  clampChatOffsetMs,
+  applyChatOffsetMs,
   formatChatTime,
   safeUserColor,
   messageOffsetMs,

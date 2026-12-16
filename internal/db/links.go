@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -13,8 +15,23 @@ const archiveLinkSelectColumns = `
 	id, archive_id, kind, source, youtube_id, url, title,
 	channel_name, channel_url, tag, thumbnail_key,
 	start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec,
-	created_by, created_at
+	created_by, created_at, updated_at
 `
+
+// UpdateArchiveLinkParams holds editable fields for UpdateArchiveLink.
+type UpdateArchiveLinkParams struct {
+	Title           string
+	URL             string
+	ChannelName     string
+	ChannelURL      string
+	Tag             string
+	StartMS         int64
+	EndMS           int64
+	WatchedMS       int64
+	YTStartSec      int
+	UpdateThumbnail bool
+	ThumbnailKey    string
+}
 
 func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 	var l ArchiveLink
@@ -37,6 +54,7 @@ func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 		&l.YTStartSec,
 		&l.CreatedBy,
 		&l.CreatedAt,
+		&l.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapNotFound(err)
@@ -44,8 +62,143 @@ func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 	return &l, nil
 }
 
-// ReplaceAutoArchiveLinks transactionally replaces all auto-extracted links for an archive
-// while strictly preserving any manual/custom segments (source = 'manual').
+type matchedAutoLink struct {
+	existingID uuid.UUID
+	incoming   ArchiveLink
+}
+
+func normalizeAutoLink(l ArchiveLink) ArchiveLink {
+	if l.Kind == "" {
+		l.Kind = LinkKindYouTube
+	}
+	l.Source = LinkSourceAuto
+	if l.StartMS < 0 {
+		l.StartMS = 0
+	}
+	if l.EndMS < l.StartMS {
+		l.EndMS = l.StartMS
+	}
+	if l.WatchedMS < 0 {
+		l.WatchedMS = 0
+	}
+	if l.YTDurationMS < 0 {
+		l.YTDurationMS = 0
+	}
+	if l.YTStartSec < 0 {
+		l.YTStartSec = 0
+	}
+	return l
+}
+
+func autoLinkMatchKey(l ArchiveLink) string {
+	if id := strings.TrimSpace(l.YouTubeID); id != "" {
+		return "yt:" + id
+	}
+	if u := strings.TrimSpace(l.URL); u != "" {
+		return "url:" + u
+	}
+	return ""
+}
+
+// matchAutoLinks diffs existing auto-extracted links against incoming scan results,
+// greedily preserving existing UUIDs (and created_at) for matched youtube_id / URL rows
+// prioritized by largest overlap and then nearest start_ms.
+func matchAutoLinks(existing []ArchiveLink, incoming []ArchiveLink) (updates []matchedAutoLink, inserts []ArchiveLink, deleteIDs []uuid.UUID) {
+	normIncoming := make([]ArchiveLink, len(incoming))
+	for i, l := range incoming {
+		normIncoming[i] = normalizeAutoLink(l)
+	}
+
+	type pair struct {
+		exIdx      int
+		inIdx      int
+		overlaps   bool
+		overlapMS  int64
+		startDiff  int64
+	}
+
+	byKey := make(map[string][]int)
+	for i, ex := range existing {
+		if key := autoLinkMatchKey(ex); key != "" {
+			byKey[key] = append(byKey[key], i)
+		}
+	}
+
+	var pairs []pair
+	for inIdx, in := range normIncoming {
+		key := autoLinkMatchKey(in)
+		if key == "" {
+			continue
+		}
+		for _, exIdx := range byKey[key] {
+			ex := existing[exIdx]
+			ovStart := max(ex.StartMS, in.StartMS)
+			ovEnd := min(ex.EndMS, in.EndMS)
+			overlaps := ex.StartMS <= in.EndMS && in.StartMS <= ex.EndMS
+			var overlapMS int64
+			if overlaps && ovEnd > ovStart {
+				overlapMS = ovEnd - ovStart
+			}
+			diff := ex.StartMS - in.StartMS
+			if diff < 0 {
+				diff = -diff
+			}
+			pairs = append(pairs, pair{
+				exIdx:     exIdx,
+				inIdx:     inIdx,
+				overlaps:  overlaps,
+				overlapMS: overlapMS,
+				startDiff: diff,
+			})
+		}
+	}
+
+	sort.SliceStable(pairs, func(i, j int) bool {
+		if pairs[i].overlaps != pairs[j].overlaps {
+			return pairs[i].overlaps
+		}
+		if pairs[i].overlaps && pairs[i].overlapMS != pairs[j].overlapMS {
+			return pairs[i].overlapMS > pairs[j].overlapMS
+		}
+		if pairs[i].startDiff != pairs[j].startDiff {
+			return pairs[i].startDiff < pairs[j].startDiff
+		}
+		if pairs[i].exIdx != pairs[j].exIdx {
+			return pairs[i].exIdx < pairs[j].exIdx
+		}
+		return pairs[i].inIdx < pairs[j].inIdx
+	})
+
+	usedEx := make([]bool, len(existing))
+	usedIn := make([]bool, len(normIncoming))
+	for _, p := range pairs {
+		if usedEx[p.exIdx] || usedIn[p.inIdx] {
+			continue
+		}
+		usedEx[p.exIdx] = true
+		usedIn[p.inIdx] = true
+		updates = append(updates, matchedAutoLink{
+			existingID: existing[p.exIdx].ID,
+			incoming:   normIncoming[p.inIdx],
+		})
+	}
+
+	for i, in := range normIncoming {
+		if !usedIn[i] {
+			inserts = append(inserts, in)
+		}
+	}
+	for i, ex := range existing {
+		if !usedEx[i] {
+			deleteIDs = append(deleteIDs, ex.ID)
+		}
+	}
+	return updates, inserts, deleteIDs
+}
+
+// ReplaceAutoArchiveLinks transactionally reconciles auto-extracted links for an archive
+// while preserving existing UUIDs and created_at for matched links and never touching
+// manual/custom segments (source = 'manual').
 func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID, links []ArchiveLink) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -53,39 +206,72 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM archive_links
+	rows, err := tx.Query(ctx, `
+		SELECT `+archiveLinkSelectColumns+`
+		FROM archive_links
 		WHERE archive_id = $1 AND source = $2
-	`, archiveID, LinkSourceAuto); err != nil {
-		return fmt.Errorf("db: delete existing auto links for archive %s: %w", archiveID, err)
+		ORDER BY start_ms ASC, created_at ASC
+		FOR UPDATE
+	`, archiveID, LinkSourceAuto)
+	if err != nil {
+		return fmt.Errorf("db: lock existing auto links for archive %s: %w", archiveID, err)
+	}
+	var existing []ArchiveLink
+	for rows.Next() {
+		l, scanErr := scanArchiveLink(rows)
+		if scanErr != nil {
+			rows.Close()
+			return fmt.Errorf("db: scan existing auto link for archive %s: %w", archiveID, scanErr)
+		}
+		existing = append(existing, *l)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("db: iterate existing auto links for archive %s: %w", archiveID, err)
 	}
 
-	for _, l := range links {
-		kind := l.Kind
-		if kind == "" {
-			kind = LinkKindYouTube
-		}
-		startMS := l.StartMS
-		if startMS < 0 {
-			startMS = 0
-		}
-		endMS := l.EndMS
-		if endMS < startMS {
-			endMS = startMS
-		}
-		watchedMS := l.WatchedMS
-		if watchedMS < 0 {
-			watchedMS = 0
-		}
-		ytDurationMS := l.YTDurationMS
-		if ytDurationMS < 0 {
-			ytDurationMS = 0
-		}
-		ytStartSec := l.YTStartSec
-		if ytStartSec < 0 {
-			ytStartSec = 0
-		}
+	updates, inserts, deleteIDs := matchAutoLinks(existing, links)
 
+	if len(deleteIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM archive_links
+			WHERE id = ANY($1::uuid[])
+		`, deleteIDs); err != nil {
+			return fmt.Errorf("db: delete obsolete auto links for archive %s: %w", archiveID, err)
+		}
+	}
+
+	for _, u := range updates {
+		l := u.incoming
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_links
+			SET kind = $2,
+			    youtube_id = $3,
+			    url = $4,
+			    title = $5,
+			    channel_name = $6,
+			    channel_url = $7,
+			    tag = $8,
+			    thumbnail_key = $9,
+			    start_ms = $10,
+			    end_ms = $11,
+			    watched_ms = $12,
+			    yt_duration_ms = $13,
+			    yt_start_sec = $14,
+			    created_by = $15,
+			    updated_at = NOW()
+			WHERE id = $1
+		`,
+			u.existingID, l.Kind, l.YouTubeID, l.URL, l.Title,
+			l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
+			l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec,
+			l.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("db: update matched auto archive link %s for archive %s: %w", u.existingID, archiveID, err)
+		}
+	}
+
+	for _, l := range inserts {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO archive_links (
 				archive_id, kind, source, youtube_id, url, title,
@@ -99,9 +285,9 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 				$16
 			)
 		`,
-			archiveID, kind, LinkSourceAuto, l.YouTubeID, l.URL, l.Title,
+			archiveID, l.Kind, LinkSourceAuto, l.YouTubeID, l.URL, l.Title,
 			l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
-			startMS, endMS, watchedMS, ytDurationMS, ytStartSec,
+			l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec,
 			l.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("db: insert auto archive link %q for archive %s: %w", l.Title, archiveID, err)
@@ -187,12 +373,69 @@ func (s *Store) UpdateArchiveLinkSpan(ctx context.Context, id uuid.UUID, endMS, 
 		UPDATE archive_links
 		SET end_ms = GREATEST(end_ms, $2),
 		    watched_ms = GREATEST(watched_ms, $3),
-		    yt_start_sec = CASE WHEN yt_start_sec = 0 AND $4 > 0 THEN $4 ELSE yt_start_sec END
+		    yt_start_sec = CASE WHEN yt_start_sec = 0 AND $4 > 0 THEN $4 ELSE yt_start_sec END,
+		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING ` + archiveLinkSelectColumns
 	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query, id, endMS, watchedMS, ytStartSec))
 	if err != nil {
 		return nil, fmt.Errorf("db: update archive link span %s: %w", id, err)
+	}
+	return out, nil
+}
+
+// UpdateArchiveLink edits an existing archive link's metadata and time bounds.
+func (s *Store) UpdateArchiveLink(ctx context.Context, id uuid.UUID, p UpdateArchiveLinkParams) (*ArchiveLink, error) {
+	if p.StartMS < 0 {
+		return nil, fmt.Errorf("db: update archive link %s: start_ms (%d) must be >= 0", id, p.StartMS)
+	}
+	if p.EndMS < p.StartMS {
+		return nil, fmt.Errorf("db: update archive link %s: end_ms (%d) must be >= start_ms (%d)", id, p.EndMS, p.StartMS)
+	}
+	watchedMS := p.WatchedMS
+	if watchedMS == 0 && p.EndMS > p.StartMS {
+		watchedMS = p.EndMS - p.StartMS
+	}
+	if watchedMS < 0 {
+		watchedMS = 0
+	}
+	ytStartSec := p.YTStartSec
+	if ytStartSec < 0 {
+		ytStartSec = 0
+	}
+
+	query := `
+		UPDATE archive_links
+		SET title = $2,
+		    url = $3,
+		    channel_name = $4,
+		    channel_url = $5,
+		    tag = $6,
+		    start_ms = $7,
+		    end_ms = $8,
+		    watched_ms = $9,
+		    yt_start_sec = $10,
+		    thumbnail_key = CASE WHEN $11 THEN $12 ELSE thumbnail_key END,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + archiveLinkSelectColumns
+
+	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query,
+		id,
+		strings.TrimSpace(p.Title),
+		strings.TrimSpace(p.URL),
+		strings.TrimSpace(p.ChannelName),
+		strings.TrimSpace(p.ChannelURL),
+		strings.TrimSpace(p.Tag),
+		p.StartMS,
+		p.EndMS,
+		watchedMS,
+		ytStartSec,
+		p.UpdateThumbnail,
+		strings.TrimSpace(p.ThumbnailKey),
+	))
+	if err != nil {
+		return nil, fmt.Errorf("db: update archive link %s: %w", id, err)
 	}
 	return out, nil
 }
@@ -269,12 +512,21 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 	)
 
 	if q := strings.TrimSpace(filter.Query); q != "" {
-		clauses = append(clauses, fmt.Sprintf(
-			`(l.title ILIKE $%d OR l.channel_name ILIKE $%d OR l.tag ILIKE $%d OR l.youtube_id ILIKE $%d OR a.title ILIKE $%d)`,
-			argIdx, argIdx, argIdx, argIdx, argIdx,
-		))
-		args = append(args, "%"+q+"%")
-		argIdx++
+		if ytID := extractYouTubeIDFromQuery(q); ytID != "" {
+			clauses = append(clauses, fmt.Sprintf(
+				`(l.youtube_id = $%d OR l.title ILIKE $%d OR l.channel_name ILIKE $%d OR l.tag ILIKE $%d OR l.youtube_id ILIKE $%d OR l.url ILIKE $%d OR a.title ILIKE $%d)`,
+				argIdx, argIdx+1, argIdx+1, argIdx+1, argIdx+1, argIdx+1, argIdx+1,
+			))
+			args = append(args, ytID, "%"+q+"%")
+			argIdx += 2
+		} else {
+			clauses = append(clauses, fmt.Sprintf(
+				`(l.title ILIKE $%d OR l.channel_name ILIKE $%d OR l.tag ILIKE $%d OR l.youtube_id ILIKE $%d OR l.url ILIKE $%d OR a.title ILIKE $%d)`,
+				argIdx, argIdx, argIdx, argIdx, argIdx, argIdx,
+			))
+			args = append(args, "%"+q+"%")
+			argIdx++
+		}
 	}
 	if kind := strings.TrimSpace(filter.Kind); kind != "" {
 		clauses = append(clauses, fmt.Sprintf(`l.kind = $%d`, argIdx))
@@ -346,6 +598,7 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 			&item.YTStartSec,
 			&item.CreatedBy,
 			&item.CreatedAt,
+			&item.UpdatedAt,
 			&item.ArchiveTitle,
 			&item.ArchiveStartedAt,
 			&item.ArchiveStatus,
@@ -365,4 +618,68 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 		PerPage:    perPage,
 		TotalPages: totalPages,
 	}, nil
+}
+
+func isValidYouTubeID(s string) bool {
+	if len(s) != 11 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// extractYouTubeIDFromQuery extracts an 11-character YouTube video ID when a user
+// pastes a full YouTube URL into the links search box.
+func extractYouTubeIDFromQuery(raw string) string {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return ""
+	}
+	lower := strings.ToLower(q)
+	if !strings.Contains(lower, "youtube.com") && !strings.Contains(lower, "youtu.be") {
+		return ""
+	}
+	parseTarget := q
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		parseTarget = "https://" + q
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	host = strings.TrimPrefix(host, "m.")
+	host = strings.TrimPrefix(host, "music.")
+
+	if host == "youtu.be" {
+		seg := strings.Trim(u.Path, "/")
+		if idx := strings.IndexByte(seg, '/'); idx >= 0 {
+			seg = seg[:idx]
+		}
+		if isValidYouTubeID(seg) {
+			return seg
+		}
+		return ""
+	}
+	if host == "youtube.com" || host == "youtube-nocookie.com" {
+		if v := strings.TrimSpace(u.Query().Get("v")); isValidYouTubeID(v) {
+			return v
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 2 {
+			switch parts[0] {
+			case "shorts", "embed", "live", "v":
+				if isValidYouTubeID(parts[1]) {
+					return parts[1]
+				}
+			}
+		}
+	}
+	return ""
 }

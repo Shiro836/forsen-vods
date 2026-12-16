@@ -41,11 +41,15 @@
       <a class="vod-card-media" href="/vod/{{$item.ID}}">
         <div class="vod-thumb-frame">
           {{- if $item.ThumbsVTTKey -}}
-          <img class="vod-thumb-sprite"
-               src="/media/archives/{{$item.ID}}/thumbs/sprite_000.webp"
+          <img class="vod-thumb-poster"
+               src="/media/archives/{{$item.ID}}/thumbs/poster.webp"
+               data-fallback-sprite="/media/archives/{{$item.ID}}/thumbs/sprite_000.webp"
+               {{- if and (gt (len $item.Chapters) 0) (ne (index $item.Chapters 0).BoxArtURL "") }}
+               data-fallback-boxart="{{boxArtURL (index $item.Chapters 0).BoxArtURL 285 380}}"
+               {{- end }}
                alt=""
-               width="1600"
-               height="900"
+               width="480"
+               height="270"
                {{if lt $idx 4}}fetchpriority="high" loading="eager"{{else}}loading="lazy"{{end}}
                decoding="async">
           {{- else -}}
@@ -86,7 +90,7 @@
         </h2>
 
         <div class="vod-card-meta">
-          <time datetime="{{$item.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDate $item.StartedAt}}</time>
+          <time datetime="{{$item.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $item.StartedAt}}</time>
           {{- if gt (len $item.MutedSegments) 0 -}}
           <span aria-hidden="true">&middot;</span>
           <span class="vod-muted-note" title="Contains muted segments from Twitch VOD backfill">{{len $item.MutedSegments}} muted</span>

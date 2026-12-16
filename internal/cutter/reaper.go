@@ -6,13 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/minio/minio-go/v7"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
@@ -24,19 +21,20 @@ const (
 	defaultScratchMaxAge = 30 * time.Minute
 )
 
-var scratchSubdirs = []string{"cuts", "transcode", "thumbs"}
+var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench"}
 
 // ReapStats summarizes objects and scratch directories cleaned during one ReapOnce pass.
 type ReapStats struct {
 	ExpiredClipsDeleted int
+	FailedClipsCleaned  int
 	ScratchDirsRemoved  int
 	H264ArchivesCleaned int
 	H264ObjectsDeleted  int
 }
 
 // Reaper performs periodic and one-shot storage cleanup:
-//  1. Deletes expired clip_jobs from MinIO and PostgreSQL.
-//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs}/*.
+//  1. Deletes expired clips and orphaned failed clip objects from MinIO and PostgreSQL.
+//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs,stitch,links,bench}/*.
 //  3. Deletes raw H.264 source objects past retention once AV1 objects are verified via HEAD.
 type Reaper struct {
 	cfg           config.Config
@@ -121,9 +119,10 @@ func (r *Reaper) runOnceLogged(ctx context.Context) {
 		return
 	}
 
-	if stats.ExpiredClipsDeleted > 0 || stats.ScratchDirsRemoved > 0 || stats.H264ArchivesCleaned > 0 {
+	if stats.ExpiredClipsDeleted > 0 || stats.FailedClipsCleaned > 0 || stats.ScratchDirsRemoved > 0 || stats.H264ArchivesCleaned > 0 {
 		r.logger.Info("reaper pass completed",
 			"expired_clips_deleted", stats.ExpiredClipsDeleted,
+			"failed_clips_cleaned", stats.FailedClipsCleaned,
 			"scratch_dirs_removed", stats.ScratchDirsRemoved,
 			"h264_archives_cleaned", stats.H264ArchivesCleaned,
 			"h264_objects_deleted", stats.H264ObjectsDeleted,
@@ -131,18 +130,24 @@ func (r *Reaper) runOnceLogged(ctx context.Context) {
 	}
 }
 
-// ReapOnce performs a single full cleanup cycle across expired clips, orphaned
-// scratch directories, and eligible post-AV1 H.264 archives.
+// ReapOnce performs a single full cleanup cycle across expired clips, failed clip
+// orphan objects, orphaned scratch directories, and eligible post-AV1 H.264 archives.
 func (r *Reaper) ReapOnce(ctx context.Context) (ReapStats, error) {
 	var (
 		stats ReapStats
 		errs  []error
 	)
 
-	// 1. Delete expired clip_jobs from MinIO (ignoring NotFound) and PostgreSQL.
+	// 1. Delete expired clips and clean up orphaned objects from failed clips.
 	if r.db != nil && r.store != nil {
 		clipsDeleted, err := r.reapExpiredClips(ctx)
 		stats.ExpiredClipsDeleted = clipsDeleted
+		if err != nil {
+			errs = append(errs, err)
+		}
+
+		failedCleaned, err := r.reapOrphanFailedClipObjects(ctx)
+		stats.FailedClipsCleaned = failedCleaned
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -185,7 +190,7 @@ func (r *Reaper) reapExpiredClips(ctx context.Context) (int, error) {
 		}
 
 		if strings.TrimSpace(clip.FilePath) != "" {
-			if err := r.store.DeleteObject(ctx, clip.FilePath); err != nil && !isStorageNotFound(err) {
+			if err := r.store.DeleteObject(ctx, clip.FilePath); err != nil && !storage.IsNotFound(err) {
 				r.logger.Warn("reaper failed to delete expired clip object",
 					"clip_id", clip.ID,
 					"key", clip.FilePath,
@@ -196,12 +201,12 @@ func (r *Reaper) reapExpiredClips(ctx context.Context) (int, error) {
 			}
 		}
 
-		if err := r.db.DeleteClipJob(ctx, clip.ID); err != nil {
+		if err := r.db.DeleteClip(ctx, clip.ID); err != nil {
 			r.logger.Warn("reaper failed to delete expired clip db row",
 				"clip_id", clip.ID,
 				"error", err,
 			)
-			errs = append(errs, fmt.Errorf("reaper: delete clip job %s: %w", clip.ID, err))
+			errs = append(errs, fmt.Errorf("reaper: delete clip %s: %w", clip.ID, err))
 			continue
 		}
 
@@ -209,6 +214,42 @@ func (r *Reaper) reapExpiredClips(ctx context.Context) (int, error) {
 	}
 
 	return deleted, errors.Join(errs...)
+}
+
+func (r *Reaper) reapOrphanFailedClipObjects(ctx context.Context) (int, error) {
+	failed, err := r.db.ListFailedClipsWithFilePath(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reaper: list failed clips with file path: %w", err)
+	}
+
+	var (
+		cleaned int
+		errs    []error
+	)
+	for _, clip := range failed {
+		if ctx.Err() != nil {
+			return cleaned, ctx.Err()
+		}
+		if err := r.store.DeleteObject(ctx, clip.FilePath); err != nil && !storage.IsNotFound(err) {
+			r.logger.Warn("reaper failed to delete orphaned failed clip object",
+				"clip_id", clip.ID,
+				"key", clip.FilePath,
+				"error", err,
+			)
+			errs = append(errs, fmt.Errorf("reaper: delete failed clip object %q: %w", clip.FilePath, err))
+			continue
+		}
+		if err := r.db.ClearClipFilePath(ctx, clip.ID); err != nil && !errors.Is(err, db.ErrNotFound) {
+			r.logger.Warn("reaper failed to clear failed clip file path",
+				"clip_id", clip.ID,
+				"error", err,
+			)
+			errs = append(errs, fmt.Errorf("reaper: clear clip file path %s: %w", clip.ID, err))
+			continue
+		}
+		cleaned++
+	}
+	return cleaned, errors.Join(errs...)
 }
 
 // SweepOrphanScratch removes entries under <TmpDir>/cuts/*, <TmpDir>/transcode/*,
@@ -383,16 +424,4 @@ func (r *Reaper) reapEligibleH264(ctx context.Context) (archivesCleaned int, obj
 	}
 
 	return archivesCleaned, objectsDeleted, errors.Join(errs...)
-}
-
-func isStorageNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	var resp minio.ErrorResponse
-	if errors.As(err, &resp) {
-		return resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.StatusCode == http.StatusNotFound
-	}
-	resp = minio.ToErrorResponse(err)
-	return resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.StatusCode == http.StatusNotFound
 }

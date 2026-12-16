@@ -87,14 +87,16 @@ type User struct {
 
 // PermissionEntry represents a DB-backed role grant or denial keyed by Twitch user ID.
 type PermissionEntry struct {
-	ID           uuid.UUID `json:"id"`
-	TwitchUserID string    `json:"twitch_user_id"`
-	TwitchLogin  string    `json:"twitch_login"`
-	Role         string    `json:"role"`
-	Status       string    `json:"status"`
-	GrantedBy    string    `json:"granted_by"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           uuid.UUID  `json:"id"`
+	TwitchUserID string     `json:"twitch_user_id"`
+	TwitchLogin  string     `json:"twitch_login"`
+	Role         string     `json:"role"`
+	Status       string     `json:"status"`
+	GrantedBy    string     `json:"granted_by"`
+	RevokedBy    string     `json:"revoked_by"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // MutedSegment represents a muted audio range within a Twitch VOD.
@@ -128,6 +130,7 @@ type Archive struct {
 	ChatChunkCount    int            `json:"chat_chunk_count"`
 	MutedSegments     []MutedSegment `json:"muted_segments"`
 	HasAdWarning      bool           `json:"has_ad_warning"`
+	AV1PromotedAt     *time.Time     `json:"av1_promoted_at,omitempty"`
 	H264DeletedAt     *time.Time     `json:"h264_deleted_at,omitempty"`
 	ErrorMessage      string         `json:"error_message,omitempty"`
 	LinksScanStatus   string         `json:"links_scan_status"`
@@ -187,21 +190,40 @@ type EmoteAsset struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// ClipJob represents a row in clip_jobs.
-type ClipJob struct {
-	ID             uuid.UUID `json:"id"`
-	ArchiveID      uuid.UUID `json:"archive_id"`
-	StartMS        int64     `json:"start_ms"`
-	EndMS          int64     `json:"end_ms"`
-	Mode           string    `json:"mode"`
-	Status         string    `json:"status"`
-	SnappedStartMS *int64    `json:"snapped_start_ms,omitempty"`
-	SnappedEndMS   *int64    `json:"snapped_end_ms,omitempty"`
-	FilePath       string    `json:"file_path"`
-	FileSizeBytes  int64     `json:"file_size_bytes"`
-	ErrorMessage   string    `json:"error_message,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	ExpiresAt      time.Time `json:"expires_at"`
+// Clip represents a row in the clips table.
+type Clip struct {
+	ID             uuid.UUID  `json:"id"`
+	ArchiveID      uuid.UUID  `json:"archive_id"`
+	JobID          *uuid.UUID `json:"job_id,omitempty"`
+	CreatedBy      string     `json:"created_by"`
+	StartMS        int64      `json:"start_ms"`
+	EndMS          int64      `json:"end_ms"`
+	Format         string     `json:"format"`
+	Status         string     `json:"status"`
+	SnappedStartMS *int64     `json:"snapped_start_ms,omitempty"`
+	SnappedEndMS   *int64     `json:"snapped_end_ms,omitempty"`
+	FilePath       string     `json:"file_path"`
+	FileSizeBytes  int64      `json:"file_size_bytes"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+}
+
+// Mode returns the clip format ("copy" or "h264") for HTML template compatibility.
+func (c Clip) Mode() string { return c.Format }
+
+// ClipWithArchive combines a Clip with its parent archive title.
+type ClipWithArchive struct {
+	Clip
+	ArchiveTitle string `json:"archive_title"`
+}
+
+// OffsetShift describes an incremental timeline shift applied to offsets at or
+// after PreStitchOffsetMS during lossless VOD gap stitching.
+type OffsetShift struct {
+	PreStitchOffsetMS int64
+	DeltaMS           int64
 }
 
 // ArchiveFilter controls search, filtering, and pagination in ListArchives.
@@ -258,6 +280,7 @@ type ArchiveLink struct {
 	YTStartSec   int       `json:"yt_start_sec"`
 	CreatedBy    string    `json:"created_by"`
 	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // ArchiveLinkWithVOD combines an ArchiveLink with parent VOD metadata for the global links feed.

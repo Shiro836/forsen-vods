@@ -1,10 +1,8 @@
 package cutter
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,10 +12,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/minio/minio-go/v7"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 func TestDownloadFilename(t *testing.T) {
@@ -28,12 +26,12 @@ func TestDownloadFilename(t *testing.T) {
 	}
 
 	t.Run("standard h264 clip", func(t *testing.T) {
-		job := &db.ClipJob{
+		clip := &db.Clip{
 			StartMS: (1*3600 + 23*60 + 10) * 1000,
 			EndMS:   (1*3600 + 24*60 + 5) * 1000,
-			Mode:    db.ClipModeH264,
+			Format:  db.ClipModeH264,
 		}
-		got := DownloadFilename(archive, job)
+		got := DownloadFilename(archive, clip)
 		want := "forsen_2026-12-15_01h23m10s-01h24m05s_h264.mp4"
 		if got != want {
 			t.Fatalf("DownloadFilename() = %q, want %q", got, want)
@@ -43,31 +41,31 @@ func TestDownloadFilename(t *testing.T) {
 	t.Run("copy mode prefers snapped timestamps when present", func(t *testing.T) {
 		snappedStart := int64(8000)
 		snappedEnd := int64(20000)
-		job := &db.ClipJob{
+		clip := &db.Clip{
 			StartMS:        10500,
 			EndMS:          18200,
-			Mode:           db.ClipModeCopy,
+			Format:         db.ClipModeCopy,
 			SnappedStartMS: &snappedStart,
 			SnappedEndMS:   &snappedEnd,
 		}
-		got := DownloadFilename(archive, job)
+		got := DownloadFilename(archive, clip)
 		want := "forsen_2026-12-15_00h00m08s-00h00m20s_copy.mp4"
 		if got != want {
 			t.Fatalf("DownloadFilename() = %q, want %q", got, want)
 		}
 	})
 
-	t.Run("sanitizes unsafe channel and mode characters", func(t *testing.T) {
+	t.Run("sanitizes unsafe channel and format characters", func(t *testing.T) {
 		cfg := config.Defaults()
 		cfg.TwitchChannelLogin = "../ForSen; rm -rf /\"\r\n"
 		svc := NewService(cfg, nil, nil, nil, nil)
 
-		job := &db.ClipJob{
+		clip := &db.Clip{
 			StartMS: -5000,
 			EndMS:   65000,
-			Mode:    "h264/../../evil\"",
+			Format:  "h264/../../evil\"",
 		}
-		got := svc.DownloadFilename(archive, job)
+		got := svc.DownloadFilename(archive, clip)
 		if strings.ContainsAny(got, `/\" ;`+"\r\n") {
 			t.Fatalf("filename contains unsafe characters: %q", got)
 		}
@@ -220,8 +218,8 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		}
 	}
 
-	t.Run("fmp4 puts -ss before -i", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs(containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 4.25, 30.5)
+	t.Run("nvenc fmp4 puts -ss before -i", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 4.25, 30.5)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -248,7 +246,7 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(args, want) {
-			t.Fatalf("fmp4 h264 args mismatch:\ngot:  %v\nwant: %v", args, want)
+			t.Fatalf("fmp4 h264 nvenc args mismatch:\ngot:  %v\nwant: %v", args, want)
 		}
 
 		ssIdx := slices.Index(args, "-ss")
@@ -258,8 +256,8 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("mpegts puts -ss after -i for concat demuxer accuracy", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs(containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 2.125, 15.0)
+	t.Run("nvenc mpegts puts -ss after -i for concat demuxer accuracy", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("nvenc", containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 2.125, 15.0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -288,7 +286,7 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(args, want) {
-			t.Fatalf("mpegts h264 args mismatch:\ngot:  %v\nwant: %v", args, want)
+			t.Fatalf("mpegts h264 nvenc args mismatch:\ngot:  %v\nwant: %v", args, want)
 		}
 
 		ssIdx := slices.Index(args, "-ss")
@@ -298,8 +296,58 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		}
 	})
 
-	t.Run("clamps negative relStartSec to 0.000 and rejects non-positive duration", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs(containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", -1.5, 5.0)
+	t.Run("libx264 fmp4 and mpegts emit clean software args without cuda", func(t *testing.T) {
+		argsFMP4, err := buildH264FFmpegArgs("libx264", containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 4.25, 30.5)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertNoScalingFilter(t, argsFMP4)
+		wantFMP4 := []string{
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-ss", "4.250",
+			"-i", "/tmp/work/raw.mp4",
+			"-t", "30.500",
+			"-c:v", "libx264",
+			"-preset", "medium",
+			"-crf", "20",
+			"-pix_fmt", "yuv420p",
+			"-c:a", "aac",
+			"-b:a", "192k",
+			"-movflags", "+faststart",
+			"/tmp/work/out.mp4",
+		}
+		if !slices.Equal(argsFMP4, wantFMP4) {
+			t.Fatalf("fmp4 libx264 args mismatch:\ngot:  %v\nwant: %v", argsFMP4, wantFMP4)
+		}
+
+		argsTS, err := buildH264FFmpegArgs("libx264", containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 2.125, 15.0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertNoScalingFilter(t, argsTS)
+		wantTS := []string{
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-f", "concat",
+			"-safe", "0",
+			"-i", "/tmp/work/list.txt",
+			"-ss", "2.125",
+			"-t", "15.000",
+			"-c:v", "libx264",
+			"-preset", "medium",
+			"-crf", "20",
+			"-pix_fmt", "yuv420p",
+			"-c:a", "aac",
+			"-b:a", "192k",
+			"-movflags", "+faststart",
+			"/tmp/work/out.mp4",
+		}
+		if !slices.Equal(argsTS, wantTS) {
+			t.Fatalf("mpegts libx264 args mismatch:\ngot:  %v\nwant: %v", argsTS, wantTS)
+		}
+	})
+
+	t.Run("clamps negative relStartSec, defaults empty encoder to nvenc, rejects invalid duration and encoder", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", -1.5, 5.0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -307,9 +355,15 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 		if ssIdx < 0 || args[ssIdx+1] != "0.000" {
 			t.Fatalf("expected clamped -ss 0.000, got args=%v", args)
 		}
+		if !slices.Contains(args, "h264_nvenc") {
+			t.Fatalf("expected empty encoder to default to h264_nvenc, got %v", args)
+		}
 
-		if _, err := buildH264FFmpegArgs(containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", 0, 0); err == nil {
+		if _, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", 0, 0); err == nil {
 			t.Fatal("expected error for zero duration")
+		}
+		if _, err := buildH264FFmpegArgs("qsv", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", 0, 5.0); err == nil {
+			t.Fatal("expected error for unsupported cut encoder")
 		}
 	})
 }
@@ -358,91 +412,6 @@ func TestGPURoundRobin(t *testing.T) {
 	}
 }
 
-func TestSetEnvVar(t *testing.T) {
-	base := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0", "HOME=/root"}
-	updated := setEnvVar(base, "CUDA_VISIBLE_DEVICES", "1")
-	want := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=1", "HOME=/root"}
-	if !slices.Equal(updated, want) {
-		t.Fatalf("setEnvVar replace = %v, want %v", updated, want)
-	}
-
-	added := setEnvVar([]string{"PATH=/usr/bin"}, "CUDA_VISIBLE_DEVICES", "0")
-	wantAdded := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"}
-	if !slices.Equal(added, wantAdded) {
-		t.Fatalf("setEnvVar append = %v, want %v", added, wantAdded)
-	}
-}
-
-func TestConcatBinaryFiles(t *testing.T) {
-	dir := t.TempDir()
-
-	initData := []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', '5'}
-	seg0Data := bytes.Repeat([]byte{0xAA, 0xBB, 0xCC}, 1024)
-	seg1Data := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0x44}, 2048)
-
-	initPath := filepath.Join(dir, "init.mp4")
-	seg0Path := filepath.Join(dir, "seg_000000.m4s")
-	seg1Path := filepath.Join(dir, "seg_000001.m4s")
-	dstPath := filepath.Join(dir, "raw.mp4")
-
-	for path, data := range map[string][]byte{
-		initPath: initData,
-		seg0Path: seg0Data,
-		seg1Path: seg1Data,
-	} {
-		if err := os.WriteFile(path, data, 0o640); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
-	}
-
-	if err := concatBinaryFiles(dstPath, []string{initPath, seg0Path, seg1Path}); err != nil {
-		t.Fatalf("concatBinaryFiles failed: %v", err)
-	}
-
-	got, err := os.ReadFile(dstPath)
-	if err != nil {
-		t.Fatalf("read concatenated file: %v", err)
-	}
-
-	var want bytes.Buffer
-	want.Write(initData)
-	want.Write(seg0Data)
-	want.Write(seg1Data)
-
-	if !bytes.Equal(got, want.Bytes()) {
-		t.Fatalf("concatenated bytes mismatch: got %d bytes, want %d bytes", len(got), want.Len())
-	}
-
-	// Missing input should fail and clean up partial output.
-	badDst := filepath.Join(dir, "broken.mp4")
-	if err := concatBinaryFiles(badDst, []string{initPath, filepath.Join(dir, "missing.m4s")}); err == nil {
-		t.Fatal("expected error when source file is missing")
-	}
-	if _, err := os.Stat(badDst); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected partial output %q to be cleaned up, stat err=%v", badDst, err)
-	}
-}
-
-func TestWriteConcatList(t *testing.T) {
-	dir := t.TempDir()
-	seg1 := filepath.Join(dir, "seg_000000.ts")
-	seg2 := filepath.Join(dir, "seg'quote.ts")
-	listPath := filepath.Join(dir, "list.txt")
-
-	if err := writeConcatList(listPath, []string{seg1, seg2}); err != nil {
-		t.Fatalf("writeConcatList failed: %v", err)
-	}
-
-	data, err := os.ReadFile(listPath)
-	if err != nil {
-		t.Fatalf("read list.txt: %v", err)
-	}
-	want := fmt.Sprintf("file '%s'\nfile '%s'\n", seg1, strings.ReplaceAll(seg2, "'", `'\''`))
-	if string(data) != want {
-		t.Fatalf("list.txt mismatch:\ngot:\n%s\nwant:\n%s", string(data), want)
-	}
-}
-
 func TestReaperSweepOrphanScratch(t *testing.T) {
 	tmpRoot := t.TempDir()
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
@@ -474,25 +443,28 @@ func TestReaperSweepOrphanScratch(t *testing.T) {
 		return full
 	}
 
-	// Old orphaned dirs in all 3 managed scratch categories (must be removed).
+	// Old orphaned dirs in all 6 managed scratch categories (must be removed).
 	oldCut := makeScratchDir("cuts/clip-old", oldTime, oldTime)
 	oldTranscode := makeScratchDir("transcode/job-old", oldTime, oldTime)
 	oldThumb := makeScratchDir("thumbs/archive-old", oldTime, oldTime)
+	oldStitch := makeScratchDir("stitch/job-old", oldTime, oldTime)
+	oldLinks := makeScratchDir("links/scan-old", oldTime, oldTime)
+	oldBench := makeScratchDir("bench/run-old", oldTime, oldTime)
 
 	// Fresh dirs (must be preserved during 30m age sweep).
 	freshCut := makeScratchDir("cuts/clip-fresh", freshTime, freshTime)
 	// Old parent dir whose nested file was updated recently (active long-running job -> must be preserved).
 	activeTranscode := makeScratchDir("transcode/job-active", oldTime, freshTime)
 
-	// Unmanaged directory outside cuts/transcode/thumbs (must never be touched).
+	// Unmanaged directory outside managed scratch subdirs (must never be touched).
 	unmanaged := makeScratchDir("other/keep-me", oldTime, oldTime)
 
 	removed, err := reaper.SweepOrphanScratch(30 * time.Minute)
 	if err != nil {
 		t.Fatalf("SweepOrphanScratch failed: %v", err)
 	}
-	if removed != 3 {
-		t.Fatalf("SweepOrphanScratch removed = %d, want 3", removed)
+	if removed != 6 {
+		t.Fatalf("SweepOrphanScratch removed = %d, want 6", removed)
 	}
 
 	assertRemoved := func(path string) {
@@ -511,11 +483,14 @@ func TestReaperSweepOrphanScratch(t *testing.T) {
 	assertRemoved(oldCut)
 	assertRemoved(oldTranscode)
 	assertRemoved(oldThumb)
+	assertRemoved(oldStitch)
+	assertRemoved(oldLinks)
+	assertRemoved(oldBench)
 	assertExists(freshCut)
 	assertExists(activeTranscode)
 	assertExists(unmanaged)
 
-	// CleanAllScratchOnStartup removes all remaining entries under cuts/transcode/thumbs regardless of age.
+	// CleanAllScratchOnStartup removes all remaining entries under managed subdirs regardless of age.
 	startupRemoved, err := reaper.CleanAllScratchOnStartup()
 	if err != nil {
 		t.Fatalf("CleanAllScratchOnStartup failed: %v", err)
@@ -540,23 +515,18 @@ func TestReaperRefusesUnsafeTmpDir(t *testing.T) {
 	}
 }
 
-func TestIsStorageNotFound(t *testing.T) {
-	if isStorageNotFound(nil) {
+func TestStorageNotFoundHelper(t *testing.T) {
+	if storage.IsNotFound(nil) {
 		t.Fatal("nil error should not be NotFound")
 	}
-
-	noSuchKey := minio.ErrorResponse{Code: "NoSuchKey", StatusCode: http.StatusNotFound}
-	if !isStorageNotFound(noSuchKey) {
-		t.Fatal("expected direct NoSuchKey to be NotFound")
+	if !storage.IsNotFound(storage.ErrNotFound) {
+		t.Fatal("expected storage.ErrNotFound to be NotFound")
 	}
-
-	wrapped := fmt.Errorf("storage: delete %q: %w", "archives/x/clips/y.mp4", noSuchKey)
-	if !isStorageNotFound(wrapped) {
-		t.Fatal("expected wrapped NoSuchKey to be NotFound")
+	wrapped := fmt.Errorf("storage: delete %q: %w", "archives/x/clips/y.mp4", storage.ErrNotFound)
+	if !storage.IsNotFound(wrapped) {
+		t.Fatal("expected wrapped storage.ErrNotFound to be NotFound")
 	}
-
-	other := minio.ErrorResponse{Code: "AccessDenied", StatusCode: http.StatusForbidden}
-	if isStorageNotFound(fmt.Errorf("wrapped: %w", other)) {
-		t.Fatal("AccessDenied should not be treated as NotFound")
+	if storage.IsNotFound(errors.New("access denied")) {
+		t.Fatal("unrelated error should not be treated as NotFound")
 	}
 }

@@ -1,5 +1,6 @@
 {{define "title"}}Links &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-links{{end}}
+{{define "sse_url"}}/sse?topic=live,links{{end}}
 
 {{define "content"}}
 <search class="filter-bar">
@@ -39,9 +40,7 @@
   </form>
 </search>
 
-<div id="links-sse-wrap"
-     hx-ext="sse"
-     sse-connect="/sse?topic=links">
+<div id="links-sse-wrap">
   {{template "links_grid" .}}
 </div>
 {{end}}

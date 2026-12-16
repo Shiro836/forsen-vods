@@ -7,8 +7,9 @@ const (
 	TopicClips    = "clips"
 	TopicArchives = "archives"
 	TopicLinks    = "links"
-	TopicChat     = "chat"
-	TopicMetrics  = "metrics"
+	TopicChat        = "chat"
+	TopicMetrics     = "metrics"
+	TopicPermissions = "permissions"
 )
 
 // Canonical event type identifiers.
@@ -22,8 +23,9 @@ const (
 	ClipStatusChanged = "clip.status_changed"
 	ArchiveUpdated    = "archive.updated"
 	LinksUpdated      = "links.updated"
-	ChatMessages      = "chat.messages"
-	MetricsUpdated    = "metrics.updated"
+	ChatMessages       = "chat.messages"
+	MetricsUpdated     = "metrics.updated"
+	PermissionsUpdated = "permissions.updated"
 )
 
 // Event represents a single domain notification published onto the event bus.

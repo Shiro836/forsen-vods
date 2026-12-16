@@ -7,7 +7,7 @@
   <div class="vod-header-main">
     <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
     <div class="vod-meta-row tabular-nums">
-      <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatDateTime .Archive.StartedAt}}</time>
+      <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .Archive.StartedAt}}</time>
       <span aria-hidden="true">&middot;</span>
       <span>{{formatDuration .Archive.DurationMS}}</span>
       <span aria-hidden="true">&middot;</span>

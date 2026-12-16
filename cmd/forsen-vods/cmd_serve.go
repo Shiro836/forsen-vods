@@ -1,0 +1,395 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/chat"
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/ingest"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
+	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/transcode"
+	"github.com/Shiro836/forsen-vods/internal/web"
+)
+
+const (
+	startupTimeout      = 30 * time.Second
+	httpShutdownTimeout = 5 * time.Second
+	workerDrainTimeout  = 35 * time.Second
+)
+
+// ingestWebAdapter bridges *ingest.Manager to web.IngestController and web.PipelineController,
+// translating recorder states and enqueueing admin-triggered DAG batches.
+type ingestWebAdapter struct {
+	mgr    *ingest.Manager
+	logger *slog.Logger
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newIngestWebAdapter(mgr *ingest.Manager, logger *slog.Logger) *ingestWebAdapter {
+	return &ingestWebAdapter{
+		mgr:    mgr,
+		logger: logger.With("component", "admin_pipeline"),
+	}
+}
+
+func (a *ingestWebAdapter) StopAccepting() {
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+}
+
+func (a *ingestWebAdapter) isClosed() bool {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	return closed
+}
+
+func (a *ingestWebAdapter) LiveState() web.LiveState {
+	snap := a.mgr.LiveSnapshot()
+	state := snap.State
+	if state == "" || state == ingest.StateOffline {
+		state = "idle"
+	}
+	archiveID := ""
+	if snap.ArchiveID != uuid.Nil {
+		archiveID = snap.ArchiveID.String()
+	}
+	return web.LiveState{
+		State:       state,
+		ArchiveID:   archiveID,
+		Title:       snap.Title,
+		GameName:    snap.GameName,
+		ViewerCount: snap.ViewerCount,
+		DurationMS:  snap.DurationMS,
+		HasAdWarn:   snap.HasAdWarn,
+	}
+}
+
+func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueBackfillBatch(ctx, vodID, limit, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueStitchBatch(ctx, archiveID, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueTranscodeBatch(ctx, archiveID, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueExtractLinksBatch(ctx, archiveID, fullVOD, createdBy)
+}
+
+func (a *ingestWebAdapter) TriggerImportChatBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueImportChatBatch(ctx, archiveID, createdBy)
+}
+
+type liveLinkObserverAdapter struct {
+	ext *links.Extractor
+}
+
+func (a liveLinkObserverAdapter) StartLiveSession(archiveID uuid.UUID, width, height int) (ingest.LiveLinkSession, error) {
+	return a.ext.StartLiveSession(archiveID, width, height)
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeServe)
+	if err != nil {
+		return err
+	}
+
+	logger := newLogger(cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	logger.Info("starting forsen-vods daemon",
+		"env", cfg.AppEnv,
+		"http_addr", cfg.HTTPAddr,
+		"channel", cfg.TwitchChannelLogin,
+		"minio_bucket", cfg.MinIOBucket,
+		"tmp_dir", cfg.TmpDir,
+	)
+
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancelStartup()
+
+	store, minioClient, err := openDBAndStorage(startupCtx, "serve", cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	if cfg.AutoMigrate {
+		if err := store.Migrate(startupCtx); err != nil {
+			return fmt.Errorf("serve: migrate database: %w", err)
+		}
+		logger.Info("database migrations up to date")
+	}
+
+	quota, err := storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+	if err != nil {
+		return fmt.Errorf("serve: init scratch quota guard: %w", err)
+	}
+
+	reaper := cutter.NewReaper(cfg, store, minioClient, logger.With("component", "reaper"))
+	// Clean all leftover scratch directories BEFORE starting transcode or cutter workers.
+	if _, err := reaper.CleanAllScratchOnStartup(); err != nil {
+		logger.Warn("startup scratch cleanup reported errors", "err", err)
+	}
+
+	twitchHTTP, helixClient, gqlClient, err := newTwitchClients("serve", cfg, cfg.TwitchAssertTurboAdFree)
+	if err != nil {
+		return err
+	}
+
+	eventBus := events.NewBus()
+	defer eventBus.Close()
+
+	workerPrefix := "worker"
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		workerPrefix = strings.TrimSpace(host)
+	}
+
+	jobRepo := jobs.NewPGRepo(store.Pool())
+	jobSvc := jobs.NewService(jobRepo, eventBus)
+	if dagReset, err := jobSvc.ResetOrphanedJobs(startupCtx, workerPrefix); err != nil {
+		return fmt.Errorf("serve: reset orphaned DAG jobs: %w", err)
+	} else if dagReset > 0 {
+		logger.Warn("re-queued orphaned DAG jobs from previous run", "jobs_reset", dagReset, "worker_prefix", workerPrefix)
+	}
+
+	jobPool := jobs.NewPool(jobRepo, eventBus, logger.With("component", "jobs"), jobs.PoolConfig{
+		WorkerPrefix: workerPrefix,
+		NotifyPool:   store.Pool(),
+	})
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeBackfillVOD, jobs.TypeImportChat, jobs.TypeExtractLinks)
+	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
+	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
+	jobPool.AddLane("clip_copy", cfg.CutMaxConcurrentCopy, jobs.TypeCutClipCopy)
+	jobPool.AddLane("clip_nvenc", cfg.CutMaxConcurrentNVENC, jobs.TypeCutClipH264)
+	jobSvc.AttachPool(jobPool)
+
+	// links.NewExtractor already initializes Vision with DisableThinking from cfg.
+	linkExtractor := links.NewExtractor(cfg, store, minioClient, quota, logger)
+	linkExtractor.SetEventBus(eventBus)
+
+	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
+	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
+	transcodeWorker.SetEventBus(eventBus)
+	clipSvc := cutter.NewService(cfg, store, minioClient, quota, logger.With("component", "cutter"))
+	clipSvc.SetEventBus(eventBus)
+	clipSvc.RegisterJobHandlers(jobPool)
+
+	chatImporter := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
+	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
+		Config:           cfg,
+		DB:               store,
+		Store:            minioClient,
+		Quota:            quota,
+		Helix:            helixClient,
+		GQL:              gqlClient,
+		EmoteMirror:      emoteMirror,
+		HTTPClient:       twitchHTTP,
+		EventBus:         eventBus,
+		JobService:       jobSvc,
+		LiveLinkObserver: liveLinkObserverAdapter{ext: linkExtractor},
+		ChatImporter:     chatImporter,
+		Logger:           logger,
+	})
+	ingestMgr.RegisterJobHandlers(jobPool, transcodeWorker)
+	ingestMgr.RegisterLinkExtractorHandler(jobPool, linkExtractor)
+
+	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	defer cancelDaemon()
+
+	var wg sync.WaitGroup
+	ingestAdapter := newIngestWebAdapter(ingestMgr, logger)
+
+	webSrv, err := web.NewServer(web.Deps{
+		Config:      cfg,
+		DB:          store,
+		Store:       minioClient,
+		Quota:       quota,
+		Cutter:      clipSvc,
+		Ingest:      ingestAdapter,
+		Transcode:   transcodeWorker,
+		EventBus:    eventBus,
+		Jobs:        jobSvc,
+		Pipeline:    ingestAdapter,
+		LinkHelper:  linkExtractor,
+		TwitchUsers: helixClient,
+		Logger:      logger,
+	})
+	if err != nil {
+		return fmt.Errorf("serve: init web server: %w", err)
+	}
+
+	ln, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("serve: listen %s: %w", cfg.HTTPAddr, err)
+	}
+
+	httpSrv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           webSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		// WriteTimeout stays 0 so long-lived SSE streams are never severed.
+	}
+
+	httpErrCh := make(chan error, 1)
+	go func() {
+		logger.Info("http server listening", "addr", ln.Addr().String())
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			httpErrCh <- err
+		}
+		close(httpErrCh)
+	}()
+
+	var metricsSrv *http.Server
+	if addr := strings.TrimSpace(cfg.MetricsAddr); addr != "" {
+		mln, err := net.Listen("tcp", addr)
+		if err != nil {
+			_ = httpSrv.Close()
+			return fmt.Errorf("serve: listen metrics %s: %w", addr, err)
+		}
+		metricsSrv = metrics.NewMetricsServer(addr)
+		go func() {
+			logger.Info("prometheus metrics server listening", "addr", mln.Addr().String())
+			if err := metricsSrv.Serve(mln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("prometheus metrics server failed", "err", err)
+			}
+		}()
+	}
+
+	startWorker := func(name string, fn func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(daemonCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("background worker exited with error", "worker", name, "err", err)
+			}
+		}()
+	}
+
+	startWorker("ingest", ingestMgr.Run)
+	startWorker("jobs", func(ctx context.Context) error {
+		jobPool.Run(ctx)
+		return nil
+	})
+	startWorker("reaper", reaper.Run)
+	startWorker("metrics", func(ctx context.Context) error {
+		metrics.StartSnapshotCollector(
+			ctx,
+			store.GetPublicStats,
+			quota.FreeGiB,
+			func() (bool, int, int64) {
+				snap := ingestMgr.LiveSnapshot()
+				recording := snap.State == ingest.StateRecording || snap.State == ingest.StateGracePeriod
+				return recording, snap.ViewerCount, snap.DurationMS
+			},
+			15*time.Second,
+			logger.With("component", "metrics"),
+		)
+		return nil
+	})
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var serveErr error
+	select {
+	case sig := <-sigCh:
+		logger.Info("received shutdown signal", "signal", sig.String())
+	case err, ok := <-httpErrCh:
+		if ok && err != nil {
+			serveErr = fmt.Errorf("serve: http server failed: %w", err)
+			logger.Error("http server terminated unexpectedly", "err", err)
+		}
+	}
+
+	// Deterministic bounded 40s shutdown sequence:
+	// 1. Close event bus so long-lived SSE connections exit cleanly before HTTP drain.
+	ingestAdapter.StopAccepting()
+	eventBus.Close()
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
+		logger.Warn("http server graceful shutdown timed out; closing", "err", err)
+		_ = httpSrv.Close()
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(httpShutdownCtx); err != nil {
+			logger.Warn("prometheus metrics server graceful shutdown timed out; closing", "err", err)
+			_ = metricsSrv.Close()
+		}
+	}
+	cancelHTTP()
+
+	// 2. Cancel daemon context so cutter, transcode worker, reaper, and live recorder checkpoint/flush cleanly.
+	cancelDaemon()
+
+	// 3. Wait for all background goroutines with a 35s deadline.
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+		logger.Info("all background workers stopped cleanly")
+	case <-time.After(workerDrainTimeout):
+		logger.Warn("shutdown deadline reached before all background workers exited", "timeout", workerDrainTimeout)
+	}
+
+	// 4. Close PostgreSQL pool explicitly before exiting.
+	store.Close()
+	logger.Info("forsen-vods daemon shutdown complete")
+	return serveErr
+}

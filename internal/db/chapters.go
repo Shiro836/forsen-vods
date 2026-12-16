@@ -115,76 +115,213 @@ func (s *Store) InsertChapterIfAbsent(ctx context.Context, ch ArchiveChapter) (b
 	return tag.RowsAffected() > 0, nil
 }
 
-// ShiftArchiveOffsets atomically shifts offset_ms for all archive_chapters and
-// archive_viewer_samples belonging to archiveID by deltaMS inside a single transaction.
-// Uses a two-phase disjoint shift so PostgreSQL UNIQUE/PRIMARY KEY checks on
-// (archive_id, offset_ms) never collide mid-statement while preserving offset_ms >= 0.
-func (s *Store) ShiftArchiveOffsets(ctx context.Context, archiveID uuid.UUID, deltaMS int64) error {
-	if deltaMS == 0 {
+// ComputeShiftedOffset applies all incremental OffsetShifts whose PreStitchOffsetMS
+// is <= offsetMS, clamping the result to >= 0.
+func ComputeShiftedOffset(offsetMS int64, shifts []OffsetShift) int64 {
+	var delta int64
+	for _, sh := range shifts {
+		if sh.DeltaMS == 0 {
+			continue
+		}
+		if offsetMS >= sh.PreStitchOffsetMS {
+			delta += sh.DeltaMS
+		}
+	}
+	shifted := offsetMS + delta
+	if shifted < 0 {
+		return 0
+	}
+	return shifted
+}
+
+// ShiftArchiveTimelineOffsets atomically shifts offsets across archive_chapters,
+// archive_viewer_samples, and archive_links (both start_ms and end_ms) for both
+// prefix and mid-stream gaps inside a single transaction.
+// Uses a two-phase disjoint staging shift on tables with UNIQUE/PRIMARY KEY on
+// (archive_id, offset_ms) so PostgreSQL never hits mid-statement collisions.
+func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.UUID, shifts []OffsetShift) error {
+	var totalAbsDelta int64
+	activeShifts := make([]OffsetShift, 0, len(shifts))
+	for _, sh := range shifts {
+		if sh.DeltaMS == 0 {
+			continue
+		}
+		activeShifts = append(activeShifts, sh)
+		if sh.DeltaMS < 0 {
+			totalAbsDelta += -sh.DeltaMS
+		} else {
+			totalAbsDelta += sh.DeltaMS
+		}
+	}
+	if len(activeShifts) == 0 {
 		return nil
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("db: shift archive offsets begin tx: %w", err)
+		return fmt.Errorf("db: shift archive timeline offsets begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	absDelta := deltaMS
-	if absDelta < 0 {
-		absDelta = -absDelta
-	}
-
-	var maxChapterOffset int64
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(offset_ms), 0)
+	// 1. Shift archive_chapters
+	chRows, err := tx.Query(ctx, `
+		SELECT id, offset_ms
 		FROM archive_chapters
 		WHERE archive_id = $1
-	`, archiveID).Scan(&maxChapterOffset); err != nil {
-		return fmt.Errorf("db: read max chapter offset for archive %s: %w", archiveID, err)
+		ORDER BY offset_ms ASC
+		FOR UPDATE
+	`, archiveID)
+	if err != nil {
+		return fmt.Errorf("db: lock archive chapters for shift %s: %w", archiveID, err)
 	}
-	chapterStage := maxChapterOffset + absDelta + 1
-	if _, err := tx.Exec(ctx, `
-		UPDATE archive_chapters
-		SET offset_ms = offset_ms + $2
-		WHERE archive_id = $1
-	`, archiveID, chapterStage); err != nil {
-		return fmt.Errorf("db: stage chapter offset shift for archive %s: %w", archiveID, err)
+	var (
+		chIDs        []int64
+		chNewOffsets []int64
+		maxChOffset  int64
+	)
+	for chRows.Next() {
+		var id, off int64
+		if err := chRows.Scan(&id, &off); err != nil {
+			chRows.Close()
+			return fmt.Errorf("db: scan chapter offset for shift %s: %w", archiveID, err)
+		}
+		if off > maxChOffset {
+			maxChOffset = off
+		}
+		chIDs = append(chIDs, id)
+		chNewOffsets = append(chNewOffsets, ComputeShiftedOffset(off, activeShifts))
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE archive_chapters
-		SET offset_ms = offset_ms - $2
-		WHERE archive_id = $1
-	`, archiveID, chapterStage-deltaMS); err != nil {
-		return fmt.Errorf("db: apply chapter offset shift for archive %s: %w", archiveID, err)
+	chRows.Close()
+	if err := chRows.Err(); err != nil {
+		return fmt.Errorf("db: iterate chapter offsets for shift %s: %w", archiveID, err)
+	}
+	if len(chIDs) > 0 {
+		chStage := maxChOffset + totalAbsDelta + 1
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_chapters
+			SET offset_ms = offset_ms + $2
+			WHERE archive_id = $1
+		`, archiveID, chStage); err != nil {
+			return fmt.Errorf("db: stage chapter offset shift for archive %s: %w", archiveID, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_chapters AS c
+			SET offset_ms = v.new_offset
+			FROM unnest($1::bigint[], $2::bigint[]) AS v(id, new_offset)
+			WHERE c.id = v.id
+		`, chIDs, chNewOffsets); err != nil {
+			return fmt.Errorf("db: apply chapter offset shift for archive %s: %w", archiveID, err)
+		}
 	}
 
-	var maxSampleOffset int64
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(offset_ms), 0)
+	// 2. Shift archive_viewer_samples
+	vsRows, err := tx.Query(ctx, `
+		SELECT offset_ms
 		FROM archive_viewer_samples
 		WHERE archive_id = $1
-	`, archiveID).Scan(&maxSampleOffset); err != nil {
-		return fmt.Errorf("db: read max viewer sample offset for archive %s: %w", archiveID, err)
+		ORDER BY offset_ms ASC
+		FOR UPDATE
+	`, archiveID)
+	if err != nil {
+		return fmt.Errorf("db: lock viewer samples for shift %s: %w", archiveID, err)
 	}
-	sampleStage := maxSampleOffset + absDelta + 1
-	if _, err := tx.Exec(ctx, `
-		UPDATE archive_viewer_samples
-		SET offset_ms = offset_ms + $2
-		WHERE archive_id = $1
-	`, archiveID, sampleStage); err != nil {
-		return fmt.Errorf("db: stage viewer sample offset shift for archive %s: %w", archiveID, err)
+	var (
+		vsOldOffsets []int64
+		vsNewOffsets []int64
+		maxVSOffset  int64
+	)
+	for vsRows.Next() {
+		var off int64
+		if err := vsRows.Scan(&off); err != nil {
+			vsRows.Close()
+			return fmt.Errorf("db: scan viewer sample offset for shift %s: %w", archiveID, err)
+		}
+		if off > maxVSOffset {
+			maxVSOffset = off
+		}
+		vsOldOffsets = append(vsOldOffsets, off)
+		vsNewOffsets = append(vsNewOffsets, ComputeShiftedOffset(off, activeShifts))
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE archive_viewer_samples
-		SET offset_ms = offset_ms - $2
+	vsRows.Close()
+	if err := vsRows.Err(); err != nil {
+		return fmt.Errorf("db: iterate viewer sample offsets for shift %s: %w", archiveID, err)
+	}
+	if len(vsOldOffsets) > 0 {
+		vsStage := maxVSOffset + totalAbsDelta + 1
+		stagedOffsets := make([]int64, len(vsOldOffsets))
+		for i, off := range vsOldOffsets {
+			stagedOffsets[i] = off + vsStage
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_viewer_samples
+			SET offset_ms = offset_ms + $2
+			WHERE archive_id = $1
+		`, archiveID, vsStage); err != nil {
+			return fmt.Errorf("db: stage viewer sample offset shift for archive %s: %w", archiveID, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_viewer_samples AS s
+			SET offset_ms = v.new_offset
+			FROM unnest($2::bigint[], $3::bigint[]) AS v(staged_offset, new_offset)
+			WHERE s.archive_id = $1
+			  AND s.offset_ms = v.staged_offset
+		`, archiveID, stagedOffsets, vsNewOffsets); err != nil {
+			return fmt.Errorf("db: apply viewer sample offset shift for archive %s: %w", archiveID, err)
+		}
+	}
+
+	// 3. Shift archive_links (both start_ms and end_ms)
+	linkRows, err := tx.Query(ctx, `
+		SELECT id, start_ms, end_ms
+		FROM archive_links
 		WHERE archive_id = $1
-	`, archiveID, sampleStage-deltaMS); err != nil {
-		return fmt.Errorf("db: apply viewer sample offset shift for archive %s: %w", archiveID, err)
+		FOR UPDATE
+	`, archiveID)
+	if err != nil {
+		return fmt.Errorf("db: lock archive links for shift %s: %w", archiveID, err)
+	}
+	var (
+		linkIDs    []uuid.UUID
+		linkStarts []int64
+		linkEnds   []int64
+	)
+	for linkRows.Next() {
+		var (
+			id              uuid.UUID
+			startMS, endMS  int64
+		)
+		if err := linkRows.Scan(&id, &startMS, &endMS); err != nil {
+			linkRows.Close()
+			return fmt.Errorf("db: scan archive link for shift %s: %w", archiveID, err)
+		}
+		newStart := ComputeShiftedOffset(startMS, activeShifts)
+		newEnd := ComputeShiftedOffset(endMS, activeShifts)
+		if newEnd < newStart {
+			newEnd = newStart
+		}
+		linkIDs = append(linkIDs, id)
+		linkStarts = append(linkStarts, newStart)
+		linkEnds = append(linkEnds, newEnd)
+	}
+	linkRows.Close()
+	if err := linkRows.Err(); err != nil {
+		return fmt.Errorf("db: iterate archive links for shift %s: %w", archiveID, err)
+	}
+	if len(linkIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE archive_links AS l
+			SET start_ms = v.new_start,
+			    end_ms = v.new_end,
+			    updated_at = NOW()
+			FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS v(id, new_start, new_end)
+			WHERE l.id = v.id
+		`, linkIDs, linkStarts, linkEnds); err != nil {
+			return fmt.Errorf("db: apply archive link offset shift for archive %s: %w", archiveID, err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("db: shift archive offsets commit tx: %w", err)
+		return fmt.Errorf("db: shift archive timeline offsets commit tx: %w", err)
 	}
 	return nil
 }
@@ -291,4 +428,18 @@ func (s *Store) ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]V
 		return nil, fmt.Errorf("db: iterate viewer samples: %w", err)
 	}
 	return out, nil
+}
+
+// GetViewerSampleStats returns the peak and rounded average viewer counts for an archive.
+func (s *Store) GetViewerSampleStats(ctx context.Context, archiveID uuid.UUID) (peak int, avg int, err error) {
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(MAX(viewer_count), 0)::int,
+			COALESCE(ROUND(AVG(viewer_count)), 0)::int
+		FROM archive_viewer_samples
+		WHERE archive_id = $1
+	`, archiveID).Scan(&peak, &avg); err != nil {
+		return 0, 0, fmt.Errorf("db: get viewer sample stats for archive %s: %w", archiveID, err)
+	}
+	return peak, avg, nil
 }

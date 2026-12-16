@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -19,6 +21,57 @@ import (
 )
 
 const defaultMultipartPartSize uint64 = 16 * 1024 * 1024 // 16 MiB
+
+// ErrNotFound is returned when an object does not exist in storage.
+var ErrNotFound = errors.New("storage: object not found")
+
+// IsNotFound reports whether err represents a missing storage object.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrNotFound) || isMinIONotFound(err)
+}
+
+func isMinIONotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.StatusCode == http.StatusNotFound
+	}
+	resp = minio.ToErrorResponse(err)
+	return resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.StatusCode == http.StatusNotFound
+}
+
+func mapMinIOError(op, key string, err error) error {
+	if isMinIONotFound(err) {
+		return fmt.Errorf("storage: %s %q: %w: %w", op, key, ErrNotFound, err)
+	}
+	return fmt.Errorf("storage: %s %q: %w", op, key, err)
+}
+
+// ObjectInfo holds storage-agnostic metadata for an object in MinIO/S3.
+type ObjectInfo struct {
+	Key             string
+	Size            int64
+	ContentType     string
+	ContentEncoding string
+	ETag            string
+	LastModified    time.Time
+}
+
+func objectInfoFromMinIO(info minio.ObjectInfo) ObjectInfo {
+	return ObjectInfo{
+		Key:             info.Key,
+		Size:            info.Size,
+		ContentType:     info.ContentType,
+		ContentEncoding: info.Metadata.Get("Content-Encoding"),
+		ETag:            info.ETag,
+		LastModified:    info.LastModified,
+	}
+}
 
 // Client wraps a MinIO S3 client scoped to a single bucket.
 type Client struct {
@@ -122,17 +175,17 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 
 // GetStream opens a streaming reader for an object and immediately validates its
 // metadata via Stat() so missing-object errors surface before Read.
-func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, minio.ObjectInfo, error) {
+func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
 	obj, err := c.mc.GetObject(ctx, c.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, minio.ObjectInfo{}, fmt.Errorf("storage: get object %q: %w", key, err)
+		return nil, ObjectInfo{}, mapMinIOError("get object", key, err)
 	}
 	info, err := obj.Stat()
 	if err != nil {
 		_ = obj.Close()
-		return nil, minio.ObjectInfo{}, fmt.Errorf("storage: stat object %q: %w", key, err)
+		return nil, ObjectInfo{}, mapMinIOError("stat object", key, err)
 	}
-	return obj, info, nil
+	return obj, objectInfoFromMinIO(info), nil
 }
 
 // GetBytes downloads an entire object into memory.
@@ -194,12 +247,12 @@ func (c *Client) DownloadToFile(ctx context.Context, key, dstPath string) (int64
 }
 
 // Head returns object metadata without transferring the body.
-func (c *Client) Head(ctx context.Context, key string) (minio.ObjectInfo, error) {
+func (c *Client) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	info, err := c.mc.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		return minio.ObjectInfo{}, fmt.Errorf("storage: head %q: %w", key, err)
+		return ObjectInfo{}, mapMinIOError("head", key, err)
 	}
-	return info, nil
+	return objectInfoFromMinIO(info), nil
 }
 
 // Exists checks whether an object exists in the bucket.
@@ -208,8 +261,7 @@ func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	resp := minio.ToErrorResponse(err)
-	if resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.StatusCode == http.StatusNotFound {
+	if isMinIONotFound(err) {
 		return false, nil
 	}
 	return false, fmt.Errorf("storage: exists %q: %w", key, err)
@@ -218,7 +270,7 @@ func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
 // DeleteObject removes a single object from MinIO.
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
 	if err := c.mc.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}); err != nil {
-		return fmt.Errorf("storage: delete %q: %w", key, err)
+		return mapMinIOError("delete", key, err)
 	}
 	return nil
 }
@@ -229,13 +281,21 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 		return 0, fmt.Errorf("storage: refusing DeletePrefix with empty prefix")
 	}
 
-	objectsCh := make(chan minio.ObjectInfo, 64)
-	var listErr error
-	listed := 0
+	listCtx, cancelList := context.WithCancel(ctx)
+	defer cancelList()
 
+	objectsCh := make(chan minio.ObjectInfo, 64)
+	var (
+		wg      sync.WaitGroup
+		listErr error
+		listed  int
+	)
+
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(objectsCh)
-		for obj := range c.mc.ListObjects(ctx, c.bucket, minio.ListObjectsOptions{
+		for obj := range c.mc.ListObjects(listCtx, c.bucket, minio.ListObjectsOptions{
 			Prefix:    prefix,
 			Recursive: true,
 		}) {
@@ -246,8 +306,8 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 			listed++
 			select {
 			case objectsCh <- obj:
-			case <-ctx.Done():
-				listErr = ctx.Err()
+			case <-listCtx.Done():
+				listErr = listCtx.Err()
 				return
 			}
 		}
@@ -261,6 +321,9 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 			removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", rErr.ObjectName, rErr.Err))
 		}
 	}
+
+	cancelList()
+	wg.Wait()
 
 	deleted := listed - failedCount
 	if deleted < 0 {

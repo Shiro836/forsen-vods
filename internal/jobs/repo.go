@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -16,6 +15,8 @@ import (
 // Implementations must be safe for concurrent use by multiple worker goroutines.
 type Repository interface {
 	EnqueueBatchTx(ctx context.Context, params *CreateBatchParams) (*JobBatch, []*Job, error)
+	EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchParams, dedupJobTypes []string) (*JobBatch, []*Job, error)
+	HasActiveArchiveJobs(ctx context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error)
 	CreateJob(ctx context.Context, p *CreateJobParams, batchID *uuid.UUID) (*Job, error)
 	GetJob(ctx context.Context, id uuid.UUID) (*Job, error)
 	GetJobStatus(ctx context.Context, id uuid.UUID) (string, error)
@@ -29,36 +30,42 @@ type Repository interface {
 	// no claimable job is currently available.
 	Claim(ctx context.Context, workerID string, jobTypes []string) (*Job, error)
 
-	// Complete marks a running job completed and promotes any blocked dependents
-	// whose dependencies are now all completed.
-	Complete(ctx context.Context, id uuid.UUID) (completed bool, promoted []*Job, err error)
+	// Complete marks a running job completed (fenced on workerID & attempts) and
+	// promotes any blocked dependents whose dependencies are now all completed.
+	Complete(ctx context.Context, id uuid.UUID, workerID string, attempts int) (completed bool, promoted []*Job, err error)
 
-	Fail(ctx context.Context, id uuid.UUID, errClass, errMsg string) error
-	RetryScheduled(ctx context.Context, id uuid.UUID, scheduledAt time.Time) error
+	// Fail marks a running job failed (fenced on workerID & attempts) and cascades
+	// permanent failure to transitive blocked descendants.
+	Fail(ctx context.Context, id uuid.UUID, workerID string, attempts int, errClass, errMsg string) (cascaded []*Job, err error)
+
+	// RetryScheduled reschedules a running job for automatic transient backoff retry
+	// (fenced on workerID & attempts), persisting the transient error message.
+	RetryScheduled(ctx context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error
+
 	RetryJob(ctx context.Context, id uuid.UUID) (*Job, error)
 	RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error)
-	CancelJob(ctx context.Context, id uuid.UUID) (bool, error)
+
+	// CancelJob cancels a pending, blocked, or running job and cascades cancellation
+	// to transitive blocked descendants.
+	CancelJob(ctx context.Context, id uuid.UUID) (cancelled bool, cascaded []*Job, err error)
 	CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error)
-	Heartbeat(ctx context.Context, id uuid.UUID, progress *JobProgress) error
-	Unclaim(ctx context.Context, id uuid.UUID) error
-	ResetOrphanedJobs(ctx context.Context) (int, error)
+
+	// Heartbeat refreshes lease_expires_at and updated_at (and optional progress)
+	// fenced on workerID & attempts. Returns ErrLeaseLost if ownership was lost.
+	Heartbeat(ctx context.Context, id uuid.UUID, workerID string, attempts int, progress *JobProgress) error
+
+	// Unclaim returns a running job to pending during graceful shutdown (fenced on
+	// workerID & attempts) and decrements attempts so restarts do not burn retries.
+	Unclaim(ctx context.Context, id uuid.UUID, workerID string, attempts int) error
+
+	// ResetOrphanedJobs resets running jobs owned by workerPrefix back to pending on startup.
+	ResetOrphanedJobs(ctx context.Context, workerPrefix string) (int, error)
+
+	// ReapStale reaps running jobs whose lease has expired.
 	ReapStale(ctx context.Context) (int, error)
+
 	CountRunning(ctx context.Context) (int, error)
 }
-
-const jobSelectColumns = `
-	id, batch_id, archive_id, job_type, label, payload, status,
-	error_class, priority, progress, worker_id, attempts, max_retries,
-	timeout_seconds, scheduled_at, claimed_at, completed_at, error,
-	created_at, updated_at
-`
-
-const jobsTableSelectColumns = `
-	jobs.id, jobs.batch_id, jobs.archive_id, jobs.job_type, jobs.label, jobs.payload, jobs.status,
-	jobs.error_class, jobs.priority, jobs.progress, jobs.worker_id, jobs.attempts, jobs.max_retries,
-	jobs.timeout_seconds, jobs.scheduled_at, jobs.claimed_at, jobs.completed_at, jobs.error,
-	jobs.created_at, jobs.updated_at
-`
 
 // PGRepo implements Repository backed by PostgreSQL via pgxpool.Pool.
 type PGRepo struct {
@@ -70,56 +77,6 @@ var _ Repository = (*PGRepo)(nil)
 // NewPGRepo constructs a PostgreSQL-backed Repository.
 func NewPGRepo(pool *pgxpool.Pool) *PGRepo {
 	return &PGRepo{pool: pool}
-}
-
-func scanJob(row pgx.Row) (*Job, error) {
-	var (
-		j           Job
-		payloadRaw  []byte
-		progressRaw []byte
-	)
-	err := row.Scan(
-		&j.ID, &j.BatchID, &j.ArchiveID, &j.JobType, &j.Label, &payloadRaw, &j.Status,
-		&j.ErrorClass, &j.Priority, &progressRaw, &j.WorkerID, &j.Attempts, &j.MaxRetries,
-		&j.TimeoutSeconds, &j.ScheduledAt, &j.ClaimedAt, &j.CompletedAt, &j.Error,
-		&j.CreatedAt, &j.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	if len(payloadRaw) == 0 {
-		j.Payload = json.RawMessage("{}")
-	} else {
-		j.Payload = json.RawMessage(payloadRaw)
-	}
-	if len(progressRaw) > 0 {
-		var p JobProgress
-		if err := json.Unmarshal(progressRaw, &p); err != nil {
-			return nil, fmt.Errorf("jobs: unmarshal progress for job %s: %w", j.ID, err)
-		}
-		j.Progress = &p
-	}
-	return &j, nil
-}
-
-func normalizeJobDefaults(p *CreateJobParams) (maxRetries, timeoutSeconds int, scheduledAt time.Time) {
-	maxRetries = p.MaxRetries
-	if maxRetries <= 0 {
-		maxRetries = DefaultMaxRetries
-	}
-	timeoutSeconds = p.TimeoutSeconds
-	if timeoutSeconds <= 0 {
-		timeoutSeconds = DefaultTimeoutSeconds
-	}
-	if p.ScheduledAt != nil && !p.ScheduledAt.IsZero() {
-		scheduledAt = *p.ScheduledAt
-	} else {
-		scheduledAt = time.Now().UTC()
-	}
-	return maxRetries, timeoutSeconds, scheduledAt
 }
 
 // EnqueueBatchTx validates the DAG and inserts the batch, all jobs, and all
@@ -138,14 +95,117 @@ func (r *PGRepo) EnqueueBatchTx(ctx context.Context, params *CreateBatchParams) 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var batch JobBatch
-	err = tx.QueryRow(ctx, `
+	batch, created, err := insertBatchInTx(ctx, tx, params)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("jobs: enqueue batch commit: %w", err)
+	}
+	return batch, created, nil
+}
+
+// EnqueueBatchDedupTx validates the DAG and atomically checks under an archive-scoped
+// transaction advisory lock whether any active jobs (matching dedupJobTypes, or any type
+// if empty) already exist for params.ArchiveID. Returns ErrBatchAlreadyActive on conflict.
+func (r *PGRepo) EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchParams, dedupJobTypes []string) (*JobBatch, []*Job, error) {
+	if params == nil {
+		return nil, nil, fmt.Errorf("jobs: enqueue batch dedup: nil params")
+	}
+	if err := ValidateDAG(params.Jobs); err != nil {
+		return nil, nil, err
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("jobs: enqueue batch dedup begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if params.ArchiveID != nil {
+		// Serialize concurrent triggers for the same archive without blocking other archives.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, params.ArchiveID.String()); err != nil {
+			return nil, nil, fmt.Errorf("jobs: enqueue batch dedup lock archive %s: %w", *params.ArchiveID, err)
+		}
+
+		var exists bool
+		if len(dedupJobTypes) > 0 {
+			err = tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM jobs
+					WHERE archive_id = $1
+					  AND status IN ('pending', 'blocked', 'running')
+					  AND job_type = ANY($2::text[])
+				)
+			`, *params.ArchiveID, dedupJobTypes).Scan(&exists)
+		} else {
+			err = tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM jobs
+					WHERE archive_id = $1
+					  AND status IN ('pending', 'blocked', 'running')
+				)
+			`, *params.ArchiveID).Scan(&exists)
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("jobs: enqueue batch dedup check archive %s: %w", *params.ArchiveID, err)
+		}
+		if exists {
+			return nil, nil, ErrBatchAlreadyActive
+		}
+	}
+
+	batch, created, err := insertBatchInTx(ctx, tx, params)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("jobs: enqueue batch dedup commit: %w", err)
+	}
+	return batch, created, nil
+}
+
+// HasActiveArchiveJobs reports whether archiveID currently has any pending, blocked,
+// or running jobs (optionally filtered to jobTypes when non-empty).
+func (r *PGRepo) HasActiveArchiveJobs(ctx context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error) {
+	var exists bool
+	var err error
+	if len(jobTypes) > 0 {
+		err = r.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM jobs
+				WHERE archive_id = $1
+				  AND status IN ('pending', 'blocked', 'running')
+				  AND job_type = ANY($2::text[])
+			)
+		`, archiveID, jobTypes).Scan(&exists)
+	} else {
+		err = r.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM jobs
+				WHERE archive_id = $1
+				  AND status IN ('pending', 'blocked', 'running')
+			)
+		`, archiveID).Scan(&exists)
+	}
+	if err != nil {
+		return false, fmt.Errorf("jobs: check active jobs for archive %s: %w", archiveID, err)
+	}
+	return exists, nil
+}
+
+func insertBatchInTx(ctx context.Context, tx pgx.Tx, params *CreateBatchParams) (*JobBatch, []*Job, error) {
+	batch, err := scanBatch(tx.QueryRow(ctx, `
 		INSERT INTO job_batches (name, archive_id, created_by)
 		VALUES ($1, $2, $3)
 		RETURNING id, name, archive_id, created_by, created_at
-	`, params.Name, params.ArchiveID, params.CreatedBy).Scan(
-		&batch.ID, &batch.Name, &batch.ArchiveID, &batch.CreatedBy, &batch.CreatedAt,
-	)
+	`, params.Name, params.ArchiveID, params.CreatedBy))
 	if err != nil {
 		return nil, nil, fmt.Errorf("jobs: insert job_batches: %w", err)
 	}
@@ -205,10 +265,7 @@ func (r *PGRepo) EnqueueBatchTx(ctx context.Context, params *CreateBatchParams) 
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, fmt.Errorf("jobs: enqueue batch commit: %w", err)
-	}
-	return &batch, created, nil
+	return batch, created, nil
 }
 
 // CreateJob inserts a standalone (or batch-associated) pending job.
@@ -272,27 +329,33 @@ func (r *PGRepo) GetJobStatus(ctx context.Context, id uuid.UUID) (string, error)
 
 // GetBatch returns a single JobBatch by ID.
 func (r *PGRepo) GetBatch(ctx context.Context, id uuid.UUID) (*JobBatch, error) {
-	var b JobBatch
-	err := r.pool.QueryRow(ctx, `
+	b, err := scanBatch(r.pool.QueryRow(ctx, `
 		SELECT id, name, archive_id, created_by, created_at
 		FROM job_batches
 		WHERE id = $1
-	`, id).Scan(&b.ID, &b.Name, &b.ArchiveID, &b.CreatedBy, &b.CreatedAt)
+	`, id))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, ErrNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("jobs: get batch %s: %w", id, err)
 	}
-	return &b, nil
+	return b, nil
 }
 
-// ListBatchSummaries returns recent batches ordered newest-first with aggregated job counts.
+// ListBatchSummaries returns recent batches ordered newest-first with aggregated job counts,
+// applying LIMIT to job_batches inside a CTE before joining jobs.
 func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSummary, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := r.pool.Query(ctx, `
+		WITH recent_batches AS (
+			SELECT id, name, archive_id, created_by, created_at
+			FROM job_batches
+			ORDER BY created_at DESC
+			LIMIT $1
+		)
 		SELECT
 			b.id, b.name, b.archive_id, b.created_by, b.created_at,
 			COUNT(j.id)::int AS total,
@@ -302,11 +365,10 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 			COUNT(*) FILTER (WHERE j.status = 'completed')::int AS completed,
 			COUNT(*) FILTER (WHERE j.status = 'failed')::int AS failed,
 			COUNT(*) FILTER (WHERE j.status = 'cancelled')::int AS cancelled
-		FROM job_batches b
+		FROM recent_batches b
 		LEFT JOIN jobs j ON j.batch_id = b.id
-		GROUP BY b.id
+		GROUP BY b.id, b.name, b.archive_id, b.created_by, b.created_at
 		ORDER BY b.created_at DESC
-		LIMIT $1
 	`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list batch summaries: %w", err)
@@ -315,14 +377,11 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 
 	var summaries []*BatchSummary
 	for rows.Next() {
-		var s BatchSummary
-		if err := rows.Scan(
-			&s.ID, &s.Name, &s.ArchiveID, &s.CreatedBy, &s.CreatedAt,
-			&s.Total, &s.Pending, &s.Blocked, &s.Running, &s.Completed, &s.Failed, &s.Cancelled,
-		); err != nil {
+		s, err := scanBatchSummary(rows)
+		if err != nil {
 			return nil, fmt.Errorf("jobs: scan batch summary: %w", err)
 		}
-		summaries = append(summaries, &s)
+		summaries = append(summaries, s)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("jobs: iterate batch summaries: %w", err)
@@ -341,20 +400,10 @@ func (r *PGRepo) ListJobsByBatch(ctx context.Context, batchID uuid.UUID) ([]*Job
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list jobs by batch %s: %w", batchID, err)
 	}
-	defer rows.Close()
-
-	var result []*Job
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("jobs: scan batch job: %w", err)
-		}
-		result = append(result, j)
+	result, err := scanJobs(rows, "scan batch job", "iterate batch jobs")
+	if err != nil {
+		return nil, err
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("jobs: iterate batch jobs: %w", err)
-	}
-
 	if err := r.attachDependencies(ctx, result); err != nil {
 		return nil, err
 	}
@@ -375,500 +424,14 @@ func (r *PGRepo) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error) 
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list recent jobs: %w", err)
 	}
-	defer rows.Close()
-
-	var result []*Job
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("jobs: scan recent job: %w", err)
-		}
-		result = append(result, j)
+	result, err := scanJobs(rows, "scan recent job", "iterate recent jobs")
+	if err != nil {
+		return nil, err
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("jobs: iterate recent jobs: %w", err)
-	}
-
 	if err := r.attachDependencies(ctx, result); err != nil {
 		return nil, err
 	}
 	return result, nil
-}
-
-func (r *PGRepo) attachDependencies(ctx context.Context, list []*Job) error {
-	if len(list) == 0 {
-		return nil
-	}
-	ids := make([]uuid.UUID, len(list))
-	byID := make(map[uuid.UUID]*Job, len(list))
-	for i, j := range list {
-		ids[i] = j.ID
-		byID[j.ID] = j
-	}
-
-	rows, err := r.pool.Query(ctx, `
-		SELECT job_id, depends_on
-		FROM job_dependencies
-		WHERE job_id = ANY($1::uuid[])
-		ORDER BY job_id, depends_on
-	`, ids)
-	if err != nil {
-		return fmt.Errorf("jobs: fetch dependencies: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var jobID, depID uuid.UUID
-		if err := rows.Scan(&jobID, &depID); err != nil {
-			return fmt.Errorf("jobs: scan dependency: %w", err)
-		}
-		if j, ok := byID[jobID]; ok {
-			j.DependsOn = append(j.DependsOn, depID)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("jobs: iterate dependencies: %w", err)
-	}
-	return nil
-}
-
-// Claim atomically claims the next claimable pending job using FOR UPDATE SKIP LOCKED.
-// Returns (nil, nil) when no job is ready to run.
-func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) (*Job, error) {
-	var row pgx.Row
-	if len(jobTypes) > 0 {
-		row = r.pool.QueryRow(ctx, `
-			WITH next_job AS (
-				SELECT j.id AS next_id
-				FROM jobs j
-				WHERE j.status = 'pending'
-				  AND j.scheduled_at <= NOW()
-				  AND j.job_type = ANY($2::text[])
-				  AND NOT EXISTS (
-					  SELECT 1
-					  FROM job_dependencies d
-					  JOIN jobs dep ON dep.id = d.depends_on
-					  WHERE d.job_id = j.id
-					    AND dep.status <> 'completed'
-				  )
-				ORDER BY j.priority DESC, j.scheduled_at ASC, j.created_at ASC
-				FOR UPDATE OF j SKIP LOCKED
-				LIMIT 1
-			)
-			UPDATE jobs
-			SET status = 'running',
-			    worker_id = $1,
-			    attempts = attempts + 1,
-			    claimed_at = NOW(),
-			    updated_at = NOW()
-			FROM next_job
-			WHERE jobs.id = next_job.next_id
-			RETURNING `+jobsTableSelectColumns,
-			workerID, jobTypes,
-		)
-	} else {
-		row = r.pool.QueryRow(ctx, `
-			WITH next_job AS (
-				SELECT j.id AS next_id
-				FROM jobs j
-				WHERE j.status = 'pending'
-				  AND j.scheduled_at <= NOW()
-				  AND NOT EXISTS (
-					  SELECT 1
-					  FROM job_dependencies d
-					  JOIN jobs dep ON dep.id = d.depends_on
-					  WHERE d.job_id = j.id
-					    AND dep.status <> 'completed'
-				  )
-				ORDER BY j.priority DESC, j.scheduled_at ASC, j.created_at ASC
-				FOR UPDATE OF j SKIP LOCKED
-				LIMIT 1
-			)
-			UPDATE jobs
-			SET status = 'running',
-			    worker_id = $1,
-			    attempts = attempts + 1,
-			    claimed_at = NOW(),
-			    updated_at = NOW()
-			FROM next_job
-			WHERE jobs.id = next_job.next_id
-			RETURNING `+jobsTableSelectColumns,
-			workerID,
-		)
-	}
-
-	j, err := scanJob(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("jobs: claim job: %w", err)
-	}
-	return j, nil
-}
-
-// Complete marks a running job completed and promotes any blocked downstream jobs
-// whose dependencies have all completed. Candidate blocked dependents are locked in
-// deterministic ID order to avoid missed promotions when sibling dependencies
-// complete concurrently.
-func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID) (bool, []*Job, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return false, nil, fmt.Errorf("jobs: complete begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'completed',
-		    completed_at = NOW(),
-		    updated_at = NOW(),
-		    error = NULL,
-		    error_class = NULL
-		WHERE id = $1
-		  AND status = 'running'
-	`, id)
-	if err != nil {
-		return false, nil, fmt.Errorf("jobs: mark completed %s: %w", id, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return false, nil, nil
-	}
-
-	// Lock candidate blocked dependents in deterministic UUID order so concurrent
-	// completions of sibling parents serialize cleanly on the shared child.
-	candRows, err := tx.Query(ctx, `
-		SELECT j.id
-		FROM jobs j
-		WHERE j.status = 'blocked'
-		  AND j.id IN (
-			  SELECT d.job_id
-			  FROM job_dependencies d
-			  WHERE d.depends_on = $1
-		  )
-		ORDER BY j.id
-		FOR UPDATE
-	`, id)
-	if err != nil {
-		return false, nil, fmt.Errorf("jobs: lock candidate dependents of %s: %w", id, err)
-	}
-	var candidateIDs []uuid.UUID
-	for candRows.Next() {
-		var cid uuid.UUID
-		if err := candRows.Scan(&cid); err != nil {
-			candRows.Close()
-			return false, nil, fmt.Errorf("jobs: scan candidate dependent: %w", err)
-		}
-		candidateIDs = append(candidateIDs, cid)
-	}
-	candRows.Close()
-	if err := candRows.Err(); err != nil {
-		return false, nil, fmt.Errorf("jobs: iterate candidate dependents: %w", err)
-	}
-
-	var promoted []*Job
-	if len(candidateIDs) > 0 {
-		promoRows, err := tx.Query(ctx, `
-			UPDATE jobs
-			SET status = 'pending',
-			    updated_at = NOW()
-			WHERE id = ANY($1::uuid[])
-			  AND status = 'blocked'
-			  AND NOT EXISTS (
-				  SELECT 1
-				  FROM job_dependencies d
-				  JOIN jobs dep ON dep.id = d.depends_on
-				  WHERE d.job_id = jobs.id
-				    AND dep.status <> 'completed'
-			  )
-			RETURNING `+jobSelectColumns,
-			candidateIDs,
-		)
-		if err != nil {
-			return false, nil, fmt.Errorf("jobs: promote dependents of %s: %w", id, err)
-		}
-		for promoRows.Next() {
-			j, err := scanJob(promoRows)
-			if err != nil {
-				promoRows.Close()
-				return false, nil, fmt.Errorf("jobs: scan promoted job: %w", err)
-			}
-			promoted = append(promoted, j)
-		}
-		promoRows.Close()
-		if err := promoRows.Err(); err != nil {
-			return false, nil, fmt.Errorf("jobs: iterate promoted jobs: %w", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return false, nil, fmt.Errorf("jobs: complete commit %s: %w", id, err)
-	}
-	return true, promoted, nil
-}
-
-// Fail marks a running job as failed with its error class and message.
-func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, errClass, errMsg string) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'failed',
-		    error_class = NULLIF($2, ''),
-		    error = $3,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-	`, id, errClass, errMsg)
-	if err != nil {
-		return fmt.Errorf("jobs: fail job %s: %w", id, err)
-	}
-	return nil
-}
-
-// RetryScheduled reschedules a running job for automatic transient backoff retry,
-// preserving the incremented attempts count.
-func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, scheduledAt time.Time) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    scheduled_at = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-	`, id, scheduledAt)
-	if err != nil {
-		return fmt.Errorf("jobs: retry scheduled %s: %w", id, err)
-	}
-	return nil
-}
-
-// RetryJob manually resets a failed or cancelled job back to pending (or blocked
-// if any dependency is not yet completed), clearing attempts and errors.
-func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	j, err := scanJob(r.pool.QueryRow(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN EXISTS (
-					SELECT 1
-					FROM job_dependencies d
-					JOIN jobs dep ON dep.id = d.depends_on
-					WHERE d.job_id = jobs.id
-					  AND dep.status <> 'completed'
-				) THEN 'blocked'
-				ELSE 'pending'
-			END,
-			attempts = 0,
-			scheduled_at = NOW(),
-			worker_id = NULL,
-			claimed_at = NULL,
-			completed_at = NULL,
-			error = NULL,
-			error_class = NULL,
-			progress = NULL,
-			updated_at = NOW()
-		WHERE id = $1
-		  AND status IN ('failed', 'cancelled')
-		RETURNING `+jobSelectColumns,
-		id,
-	))
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, fmt.Errorf("jobs: retry job %s: %w", id, err)
-	}
-	if err := r.attachDependencies(ctx, []*Job{j}); err != nil {
-		return nil, err
-	}
-	return j, nil
-}
-
-// RetryBatch resets all failed jobs in batchID back to pending or blocked
-// depending on their upstream dependencies, with attempts=0 and scheduled_at=NOW().
-func (r *PGRepo) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
-	rows, err := r.pool.Query(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN EXISTS (
-					SELECT 1
-					FROM job_dependencies d
-					JOIN jobs dep ON dep.id = d.depends_on
-					WHERE d.job_id = jobs.id
-					  AND dep.status <> 'completed'
-				) THEN 'blocked'
-				ELSE 'pending'
-			END,
-			attempts = 0,
-			scheduled_at = NOW(),
-			worker_id = NULL,
-			claimed_at = NULL,
-			completed_at = NULL,
-			error = NULL,
-			error_class = NULL,
-			progress = NULL,
-			updated_at = NOW()
-		WHERE batch_id = $1
-		  AND status = 'failed'
-		RETURNING `+jobSelectColumns,
-		batchID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("jobs: retry batch %s: %w", batchID, err)
-	}
-	defer rows.Close()
-
-	var retried []*Job
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("jobs: scan retried batch job: %w", err)
-		}
-		retried = append(retried, j)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("jobs: iterate retried batch jobs: %w", err)
-	}
-	if err := r.attachDependencies(ctx, retried); err != nil {
-		return nil, err
-	}
-	return retried, nil
-}
-
-// CancelJob cancels a pending, blocked, or running job.
-func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'cancelled',
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status IN ('pending', 'blocked', 'running')
-	`, id)
-	if err != nil {
-		return false, fmt.Errorf("jobs: cancel job %s: %w", id, err)
-	}
-	return tag.RowsAffected() > 0, nil
-}
-
-// CancelBatch cancels all pending, blocked, and running jobs in a batch.
-func (r *PGRepo) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'cancelled',
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE batch_id = $1
-		  AND status IN ('pending', 'blocked', 'running')
-	`, batchID)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: cancel batch %s: %w", batchID, err)
-	}
-	return int(tag.RowsAffected()), nil
-}
-
-// Heartbeat refreshes updated_at (and optional progress JSONB) on a running job so
-// long-running active jobs are not reaped by ReapStale.
-func (r *PGRepo) Heartbeat(ctx context.Context, id uuid.UUID, progress *JobProgress) error {
-	if progress == nil {
-		_, err := r.pool.Exec(ctx, `
-			UPDATE jobs
-			SET updated_at = NOW()
-			WHERE id = $1
-			  AND status = 'running'
-		`, id)
-		if err != nil {
-			return fmt.Errorf("jobs: heartbeat %s: %w", id, err)
-		}
-		return nil
-	}
-
-	b, err := json.Marshal(progress)
-	if err != nil {
-		return fmt.Errorf("jobs: marshal heartbeat progress %s: %w", id, err)
-	}
-	_, err = r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET progress = $2::jsonb,
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-	`, id, b)
-	if err != nil {
-		return fmt.Errorf("jobs: heartbeat progress %s: %w", id, err)
-	}
-	return nil
-}
-
-// Unclaim returns a running job to pending during graceful shutdown and decrements
-// attempts (floored at 0) so restarts do not consume retry budget.
-func (r *PGRepo) Unclaim(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    attempts = GREATEST(attempts - 1, 0),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-	`, id)
-	if err != nil {
-		return fmt.Errorf("jobs: unclaim job %s: %w", id, err)
-	}
-	return nil
-}
-
-// ResetOrphanedJobs resets all running jobs back to pending on daemon startup,
-// cleanly decrementing attempts so crashes do not burn retries.
-func (r *PGRepo) ResetOrphanedJobs(ctx context.Context) (int, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    attempts = GREATEST(attempts - 1, 0),
-		    updated_at = NOW()
-		WHERE status = 'running'
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: reset orphaned jobs: %w", err)
-	}
-	return int(tag.RowsAffected()), nil
-}
-
-// ReapStale checks running jobs whose heartbeat (updated_at + timeout_seconds) has
-// expired, returning them to pending when retries remain or failing them otherwise.
-func (r *PGRepo) ReapStale(ctx context.Context) (int, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN attempts < max_retries THEN 'pending'
-				ELSE 'failed'
-			END,
-			worker_id = NULL,
-			claimed_at = NULL,
-			completed_at = CASE
-				WHEN attempts < max_retries THEN NULL
-				ELSE NOW()
-			END,
-			error_class = CASE
-				WHEN attempts < max_retries THEN error_class
-				ELSE 'transient'
-			END,
-			error = CASE
-				WHEN attempts < max_retries THEN error
-				ELSE 'job timed out (stale heartbeat)'
-			END,
-			updated_at = NOW()
-		WHERE status = 'running'
-		  AND updated_at + make_interval(secs => timeout_seconds) < NOW()
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("jobs: reap stale jobs: %w", err)
-	}
-	return int(tag.RowsAffected()), nil
 }
 
 // CountRunning returns the current number of running jobs.

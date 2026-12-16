@@ -1,5 +1,6 @@
 {{define "title"}}Mod Page &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-mod{{end}}
+{{define "sse_url"}}/sse?topic=live,archives,links{{end}}
 
 {{define "content"}}
 <div class="page-head">
@@ -16,9 +17,7 @@
   </div>
 </div>
 
-<div id="mod-sse-wrap"
-     hx-ext="sse"
-     sse-connect="/sse?topic=archives,links">
+<div id="mod-sse-wrap">
   {{template "mod_link_warnings" .}}
 
   <section class="panel" aria-labelledby="custom-segment-heading">
@@ -31,13 +30,24 @@
           hx-swap="innerHTML">
       <div class="form-row">
         <div class="form-group">
-          <label class="label" for="mod-seg-archive">Archive</label>
-          <select id="mod-seg-archive" class="select" name="archive_id" required>
-            <option value="">Select an archive&hellip;</option>
-            {{range .RecentArchives}}
-            <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>
-            {{end}}
-          </select>
+          <label class="label" for="mod-seg-archive-search">Archive</label>
+          <div class="archive-picker-stack">
+            <input id="mod-seg-archive-search"
+                   class="input"
+                   type="search"
+                   name="q"
+                   placeholder="Filter archives..."
+                   hx-get="/mod/partials/archive-options"
+                   hx-trigger="input changed delay:250ms, search"
+                   hx-target="#mod-seg-archive"
+                   hx-swap="innerHTML">
+            <select id="mod-seg-archive" class="select" name="archive_id" required>
+              <option value="">Select an archive&hellip;</option>
+              {{range .RecentArchives}}
+              <option value="{{.ID}}">{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>
+              {{end}}
+            </select>
+          </div>
         </div>
         <div class="form-group">
           <label class="label" for="mod-seg-title">Title (optional if YouTube URL)</label>

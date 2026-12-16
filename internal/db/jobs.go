@@ -2,82 +2,56 @@ package db
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-const clipJobSelectColumns = `
-	id, archive_id, start_ms, end_ms, mode, status,
+const clipSelectColumns = `
+	id, archive_id, job_id, created_by, start_ms, end_ms, format, status,
 	snapped_start_ms, snapped_end_ms, file_path, file_size_bytes,
-	error_message, created_at, expires_at
+	error_message, created_at, updated_at, expires_at
 `
 
-// CreateClipJobParams holds inputs for enqueueing a user-requested clip export.
-type CreateClipJobParams struct {
-	ArchiveID uuid.UUID
-	StartMS   int64
-	EndMS     int64
-	Mode      string
-	ExpiresAt time.Time
+// CreateClipWithJobParams holds inputs for atomically inserting a clip row and
+// its backing DAG job in a single PostgreSQL transaction.
+type CreateClipWithJobParams struct {
+	ArchiveID      uuid.UUID
+	CreatedBy      string
+	StartMS        int64
+	EndMS          int64
+	Format         string
+	ExpiresAt      time.Time
+	JobType        string
+	JobLabel       string
+	Priority       int
+	MaxRetries     int
+	TimeoutSeconds int
 }
 
-func scanClipJob(row pgx.Row) (*ClipJob, error) {
-	var j ClipJob
+func scanClip(row pgx.Row) (*Clip, error) {
+	var c Clip
 	err := row.Scan(
-		&j.ID, &j.ArchiveID, &j.StartMS, &j.EndMS, &j.Mode, &j.Status,
-		&j.SnappedStartMS, &j.SnappedEndMS, &j.FilePath, &j.FileSizeBytes,
-		&j.ErrorMessage, &j.CreatedAt, &j.ExpiresAt,
+		&c.ID, &c.ArchiveID, &c.JobID, &c.CreatedBy, &c.StartMS, &c.EndMS, &c.Format, &c.Status,
+		&c.SnappedStartMS, &c.SnappedEndMS, &c.FilePath, &c.FileSizeBytes,
+		&c.ErrorMessage, &c.CreatedAt, &c.UpdatedAt, &c.ExpiresAt,
 	)
 	if err != nil {
 		return nil, mapNotFound(err)
 	}
-	return &j, nil
+	return &c, nil
 }
 
-// ResetOrphanedJobs resets any in-flight 'running' clip jobs back to 'queued'
-// and resets archives stuck in 'transcoding' back to 'recorded' on daemon startup
-// so interrupted work resumes cleanly via the DAG job pool.
-func (s *Store) ResetOrphanedJobs(ctx context.Context) (clipsReset int64, err error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("db: reset orphaned jobs begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE archives
-		SET status = 'recorded',
-		    updated_at = NOW()
-		WHERE status = 'transcoding'
-	`); err != nil {
-		return 0, fmt.Errorf("db: reset orphaned transcoding archives: %w", err)
-	}
-
-	cTag, err := tx.Exec(ctx, `
-		UPDATE clip_jobs
-		SET status = 'queued'
-		WHERE status = 'running'
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("db: reset orphaned clip jobs: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("db: reset orphaned jobs commit tx: %w", err)
-	}
-	return cTag.RowsAffected(), nil
-}
-
-// CountRunningJobs returns the number of currently running AV1 transcode DAG jobs and clip jobs.
+// CountRunningJobs returns the number of currently running AV1 transcode and clip DAG jobs.
 func (s *Store) CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error) {
 	err = s.pool.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*)::int FROM jobs WHERE status = 'running' AND job_type = 'transcode_av1'),
-			(SELECT COUNT(*)::int FROM clip_jobs WHERE status = 'running')
+			(SELECT COUNT(*)::int FROM jobs WHERE status = 'running' AND job_type IN ('cut_clip_copy', 'cut_clip_h264'))
 	`).Scan(&transcodeRunning, &clipsRunning)
 	if err != nil {
 		return 0, 0, fmt.Errorf("db: count running jobs: %w", err)
@@ -85,135 +59,169 @@ func (s *Store) CountRunningJobs(ctx context.Context) (transcodeRunning int, cli
 	return transcodeRunning, clipsRunning, nil
 }
 
-// CreateClipJob inserts a new queued clip export job.
-func (s *Store) CreateClipJob(ctx context.Context, p CreateClipJobParams) (*ClipJob, error) {
-	j, err := scanClipJob(s.pool.QueryRow(ctx, `
-		INSERT INTO clip_jobs (archive_id, start_ms, end_ms, mode, status, expires_at)
-		VALUES ($1, $2, $3, $4, 'queued', $5)
-		RETURNING `+clipJobSelectColumns,
-		p.ArchiveID, p.StartMS, p.EndMS, p.Mode, p.ExpiresAt.UTC(),
-	))
-	if err != nil {
-		return nil, fmt.Errorf("db: create clip job: %w", err)
+// CreateClipWithJob atomically inserts both a pending DAG job and its linked clips row
+// in a single PostgreSQL transaction.
+func (s *Store) CreateClipWithJob(ctx context.Context, p CreateClipWithJobParams) (*Clip, error) {
+	if strings.TrimSpace(p.JobType) == "" {
+		return nil, fmt.Errorf("db: create clip with job: job_type is required")
 	}
-	return j, nil
-}
-
-// GetClipJob retrieves a clip job by UUID.
-func (s *Store) GetClipJob(ctx context.Context, id uuid.UUID) (*ClipJob, error) {
-	j, err := scanClipJob(s.pool.QueryRow(ctx, `
-		SELECT `+clipJobSelectColumns+`
-		FROM clip_jobs
-		WHERE id = $1
-	`, id))
-	if err != nil {
-		return nil, fmt.Errorf("db: get clip job %s: %w", id, err)
+	maxRetries := p.MaxRetries
+	if maxRetries < 1 {
+		maxRetries = 1
 	}
-	return j, nil
-}
+	timeoutSec := p.TimeoutSeconds
+	if timeoutSec <= 0 {
+		timeoutSec = 300
+	}
 
-// ClaimNextClipJob atomically claims the oldest queued clip job using FOR UPDATE SKIP LOCKED.
-// If mode is non-empty ("copy" or "h264"), only jobs of that mode are considered.
-// Returns ErrNotFound when no matching queued job is available.
-func (s *Store) ClaimNextClipJob(ctx context.Context, mode string) (*ClipJob, error) {
+	clipID := uuid.New()
+	payloadBytes, err := json.Marshal(struct {
+		ClipID    uuid.UUID `json:"clip_id"`
+		ArchiveID uuid.UUID `json:"archive_id"`
+	}{
+		ClipID:    clipID,
+		ArchiveID: p.ArchiveID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: marshal clip job payload: %w", err)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("db: claim clip job begin tx: %w", err)
+		return nil, fmt.Errorf("db: create clip with job begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var clipID uuid.UUID
-	if mode == "" {
-		err = tx.QueryRow(ctx, `
-			SELECT id
-			FROM clip_jobs
-			WHERE status = 'queued'
-			ORDER BY created_at ASC
-			FOR UPDATE SKIP LOCKED
-			LIMIT 1
-		`).Scan(&clipID)
-	} else {
-		err = tx.QueryRow(ctx, `
-			SELECT id
-			FROM clip_jobs
-			WHERE status = 'queued' AND mode = $1
-			ORDER BY created_at ASC
-			FOR UPDATE SKIP LOCKED
-			LIMIT 1
-		`, mode).Scan(&clipID)
-	}
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, fmt.Errorf("db: select next clip job: %w", err)
+	var jobID uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO jobs (
+			archive_id, job_type, label, payload, status,
+			priority, max_retries, timeout_seconds, scheduled_at
+		)
+		VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, $6, $7, NOW())
+		RETURNING id
+	`, p.ArchiveID, p.JobType, p.JobLabel, payloadBytes, p.Priority, maxRetries, timeoutSec).Scan(&jobID); err != nil {
+		return nil, fmt.Errorf("db: insert clip dag job: %w", err)
 	}
 
-	job, err := scanClipJob(tx.QueryRow(ctx, `
-		UPDATE clip_jobs
-		SET status = 'running',
-		    error_message = ''
-		WHERE id = $1
-		RETURNING `+clipJobSelectColumns,
-		clipID,
+	clip, err := scanClip(tx.QueryRow(ctx, `
+		INSERT INTO clips (
+			id, archive_id, job_id, created_by, start_ms, end_ms, format, status, expires_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8)
+		RETURNING `+clipSelectColumns,
+		clipID, p.ArchiveID, jobID, strings.TrimSpace(p.CreatedBy), p.StartMS, p.EndMS, p.Format, p.ExpiresAt.UTC(),
 	))
 	if err != nil {
-		return nil, fmt.Errorf("db: mark clip job %s running: %w", clipID, err)
+		return nil, fmt.Errorf("db: insert clip: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("db: claim clip job commit tx: %w", err)
+		return nil, fmt.Errorf("db: create clip with job commit tx: %w", err)
 	}
-	return job, nil
+	return clip, nil
 }
 
-// CompleteClipJob marks a clip job as ready with its output storage path, byte size, and optional snapped bounds.
-func (s *Store) CompleteClipJob(ctx context.Context, id uuid.UUID, snappedStartMS, snappedEndMS *int64, filePath string, fileSizeBytes int64) error {
+// GetClip retrieves a clip by UUID.
+func (s *Store) GetClip(ctx context.Context, id uuid.UUID) (*Clip, error) {
+	c, err := scanClip(s.pool.QueryRow(ctx, `
+		SELECT `+clipSelectColumns+`
+		FROM clips
+		WHERE id = $1
+	`, id))
+	if err != nil {
+		return nil, fmt.Errorf("db: get clip %s: %w", id, err)
+	}
+	return c, nil
+}
+
+// MarkClipRunning marks a clip as running and clears any prior error message.
+func (s *Store) MarkClipRunning(ctx context.Context, id uuid.UUID) error {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE clip_jobs
+		UPDATE clips
+		SET status = 'running',
+		    error_message = '',
+		    updated_at = NOW()
+		WHERE id = $1
+	`, id)
+	if err != nil {
+		return fmt.Errorf("db: mark clip running %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: mark clip running %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// CompleteClip marks a clip as ready with its output storage path, byte size, and optional snapped bounds.
+func (s *Store) CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, snappedEndMS *int64, filePath string, fileSizeBytes int64) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE clips
 		SET status = 'ready',
 		    snapped_start_ms = $2,
 		    snapped_end_ms = $3,
 		    file_path = $4,
 		    file_size_bytes = $5,
-		    error_message = ''
+		    error_message = '',
+		    updated_at = NOW()
 		WHERE id = $1
 	`, id, snappedStartMS, snappedEndMS, filePath, fileSizeBytes)
 	if err != nil {
-		return fmt.Errorf("db: complete clip job %s: %w", id, err)
+		return fmt.Errorf("db: complete clip %s: %w", id, err)
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("db: complete clip job %s: %w", id, ErrNotFound)
+		return fmt.Errorf("db: complete clip %s: %w", id, ErrNotFound)
 	}
 	return nil
 }
 
-// FailClipJob marks a clip job as failed with an error message.
-func (s *Store) FailClipJob(ctx context.Context, id uuid.UUID, errMsg string) error {
+// FailClip marks a clip as failed with an error message.
+func (s *Store) FailClip(ctx context.Context, id uuid.UUID, errMsg string) error {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE clip_jobs
+		UPDATE clips
 		SET status = 'failed',
-		    error_message = $2
+		    error_message = $2,
+		    updated_at = NOW()
 		WHERE id = $1
 	`, id, errMsg)
 	if err != nil {
-		return fmt.Errorf("db: fail clip job %s: %w", id, err)
+		return fmt.Errorf("db: fail clip %s: %w", id, err)
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("db: fail clip job %s: %w", id, ErrNotFound)
+		return fmt.Errorf("db: fail clip %s: %w", id, ErrNotFound)
 	}
 	return nil
 }
 
-// ListRecentClips returns the most recent clip jobs ordered by created_at DESC.
-func (s *Store) ListRecentClips(ctx context.Context, limit int) ([]ClipJob, error) {
+// ClearClipFilePath clears file_path and file_size_bytes on a clip row after removing its orphaned object.
+func (s *Store) ClearClipFilePath(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE clips
+		SET file_path = '',
+		    file_size_bytes = 0,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, id)
+	if err != nil {
+		return fmt.Errorf("db: clear clip file path %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: clear clip file path %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// ListRecentClips returns the most recent clips joined with their parent archive title,
+// ordered by created_at DESC in a single query.
+func (s *Store) ListRecentClips(ctx context.Context, limit int) ([]ClipWithArchive, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+clipJobSelectColumns+`
-		FROM clip_jobs
-		ORDER BY created_at DESC
+		SELECT `+prefixColumns("c", clipSelectColumns)+`, COALESCE(a.title, '')
+		FROM clips c
+		LEFT JOIN archives a ON a.id = c.archive_id
+		ORDER BY c.created_at DESC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -221,25 +229,80 @@ func (s *Store) ListRecentClips(ctx context.Context, limit int) ([]ClipJob, erro
 	}
 	defer rows.Close()
 
-	var out []ClipJob
+	var out []ClipWithArchive
 	for rows.Next() {
-		j, err := scanClipJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("db: scan clip job: %w", err)
+		var item ClipWithArchive
+		if err := rows.Scan(
+			&item.ID, &item.ArchiveID, &item.JobID, &item.CreatedBy, &item.StartMS, &item.EndMS,
+			&item.Format, &item.Status, &item.SnappedStartMS, &item.SnappedEndMS,
+			&item.FilePath, &item.FileSizeBytes, &item.ErrorMessage,
+			&item.CreatedAt, &item.UpdatedAt, &item.ExpiresAt,
+			&item.ArchiveTitle,
+		); err != nil {
+			return nil, fmt.Errorf("db: scan recent clip: %w", err)
 		}
-		out = append(out, *j)
+		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db: iterate clip jobs: %w", err)
+		return nil, fmt.Errorf("db: iterate recent clips: %w", err)
 	}
 	return out, nil
 }
 
-// ListExpiredClips returns clip jobs whose expires_at <= now.
-func (s *Store) ListExpiredClips(ctx context.Context, now time.Time) ([]ClipJob, error) {
+// ListClipsByArchive returns recent clips belonging to archiveID ordered by created_at DESC.
+func (s *Store) ListClipsByArchive(ctx context.Context, archiveID uuid.UUID, limit int) ([]Clip, error) {
+	if limit <= 0 {
+		limit = 20
+	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+clipJobSelectColumns+`
-		FROM clip_jobs
+		SELECT `+clipSelectColumns+`
+		FROM clips
+		WHERE archive_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2
+	`, archiveID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("db: list clips by archive %s: %w", archiveID, err)
+	}
+	defer rows.Close()
+
+	var out []Clip
+	for rows.Next() {
+		c, err := scanClip(rows)
+		if err != nil {
+			return nil, fmt.Errorf("db: scan archive clip: %w", err)
+		}
+		out = append(out, *c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate archive clips: %w", err)
+	}
+	return out, nil
+}
+
+// CountActiveClipsByUser returns the count of queued or running clips submitted by createdBy.
+func (s *Store) CountActiveClipsByUser(ctx context.Context, createdBy string) (int, error) {
+	createdBy = strings.TrimSpace(createdBy)
+	if createdBy == "" {
+		return 0, nil
+	}
+	var count int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int
+		FROM clips
+		WHERE created_by = $1
+		  AND status IN ('queued', 'running')
+	`, createdBy).Scan(&count); err != nil {
+		return 0, fmt.Errorf("db: count active clips for %q: %w", createdBy, err)
+	}
+	return count, nil
+}
+
+// ListExpiredClips returns clips whose expires_at <= now.
+func (s *Store) ListExpiredClips(ctx context.Context, now time.Time) ([]Clip, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+clipSelectColumns+`
+		FROM clips
 		WHERE expires_at <= $1
 		ORDER BY expires_at ASC
 	`, now.UTC())
@@ -248,25 +311,80 @@ func (s *Store) ListExpiredClips(ctx context.Context, now time.Time) ([]ClipJob,
 	}
 	defer rows.Close()
 
-	var out []ClipJob
+	var out []Clip
 	for rows.Next() {
-		j, err := scanClipJob(rows)
+		c, err := scanClip(rows)
 		if err != nil {
-			return nil, fmt.Errorf("db: scan expired clip job: %w", err)
+			return nil, fmt.Errorf("db: scan expired clip: %w", err)
 		}
-		out = append(out, *j)
+		out = append(out, *c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db: iterate expired clip jobs: %w", err)
+		return nil, fmt.Errorf("db: iterate expired clips: %w", err)
 	}
 	return out, nil
 }
 
-// DeleteClipJob deletes a clip job row by UUID.
-func (s *Store) DeleteClipJob(ctx context.Context, id uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM clip_jobs WHERE id = $1`, id)
+// ListFailedClipsWithFilePath returns failed clips that still reference a non-empty storage object key.
+func (s *Store) ListFailedClipsWithFilePath(ctx context.Context) ([]Clip, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+clipSelectColumns+`
+		FROM clips
+		WHERE status = 'failed'
+		  AND file_path <> ''
+		ORDER BY updated_at ASC
+	`)
 	if err != nil {
-		return fmt.Errorf("db: delete clip job %s: %w", id, err)
+		return nil, fmt.Errorf("db: list failed clips with file path: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Clip
+	for rows.Next() {
+		c, err := scanClip(rows)
+		if err != nil {
+			return nil, fmt.Errorf("db: scan failed clip with file path: %w", err)
+		}
+		out = append(out, *c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate failed clips with file path: %w", err)
+	}
+	return out, nil
+}
+
+// ListReadyClipPaths returns the set of storage keys referenced by non-expired ready clips.
+func (s *Store) ListReadyClipPaths(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT file_path
+		FROM clips
+		WHERE status = 'ready'
+		  AND file_path <> ''
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("db: list ready clip paths: %w", err)
+	}
+	defer rows.Close()
+
+	paths := make(map[string]struct{})
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("db: scan ready clip path: %w", err)
+		}
+		paths[p] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate ready clip paths: %w", err)
+	}
+	return paths, nil
+}
+
+// DeleteClip deletes a clip row by UUID.
+func (s *Store) DeleteClip(ctx context.Context, id uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM clips WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("db: delete clip %s: %w", id, err)
 	}
 	return nil
 }
