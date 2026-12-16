@@ -19,7 +19,7 @@
 {{end}}
 
 {{define "head_extra"}}
-<script defer src="/static/vendor/hls.min.js?v={{.AssetVersion}}"></script>
+<script defer src="{{asset "/static/vendor/hls.min.js"}}"></script>
 {{end}}
 
 {{define "shell"}}
@@ -479,8 +479,8 @@
 {{end}}
 
 {{define "scripts_extra"}}
-<script type="module" src="/static/js/player_core.js?v={{.AssetVersion}}"></script>
-<script type="module" src="/static/js/player.js?v={{.AssetVersion}}"></script>
-<script type="module" src="/static/js/cutter.js?v={{.AssetVersion}}"></script>
-<script type="module" src="/static/js/chat.js?v={{.AssetVersion}}"></script>
+<script type="module" src="{{asset "/static/js/player_core.js"}}"></script>
+<script type="module" src="{{asset "/static/js/player.js"}}"></script>
+<script type="module" src="{{asset "/static/js/cutter.js"}}"></script>
+<script type="module" src="{{asset "/static/js/chat.js"}}"></script>
 {{end}}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
@@ -191,6 +192,72 @@ func runReap(args []string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("reap: %w", err)
+	}
+	return nil
+}
+
+func runBackfillPosters(args []string) error {
+	fs := flag.NewFlagSet("backfill-posters", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	force := fs.Bool("force", false, "Regenerate poster.webp even if it already exists")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeTranscode)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "backfill-posters", cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	quota, err := storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+	if err != nil {
+		return fmt.Errorf("backfill-posters: init scratch quota guard: %w", err)
+	}
+	worker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
+
+	var generated, skipped, failed int
+	for page := 1; ; page++ {
+		res, err := store.ListArchives(ctx, db.ArchiveFilter{Page: page, PerPage: 100})
+		if err != nil {
+			return fmt.Errorf("backfill-posters: list archives page %d: %w", page, err)
+		}
+		for i := range res.Items {
+			arch := &res.Items[i].Archive
+			if arch.Status == db.StatusRecording || strings.TrimSpace(arch.SegmentIndexKey) == "" {
+				skipped++
+				continue
+			}
+			ok, err := worker.GeneratePosterOnly(ctx, arch, *force)
+			if err != nil {
+				failed++
+				logger.Error("poster generation failed", "archive_id", arch.ID, "error", err)
+				continue
+			}
+			if ok {
+				generated++
+				logger.Info("generated poster.webp", "archive_id", arch.ID, "title", arch.Title)
+			} else {
+				skipped++
+			}
+		}
+		if page >= res.TotalPages || len(res.Items) == 0 {
+			break
+		}
+	}
+
+	logger.Info("backfill-posters completed", "generated", generated, "skipped", skipped, "failed", failed)
+	if failed > 0 {
+		return fmt.Errorf("backfill-posters: %d archive(s) failed", failed)
 	}
 	return nil
 }

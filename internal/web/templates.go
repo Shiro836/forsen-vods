@@ -195,6 +195,7 @@ func computeAssetVersion(fsys fs.FS) (string, error) {
 
 func templateFuncs() template.FuncMap {
 	return template.FuncMap{
+		"asset":             assetURL,
 		"formatDuration":    formatDuration,
 		"formatBytes":       formatBytes,
 		"formatDate":        formatDate,

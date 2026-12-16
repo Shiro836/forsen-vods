@@ -3,7 +3,6 @@ package web
 import (
 	"fmt"
 	"html/template"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -222,13 +221,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /api/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatches)))
 	mux.Handle("GET /api/batches/{id}/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
 
-	// Embedded static assets
-	staticSub, err := fs.Sub(webassets.StaticFS, "static")
-	if err != nil {
-		panic(fmt.Sprintf("web: static fs.Sub failed: %v", err))
-	}
-	fileSrv := http.StripPrefix("/static/", http.FileServerFS(staticSub))
-	mux.Handle("GET /static/{path...}", s.staticCacheMiddleware(fileSrv))
+	// Pre-compressed (Brotli + Gzip) embedded static assets with per-file ETags
+	staticSrv := staticAssetsHandler(prebuiltStaticAssets())
+	mux.Handle("GET /static/{path...}", staticSrv)
+	mux.Handle("HEAD /static/{path...}", staticSrv)
 
 	// Styled 404 catch-all for unknown paths
 	mux.HandleFunc("/", s.handleNotFound)

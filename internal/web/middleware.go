@@ -20,17 +20,6 @@ type errorViewData struct {
 	Message    string
 }
 
-func (s *Server) staticCacheMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/static/vendor/") || r.URL.Query().Get("v") != "" {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=3600")
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) buildCSPHeader() string {
 	frameSrc := "'self'"
 	if g := s.safeGrafanaDashboardURL(); g != "" {

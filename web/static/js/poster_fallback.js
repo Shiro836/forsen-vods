@@ -1,10 +1,10 @@
 // CSP-safe VOD poster fallback (zero inline onerror= attributes).
-// Falls back from poster.webp -> sprite_000.webp -> boxart/gradient placeholder.
+// Falls back from poster.webp -> sprite_000.webp -> boxart/gradient placeholder,
+// including eager images that already failed before this deferred script ran.
 (function () {
   'use strict';
 
-  function handleThumbError(evt) {
-    var target = evt.target;
+  function applyFallback(target) {
     if (!(target instanceof HTMLImageElement)) return;
 
     if (target.classList.contains('vod-thumb-poster')) {
@@ -38,5 +38,30 @@
     }
   }
 
-  document.addEventListener('error', handleThumbError, true);
+  function scanBroken(root) {
+    var scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    var imgs = scope.querySelectorAll('img.vod-thumb-poster, img.vod-thumb-sprite');
+    for (var i = 0; i < imgs.length; i++) {
+      var img = imgs[i];
+      if (img.complete && img.naturalWidth === 0) {
+        applyFallback(img);
+      }
+    }
+  }
+
+  document.addEventListener('error', function (evt) {
+    applyFallback(evt.target);
+  }, true);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () {
+      scanBroken(document);
+    });
+  } else {
+    scanBroken(document);
+  }
+
+  document.addEventListener('htmx:afterSwap', function (evt) {
+    scanBroken(evt.detail && evt.detail.target ? evt.detail.target : document);
+  });
 })();

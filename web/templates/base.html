@@ -4,22 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <script src="/static/js/theme_init.js?v={{.AssetVersion}}"></script>
+  <script src="{{asset "/static/js/theme_init.js"}}"></script>
   <title>{{block "title" .}}BAJ VODS{{end}}</title>
   {{block "meta_tags" .}}
   <meta property="og:site_name" content="BAJ VODS">
   <meta property="og:type" content="website">
   <meta name="theme-color" content="#9147ff">
   {{end}}
-  <link rel="icon" type="image/png" href="/static/img/logo.png?v={{.AssetVersion}}">
-  <link rel="apple-touch-icon" href="/static/img/logo.png?v={{.AssetVersion}}">
-  <link rel="stylesheet" href="/static/style.css?v={{.AssetVersion}}">
-  <script defer src="/static/js/theme.js?v={{.AssetVersion}}"></script>
-  <script defer src="/static/vendor/htmx.min.js?v={{.AssetVersion}}"></script>
-  <script defer src="/static/vendor/htmx-ext-sse.js?v={{.AssetVersion}}"></script>
-  <script defer src="/static/js/sse.js?v={{.AssetVersion}}"></script>
-  <script defer src="/static/js/time_local.js?v={{.AssetVersion}}"></script>
-  <script defer src="/static/js/poster_fallback.js?v={{.AssetVersion}}"></script>
+  <link rel="icon" type="image/png" href="{{asset "/static/img/logo.png"}}">
+  <link rel="apple-touch-icon" href="{{asset "/static/img/logo.png"}}">
+  <link rel="stylesheet" href="{{asset "/static/style.css"}}">
+  <script defer src="{{asset "/static/js/theme.js"}}"></script>
+  <script defer src="{{asset "/static/vendor/htmx.min.js"}}"></script>
+  <script defer src="{{asset "/static/vendor/htmx-ext-sse.js"}}"></script>
+  <script defer src="{{asset "/static/js/sse.js"}}"></script>
+  <script defer src="{{asset "/static/js/time_local.js"}}"></script>
+  <script defer src="{{asset "/static/js/poster_fallback.js"}}"></script>
   {{block "head_extra" .}}{{end}}
 </head>
 <body class="{{block "body_class" .}}{{end}}" data-layout="{{block "layout_mode" .}}sidebar{{end}}">
@@ -29,7 +29,7 @@
     <div class="header-container">
       <div class="header-inner">
         <a class="brand" href="/" aria-label="BAJ VODS home">
-          <img src="/static/img/logo.png?v={{.AssetVersion}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
+          <img src="{{asset "/static/img/logo.png"}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
           <div class="brand-text">BAJ VODS</div>
         </a>
 

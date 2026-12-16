@@ -396,6 +396,71 @@ func (w *Worker) generatePosterWebP(
 	return nil
 }
 
+// GeneratePosterOnly generates and uploads only archives/{id}/thumbs/poster.webp
+// for an existing archive without regenerating sprite sheets. Returns (false, nil)
+// if poster.webp already exists and force is false.
+func (w *Worker) GeneratePosterOnly(ctx context.Context, archive *db.Archive, force bool) (bool, error) {
+	if archive == nil {
+		return false, fmt.Errorf("transcode: generate poster: archive is nil")
+	}
+	if strings.TrimSpace(archive.SegmentIndexKey) == "" {
+		return false, fmt.Errorf("%w: archive %s", ErrMissingSegmentIndexKey, archive.ID)
+	}
+
+	posterKey := fmt.Sprintf("archives/%s/thumbs/poster.webp", archive.ID)
+	if !force {
+		if _, err := w.storage.Head(ctx, posterKey); err == nil {
+			return false, nil
+		} else if !storage.IsNotFound(err) {
+			return false, fmt.Errorf("transcode: check existing poster %q: %w", posterKey, err)
+		}
+	}
+
+	segIdx, err := w.storage.GetSegmentIndex(ctx, archive.SegmentIndexKey)
+	if err != nil {
+		return false, fmt.Errorf("transcode: load segment index %q: %w", archive.SegmentIndexKey, err)
+	}
+	if segIdx == nil || len(segIdx.Segments) == 0 {
+		return false, fmt.Errorf("%w: archive %s", ErrEmptySegmentIndex, archive.ID)
+	}
+
+	totalDurationMS := segIdx.TotalDurationMS
+	if totalDurationMS <= 0 {
+		totalDurationMS = segIdx.Segments[len(segIdx.Segments)-1].EndMS()
+	}
+	if totalDurationMS <= 0 {
+		return false, fmt.Errorf("%w: archive %s (%dms)", ErrInvalidDuration, archive.ID, totalDurationMS)
+	}
+
+	thumbsBaseDir, err := w.quota.EnsureDir(filepath.Join("thumbs", "poster_"+archive.ID.String()))
+	if err != nil {
+		return false, fmt.Errorf("transcode: ensure poster scratch dir: %w", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(thumbsBaseDir)
+	}()
+
+	var initPath string
+	isFMP4 := strings.EqualFold(segIdx.Container, "fmp4")
+	if isFMP4 {
+		if strings.TrimSpace(segIdx.InitKey) == "" {
+			return false, fmt.Errorf("%w: fmp4 archive %s", ErrMissingInitKey, archive.ID)
+		}
+		if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
+			return false, fmt.Errorf("transcode: scratch quota check before poster init: %w", err)
+		}
+		initPath = filepath.Join(thumbsBaseDir, "init.mp4")
+		if _, err := w.storage.DownloadToFile(ctx, segIdx.InitKey, initPath); err != nil {
+			return false, fmt.Errorf("transcode: download init.mp4 %q: %w", segIdx.InitKey, err)
+		}
+	}
+
+	if err := w.generatePosterWebP(ctx, archive.ID.String(), thumbsBaseDir, totalDurationMS, isFMP4, initPath, segIdx); err != nil {
+		return false, fmt.Errorf("transcode: generate poster for archive %s: %w", archive.ID, err)
+	}
+	return true, nil
+}
+
 // buildVTT generates deterministic WebVTT cues mapping every intervalSec slice of
 // [0, totalDurationMS) to its exact 160x90 tile coordinate inside 10x10 WebP sprite sheets.
 func buildVTT(archiveID string, totalDurationMS int64, intervalSec int) string {

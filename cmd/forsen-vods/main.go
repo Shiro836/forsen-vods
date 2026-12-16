@@ -37,6 +37,8 @@ func run(args []string) int {
 		return exitOnErr(runImportChat(args[1:]))
 	case "transcode":
 		return exitOnErr(runTranscode(args[1:]))
+	case "backfill-posters":
+		return exitOnErr(runBackfillPosters(args[1:]))
 	case "bench":
 		return exitOnErr(runBench(args[1:]))
 	case "reap":
@@ -64,23 +66,24 @@ func exitOnErr(err error) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `forsen-vods — Self-hosted Twitch live DVR, AV1 VOD archive & clip cutter
+	fmt.Fprint(w, `forsen-vods — Twitch live DVR, 1080p60 AV1 VOD archive & clip cutter
 
 Usage:
   forsen-vods <command> [flags]
 
 Commands:
-  serve         Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
-  migrate       Apply pending embedded PostgreSQL migrations and exit
-  backfill      Import past Twitch archive VODs (1080p source, chapters, chat replay)
-  stitch        Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
-  extract-links Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
-  import-chat   Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
-  transcode     Manually run sprite generation and AV1 transcode for one archive
-  bench         Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
-  reap          One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
-  grant-role    Grant a DB-backed role (admin|mod) to a Twitch user
-  revoke-role   Revoke a DB-backed role (admin|mod) from a Twitch user
+  serve            Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
+  migrate          Apply pending embedded PostgreSQL migrations and exit
+  backfill         Import past Twitch archive VODs (1080p source, chapters, chat replay)
+  stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
+  extract-links    Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
+  import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
+  transcode        Manually run sprite generation and AV1 transcode for one archive
+  backfill-posters Generate missing 640x360 poster.webp thumbnails for existing archives
+  bench            Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
+  reap             One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
+  grant-role       Grant a DB-backed role (admin|mod) to a Twitch user
+  revoke-role      Revoke a DB-backed role (admin|mod) from a Twitch user
 
 Run "forsen-vods <command> --help" for command-specific flags.
 `)
