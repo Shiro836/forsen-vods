@@ -1,0 +1,33 @@
+---
+trigger: model_decision
+description: "Media pipeline invariants for FFmpeg, zero-copy CUDA AV1 NVENC, MPEG-TS stitching, Twitch ingest/proxy quirks, and YouTube link OCR"
+---
+
+## Zero-Copy CUDA AV1 NVENC (`internal/transcode/`)
+- Always keep the decode → 10-bit conversion → encode path 100% on GPU:
+  `-hwaccel cuda -hwaccel_output_format cuda -vf scale_cuda=format=p010le` (never CPU `-pix_fmt p010le`, which forces a PCIe round-trip + CPU `swscale`).
+- Tuned production settings on `serv2` (RTX 4090 GPU 0 + RTX 4060 Ti GPU 1, measured 2026-12-16):
+  - `TRANSCODE_ENCODER=nvenc`
+  - `NVENC_SLOTS=0,0,0,0,1,1` (4 slots across 4090's dual NVENC heads + 2 on 4060 Ti's single head)
+  - `NVENC_PRESET=p5`, `NVENC_TUNE=hq`, `NVENC_MULTIPASS=disabled`
+  - `NVENC_CQ_REACT=40`, `NVENC_CQ_GAME_2D=40`, `NVENC_CQ_GAME_3D=40`
+  - `-spatial-aq 1 -temporal-aq 1 -rc-lookahead 32 -b_ref_mode middle -g 240 -forced-idr 1`
+  - Achieves **98–100% NVENC utilization on both GPUs** (~16x realtime, ~20–22 min per 6h 1080p60 VOD) with VMAF `93.18` (identical to `p6 + qres` at 3× the speed).
+- `/opt/gpu-guard/gpu_guard.py` automatically freezes both Pearl miners whenever NVML sees `smUtil > 0 || encUtil > 0` from non-miner PIDs — no manual GPU locking needed.
+- Every AV1 CMAF promotion must pass the mandatory `ffprobe` gate (`av1`, `aac`, `>=1920x1080`, duration parity) and MinIO `HEAD` verification before atomic DB promotion.
+
+## Twitch Ingest & MPEG-TS Gap Stitching (`internal/ingest/`)
+- **1080p60 geo-lock bypass:** `TWITCH_PROXY_URL=socks5://127.0.0.1:1080` (`xray` -> Helsinki FI) applies ONLY to Twitch API/GQL/Usher/HLS requests; MinIO and Postgres remain strictly local.
+- **VOD 30s slate guard:** Never send a synthetic `X-Device-Id` header on `GetVODPlaybackToken` (triggers Twitch's 30s anti-bot slate). Keep the `<80%` duration guard in `backfill.go`.
+- **MPEG-TS PID / stream-order invariant:** Raw Twitch `.ts` segments are audio-first (`0x100=aac, 0x101=h264, 0x102=timed_id3`).
+  - `TrimMPEGTSStreamCopy` (`stitch.go`) MUST pass `-map 0 -dn -c copy` so trimmed boundary segments preserve the exact source stream order and PIDs.
+  - `encodeSingleChunk` (`svtav1.go` + `mpegts_sig.go`) inspects PAT/PMT stream layouts in pure Go and splits any mixed-PID chunk into uniform runs before lossless MP4 concat.
+- **Never overwrite unmuted live segments:** Gap stitching (`>= 15s` holes from live PDT timestamps) only splices missing segments as `stitch_XXXXXX.ts` and shifts chapter/viewer offsets + merges JustLog chat with boundary dedup.
+
+## Links Extraction (`internal/links/`)
+- **Single-pass top-chrome strip (CPU-only, 0 VRAM):**
+  - Crop bounding strip `(0, 0, 740, 72)` at `0.5 fps` keyframes (`-skip_frame nokey`), covering 1080p Chrome URL bar `(154, 44, 586, 28)` and tab title `(68, 8, 184, 24)` — immune to video aspect ratio or scroll position.
+  - L1 pixel diff on the URL sub-rect gates OCR (`frameDiffThreshold = 2.5`, plus 30s periodic check). Upscale 3× in pure Go with Catmull-Rom bicubic interpolation and invoke `tesseract --psm 7 -l eng` (`OMP_THREAD_LIMIT=1`).
+  - Never use multi-output FFmpeg `-frames:v 1` for OCR crops (in FFmpeg `-frames:v 1` applies only to the first output). Always use `-update 1` on single-frame JPEG/PNG outputs (`CaptureFrameThumbnail`).
+- **Live + offline parity:** Both `LiveSession` and `ExtractArchiveLinks` share `StripLayout`, `StripTracker`, streaming `SpanCoalescer` (`minPresence = 4s`, `hideMergeWindow = 5m`), and `resolveAndMirrorSegment` (50-ID batched YouTube Data API v3 homoglyph expansion `I`/`l`/`1`, `O`/`0` + oEmbed fallback + deduplicated MinIO thumbnail `assets/yt/<id>.jpg`).
+- **Emit on switch:** Live links persist and push SSE `links.updated` when Forsen switches to a different video, hides >5m, leaves `Just Chatting`, or ends stream — so hiding & reopening the same video never duplicates. Post-stream `ReplaceAutoArchiveLinks` atomically replaces `source='auto'` rows while preserving admin `source='manual'` segments.
