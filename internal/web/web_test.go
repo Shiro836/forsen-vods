@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -71,12 +72,17 @@ func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.A
 			GameNames: gameNames,
 		})
 	}
+	perPage := filter.PerPage
+	if perPage <= 0 {
+		perPage = 24
+	}
+	totalPages := max(1, (len(items)+perPage-1)/perPage)
 	return &db.ArchiveListResult{
 		Items:      items,
 		TotalCount: len(items),
 		Page:       max(1, filter.Page),
-		PerPage:    24,
-		TotalPages: 1,
+		PerPage:    perPage,
+		TotalPages: totalPages,
 	}, nil
 }
 
@@ -160,15 +166,19 @@ func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.Lin
 			ArchiveStatus:    archStatus,
 		})
 	}
+	perPage := filter.PerPage
+	if perPage <= 0 {
+		perPage = 24
+	}
 	totalPages := 0
 	if len(items) > 0 {
-		totalPages = 1
+		totalPages = (len(items) + perPage - 1) / perPage
 	}
 	return &db.LinkListResult{
 		Items:      items,
 		TotalCount: len(items),
 		Page:       max(1, filter.Page),
-		PerPage:    max(1, filter.PerPage),
+		PerPage:    perPage,
 		TotalPages: totalPages,
 	}, nil
 }
@@ -2853,5 +2863,97 @@ func TestSSEChatTopicAuthScopeAndStreaming(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for chat.messages SSE frame")
+	}
+}
+
+func TestPaginationDisinheritAndScrollPolicy(t *testing.T) {
+	_, _, fdb := sampleFixtures()
+	if fdb.links == nil {
+		fdb.links = make(map[uuid.UUID]*db.ArchiveLink)
+	}
+	now := time.Now().UTC()
+
+	// Seed 26 archives (2 pages of 24) and 26 links (2 pages of 24) so page 2 renders Previous
+	// and page 1 renders Next on both /vods and /links.
+	for i := 0; i < 26; i++ {
+		archID := uuid.New()
+		fdb.archives[archID] = &db.Archive{
+			ID:           archID,
+			Title:        fmt.Sprintf("Stream %02d", i+1),
+			Status:       db.StatusReady,
+			ActiveCodec:  db.CodecAV1,
+			StartedAt:    now.Add(-time.Duration(i) * time.Hour),
+			DurationMS:   3600_000,
+			HLSH264Key:  "archives/" + archID.String() + "/h264/playlist.m3u8",
+			HLSAV1Key:   "archives/" + archID.String() + "/av1/playlist.m3u8",
+		}
+		linkID := uuid.New()
+		fdb.links[linkID] = &db.ArchiveLink{
+			ID:        linkID,
+			ArchiveID: archID,
+			Kind:      db.LinkKindYouTube,
+			Source:    db.LinkSourceAuto,
+			YouTubeID: fmt.Sprintf("ytvid0000%02d", i+1),
+			URL:       fmt.Sprintf("https://www.youtube.com/watch?v=ytvid0000%02d", i+1),
+			Title:     fmt.Sprintf("Video %02d", i+1),
+			StartMS:   int64((i + 1) * 10000),
+			EndMS:     int64((i + 2) * 10000),
+			WatchedMS: 10000,
+		}
+		fdb.linkOrder = append(fdb.linkOrder, linkID)
+	}
+
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{}, &fakeTranscode{})
+	handler := srv.Handler()
+	userCookie := mustSessionCookieFor(t, srv, "4242", "viewer1")
+
+	for _, tc := range []struct {
+		name      string
+		page1Path string
+		page2Path string
+		gridID    string
+	}{
+		{name: "links", page1Path: "/links", page2Path: "/links?page=2", gridID: "links-grid-partial"},
+		{name: "vods", page1Path: "/vods", page2Path: "/vods?page=2", gridID: "vod-grid-partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Page 1: grid disinherits hx-include and Next scrolls to window top.
+			req1 := httptest.NewRequest(http.MethodGet, tc.page1Path, nil)
+			req1.AddCookie(userCookie)
+			rec1 := httptest.NewRecorder()
+			handler.ServeHTTP(rec1, req1)
+			if rec1.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", tc.page1Path, rec1.Code)
+			}
+			body1 := rec1.Body.String()
+			if !strings.Contains(body1, `hx-disinherit="hx-include"`) {
+				t.Errorf("%s page 1 missing hx-disinherit=\"hx-include\" on #%s", tc.name, tc.gridID)
+			}
+			if !strings.Contains(body1, `hx-swap="outerHTML show:window:top"`) {
+				t.Errorf("%s page 1 Next link missing hx-swap=\"outerHTML show:window:top\"", tc.name)
+			}
+
+			// Page 2: Previous targets page 1 without scrolling to top.
+			req2 := httptest.NewRequest(http.MethodGet, tc.page2Path, nil)
+			req2.AddCookie(userCookie)
+			rec2 := httptest.NewRecorder()
+			handler.ServeHTTP(rec2, req2)
+			if rec2.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", tc.page2Path, rec2.Code)
+			}
+			body2 := rec2.Body.String()
+			if !strings.Contains(body2, `hx-disinherit="hx-include"`) {
+				t.Errorf("%s page 2 missing hx-disinherit=\"hx-include\" on #%s", tc.name, tc.gridID)
+			}
+			wantPrev := fmt.Sprintf("hx-get=%q", tc.page1Path)
+			if !strings.Contains(body2, wantPrev) {
+				t.Errorf("%s page 2 Previous link missing %s", tc.name, wantPrev)
+			}
+			if strings.Contains(body2, `show:window:top`) {
+				t.Errorf("%s page 2 should NOT use show:window:top on Previous link", tc.name)
+			}
+		})
 	}
 }

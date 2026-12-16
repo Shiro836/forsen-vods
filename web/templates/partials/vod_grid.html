@@ -3,6 +3,7 @@
      class="vod-grid-wrap"
      hx-get="/vods"
      hx-include="#vods-filter-form, #vods-current-page"
+     hx-disinherit="hx-include"
      hx-trigger="sse:archive.updated delay:300ms"
      hx-swap="outerHTML">
   <input id="vods-current-page" type="hidden" name="page" value="{{.Result.Page}}">
@@ -131,7 +132,7 @@
        href="{{pageURL .FilterQuery .FilterGame .FilterCodec (add .Result.Page 1)}}"
        hx-get="{{pageURL .FilterQuery .FilterGame .FilterCodec (add .Result.Page 1)}}"
        hx-target="#vod-grid-partial"
-       hx-swap="outerHTML"
+       hx-swap="outerHTML show:window:top"
        hx-push-url="true">Next &rarr;</a>
     {{else}}
     <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">Next &rarr;</span>

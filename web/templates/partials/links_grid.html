@@ -3,6 +3,7 @@
      class="vod-grid-wrap"
      hx-get="/links"
      hx-include="#links-filter-form, #links-current-page"
+     hx-disinherit="hx-include"
      hx-trigger="sse:links.updated delay:250ms"
      hx-swap="outerHTML">
   <input id="links-current-page" type="hidden" name="page" value="{{.Result.Page}}">
@@ -146,7 +147,7 @@
        href="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
        hx-get="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
        hx-target="#links-grid-partial"
-       hx-swap="outerHTML"
+       hx-swap="outerHTML show:window:top"
        hx-push-url="true">Next &rarr;</a>
     {{else}}
     <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">Next &rarr;</span>
