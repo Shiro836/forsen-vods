@@ -586,9 +586,9 @@ func (e *Extractor) captureFrameFromIndex(
 	outJPG := filepath.Join(workDir, "thumb.jpg")
 	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-ss", ssArg,
 		"-allowed_extensions", "ALL",
 		"-i", playlistPath,
+		"-ss", ssArg,
 		"-frames:v", "1",
 		"-an", "-sn", "-dn",
 		"-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2,format=yuvj420p",
@@ -620,9 +620,9 @@ func (e *Extractor) captureFrameFromIndex(
 		visionJPG := filepath.Join(workDir, "vision.jpg")
 		visionArgs := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-			"-ss", ssArg,
 			"-allowed_extensions", "ALL",
 			"-i", playlistPath,
+			"-ss", ssArg,
 			"-frames:v", "1",
 			"-an", "-sn", "-dn",
 			"-vf", "crop=trunc(iw*1280/1920):ih:0:0,format=yuvj420p",
@@ -652,9 +652,9 @@ func (e *Extractor) captureFrameFromIndex(
 		bodyPNG := filepath.Join(workDir, "body.png")
 		bodyArgs := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-			"-ss", ssArg,
 			"-allowed_extensions", "ALL",
 			"-i", playlistPath,
+			"-ss", ssArg,
 			"-frames:v", "1",
 			"-an", "-sn", "-dn",
 			"-vf", "crop=trunc(iw*1280/1920):ih-trunc(ih*160/1080):0:trunc(ih*160/1080),format=gray",
