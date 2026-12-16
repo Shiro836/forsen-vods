@@ -108,23 +108,10 @@ func (s *Server) isMutableMediaKey(key string) (mutable bool, cacheControl strin
 	if m := mediaArchiveChatRe.FindStringSubmatch(key); m != nil {
 		archiveID := m[1]
 		filename := m[2]
-		chunkStr := m[3]
 		if isLiveArchive(archiveID) {
-			if filename == "manifest.json" {
-				return true, "no-store"
-			}
-			if chunkStr != "" {
-				chunkIdx, err := strconv.Atoi(chunkStr)
-				bucketMS := s.cfg.ChatChunkDurationMS
-				if bucketMS <= 0 {
-					bucketMS = 300_000
-				}
-				liveChunkIdx := int(live.DurationMS / bucketMS)
-				// Mark the active tail chunk (and immediate predecessor during bucket rollover) mutable.
-				if err == nil && chunkIdx >= liveChunkIdx-1 {
-					return true, "no-store"
-				}
-			}
+			// Keep all live-broadcast chat objects out of immutable caches so
+			// post-stream gap stitching never leaves stale pre-stitch chunks cached.
+			return true, "no-store"
 		}
 		if filename == "manifest.json" {
 			return false, "public, max-age=3600"

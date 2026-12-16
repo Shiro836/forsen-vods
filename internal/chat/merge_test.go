@@ -340,3 +340,132 @@ func TestMergeAndDeduplicateMessages_DeterministicSortAndEmptyID(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeChatGaps_PrefixAndMiddleGapExactSync(t *testing.T) {
+	ctx := context.Background()
+	archiveID := uuid.New()
+	store := newMemChatStore()
+	const bucketMS int64 = 300_000 // 5 min
+
+	// Real-world multi-gap stitch scenario:
+	// - VOD starts at 17:00:00Z
+	// - Prefix gap: [0..1230s] (+1_230_000ms)
+	// - Live span 1 (pre-stitch [0..12_431_000ms)): shifts by +1_230_000ms -> [1_230_000..13_661_000ms)
+	// - Middle gap: [13_661s..13_891s] (+230_000ms inserted at pre-stitch 12_431_000ms)
+	// - Live span 2 (pre-stitch >= 12_431_000ms): shifts by +1_460_000ms -> [13_891_000ms..)
+	vodStart := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	const (
+		prefixShiftMS = int64(1_230_000)
+		middlePreMS   = int64(12_431_000)
+		middleDeltaMS = int64(230_000)
+	)
+
+	// Pre-stitch live chat chunks:
+	// Chunk 0 (0..300s): pre-middle-gap message
+	putTestChunk(t, store, archiveID, 0, bucketMS, []Message{
+		{ID: "live-pre-1", OffsetMS: 10_000, User: "EarlyBaj", Color: "#FF0000", Text: "early live"},
+	})
+	// Chunk 41 (12_300s..12_600s): spans across the middle gap boundary (12_431_000ms)!
+	putTestChunk(t, store, archiveID, 41, bucketMS, []Message{
+		{ID: "live-before-mid", OffsetMS: 12_430_000, User: "SeamBefore", Color: "#00FF00", Text: "right before drop"},
+		{ID: "live-after-mid-seam", OffsetMS: 12_431_000, User: "SeamAfter", Color: "#0000FF", Text: "we are back"},
+		{ID: "live-after-mid-1", OffsetMS: 12_432_000, User: "BajBack", Text: "forsenE back"},
+	})
+	// Chunk 43 (12_900s..13_200s): well after the middle gap
+	putTestChunk(t, store, archiveID, 43, bucketMS, []Message{
+		{ID: "live-after-mid-2", OffsetMS: 13_000_000, User: "LateBaj", Text: "post gap sync"},
+	})
+
+	justLogLines := []string{
+		// Inside prefix gap [0..1230s]:
+		ircPrivMsg("prefix-1", "PrefixA", "prefixa", vodStart.Add(60*time.Second), "prefix start"),
+		ircPrivMsg("prefix-2", "PrefixB", "prefixb", vodStart.Add(1200*time.Second), "prefix near end"),
+		// Inside live span 1 (outside gap windows -> must be ignored):
+		ircPrivMsg("ignored-live-span-1", "Ignored", "ignored", vodStart.Add(5000*time.Second), "outside windows"),
+		// Inside middle gap [13_661s..13_891s]:
+		// Near-dup of live-before-mid (shifted to 13_660s; 13_661s is within 2000ms -> deduped!)
+		ircPrivMsg("mid-near-dup-before", "seambefore", "seambefore", vodStart.Add(13_661*time.Second), "right before drop"),
+		// Genuine middle-gap messages:
+		ircPrivMsg("mid-gap-1", "GapBaj1", "gapbaj1", vodStart.Add(13_700*time.Second), "F stream died"),
+		ircPrivMsg("mid-gap-2", "GapBaj2", "gapbaj2", vodStart.Add(13_850*time.Second), "still down"),
+		// Exact-ID dup of live-after-mid-seam (live version with color #0000FF must win!)
+		ircPrivMsg("live-after-mid-seam", "SeamAfter", "seamafter", vodStart.Add(13_890*time.Second), "we are back"),
+		// Near-dup of live-after-mid-1 (shifted to 13_892s; 13_891s is within 2000ms -> deduped!)
+		ircPrivMsg("mid-near-dup-after", "bajback", "bajback", vodStart.Add(13_891*time.Second), "forsenE back"),
+		// Outside middle gap (after 13_891s -> must be ignored):
+		ircPrivMsg("ignored-live-span-2", "Ignored2", "ignored2", vodStart.Add(14_000*time.Second), "after middle gap"),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/channel/forsen/2026/12/16" && r.URL.Query().Get("raw") == "1" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Join(justLogLines, "\n") + "\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	res, err := MergeChatGaps(ctx, MergeChatGapsParams{
+		ArchiveID:     archiveID,
+		ChannelLogin:  "forsen",
+		NewStartedAt:  vodStart,
+		PrefixShiftMS: prefixShiftMS,
+		OffsetShifts: []OffsetShift{
+			{PreStitchOffsetMS: 0, DeltaMS: prefixShiftMS},
+			{PreStitchOffsetMS: middlePreMS, DeltaMS: middleDeltaMS},
+		},
+		ExistingChunkCount: 44,
+		GapWindows: []TimeWindow{
+			{Start: vodStart, End: vodStart.Add(1230 * time.Second)},
+			{Start: vodStart.Add(13_661 * time.Second), End: vodStart.Add(13_891 * time.Second)},
+		},
+		JustLogBaseURL: srv.URL,
+		BucketMS:       bucketMS,
+		Store:          store,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("MergeChatGaps error: %v", err)
+	}
+
+	// 5 live messages + 4 non-dup JustLog gap messages (prefix-1, prefix-2, mid-gap-1, mid-gap-2) = 9 total.
+	if res.GapMessagesAdded != 4 {
+		t.Fatalf("GapMessagesAdded = %d, want 4", res.GapMessagesAdded)
+	}
+	if res.TotalMessages != 9 {
+		t.Fatalf("TotalMessages = %d, want 9", res.TotalMessages)
+	}
+	wantChunks := ChunkIndexForOffset(14_460_000, bucketMS) + 1 // 48 + 1 = 49
+	if res.ChunkCount != wantChunks {
+		t.Fatalf("ChunkCount = %d, want %d", res.ChunkCount, wantChunks)
+	}
+
+	msgs := readAllMergedMessages(t, store, archiveID, res.ChunkCount)
+	wantOrder := []struct {
+		id       string
+		offsetMS int64
+	}{
+		{"prefix-1", 60_000},
+		{"prefix-2", 1_200_000},
+		{"live-pre-1", 1_240_000},          // 10s + 1230s
+		{"live-before-mid", 13_660_000},    // 12430s + 1230s
+		{"mid-gap-1", 13_700_000},          // JustLog in [13661s..13891s]
+		{"mid-gap-2", 13_850_000},          // JustLog in [13661s..13891s]
+		{"live-after-mid-seam", 13_891_000}, // 12431s + 1460s
+		{"live-after-mid-1", 13_892_000},   // 12432s + 1460s
+		{"live-after-mid-2", 14_460_000},   // 13000s + 1460s
+	}
+	if len(msgs) != len(wantOrder) {
+		t.Fatalf("decoded %d messages, want %d: %+v", len(msgs), len(wantOrder), msgs)
+	}
+	for i, want := range wantOrder {
+		if msgs[i].ID != want.id || msgs[i].OffsetMS != want.offsetMS {
+			t.Errorf("msg[%d] = (id=%q, offset=%d), want (id=%q, offset=%d)",
+				i, msgs[i].ID, msgs[i].OffsetMS, want.id, want.offsetMS)
+		}
+	}
+	if msgs[6].Color != "#0000FF" {
+		t.Errorf("live-after-mid-seam color = %q, want #0000FF (live message preferred over JustLog)", msgs[6].Color)
+	}
+}

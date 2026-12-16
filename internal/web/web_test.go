@@ -721,11 +721,11 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 			wantCacheMatch: "no-store",
 		},
 		{
-			name:           "live archive sealed old chat chunk uses cache prefix",
+			name:           "live archive older chat chunk also stays nocache until finalized",
 			path:           "/vod/" + archID.String() + "/chat/0",
 			wantStatus:     http.StatusOK,
-			wantPrefix:     "/_minio_cache/forsen-vods/archives/",
-			wantCacheMatch: "immutable",
+			wantPrefix:     "/_minio_nocache/forsen-vods/archives/",
+			wantCacheMatch: "no-store",
 		},
 		{
 			name:           "emote asset uses cache prefix",

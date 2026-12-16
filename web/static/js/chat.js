@@ -147,7 +147,11 @@ function initChat(core) {
   }
 
   function chunkURL(idx) {
-    return `/vod/${encodeURIComponent(cfg.archiveId)}/chat/${idx}`;
+    const base = `/vod/${encodeURIComponent(cfg.archiveId)}/chat/${idx}`;
+    if (!cfg.isLive && cfg.chatVersion) {
+      return `${base}?v=${encodeURIComponent(String(cfg.chatVersion))}`;
+    }
+    return base;
   }
 
   async function loadChunk(idx, signal, forceReload = false) {

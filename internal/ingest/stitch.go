@@ -476,6 +476,37 @@ func rebuildStitchedTimeline(combined []timelineEntry) (rebuilt []storage.Segmen
 	return rebuilt, totalDurMS, totalBytes
 }
 
+// computeChatOffsetShifts derives ordered incremental timeline shifts for live chat messages
+// by comparing each live segment's pre-stitch cumulative offset to its exact post-stitch StartMS.
+// Every prefix or middle gap inserted before a live segment produces an OffsetShift at that
+// live segment's pre-stitch offset equal to the exact stitched segment duration inserted before
+// it; tail gaps appended after the final live segment produce no shift.
+func computeChatOffsetShifts(combined []timelineEntry, rebuilt []storage.SegmentEntry) []chat.OffsetShift {
+	var (
+		shifts          []chat.OffsetShift
+		preLiveCursorMS int64
+		prevCumShift    int64
+	)
+	for i := range combined {
+		if combined[i].isVOD {
+			continue
+		}
+		cumShift := rebuilt[i].StartMS - preLiveCursorMS
+		if cumShift != prevCumShift {
+			shifts = append(shifts, chat.OffsetShift{
+				PreStitchOffsetMS: preLiveCursorMS,
+				DeltaMS:           cumShift - prevCumShift,
+			})
+			prevCumShift = cumShift
+		}
+		durMS := combined[i].entry.DurationMS
+		if durMS > 0 {
+			preLiveCursorMS += durMS
+		}
+	}
+	return shifts
+}
+
 // StitchArchiveGaps detects prefix, mid-stream, and tail gaps in a live H.264 archive
 // compared to Twitch's published 1080p60 VOD, losslessly splices only the missing VOD
 // segments (with keyframe-exact stream-copy boundary trimming), shifts chapter & viewer
@@ -781,6 +812,7 @@ func (m *Manager) StitchArchiveGaps(
 	}
 
 	rebuilt, cursorMS, totalBytes := rebuildStitchedTimeline(combined)
+	chatOffsetShifts := computeChatOffsetShifts(combined, rebuilt)
 
 	newSegIdx := &storage.SegmentIndex{
 		Version:         storage.SegmentIndexVersion,
@@ -836,6 +868,7 @@ func (m *Manager) StitchArchiveGaps(
 		BroadcasterID:      broadcasterID,
 		NewStartedAt:       newStartedAt,
 		PrefixShiftMS:      prefixShiftMS,
+		OffsetShifts:       chatOffsetShifts,
 		ExistingChunkCount: archive.ChatChunkCount,
 		GapWindows:         stitchedGapWindows,
 		JustLogBaseURL:     m.cfg.JustLogBaseURL,
@@ -853,7 +886,7 @@ func (m *Manager) StitchArchiveGaps(
 			"err", chatErr,
 		)
 		chatRes.ChunkCount = archive.ChatChunkCount
-		if prefixShiftMS > 0 {
+		if len(chatOffsetShifts) > 0 {
 			// Fallback: still shift existing live chat chunks so chat stays aligned with shifted video.
 			if shiftRes, shiftErr := chat.MergeChatGaps(ctx, chat.MergeChatGapsParams{
 				ArchiveID:          archive.ID,
@@ -861,6 +894,7 @@ func (m *Manager) StitchArchiveGaps(
 				BroadcasterID:      broadcasterID,
 				NewStartedAt:       newStartedAt,
 				PrefixShiftMS:      prefixShiftMS,
+				OffsetShifts:       chatOffsetShifts,
 				ExistingChunkCount: archive.ChatChunkCount,
 				GapWindows:         nil,
 				BucketMS:           m.cfg.ChatChunkDurationMS,

@@ -47,6 +47,7 @@ type vodPlayerConfig struct {
 	HLSURL          string              `json:"hlsUrl"`
 	ThumbsVTTURL    string              `json:"thumbsVttUrl"`
 	ChatManifestURL string              `json:"chatManifestUrl"`
+	ChatVersion     int64               `json:"chatVersion,omitempty"`
 	ChatBucketMS    int64               `json:"chatBucketMs"`
 	ChatChunkCount  int                 `json:"chatChunkCount"`
 	DurationMS      int64               `json:"durationMs"`
@@ -272,6 +273,13 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 	activeHLSURL := mediaURLForKey(archive.ActiveHLSKey())
 	thumbsVTTURL := mediaURLForKey(archive.ThumbsVTTKey)
 	chatManifestURL := mediaURLForKey(archive.EmoteManifestKey)
+	var chatVersion int64
+	if !archive.UpdatedAt.IsZero() {
+		chatVersion = archive.UpdatedAt.Unix()
+	}
+	if chatManifestURL != "" && archive.Status != db.StatusRecording && chatVersion > 0 {
+		chatManifestURL = fmt.Sprintf("%s?v=%d", chatManifestURL, chatVersion)
+	}
 
 	bucketMS := s.cfg.ChatChunkDurationMS
 	if bucketMS <= 0 {
@@ -316,6 +324,7 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 			HLSURL:          activeHLSURL,
 			ThumbsVTTURL:    thumbsVTTURL,
 			ChatManifestURL: chatManifestURL,
+			ChatVersion:     chatVersion,
 			ChatBucketMS:    bucketMS,
 			ChatChunkCount:  archive.ChatChunkCount,
 			DurationMS:      archive.DurationMS,

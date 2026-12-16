@@ -29,6 +29,13 @@ type TimeWindow struct {
 	End   time.Time
 }
 
+// OffsetShift records an incremental timeline shift inserted at PreStitchOffsetMS.
+// Every live message with original OffsetMS >= PreStitchOffsetMS receives +DeltaMS.
+type OffsetShift struct {
+	PreStitchOffsetMS int64
+	DeltaMS           int64
+}
+
 // ChatObjectStore abstracts the subset of *storage.Client needed to read, write,
 // and remove chat chunks and manifests during gap merging.
 type ChatObjectStore interface {
@@ -45,6 +52,10 @@ type MergeChatGapsParams struct {
 	BroadcasterID      string
 	NewStartedAt       time.Time
 	PrefixShiftMS      int64
+	// OffsetShifts specifies all incremental timeline shifts applied to live messages
+	// (e.g. prefix gap at 0ms plus any middle gaps at their pre-stitch offsets).
+	// When non-empty, OffsetShifts supersedes PrefixShiftMS.
+	OffsetShifts       []OffsetShift
 	ExistingChunkCount int
 	GapWindows         []TimeWindow
 	JustLogBaseURL     string
@@ -64,11 +75,11 @@ type MergeChatResult struct {
 }
 
 // MergeChatGaps loads existing live chat chunks from MinIO, shifts every live message's
-// OffsetMS by +PrefixShiftMS, fetches missing chat windows from JustLog anchored to
-// NewStartedAt, merges and deduplicates boundary overlaps (preferring live messages),
-// re-mirrors any newly observed emotes into manifest.json, and rewrites the 5-minute
-// gzipped chat chunks back to MinIO (cleaning up any leftover trailing chunks if the
-// chunk count shrank).
+// OffsetMS according to OffsetShifts (or +PrefixShiftMS when OffsetShifts is empty),
+// fetches missing chat windows from JustLog anchored to NewStartedAt, merges and
+// deduplicates boundary overlaps (preferring live messages), re-mirrors any newly observed
+// emotes into manifest.json, and rewrites the 5-minute gzipped chat chunks back to MinIO
+// (cleaning up any leftover trailing chunks if the chunk count shrank).
 func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResult, error) {
 	if cfg.ArchiveID == uuid.Nil {
 		return MergeChatResult{}, errors.New("chat: ArchiveID is required")
@@ -125,7 +136,8 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		httpClient = &http.Client{Timeout: 60 * time.Second}
 	}
 
-	// 1. Load existing live chat chunks and apply +PrefixShiftMS.
+	// 1. Load existing live chat chunks and apply cumulative pre-stitch timeline shifts.
+	offsetShifts := normalizeOffsetShifts(cfg.PrefixShiftMS, cfg.OffsetShifts)
 	var liveMsgs []Message
 	for idx := 0; idx < cfg.ExistingChunkCount; idx++ {
 		if err := ctx.Err(); err != nil {
@@ -148,10 +160,7 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 			return MergeChatResult{}, fmt.Errorf("chat: decode existing chunk %s: %w", key, err)
 		}
 		for _, m := range chunk.Messages {
-			m.OffsetMS += cfg.PrefixShiftMS
-			if m.OffsetMS < 0 {
-				m.OffsetMS = 0
-			}
+			m.OffsetMS = applyOffsetShifts(m.OffsetMS, offsetShifts)
 			liveMsgs = append(liveMsgs, m)
 		}
 	}
@@ -297,6 +306,7 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		"total_messages", len(merged),
 		"chunks", newChunkCount,
 		"prefix_shift_ms", cfg.PrefixShiftMS,
+		"offset_shifts", len(offsetShifts),
 	)
 
 	return MergeChatResult{
@@ -305,6 +315,40 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		ChunkCount:       newChunkCount,
 		ManifestKey:      manifestKey,
 	}, nil
+}
+
+func normalizeOffsetShifts(prefixShiftMS int64, explicit []OffsetShift) []OffsetShift {
+	if len(explicit) > 0 {
+		out := make([]OffsetShift, 0, len(explicit))
+		for _, s := range explicit {
+			if s.DeltaMS == 0 {
+				continue
+			}
+			out = append(out, s)
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			return out[i].PreStitchOffsetMS < out[j].PreStitchOffsetMS
+		})
+		return out
+	}
+	if prefixShiftMS != 0 {
+		return []OffsetShift{{PreStitchOffsetMS: 0, DeltaMS: prefixShiftMS}}
+	}
+	return nil
+}
+
+func applyOffsetShifts(offsetMS int64, shifts []OffsetShift) int64 {
+	shifted := offsetMS
+	for _, s := range shifts {
+		if offsetMS < s.PreStitchOffsetMS {
+			break
+		}
+		shifted += s.DeltaMS
+	}
+	if shifted < 0 {
+		return 0
+	}
+	return shifted
 }
 
 type epochWindow struct {

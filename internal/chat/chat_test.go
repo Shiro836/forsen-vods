@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -53,6 +54,25 @@ func (s *fakeObjectStore) PutBytes(_ context.Context, key string, data []byte, c
 		contentEncoding: contentEncoding,
 	}
 	return nil
+}
+
+func (s *fakeObjectStore) GetBytes(_ context.Context, key string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	obj, ok := s.objects[key]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	cp := make([]byte, len(obj.data))
+	copy(cp, obj.data)
+	return cp, nil
+}
+
+func (s *fakeObjectStore) Exists(_ context.Context, key string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.objects[key]
+	return ok, nil
 }
 
 func (s *fakeObjectStore) get(key string) (fakeObject, bool) {
@@ -1112,6 +1132,362 @@ func TestLiveRecorder_RealTimeMicroBatchPublishing(t *testing.T) {
 	}
 	if len(chunk.Messages) != 13 {
 		t.Fatalf("sealed chunk messages = %d, want 13", len(chunk.Messages))
+	}
+}
+
+func TestLiveRecorder_ResumePreservesPriorChunksAndActiveBucket(t *testing.T) {
+	pngBytes := makeTestPNG(t, 56, 56)
+	var twitchEmoteHits atomic.Int32
+	var bttvPhase atomic.Int32 // 1 = Session 1, 2 = Session 2
+	bttvPhase.Store(1)
+
+	session2Connected := make(chan struct{})
+	session2SendCh := make(chan string, 8)
+	session2Done := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/irc2":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() {
+				_ = conn.Close(websocket.StatusNormalClosure, "done")
+				close(session2Done)
+			}()
+
+			ctx := r.Context()
+			for i := 0; i < 4; i++ {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+			close(session2Connected)
+
+			for {
+				select {
+				case line, ok := <-session2SendCh:
+					if !ok {
+						return
+					}
+					if err := conn.Write(ctx, websocket.MessageText, []byte(line+"\r\n")); err != nil {
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		case "/bttv/3/cached/emotes/global":
+			w.Header().Set("Content-Type", "application/json")
+			if bttvPhase.Load() == 1 {
+				_, _ = w.Write([]byte(`[{"id":"bttv-old","code":"KappaPride","imageType":"png"}]`))
+			} else {
+				_, _ = w.Write([]byte(`[{"id":"bttv-new","code":"PagMan","imageType":"png"}]`))
+			}
+		case "/emoticons/v2/521050/default/dark/2.0":
+			twitchEmoteHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			if strings.HasPrefix(r.URL.Path, "/cdn/") {
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(pngBytes)
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := newFakeObjectStore()
+	fakeDB := newFakeEmoteDB()
+	newMirror := func() *EmoteMirror {
+		m := NewEmoteMirror(nil, nil, nil, srv.Client(), discardLogger())
+		m.store = store
+		m.db = fakeDB
+		m.sevenTVBaseURL = srv.URL + "/none"
+		m.bttvBaseURL = srv.URL + "/bttv"
+		m.bttvCDNBaseURL = srv.URL + "/cdn"
+		m.ffzBaseURL = srv.URL + "/none"
+		m.twitchEmoteCDNBaseURL = srv.URL
+		return m
+	}
+
+	archiveID := uuid.New()
+	ctx := context.Background()
+
+	// --- Session 1: record chunks 0, 1, and partial chunk 2 (up to 650_000ms) ---
+	clock1 := &atomicClock{}
+	rec1, err := NewLiveRecorder(LiveRecorderConfig{
+		ArchiveID:     archiveID,
+		ChannelLogin:  "forsen",
+		BroadcasterID: "22484632",
+		Clock:         clock1,
+		BucketMS:      DefaultBucketMS,
+		Mirror:        newMirror(),
+		Logger:        discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewLiveRecorder session 1: %v", err)
+	}
+	rec1.store = store
+	rec1.db = fakeDB
+
+	rec1.refreshEmotes(ctx, true)
+	// Mirror native Twitch emote 521050 ("forsenE") during Session 1.
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	var workerWG sync.WaitGroup
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		rec1.emoteMirrorWorker(workerCtx)
+	}()
+
+	clock1.ms.Store(10_000)
+	rec1.recordMessage(ctx, Message{
+		ID:           "pre-c0-1",
+		OffsetMS:     10_000,
+		User:         "Baj0",
+		Text:         "forsenE chunk zero",
+		TwitchEmotes: []TwitchEmotePos{{Start: 0, End: 6, ID: "521050"}},
+	})
+	clock1.ms.Store(320_000)
+	rec1.recordMessage(ctx, Message{ID: "pre-c1-1", OffsetMS: 320_000, User: "Baj1", Text: "chunk one a"})
+	rec1.recordMessage(ctx, Message{ID: "pre-c1-2", OffsetMS: 350_000, User: "Baj1", Text: "chunk one b"})
+	clock1.ms.Store(620_000)
+	rec1.recordMessage(ctx, Message{ID: "pre-c2-1", OffsetMS: 620_000, User: "Baj2", Text: "chunk two pre-restart a"})
+	clock1.ms.Store(640_000)
+	rec1.recordMessage(ctx, Message{ID: "pre-c2-2", OffsetMS: 640_000, User: "Baj2", Text: "chunk two pre-restart b"})
+	clock1.ms.Store(650_000)
+
+	// Wait for lazy Twitch emote mirror of 521050 to land in manifest.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec1.mu.Lock()
+		_, mirrored := rec1.manifest.Emotes["forsenE"]
+		rec1.mu.Unlock()
+		if mirrored {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelWorker()
+	workerWG.Wait()
+	rec1.rolloverWG.Wait()
+
+	if err := rec1.Stop(ctx); err != nil {
+		t.Fatalf("rec1.Stop: %v", err)
+	}
+	if rec1.ChunkCount() != 3 {
+		t.Fatalf("session 1 ChunkCount = %d, want 3", rec1.ChunkCount())
+	}
+	if got := twitchEmoteHits.Load(); got != 1 {
+		t.Fatalf("session 1 twitch emote CDN hits = %d, want 1", got)
+	}
+
+	// --- Session 2: brand new LiveRecorder simulating daemon restart at 650_000ms ---
+	bttvPhase.Store(2)
+	clock2 := &atomicClock{}
+	clock2.ms.Store(650_000)
+
+	wsURL2 := "ws" + strings.TrimPrefix(srv.URL, "http") + "/irc2"
+	rec2, err := NewLiveRecorder(LiveRecorderConfig{
+		ArchiveID:     archiveID,
+		ChannelLogin:  "forsen",
+		BroadcasterID: "22484632",
+		Clock:         clock2,
+		IRCURL:        wsURL2,
+		BucketMS:      DefaultBucketMS,
+		TailFlush:     50 * time.Millisecond,
+		EmoteRefresh:  time.Hour,
+		Mirror:        newMirror(),
+		Logger:        discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewLiveRecorder session 2: %v", err)
+	}
+	rec2.store = store
+	rec2.db = fakeDB
+
+	runCtx2, cancelRun2 := context.WithCancel(ctx)
+	runErrCh2 := make(chan error, 1)
+	go func() {
+		runErrCh2 <- rec2.Run(runCtx2)
+	}()
+
+	select {
+	case <-session2Connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for session 2 IRC connection")
+	}
+
+	// Immediately after Session 2 startup (and initial refreshEmotes), manifest.json
+	// must NEVER have been reset to chunk_count=0 and must still contain pre-restart emotes.
+	midManifestObj, ok := store.get(ManifestKey(archiveID))
+	if !ok {
+		t.Fatal("missing manifest.json after session 2 startup")
+	}
+	var midManifest Manifest
+	if err := json.Unmarshal(midManifestObj.data, &midManifest); err != nil {
+		t.Fatalf("unmarshal mid manifest: %v", err)
+	}
+	if midManifest.ChunkCount != 3 {
+		t.Fatalf("manifest.ChunkCount right after restart = %d, want 3 (must not reset to 0)", midManifest.ChunkCount)
+	}
+	if _, ok := midManifest.Emotes["forsenE"]; !ok {
+		t.Fatalf("manifest lost previously mirrored Twitch emote forsenE on restart")
+	}
+	if _, ok := midManifest.Emotes["KappaPride"]; !ok {
+		t.Fatalf("manifest lost previously mirrored BTTV emote KappaPride on restart")
+	}
+	if _, ok := midManifest.Emotes["PagMan"]; !ok {
+		t.Fatalf("manifest missing refreshed BTTV emote PagMan after restart")
+	}
+
+	// Receive post-restart message in active chunk 2 (referencing already-mirrored forsenE),
+	// then advance clock to chunk 3 (915_000ms) and receive rollover message.
+	clock2.ms.Store(665_000)
+	session2SendCh <- "@display-name=BajPost2;emotes=521050:0-6;id=post-c2-3 :bajpost2!bajpost2@bajpost2.tmi.twitch.tv PRIVMSG #forsen :forsenE post-restart in chunk 2"
+
+	// Wait until chunk 2 tail flush includes the new message.
+	deadline2 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline2) {
+		if obj, ok := store.get(ChunkKey(archiveID, 2)); ok {
+			if ch, err := DecodeChunkGzip(obj.data); err == nil && len(ch.Messages) == 3 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	clock2.ms.Store(915_000)
+	session2SendCh <- "@display-name=BajPost3;id=post-c3-1 :bajpost3!bajpost3@bajpost3.tmi.twitch.tv PRIVMSG #forsen :chunk three post-rollover"
+
+	deadline3 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline3) {
+		if rec2.ChunkCount() >= 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cancelRun2()
+	if err := <-runErrCh2; err != nil {
+		t.Fatalf("rec2.Run: %v", err)
+	}
+	close(session2SendCh)
+	<-session2Done
+
+	// Verify chunk 0 & chunk 1 STILL hold all original pre-restart messages (NOT wiped to []).
+	assertChunkIDs := func(idx int, wantIDs []string) {
+		t.Helper()
+		obj, ok := store.get(ChunkKey(archiveID, idx))
+		if !ok {
+			t.Fatalf("missing chunk %d in store", idx)
+		}
+		ch, err := DecodeChunkGzip(obj.data)
+		if err != nil {
+			t.Fatalf("decode chunk %d: %v", idx, err)
+		}
+		if len(ch.Messages) != len(wantIDs) {
+			t.Fatalf("chunk %d messages = %d (%+v), want %d (%v)", idx, len(ch.Messages), ch.Messages, len(wantIDs), wantIDs)
+		}
+		for i, wantID := range wantIDs {
+			if ch.Messages[i].ID != wantID {
+				t.Errorf("chunk %d msg[%d].ID = %q, want %q", idx, i, ch.Messages[i].ID, wantID)
+			}
+		}
+	}
+
+	assertChunkIDs(0, []string{"pre-c0-1"})
+	assertChunkIDs(1, []string{"pre-c1-1", "pre-c1-2"})
+	assertChunkIDs(2, []string{"pre-c2-1", "pre-c2-2", "post-c2-3"})
+	assertChunkIDs(3, []string{"post-c3-1"})
+
+	// Verify final manifest preserves emotes, monotonic chunk_count=4, and did NOT re-download forsenE.
+	finalManifestObj, ok := store.get(ManifestKey(archiveID))
+	if !ok {
+		t.Fatal("missing final manifest.json")
+	}
+	var finalManifest Manifest
+	if err := json.Unmarshal(finalManifestObj.data, &finalManifest); err != nil {
+		t.Fatalf("unmarshal final manifest: %v", err)
+	}
+	if finalManifest.ChunkCount != 4 {
+		t.Fatalf("final manifest.ChunkCount = %d, want 4", finalManifest.ChunkCount)
+	}
+	if _, ok := finalManifest.Emotes["forsenE"]; !ok {
+		t.Fatalf("final manifest missing forsenE")
+	}
+	if _, ok := finalManifest.Emotes["KappaPride"]; !ok {
+		t.Fatalf("final manifest missing KappaPride")
+	}
+	if _, ok := finalManifest.Emotes["PagMan"]; !ok {
+		t.Fatalf("final manifest missing PagMan")
+	}
+	if got := twitchEmoteHits.Load(); got != 1 {
+		t.Fatalf("twitch emote 521050 CDN hits = %d, want 1 (must not re-mirror after resume)", got)
+	}
+}
+
+func TestLiveRecorder_SyntheticGapNeverOverwritesExistingChunk(t *testing.T) {
+	ctx := context.Background()
+	archiveID := uuid.New()
+	store := newFakeObjectStore()
+	fakeDB := newFakeEmoteDB()
+
+	// Pre-populate chunks 0 and 1 in storage.
+	for idx, msgID := range []string{"orig-0", "orig-1"} {
+		gz, err := EncodeChunkGzip(Chunk{
+			ChunkIndex: idx,
+			StartMS:    int64(idx) * DefaultBucketMS,
+			EndMS:      int64(idx+1) * DefaultBucketMS,
+			Messages:   []Message{{ID: msgID, OffsetMS: int64(idx)*DefaultBucketMS + 5_000, User: "OldBaj", Text: "preserved"}},
+		})
+		if err != nil {
+			t.Fatalf("encode chunk %d: %v", idx, err)
+		}
+		if err := store.PutBytes(ctx, ChunkKey(archiveID, idx), gz, "application/json", "gzip"); err != nil {
+			t.Fatalf("put chunk %d: %v", idx, err)
+		}
+	}
+
+	// Simulate direct recordMessage with activeChunkIdx == -1 jumping straight to chunk 2.
+	clock := &atomicClock{}
+	clock.ms.Store(610_000)
+	rec, err := NewLiveRecorder(LiveRecorderConfig{
+		ArchiveID:    archiveID,
+		ChannelLogin: "forsen",
+		Clock:        clock,
+		BucketMS:     DefaultBucketMS,
+		Logger:       discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewLiveRecorder: %v", err)
+	}
+	rec.store = store
+	rec.db = fakeDB
+
+	rec.recordMessage(ctx, Message{ID: "new-2", OffsetMS: 610_000, User: "NewBaj", Text: "chunk two"})
+	rec.rolloverWG.Wait()
+	if err := rec.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// Existing chunks 0 and 1 MUST NOT have been overwritten with empty [].
+	for idx, wantID := range []string{"orig-0", "orig-1", "new-2"} {
+		obj, ok := store.get(ChunkKey(archiveID, idx))
+		if !ok {
+			t.Fatalf("missing chunk %d", idx)
+		}
+		ch, err := DecodeChunkGzip(obj.data)
+		if err != nil {
+			t.Fatalf("decode chunk %d: %v", idx, err)
+		}
+		if len(ch.Messages) != 1 || ch.Messages[0].ID != wantID {
+			t.Fatalf("chunk %d messages = %+v, want single message %q", idx, ch.Messages, wantID)
+		}
 	}
 }
 

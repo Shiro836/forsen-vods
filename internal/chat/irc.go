@@ -53,6 +53,14 @@ type archiveManifestUpdater interface {
 	UpdateArchiveEmoteManifest(ctx context.Context, id uuid.UUID, emoteManifestKey string, chatChunkCount int) error
 }
 
+// liveChatStore abstracts the subset of *storage.Client used by LiveRecorder
+// to resume, verify, and persist chat manifests and chunks.
+type liveChatStore interface {
+	PutBytes(ctx context.Context, key string, data []byte, contentType, contentEncoding string) error
+	GetBytes(ctx context.Context, key string) ([]byte, error)
+	Exists(ctx context.Context, key string) (bool, error)
+}
+
 // EventPublisher publishes real-time live chat events onto the server event bus.
 type EventPublisher interface {
 	Publish(topic string, evt events.Event)
@@ -356,6 +364,11 @@ type twitchEmoteRef struct {
 	code string
 }
 
+type rolloverChunk struct {
+	chunk     Chunk
+	synthetic bool // true for empty gap-fill chunks that must never overwrite existing chunks
+}
+
 // LiveRecorder connects anonymously to Twitch IRC over WebSocket, anchors all
 // incoming chat messages to an OffsetClock, buffers them into 5-minute gzipped
 // chunks in MinIO with periodic live tail flushes, and snapshots/refreshes emotes.
@@ -373,7 +386,7 @@ type LiveRecorder struct {
 
 	events EventPublisher
 	db     archiveManifestUpdater
-	store  objectWriter
+	store  liveChatStore
 	mirror *EmoteMirror
 	logger *slog.Logger
 
@@ -537,6 +550,10 @@ func (r *LiveRecorder) Run(ctx context.Context) error {
 		}
 	}()
 
+	// Restore any previously recorded manifest and active chunk state before
+	// refreshing emotes or joining IRC so restarts never clobber prior chunks.
+	r.resumeExistingState(runCtx)
+
 	// Initial emote & badge snapshot so live DVR viewers have manifest.json immediately.
 	r.refreshEmotes(runCtx, true)
 
@@ -625,6 +642,160 @@ func (r *LiveRecorder) finalizeOnce(ctx context.Context) error {
 		r.stateMu.Unlock()
 	}
 	return err
+}
+
+func (r *LiveRecorder) resumeExistingState(ctx context.Context) {
+	if r.store == nil {
+		return
+	}
+
+	var (
+		restoredManifestCount int
+		restoredEmotes        int
+		restoredActiveMsgs    int
+	)
+
+	// 1. Restore existing manifest.json (chunk_count, badges, channel & native Twitch emotes).
+	manifestKey := ManifestKey(r.archiveID)
+	manifestExists, err := r.store.Exists(ctx, manifestKey)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.logger.Warn("chat: check existing manifest on resume failed",
+				"archive_id", r.archiveID,
+				"key", manifestKey,
+				"err", err,
+			)
+		}
+	} else if manifestExists {
+		raw, getErr := r.store.GetBytes(ctx, manifestKey)
+		if getErr != nil {
+			if ctx.Err() == nil {
+				r.logger.Warn("chat: download existing manifest on resume failed",
+					"archive_id", r.archiveID,
+					"key", manifestKey,
+					"err", getErr,
+				)
+			}
+		} else {
+			var existing Manifest
+			if unmarshalErr := json.Unmarshal(raw, &existing); unmarshalErr != nil {
+				r.logger.Warn("chat: parse existing manifest on resume failed",
+					"archive_id", r.archiveID,
+					"key", manifestKey,
+					"err", unmarshalErr,
+				)
+			} else {
+				r.mu.Lock()
+				r.manifest.Merge(&existing)
+				if existing.ChunkCount > r.chunkCount {
+					r.chunkCount = existing.ChunkCount
+				}
+				if r.chunkCount > r.manifest.ChunkCount {
+					r.manifest.ChunkCount = r.chunkCount
+				}
+				for _, em := range existing.Emotes {
+					if em.Provider == db.ProviderTwitch {
+						if id := twitchEmoteIDFromMediaURL(em.URL); id != "" {
+							r.queuedTwitchEmotes[id] = struct{}{}
+						}
+					}
+				}
+				restoredManifestCount = r.chunkCount
+				restoredEmotes = len(r.manifest.Emotes)
+				r.mu.Unlock()
+			}
+		}
+	}
+
+	// 2. Determine the resumed active bucket from the authoritative HLS offset clock.
+	resumeChunkIdx := ChunkIndexForOffset(r.clock.CurrentOffsetMS(), r.bucketMS)
+	chunkKey := ChunkKey(r.archiveID, resumeChunkIdx)
+
+	chunkExists, chunkErr := r.store.Exists(ctx, chunkKey)
+	if chunkErr != nil && ctx.Err() == nil {
+		r.logger.Warn("chat: check existing active chunk on resume failed",
+			"archive_id", r.archiveID,
+			"chunk_index", resumeChunkIdx,
+			"key", chunkKey,
+			"err", chunkErr,
+		)
+	}
+
+	if chunkExists {
+		var restoredMsgs []Message
+		rawChunk, getErr := r.store.GetBytes(ctx, chunkKey)
+		if getErr != nil {
+			if ctx.Err() == nil {
+				r.logger.Warn("chat: download existing active chunk on resume failed",
+					"archive_id", r.archiveID,
+					"chunk_index", resumeChunkIdx,
+					"key", chunkKey,
+					"err", getErr,
+				)
+			}
+		} else {
+			decoded, decErr := DecodeChunkGzip(rawChunk)
+			if decErr != nil {
+				r.logger.Warn("chat: decode existing active chunk on resume failed",
+					"archive_id", r.archiveID,
+					"chunk_index", resumeChunkIdx,
+					"key", chunkKey,
+					"err", decErr,
+				)
+			} else {
+				restoredMsgs = decoded.Messages
+			}
+		}
+
+		r.mu.Lock()
+		r.sealedUpTo = resumeChunkIdx - 1
+		r.activeChunkIdx = resumeChunkIdx
+		r.activeMessages = restoredMsgs
+		r.activeDirty = false
+		if resumeChunkIdx+1 > r.chunkCount {
+			r.chunkCount = resumeChunkIdx + 1
+		}
+		if r.chunkCount > r.manifest.ChunkCount {
+			r.manifest.ChunkCount = r.chunkCount
+		}
+		restoredActiveMsgs = len(restoredMsgs)
+		restoredManifestCount = r.chunkCount
+		r.mu.Unlock()
+	} else if resumeChunkIdx > 0 || restoredManifestCount > 0 {
+		r.mu.Lock()
+		r.sealedUpTo = resumeChunkIdx - 1
+		r.activeChunkIdx = resumeChunkIdx
+		r.activeMessages = nil
+		r.activeDirty = false
+		if resumeChunkIdx > r.chunkCount {
+			r.chunkCount = resumeChunkIdx
+		}
+		if r.chunkCount > r.manifest.ChunkCount {
+			r.manifest.ChunkCount = r.chunkCount
+		}
+		restoredManifestCount = r.chunkCount
+		r.mu.Unlock()
+	} else {
+		return
+	}
+
+	r.logger.Info("chat: resumed live recording state from storage",
+		"archive_id", r.archiveID,
+		"resume_chunk_idx", resumeChunkIdx,
+		"chunk_count", restoredManifestCount,
+		"restored_active_messages", restoredActiveMsgs,
+		"restored_emotes", restoredEmotes,
+	)
+}
+
+func twitchEmoteIDFromMediaURL(rawURL string) string {
+	const prefix = "/media/assets/emotes/twitch/"
+	rest, ok := strings.CutPrefix(strings.TrimSpace(rawURL), prefix)
+	if !ok || rest == "" {
+		return ""
+	}
+	id, _, _ := strings.Cut(rest, "/")
+	return strings.TrimSpace(id)
 }
 
 func (r *LiveRecorder) ircReconnectLoop(ctx context.Context) {
@@ -759,7 +930,7 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 	chunkIdx := ChunkIndexForOffset(msg.OffsetMS, r.bucketMS)
 
 	var (
-		rolloverChunks []Chunk
+		rolloverChunks []rolloverChunk
 		newChunkCount  int
 	)
 
@@ -767,11 +938,14 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 	if r.activeChunkIdx == -1 {
 		// Fill any leading empty chunks before the first message if stream started silent.
 		for k := 0; k < chunkIdx; k++ {
-			rolloverChunks = append(rolloverChunks, Chunk{
-				ChunkIndex: k,
-				StartMS:    int64(k) * r.bucketMS,
-				EndMS:      int64(k+1) * r.bucketMS,
-				Messages:   []Message{},
+			rolloverChunks = append(rolloverChunks, rolloverChunk{
+				chunk: Chunk{
+					ChunkIndex: k,
+					StartMS:    int64(k) * r.bucketMS,
+					EndMS:      int64(k+1) * r.bucketMS,
+					Messages:   []Message{},
+				},
+				synthetic: true,
 			})
 		}
 		if chunkIdx > 0 {
@@ -786,18 +960,24 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 		// Seal completed active chunk and any silent gap chunks before chunkIdx.
 		completed := make([]Message, len(r.activeMessages))
 		copy(completed, r.activeMessages)
-		rolloverChunks = append(rolloverChunks, Chunk{
-			ChunkIndex: r.activeChunkIdx,
-			StartMS:    int64(r.activeChunkIdx) * r.bucketMS,
-			EndMS:      int64(r.activeChunkIdx+1) * r.bucketMS,
-			Messages:   completed,
+		rolloverChunks = append(rolloverChunks, rolloverChunk{
+			chunk: Chunk{
+				ChunkIndex: r.activeChunkIdx,
+				StartMS:    int64(r.activeChunkIdx) * r.bucketMS,
+				EndMS:      int64(r.activeChunkIdx+1) * r.bucketMS,
+				Messages:   completed,
+			},
+			synthetic: false,
 		})
 		for k := r.activeChunkIdx + 1; k < chunkIdx; k++ {
-			rolloverChunks = append(rolloverChunks, Chunk{
-				ChunkIndex: k,
-				StartMS:    int64(k) * r.bucketMS,
-				EndMS:      int64(k+1) * r.bucketMS,
-				Messages:   []Message{},
+			rolloverChunks = append(rolloverChunks, rolloverChunk{
+				chunk: Chunk{
+					ChunkIndex: k,
+					StartMS:    int64(k) * r.bucketMS,
+					EndMS:      int64(k+1) * r.bucketMS,
+					Messages:   []Message{},
+				},
+				synthetic: true,
 			})
 		}
 		r.sealedUpTo = chunkIdx - 1
@@ -1042,11 +1222,33 @@ func (r *LiveRecorder) publishLiveBatch(msgs []Message, emotes map[string]Manife
 	})
 }
 
-func (r *LiveRecorder) flushRolledOverChunks(ctx context.Context, chunks []Chunk, chunkCount int) {
+func (r *LiveRecorder) flushRolledOverChunks(ctx context.Context, chunks []rolloverChunk, chunkCount int) {
 	r.flushMu.Lock()
 	defer r.flushMu.Unlock()
 
-	for _, c := range chunks {
+	for _, rc := range chunks {
+		c := rc.chunk
+		if rc.synthetic && r.store != nil {
+			key := ChunkKey(r.archiveID, c.ChunkIndex)
+			exists, err := r.store.Exists(ctx, key)
+			if err != nil {
+				if ctx.Err() == nil {
+					r.logger.Warn("chat: check existing chunk before synthetic empty fill failed; skipping upload",
+						"archive_id", r.archiveID,
+						"chunk_index", c.ChunkIndex,
+						"err", err,
+					)
+				}
+				continue
+			}
+			if exists {
+				r.logger.Info("chat: preserving existing chunk instead of overwriting with synthetic empty chunk",
+					"archive_id", r.archiveID,
+					"chunk_index", c.ChunkIndex,
+				)
+				continue
+			}
+		}
 		if err := r.uploadChunk(ctx, c); err != nil {
 			if ctx.Err() == nil {
 				r.logger.Warn("chat: upload sealed chunk failed",
@@ -1323,6 +1525,9 @@ func (r *LiveRecorder) uploadManifestOnly(ctx context.Context, chunkCount int) e
 }
 
 func (r *LiveRecorder) uploadManifestAndUpdateDB(ctx context.Context, chunkCount int) error {
+	if cur := r.ChunkCount(); cur > chunkCount {
+		chunkCount = cur
+	}
 	if err := r.uploadManifestOnly(ctx, chunkCount); err != nil {
 		return err
 	}

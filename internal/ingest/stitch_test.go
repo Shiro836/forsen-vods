@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
@@ -489,6 +490,82 @@ func TestRebuildStitchedTimeline_TrimmedAndUntrimmedSeams(t *testing.T) {
 	if !rebuilt[0].Muted || !rebuilt[1].Muted {
 		t.Errorf("VOD segments 0,1 must preserve Muted=true")
 	}
+
+	gotShifts := computeChatOffsetShifts(combined, rebuilt)
+	wantShifts := []chat.OffsetShift{
+		{PreStitchOffsetMS: 0, DeltaMS: 24_000},
+		{PreStitchOffsetMS: 4_000, DeltaMS: 21_000},
+	}
+	if len(gotShifts) != len(wantShifts) || gotShifts[0] != wantShifts[0] || gotShifts[1] != wantShifts[1] {
+		t.Errorf("computeChatOffsetShifts = %+v, want %+v", gotShifts, wantShifts)
+	}
+}
+
+func TestComputeChatOffsetShifts_PrefixMiddleAndTail(t *testing.T) {
+	t.Run("prefix_middle_and_tail", func(t *testing.T) {
+		combined := []timelineEntry{
+			// Prefix gap: 1220s + trimmed 10s = 1230s
+			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 1_220_000}, isVOD: true},
+			{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000}, isVOD: true, isTrimmed: true},
+			// Live span 1: 12_431s total
+			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 6_000_000}, isVOD: false},
+			{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 6_431_000}, isVOD: false},
+			// Middle gap: trimmed 3.5s + 220s + trimmed 6.5s = 230s
+			{entry: storage.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 3_500}, isVOD: true, isTrimmed: true},
+			{entry: storage.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 220_000}, isVOD: true},
+			{entry: storage.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 6_500}, isVOD: true, isTrimmed: true},
+			// Live span 2: 3_000s total
+			{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 3_000_000}, isVOD: false},
+			// Tail gap: 300s (must NOT produce an OffsetShift)
+			{entry: storage.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 300_000}, isVOD: true},
+		}
+
+		rebuilt, _, _ := rebuildStitchedTimeline(combined)
+		shifts := computeChatOffsetShifts(combined, rebuilt)
+		want := []chat.OffsetShift{
+			{PreStitchOffsetMS: 0, DeltaMS: 1_230_000},
+			{PreStitchOffsetMS: 12_431_000, DeltaMS: 230_000},
+		}
+		if len(shifts) != len(want) {
+			t.Fatalf("len(shifts) = %d (%+v), want %d (%+v)", len(shifts), shifts, len(want), want)
+		}
+		for i := range want {
+			if shifts[i] != want[i] {
+				t.Errorf("shifts[%d] = %+v, want %+v", i, shifts[i], want[i])
+			}
+		}
+	})
+
+	t.Run("middle_gap_only", func(t *testing.T) {
+		combined := []timelineEntry{
+			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
+			{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 30_000}, isVOD: true},
+			{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 100_000}, isVOD: false},
+		}
+		rebuilt, _, _ := rebuildStitchedTimeline(combined)
+		shifts := computeChatOffsetShifts(combined, rebuilt)
+		want := []chat.OffsetShift{
+			{PreStitchOffsetMS: 100_000, DeltaMS: 45_000},
+			{PreStitchOffsetMS: 200_000, DeltaMS: 30_000},
+		}
+		if len(shifts) != len(want) || shifts[0] != want[0] || shifts[1] != want[1] {
+			t.Fatalf("shifts = %+v, want %+v", shifts, want)
+		}
+	})
+
+	t.Run("tail_gap_only", func(t *testing.T) {
+		combined := []timelineEntry{
+			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
+		}
+		rebuilt, _, _ := rebuildStitchedTimeline(combined)
+		shifts := computeChatOffsetShifts(combined, rebuilt)
+		if len(shifts) != 0 {
+			t.Fatalf("expected 0 shifts for tail-only stitch, got %+v", shifts)
+		}
+	})
 }
 
 func runFFmpeg(t *testing.T, ctx context.Context, bin string, args ...string) {
