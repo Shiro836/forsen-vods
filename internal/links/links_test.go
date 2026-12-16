@@ -1,18 +1,17 @@
 package links
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"image"
+	"errors"
 	"image/png"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -567,53 +566,17 @@ func TestComputeScanWindows(t *testing.T) {
 	}
 }
 
-func TestRunTesseractRealURLImage(t *testing.T) {
-	tesseractPath, err := exec.LookPath("tesseract")
-	if err != nil {
-		t.Skip("tesseract not found in PATH")
-	}
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not found in PATH")
-	}
-
-	imgPath := filepath.Join(t.TempDir(), "url.png")
-	// Render crisp black-on-white URL text matching a 3x upscaled Chrome address bar.
-	cmd := exec.Command(
-		ffmpegPath,
-		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi",
-		"-i", "color=c=white:s=960x84:d=1",
-		"-vf", "drawtext=text='youtube.com/watch?v=dQw4w9WgXcQ&t=90s':fontcolor=black:fontsize=38:x=24:y=22",
-		"-frames:v", "1",
-		imgPath,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ffmpeg generate url png failed: %v (%s)", err, string(out))
-	}
-
-	ocrText, err := RunTesseract(context.Background(), tesseractPath, imgPath)
-	if err != nil {
-		t.Fatalf("RunTesseract failed: %v", err)
-	}
-	id, startSec, ok := ParseYouTubeURL(ocrText)
-	if !ok {
-		t.Fatalf("ParseYouTubeURL(%q) failed to parse tesseract output", ocrText)
-	}
-	if id != "dQw4w9WgXcQ" {
-		t.Errorf("OCR parsed ID = %q (raw=%q), want dQw4w9WgXcQ", id, ocrText)
-	}
-	if startSec != 90 {
-		t.Errorf("OCR parsed startSec = %d (raw=%q), want 90", startSec, ocrText)
-	}
-}
-
 func TestComputeStripRect(t *testing.T) {
 	url1080 := scaledCropRect(1920, 1080, urlCropX, urlCropY, urlCropW, urlCropH)
 	tab1080 := scaledCropRect(1920, 1080, tabCropX, tabCropY, tabCropW, tabCropH)
 	strip1080 := computeStripRect(1920, 1080, url1080, tab1080)
-	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 72}) {
-		t.Fatalf("1080p strip = %+v, want {0 0 740 72}", strip1080)
+	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 76}) {
+		t.Fatalf("1080p strip = %+v, want {0 0 740 76}", strip1080)
+	}
+
+	layout := NewStripLayout(1920, 1080)
+	if layout.FrameBytes() != 740*76*3 {
+		t.Fatalf("1080p FrameBytes = %d, want %d", layout.FrameBytes(), 740*76*3)
 	}
 
 	// Verify clamping when frame dimensions are smaller than rects.
@@ -626,17 +589,23 @@ func TestComputeStripRect(t *testing.T) {
 func TestMeanAbsDiffRect(t *testing.T) {
 	const (
 		stripW = 740
-		stripH = 72
+		stripH = 76
 	)
 	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
 	tabRect := cropRect{X: tabCropX, Y: tabCropY, W: tabCropW, H: tabCropH}
 
 	makeFilled := func(v byte) []byte {
-		buf := make([]byte, stripW*stripH)
+		buf := make([]byte, stripW*stripH*3)
 		for i := range buf {
 			buf[i] = v
 		}
 		return buf
+	}
+	setPixel := func(buf []byte, x, y int, r, g, b byte) {
+		off := (y*stripW + x) * 3
+		buf[off] = r
+		buf[off+1] = g
+		buf[off+2] = b
 	}
 
 	t.Run("identical buffers return 0", func(t *testing.T) {
@@ -654,18 +623,18 @@ func TestMeanAbsDiffRect(t *testing.T) {
 		// Flip every pixel in tabRect from 200 to 0.
 		for y := tabRect.Y; y < tabRect.Y+tabRect.H; y++ {
 			for x := tabRect.X; x < tabRect.X+tabRect.W; x++ {
-				b[y*stripW+x] = 0
+				setPixel(b, x, y, 0, 0, 0)
 			}
 		}
 		// Flip left margin (x < urlRect.X) and top strip rows (y < urlRect.Y) to 10.
 		for y := 0; y < stripH; y++ {
 			for x := 0; x < urlRect.X; x++ {
-				b[y*stripW+x] = 10
+				setPixel(b, x, y, 10, 10, 10)
 			}
 		}
 		for y := 0; y < urlRect.Y; y++ {
 			for x := 0; x < stripW; x++ {
-				b[y*stripW+x] = 15
+				setPixel(b, x, y, 15, 15, 15)
 			}
 		}
 
@@ -674,26 +643,26 @@ func TestMeanAbsDiffRect(t *testing.T) {
 		}
 	})
 
-	t.Run("accurately detects changes inside urlRect", func(t *testing.T) {
+	t.Run("accurately detects RGB changes inside urlRect", func(t *testing.T) {
 		a := makeFilled(100)
 		b := makeFilled(100)
 
 		// Change outside urlRect massively (must not affect result).
 		for y := tabRect.Y; y < tabRect.Y+tabRect.H; y++ {
 			for x := tabRect.X; x < tabRect.X+tabRect.W; x++ {
-				b[y*stripW+x] = 255
+				setPixel(b, x, y, 255, 255, 255)
 			}
 		}
-		// Shift every pixel inside urlRect by +20.
+		// Shift every RGB channel inside urlRect by (+10, +20, +30) -> mean abs diff = 20.0.
 		for y := urlRect.Y; y < urlRect.Y+urlRect.H; y++ {
 			for x := urlRect.X; x < urlRect.X+urlRect.W; x++ {
-				b[y*stripW+x] = 120
+				setPixel(b, x, y, 110, 120, 130)
 			}
 		}
 
 		got := meanAbsDiffRect(a, b, stripW, stripH, urlRect)
 		if math.Abs(got-20.0) > 1e-9 {
-			t.Fatalf("meanAbsDiffRect(inside +20) = %v, want 20.0", got)
+			t.Fatalf("meanAbsDiffRect(inside +10/+20/+30) = %v, want 20.0", got)
 		}
 		if got <= frameDiffThreshold {
 			t.Errorf("expected diff %v > frameDiffThreshold %v", got, frameDiffThreshold)
@@ -716,191 +685,196 @@ func TestMeanAbsDiffRect(t *testing.T) {
 	})
 }
 
-func TestUpscaleGrayRectBicubicAndPNG(t *testing.T) {
-	const (
-		stripW = 80
-		stripH = 40
-	)
-	rect := cropRect{X: 12, Y: 10, W: 32, H: 14}
+func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
+	layout := NewStripLayout(1920, 1080)
+	makeTaggedStrip := func(tag byte) []byte {
+		buf := make([]byte, layout.FrameBytes())
+		for i := range buf {
+			buf[i] = tag
+		}
+		return buf
+	}
 
-	t.Run("uniform gray field reproduces exact value and 3x dimensions", func(t *testing.T) {
-		strip := make([]byte, stripW*stripH)
-		// Fill outside rect with 0, inside rect with 180.
-		for y := rect.Y; y < rect.Y+rect.H; y++ {
-			for x := rect.X; x < rect.X+rect.W; x++ {
-				strip[y*stripW+x] = 180
+	tagToRow := map[byte]VisionStripRow{
+		10: {IsYouTube: true, YouTubeID: "vidAAAAAAAA", StartSec: 5, TabTitle: "Alpha"},
+		20: {IsYouTube: false},
+		30: {IsYouTube: true, YouTubeID: "vidBBBBBBBB", StartSec: 12, TabTitle: "Beta"},
+		40: {IsYouTube: true, YouTubeID: "vidCCCCCCCC", StartSec: 0, TabTitle: "Gamma"},
+	}
+
+	t.Run("batches into groups of 8 with <=2 concurrent calls, preserves order, and expands unchanged frames", func(t *testing.T) {
+		var (
+			inFlight    atomic.Int32
+			maxInFlight atomic.Int32
+			batchMu     sync.Mutex
+			batchSizes  []int
+		)
+
+		vision := &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, sheetPNG []byte, rowCount int) ([]VisionStripRow, error) {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+
+				batchMu.Lock()
+				batchSizes = append(batchSizes, rowCount)
+				batchMu.Unlock()
+
+				// Decode PNG to verify raw RGB pixel tag on every row and return rows in reverse order
+				// to prove chronological reassembly by row.Idx.
+				img, err := png.Decode(bytes.NewReader(sheetPNG))
+				if err != nil {
+					return nil, err
+				}
+				// Slight staggered sleep so concurrent batches overlap.
+				time.Sleep(15 * time.Millisecond)
+
+				rowStride := layout.StripRect.H + contactSheetRowSepH
+				out := make([]VisionStripRow, 0, rowCount)
+				for r := rowCount - 1; r >= 0; r-- {
+					pr, _, _, _ := img.At(contactSheetGutterW+5, r*rowStride+5).RGBA()
+					tag := byte(pr >> 8)
+					row := tagToRow[tag]
+					row.Idx = r
+					out = append(out, row)
+				}
+				return out, nil
+			},
+		}
+
+		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(vision)
+
+		// 19 sampled points across 40 total frames (gaps between points test static frame propagation).
+		// Expect 3 batches of sizes 8, 8, 3.
+		tags := []byte{
+			10, 10, 10, 20, 20, 30, 30, 30,
+			30, 20, 40, 40, 40, 40, 10, 10,
+			20, 30, 40,
+		}
+		points := make([]visionSamplePoint, len(tags))
+		for i, tag := range tags {
+			fIdx := i * 2 // every second frame is a sampled point; odd frames inherit previous point
+			points[i] = visionSamplePoint{
+				frameIdx: fIdx,
+				offsetMS: 10000 + int64(fIdx)*defaultSampleStepMS,
+				stripBuf: makeTaggedStrip(tag),
 			}
 		}
 
-		img, err := upscaleGrayRectBicubic(strip, stripW, stripH, rect, ocrUpscaleFactor)
+		obs, err := ext.evaluateStripPoints(context.Background(), 0, 10000, 40, points, layout)
 		if err != nil {
-			t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
+			t.Fatalf("evaluateStripPoints failed: %v", err)
 		}
-		if img.Bounds().Dx() != rect.W*ocrUpscaleFactor || img.Bounds().Dy() != rect.H*ocrUpscaleFactor {
-			t.Fatalf("upscaled size = %dx%d, want %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), rect.W*ocrUpscaleFactor, rect.H*ocrUpscaleFactor)
+		if len(obs) != 40 {
+			t.Fatalf("len(obs) = %d, want 40", len(obs))
 		}
-		for y := 0; y < img.Bounds().Dy(); y++ {
-			for x := 0; x < img.Bounds().Dx(); x++ {
-				if got := img.GrayAt(x, y).Y; got != 180 {
-					t.Fatalf("pixel(%d,%d) = %d, want 180 (outside pixels must not bleed in)", x, y, got)
-				}
+		if got := maxInFlight.Load(); got > visionBatchConcurrency {
+			t.Errorf("max concurrent vision calls = %d, want <= %d", got, visionBatchConcurrency)
+		}
+
+		batchMu.Lock()
+		gotBatchCount := len(batchSizes)
+		totalRows := 0
+		for _, sz := range batchSizes {
+			if sz > visionStripBatchSize {
+				t.Errorf("batch size %d > %d", sz, visionStripBatchSize)
+			}
+			totalRows += sz
+		}
+		batchMu.Unlock()
+		if gotBatchCount != 3 || totalRows != 19 {
+			t.Errorf("batches = %v (count=%d, totalRows=%d), want 3 batches summing to 19", batchSizes, gotBatchCount, totalRows)
+		}
+
+		// Verify exact chronological timestamps and propagation across unchanged frames.
+		for f := 0; f < 40; f++ {
+			wantOffset := int64(10000) + int64(f)*defaultSampleStepMS
+			if obs[f].OffsetMS != wantOffset {
+				t.Fatalf("obs[%d].OffsetMS = %d, want %d", f, obs[f].OffsetMS, wantOffset)
+			}
+			ptIdx := f / 2
+			if ptIdx >= len(tags) {
+				ptIdx = len(tags) - 1
+			}
+			wantRow := tagToRow[tags[ptIdx]]
+			if obs[f].YouTubeID != wantRow.YouTubeID || obs[f].YTStartSec != wantRow.StartSec || obs[f].TabTitleHint != wantRow.TabTitle {
+				t.Fatalf("obs[%d] = %+v, want %+v", f, obs[f], wantRow)
 			}
 		}
 	})
 
-	t.Run("preserves non-blank pattern and round-trips losslessly through PNG", func(t *testing.T) {
-		strip := make([]byte, stripW*stripH)
-		// Fill outside rect with dark pixels; inside rect with light background (240) and dark glyph strokes (20).
-		for i := range strip {
-			strip[i] = 5
-		}
-		for y := rect.Y; y < rect.Y+rect.H; y++ {
-			for x := rect.X; x < rect.X+rect.W; x++ {
-				strip[y*stripW+x] = 240
-			}
-		}
-		// Draw a 2px-wide vertical bar and a 2px-tall horizontal bar inside rect.
-		for sy := 3; sy < rect.H-3; sy++ {
-			strip[(rect.Y+sy)*stripW+(rect.X+8)] = 20
-			strip[(rect.Y+sy)*stripW+(rect.X+9)] = 20
-		}
-		for sx := 14; sx < rect.W-4; sx++ {
-			strip[(rect.Y+6)*stripW+(rect.X+sx)] = 20
-			strip[(rect.Y+7)*stripW+(rect.X+sx)] = 20
-		}
-
-		img, err := upscaleGrayRectBicubic(strip, stripW, stripH, rect, ocrUpscaleFactor)
-		if err != nil {
-			t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
-		}
-
-		outPath := filepath.Join(t.TempDir(), "upscaled_url.png")
-		if err := writeGrayPNG(outPath, img); err != nil {
-			t.Fatalf("writeGrayPNG failed: %v", err)
-		}
-
-		f, err := os.Open(outPath)
-		if err != nil {
-			t.Fatalf("open png failed: %v", err)
-		}
-		defer f.Close()
-
-		decoded, err := png.Decode(f)
-		if err != nil {
-			t.Fatalf("png.Decode failed: %v", err)
-		}
-		grayDecoded, ok := decoded.(*image.Gray)
-		if !ok {
-			t.Fatalf("decoded image type = %T, want *image.Gray", decoded)
-		}
-		if grayDecoded.Bounds().Dx() != rect.W*3 || grayDecoded.Bounds().Dy() != rect.H*3 {
-			t.Fatalf("decoded size = %dx%d, want %dx%d", grayDecoded.Bounds().Dx(), grayDecoded.Bounds().Dy(), rect.W*3, rect.H*3)
-		}
-
-		var minVal uint8 = 255
-		var maxVal uint8 = 0
-		darkPixels := 0
-		for y := 0; y < grayDecoded.Bounds().Dy(); y++ {
-			for x := 0; x < grayDecoded.Bounds().Dx(); x++ {
-				got := grayDecoded.GrayAt(x, y).Y
-				if got != img.GrayAt(x, y).Y {
-					t.Fatalf("PNG round-trip mismatch at (%d,%d): decoded=%d, orig=%d", x, y, got, img.GrayAt(x, y).Y)
+	t.Run("single transient batch error logs warning and keeps other batches; all-failed returns error", func(t *testing.T) {
+		var callNum atomic.Int32
+		partialVision := &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, _ []byte, rowCount int) ([]VisionStripRow, error) {
+				if callNum.Add(1) == 1 {
+					return nil, errors.New("temporary 503")
 				}
-				if got < minVal {
-					minVal = got
+				out := make([]VisionStripRow, rowCount)
+				for i := range out {
+					out[i] = VisionStripRow{Idx: i, IsYouTube: true, YouTubeID: "vidBBBBBBBB"}
 				}
-				if got > maxVal {
-					maxVal = got
-				}
-				if got < 50 {
-					darkPixels++
+				return out, nil
+			},
+		}
+
+		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.SetVisionExtractor(partialVision)
+
+		makePoints := func(n int) []visionSamplePoint {
+			pts := make([]visionSamplePoint, n)
+			for i := range pts {
+				pts[i] = visionSamplePoint{
+					frameIdx: i,
+					offsetMS: int64(i) * defaultSampleStepMS,
+					stripBuf: makeTaggedStrip(10),
 				}
 			}
+			return pts
 		}
-		if minVal > 30 || maxVal < 230 {
-			t.Errorf("unexpected dynamic range after 3x bicubic upscale: min=%d, max=%d", minVal, maxVal)
-		}
-		if darkPixels == 0 {
-			t.Errorf("expected non-blank dark stroke pixels to be preserved after 3x upscale")
-		}
-		// At pixel-center sample (sx*3+1, sy*3+1), Catmull-Rom has fx=0, fy=0 and reproduces source pixel exactly.
-		if got := grayDecoded.GrayAt(8*3+1, 5*3+1).Y; got != 20 {
-			t.Errorf("center sample of dark stroke = %d, want 20", got)
-		}
-		if got := grayDecoded.GrayAt(2*3+1, 2*3+1).Y; got != 240 {
-			t.Errorf("center sample of light background = %d, want 240", got)
-		}
-	})
 
-	t.Run("invalid arguments return errors", func(t *testing.T) {
-		buf := make([]byte, stripW*stripH)
-		if _, err := upscaleGrayRectBicubic(buf, stripW, stripH, rect, 0); err == nil {
-			t.Errorf("expected error for scale=0")
+		obs, err := ext.evaluateStripPoints(context.Background(), 0, 0, 10, makePoints(10), layout)
+		if err != nil {
+			t.Fatalf("expected partial batch failure to succeed with remaining batches, got err: %v", err)
 		}
-		if _, err := upscaleGrayRectBicubic(buf[:10], stripW, stripH, rect, 3); err == nil {
-			t.Errorf("expected error for truncated strip buffer")
+		if len(obs) != 10 {
+			t.Fatalf("len(obs) = %d, want 10", len(obs))
 		}
-		if _, err := upscaleGrayRectBicubic(buf, stripW, stripH, cropRect{X: stripW, Y: 0, W: 5, H: 5}, 3); err == nil {
-			t.Errorf("expected error for empty/out-of-bounds rect")
+
+		// When ALL batches fail, evaluateStripPoints must return an error so the job retries.
+		allFailVision := &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, _ []byte, _ int) ([]VisionStripRow, error) {
+				return nil, errors.New("llama-server unavailable")
+			},
+		}
+		ext.SetVisionExtractor(allFailVision)
+		if _, err := ext.evaluateStripPoints(context.Background(), 0, 0, 10, makePoints(10), layout); err == nil {
+			t.Fatal("expected error when ALL vision strip batches fail")
 		}
 	})
 }
 
-func TestUpscaleGrayRectBicubicWithTesseract(t *testing.T) {
-	tesseractPath, err := exec.LookPath("tesseract")
-	if err != nil {
-		t.Skip("tesseract not found in PATH")
+func TestExtractorFailsLoudWithoutVision(t *testing.T) {
+	ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if ext.Vision != nil {
+		t.Fatalf("expected nil Vision with empty config defaults, got %T", ext.Vision)
 	}
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not found in PATH")
+	if _, err := ext.StartLiveSession(uuid.New(), 1920, 1080); err == nil || !strings.Contains(err.Error(), "vision extractor is nil") {
+		t.Fatalf("StartLiveSession err = %v, want vision extractor is nil", err)
 	}
-
-	const (
-		stripW = 740
-		stripH = 72
-	)
-	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
-
-	// Render a 1x 740x72 grayscale strip with a YouTube URL placed inside urlRect.
-	cmd := exec.Command(
-		ffmpegPath,
-		"-nostdin", "-hide_banner", "-loglevel", "error",
-		"-f", "lavfi",
-		"-i", "color=c=white:s=740x72:d=1",
-		"-vf", "drawtext=text='youtube.com/watch?v=dQw4w9WgXcQ&t=90s':fontcolor=black:fontsize=16:x=162:y=50,format=gray",
-		"-frames:v", "1",
-		"-f", "rawvideo",
-		"-pix_fmt", "gray",
-		"pipe:1",
-	)
-	rawStrip, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("ffmpeg generate raw gray strip failed: %v", err)
+	layout := NewStripLayout(1920, 1080)
+	if _, err := ext.evaluateStripPoints(context.Background(), 0, 0, 1, nil, layout); err == nil || !strings.Contains(err.Error(), "vision extractor is nil") {
+		t.Fatalf("evaluateStripPoints err = %v, want vision extractor is nil", err)
 	}
-	if len(rawStrip) != stripW*stripH {
-		t.Fatalf("raw strip len = %d, want %d", len(rawStrip), stripW*stripH)
-	}
-
-	upscaled, err := upscaleGrayRectBicubic(rawStrip, stripW, stripH, urlRect, ocrUpscaleFactor)
-	if err != nil {
-		t.Fatalf("upscaleGrayRectBicubic failed: %v", err)
-	}
-	imgPath := filepath.Join(t.TempDir(), "strip_url_3x.png")
-	if err := writeGrayPNG(imgPath, upscaled); err != nil {
-		t.Fatalf("writeGrayPNG failed: %v", err)
-	}
-
-	ocrText, err := RunTesseract(context.Background(), tesseractPath, imgPath)
-	if err != nil {
-		t.Fatalf("RunTesseract failed: %v", err)
-	}
-	id, startSec, ok := ParseYouTubeURL(ocrText)
-	if !ok {
-		t.Fatalf("ParseYouTubeURL(%q) failed on 3x pure-Go bicubic PNG", ocrText)
-	}
-	if id != "dQw4w9WgXcQ" || startSec != 90 {
-		t.Errorf("OCR parsed id=%q startSec=%d (raw=%q), want dQw4w9WgXcQ startSec=90", id, startSec, ocrText)
+	tracker := NewStripTracker(layout, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, _, err := tracker.ObserveStrip(context.Background(), 0, make([]byte, layout.FrameBytes())); err == nil || !strings.Contains(err.Error(), "vision extractor is nil") {
+		t.Fatalf("ObserveStrip err = %v, want vision extractor is nil", err)
 	}
 }
 
@@ -1063,35 +1037,33 @@ func TestLiveSessionSwitchHideReopenAndCategoryExit(t *testing.T) {
 	ext.SetEventBus(bus)
 	ext.Resolver.apiBaseURL = ytSrv.URL + "/videos"
 
-	// Encode the synthetic OCR text in the first byte of each strip frame so StripTracker
-	// detects pixel changes cleanly and returns deterministic URLs without invoking Tesseract.
-	var (
-		ocrMu     sync.Mutex
-		nextLabel = map[byte]string{
-			10: "youtube.com/watch?v=r-OLXiI9y8s",
-			20: "", // hidden
-			30: "youtube.com/watch?v=r-OLXil9y8s", // homoglyph l instead of I
-			40: "youtube.com/watch?v=dQw4w9WgXcQ",
-		}
-		currentTag byte
-	)
-	ext.OCRFunc = func(_ context.Context, imagePath string) (string, error) {
-		if strings.HasSuffix(imagePath, "ocr_tab.png") {
-			return "Video", nil
-		}
-		ocrMu.Lock()
-		tag := currentTag
-		ocrMu.Unlock()
-		return nextLabel[tag], nil
+	// Encode the synthetic Vision row via pixel intensity in each raw RGB24 strip so
+	// StripTracker detects pixel changes cleanly and passes the composed contact-sheet PNG
+	// through VisionExtractor.
+	tagRows := map[byte]VisionStripRow{
+		10: {Idx: 0, IsYouTube: true, YouTubeID: "r-OLXiI9y8s", TabTitle: "Video Alpha"},
+		20: {Idx: 0, IsYouTube: false}, // hidden
+		30: {Idx: 0, IsYouTube: true, YouTubeID: "r-OLXil9y8s", TabTitle: "Video Alpha"}, // homoglyph l instead of I
+		40: {Idx: 0, IsYouTube: true, YouTubeID: "dQw4w9WgXcQ", TabTitle: "Video Beta"},
 	}
+	ext.SetVisionExtractor(&fakeVisionExtractor{
+		stripsFn: func(_ context.Context, sheetPNG []byte, rowCount int) ([]VisionStripRow, error) {
+			if rowCount != 1 {
+				t.Errorf("live StripTracker rowCount = %d, want 1", rowCount)
+			}
+			img, err := png.Decode(bytes.NewReader(sheetPNG))
+			if err != nil {
+				return nil, err
+			}
+			pr, _, _, _ := img.At(contactSheetGutterW+5, 5).RGBA()
+			return []VisionStripRow{tagRows[byte(pr>>8)]}, nil
+		},
+	})
 
 	fakeStore := &fakeLiveLinkStore{}
 	archiveID := uuid.New()
 	extractStrip := func(_ context.Context, tsBytes []byte, layout StripLayout) ([]byte, error) {
 		tag := tsBytes[0]
-		ocrMu.Lock()
-		currentTag = tag
-		ocrMu.Unlock()
 		buf := make([]byte, layout.FrameBytes())
 		for i := range buf {
 			buf[i] = tag
@@ -1583,13 +1555,16 @@ func TestLiveSessionPersistsUnavailableYouTubeVideo(t *testing.T) {
 	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ext.SetEventBus(bus)
 	ext.Resolver.apiBaseURL = ytSrv.URL
-
-	ext.OCRFunc = func(_ context.Context, imagePath string) (string, error) {
-		if strings.HasSuffix(imagePath, "ocr_tab.png") {
-			return "Creeping Out the Cheesecake Factory - You...", nil
-		}
-		return "youtube.com/watch?v=cUupEFjmHA0", nil
-	}
+	ext.SetVisionExtractor(&fakeVisionExtractor{
+		stripsFn: func(_ context.Context, _ []byte, _ int) ([]VisionStripRow, error) {
+			return []VisionStripRow{{
+				Idx:       0,
+				IsYouTube: true,
+				YouTubeID: "cUupEFjmHA0",
+				TabTitle:  "Creeping Out the Cheesecake Factory - You...",
+			}}, nil
+		},
+	})
 
 	fakeStore := &fakeLiveLinkStore{}
 	archiveID := uuid.New()
@@ -1635,105 +1610,18 @@ func TestLiveSessionPersistsUnavailableYouTubeVideo(t *testing.T) {
 	}
 }
 
-func TestMatchFullTitleFromSparseOCR(t *testing.T) {
-	tests := []struct {
-		name      string
-		tabHint   string
-		sparseOCR string
-		want      string
-	}{
-		{
-			name:    "matches full title at arbitrary vertical position in sparse OCR",
-			tabHint: "Creeping Out the Cheeseca",
-			sparseOCR: strings.Join([]string{
-				"0:14 / 12:34",
-				"HD",
-				"Subscribe",
-				"124K views 2 years ago",
-				"Creeping Out the Cheesecake Factory",
-				"Share   Download   Clip",
-				"forsen: LULE",
-			}, "\n"),
-			want: "Creeping Out the Cheesecake Factory",
-		},
-		{
-			name:    "tolerates Chrome tab right-edge fade-out glitch on last 1-2 chars",
-			tabHint: "Creeping Out the Cheesecakc",
-			sparseOCR: strings.Join([]string{
-				"Creeping Out the Cheeseburgers of New York",
-				"Creeping Out the Cheesecake Factory",
-				"Comments 412",
-			}, "\n"),
-			want: "Creeping Out the Cheesecake Factory",
-		},
-		{
-			name:    "tolerates 2 garbled fade-out chars at end of tab hint",
-			tabHint: "Creeping Out the Cheesecxx",
-			sparseOCR: strings.Join([]string{
-				"Some subtitle line",
-				"Creeping Out the Cheesecake Factory",
-			}, "\n"),
-			want: "Creeping Out the Cheesecake Factory",
-		},
-		{
-			name:    "strips YouTube tab suffix and trailing ellipsis before matching",
-			tabHint: "Creeping Out the Cheeseca - You...",
-			sparseOCR: strings.Join([]string{
-				"Creeping Out the Cheesecake Factory",
-			}, "\n"),
-			want: "Creeping Out the Cheesecake Factory",
-		},
-		{
-			name:    "tolerates single mid-string OCR glitch in tab hint",
-			tabHint: "Creeping 0ut the Cheeseca",
-			sparseOCR: strings.Join([]string{
-				"Creeping Out the Cheesecake Factory",
-			}, "\n"),
-			want: "Creeping Out the Cheesecake Factory",
-		},
-		{
-			name:    "rejects unrelated subtitles and chat lines sharing only a short prefix or substring",
-			tabHint: "Creeping Out the Cheeseca",
-			sparseOCR: strings.Join([]string{
-				"Creeping around the corner in Dark Souls",
-				"forsen: Creeping Out the Cheesecake Factory LULE",
-				"Welcome back to another video",
-				"Subscribe for more content",
-			}, "\n"),
-			want: "Creeping Out the Cheeseca",
-		},
-		{
-			name:    "falls back cleanly to cleaned tab hint when fullscreen or scrolled past title",
-			tabHint: "Creeping Out the Cheeseca - YouTube",
-			sparseOCR: strings.Join([]string{
-				"Wait what did he just say",
-				"Subtitles enabled",
-			}, "\n"),
-			want: "Creeping Out the Cheeseca",
-		},
-		{
-			name:    "does not attempt match when cleaned tab hint is shorter than 8 chars",
-			tabHint: "Cats",
-			sparseOCR: strings.Join([]string{
-				"Cats and Dogs Compilation 2026",
-			}, "\n"),
-			want: "Cats",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := matchFullTitleFromSparseOCR(tc.tabHint, tc.sparseOCR); got != tc.want {
-				t.Errorf("matchFullTitleFromSparseOCR(%q, ...) = %q, want %q", tc.tabHint, got, tc.want)
-			}
-		})
-	}
+type fakeVisionExtractor struct {
+	stripsFn func(ctx context.Context, contactSheetPNG []byte, rowCount int) ([]VisionStripRow, error)
+	meta     *VisionFrameMeta
+	err      error
+	calls    int
 }
 
-type fakeVisionExtractor struct {
-	meta  *VisionFrameMeta
-	err   error
-	calls int
+func (f *fakeVisionExtractor) ExtractYouTubeStrips(ctx context.Context, contactSheetPNG []byte, rowCount int) ([]VisionStripRow, error) {
+	if f.stripsFn != nil {
+		return f.stripsFn(ctx, contactSheetPNG, rowCount)
+	}
+	return nil, nil
 }
 
 func (f *fakeVisionExtractor) ExtractYouTubeFrameMeta(_ context.Context, _ []byte, _ string) (*VisionFrameMeta, error) {
@@ -1741,12 +1629,12 @@ func (f *fakeVisionExtractor) ExtractYouTubeFrameMeta(_ context.Context, _ []byt
 	return f.meta, f.err
 }
 
-func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
+func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 	cfg := config.Defaults()
 	archiveID := uuid.New()
 	sampleJPEG := []byte{0xff, 0xd8, 0xff, 0xd9}
 
-	t.Run("Vision succeeds with title_present=true and skips sparse Tesseract OCR", func(t *testing.T) {
+	t.Run("Vision succeeds with title_present=true", func(t *testing.T) {
 		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		vision := &fakeVisionExtractor{
 			meta: &VisionFrameMeta{
@@ -1757,16 +1645,8 @@ func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
 		}
 		ext.SetVisionExtractor(vision)
 
-		sparseCalled := false
-		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
-			sparseCalled = true
-			return "Creeping Out the Cheesecake Factory", nil
-		}
-
 		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
-			context.Background(), archiveID, 1680000, sampleJPEG,
-			func() (string, error) { return "/tmp/unused.png", nil },
-			"Creeping Out the Cheeseca",
+			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
 		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" {
 			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, VisionChannel)", vid, title, ch)
@@ -1774,50 +1654,37 @@ func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
 		if vision.calls != 1 {
 			t.Errorf("vision calls = %d, want 1", vision.calls)
 		}
-		if sparseCalled {
-			t.Error("expected sparse OCR to be skipped when Vision returned title_present=true")
-		}
 	})
 
-	t.Run("Vision returns title_present=false -> falls back to sparse Tesseract match", func(t *testing.T) {
+	t.Run("Vision returns title_present=false -> returns ID only without legacy fallback", func(t *testing.T) {
 		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		ext.SetVisionExtractor(&fakeVisionExtractor{
-			meta: &VisionFrameMeta{TitlePresent: false},
+			meta: &VisionFrameMeta{YouTubeID: "cUupEFjmHA0", TitlePresent: false},
 		})
-		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
-			return "Subscribe\nCreeping Out the Cheesecake Factory\nComments", nil
-		}
 
 		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
-			context.Background(), archiveID, 1680000, sampleJPEG,
-			func() (string, error) { return "/tmp/body.png", nil },
-			"Creeping Out the Cheeseca",
+			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
-		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "" {
-			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, \"\")", vid, title, ch)
+		if vid != "cUupEFjmHA0" || title != "" || ch != "" {
+			t.Fatalf("got (%q, %q, %q), want (cUupEFjmHA0, \"\", \"\")", vid, title, ch)
 		}
 	})
 
-	t.Run("Vision errors -> falls back cleanly to sparse Tesseract match", func(t *testing.T) {
+	t.Run("Vision errors -> returns empty metadata cleanly", func(t *testing.T) {
 		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		ext.SetVisionExtractor(&fakeVisionExtractor{
 			err: io.ErrUnexpectedEOF,
 		})
-		ext.SparseOCRFunc = func(_ context.Context, _ string) (string, error) {
-			return "Random noise\nCreeping Out the Cheesecake Factory", nil
-		}
 
 		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
-			context.Background(), archiveID, 1680000, sampleJPEG,
-			func() (string, error) { return "/tmp/body.png", nil },
-			"Creeping Out the Cheeseca",
+			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
 		)
-		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "" {
-			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, \"\")", vid, title, ch)
+		if vid != "" || title != "" || ch != "" {
+			t.Fatalf("got (%q, %q, %q), want empty", vid, title, ch)
 		}
 	})
 
-	t.Run("Vision youtube_id re-resolves multi-char OCR error against YouTube and coalescer keeps latest playlist tab title", func(t *testing.T) {
+	t.Run("Vision youtube_id re-resolves against YouTube and coalescer keeps latest playlist tab title", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ids := strings.Split(r.URL.Query().Get("id"), ",")
 			w.Header().Set("Content-Type", "application/json")

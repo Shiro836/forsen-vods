@@ -702,6 +702,7 @@ func classifyExtractLinksError(err error) error {
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "db store is nil") ||
 		strings.Contains(lower, "storage client is nil") ||
+		strings.Contains(lower, "vision extractor is nil") ||
 		strings.Contains(lower, "missing segment index") ||
 		strings.Contains(lower, "has no indexed segments") ||
 		strings.Contains(lower, "has no source segment_index_key") ||

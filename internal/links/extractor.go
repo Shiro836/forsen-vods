@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"image"
-	"image/png"
 	"io"
 	"log/slog"
 	"math"
@@ -32,10 +30,11 @@ const (
 	baseFrameHeight = 1080
 
 	// 1080p Forsen Chrome layout crop coordinates (calibrated against live stream captures).
+	// StripRect covers (0, 0, 740, 76): the full Chrome tab bar + address bar at raw 1x RGB24.
 	urlCropX = 154
 	urlCropY = 44
 	urlCropW = 586
-	urlCropH = 28
+	urlCropH = 32
 
 	tabCropX = 68
 	tabCropY = 8
@@ -43,9 +42,10 @@ const (
 	tabCropH = 24
 
 	frameDiffThreshold            = 2.5
-	periodicOCRIntervalFrames     = 15 // 15 * 2s = 30s static sanity check
-	ocrUpscaleFactor              = 3
-	maxOCRWarnsPerChunk           = 5
+	periodicVisionIntervalFrames  = 15 // 15 * 2s = 30s static sanity check
+	visionStripBatchSize          = contactSheetMaxRows
+	visionBatchConcurrency        = 2
+	maxVisionWarnsPerChunk        = 5
 	maxScanChunkDurationMS        = 30 * 60 * 1000
 	defaultNoChapterLimitMS       = 90 * 60 * 1000
 	minWarningJustChattingMS      = 10 * 60 * 1000
@@ -64,11 +64,9 @@ type ExtractResult struct {
 	ScanWarning      string    `json:"scan_warning,omitempty"`
 }
 
-// OCRFunc extracts text from a local image file (defaults to Tesseract CLI).
-type OCRFunc func(ctx context.Context, imagePath string) (string, error)
-
-// Extractor extracts YouTube links from archived VODs via keyframe URL-bar diffing,
-// Tesseract OCR, hide/return coalescing, and YouTube Data API v3 / oEmbed verification.
+// Extractor extracts YouTube links from archived VODs and live broadcasts via raw-1x RGB24
+// top-chrome contact sheets read by a Vision LLM, hide/return coalescing, and YouTube Data
+// API v3 / oEmbed verification.
 type Extractor struct {
 	cfg        config.Config
 	store      *db.Store
@@ -78,14 +76,12 @@ type Extractor struct {
 	httpClient *http.Client
 	eventBus   atomic.Pointer[events.Bus]
 
-	Resolver      *YouTubeResolver
-	OCRFunc       OCRFunc
-	SparseOCRFunc OCRFunc
-	Vision        VisionExtractor
+	Resolver *YouTubeResolver
+	Vision   VisionExtractor
 }
 
-// SetVisionExtractor configures an optional Vision LLM extractor for recovering full
-// YouTube title and channel metadata from captured frames of unavailable videos.
+// SetVisionExtractor configures the Vision LLM extractor used for top-chrome strip
+// contact sheets and unavailable-video full-frame metadata recovery.
 func (e *Extractor) SetVisionExtractor(v VisionExtractor) {
 	e.Vision = v
 }
@@ -140,24 +136,14 @@ func NewExtractor(
 		httpClient: httpClient,
 		Resolver:   NewYouTubeResolver(cfg.YouTubeAPIKey, httpClient),
 	}
-	e.OCRFunc = e.defaultOCR
-	e.SparseOCRFunc = e.defaultSparseOCR
-	return e
-}
-
-func (e *Extractor) defaultOCR(ctx context.Context, imagePath string) (string, error) {
-	return RunTesseract(ctx, e.tesseractBin(), imagePath)
-}
-
-func (e *Extractor) defaultSparseOCR(ctx context.Context, imagePath string) (string, error) {
-	return RunTesseractSparse(ctx, e.tesseractBin(), imagePath)
-}
-
-func (e *Extractor) sparseOCR(ctx context.Context, imagePath string) (string, error) {
-	if e.SparseOCRFunc != nil {
-		return e.SparseOCRFunc(ctx, imagePath)
+	if strings.TrimSpace(cfg.VisionLLMURL) != "" && strings.TrimSpace(cfg.VisionLLMModel) != "" {
+		e.Vision = NewVisionClient(VisionClientConfig{
+			BaseURL: cfg.VisionLLMURL,
+			Model:   cfg.VisionLLMModel,
+			APIKey:  cfg.VisionLLMAPIKey,
+		})
 	}
-	return e.defaultSparseOCR(ctx, imagePath)
+	return e
 }
 
 func (e *Extractor) ffmpegBin() string {
@@ -165,40 +151,6 @@ func (e *Extractor) ffmpegBin() string {
 		return e.cfg.FFmpegBin
 	}
 	return "ffmpeg"
-}
-
-func (e *Extractor) tesseractBin() string {
-	if strings.TrimSpace(e.cfg.TesseractBin) != "" {
-		return e.cfg.TesseractBin
-	}
-	return "tesseract"
-}
-
-// RunTesseract invokes tesseract in single-line mode (--psm 7 -l eng) on imagePath
-// and returns the trimmed recognized text.
-func RunTesseract(ctx context.Context, tesseractBin, imagePath string) (string, error) {
-	return runTesseractPSM(ctx, tesseractBin, imagePath, "7")
-}
-
-// RunTesseractSparse invokes tesseract in sparse-text mode (--psm 11 -l eng) on imagePath
-// and returns the trimmed multiline recognized text.
-func RunTesseractSparse(ctx context.Context, tesseractBin, imagePath string) (string, error) {
-	return runTesseractPSM(ctx, tesseractBin, imagePath, "11")
-}
-
-func runTesseractPSM(ctx context.Context, tesseractBin, imagePath, psm string) (string, error) {
-	if strings.TrimSpace(tesseractBin) == "" {
-		tesseractBin = "tesseract"
-	}
-	cmd := exec.CommandContext(ctx, tesseractBin, imagePath, "stdout", "--psm", psm, "-l", "eng")
-	cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("links: tesseract failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return strings.TrimSpace(stdout.String()), nil
 }
 
 type scanWindow struct {
@@ -338,6 +290,9 @@ func (e *Extractor) ExtractArchiveLinks(
 	if e.storage == nil {
 		return nil, fmt.Errorf("links: storage client is nil")
 	}
+	if e.Vision == nil {
+		return nil, fmt.Errorf("links: vision extractor is nil")
+	}
 
 	archive, err := e.store.GetArchiveByID(ctx, archiveID)
 	if err != nil {
@@ -428,8 +383,11 @@ func (e *Extractor) ExtractArchiveLinks(
 		}
 	}
 
-	minPresenceMS, hideMergeWindowMS := e.coalesceParams()
-	rawSegments := CoalesceObservations(allObs, minPresenceMS, hideMergeWindowMS)
+	_, hideMergeWindowMS := e.coalesceParams()
+	// Coalesce down to a single 2s keyframe so instant-skipped videos that verify cleanly
+	// against YouTube Data API v3 are kept; resolveAndMirrorSegment still enforces
+	// minPresenceMS for unverified/unavailable OCR fallbacks.
+	rawSegments := CoalesceObservations(allObs, defaultSampleStepMS, hideMergeWindowMS)
 
 	fallbackCapture := func(captureCtx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error) {
 		return e.captureFrameFromIndex(captureCtx, archiveID, segIdx, offsetMS, tabTitleHint, true)
@@ -613,9 +571,8 @@ func (e *Extractor) captureFrameFromIndex(
 	}
 
 	// Unavailable-video metadata recovery (never runs for live YouTube videos or manual captures):
-	// 1. Try Vision LLM first on a native-resolution browser-region JPEG (x=0..1280 scaled).
-	// 2. Otherwise fall back to sparse Tesseract OCR (--psm 11) on the lower page body
-	//    (x=0..1280 scaled, y=160..frameHeight) matched against Chrome's truncated tabTitleHint.
+	// capture a native-resolution browser-region JPEG (x=0..1280 scaled) and read title/channel/ID
+	// via Vision LLM.
 	var visionFrameJPEG []byte
 	if e.Vision != nil {
 		visionJPG := filepath.Join(workDir, "vision.jpg")
@@ -649,24 +606,7 @@ func (e *Extractor) captureFrameFromIndex(
 		}
 	}
 
-	visionID, fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, func() (string, error) {
-		bodyPNG := filepath.Join(workDir, "body.png")
-		bodyArgs := []string{
-			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-			"-allowed_extensions", "ALL",
-			"-i", playlistPath,
-			"-ss", ssArg,
-			"-frames:v", "1",
-			"-an", "-sn", "-dn",
-			"-vf", "crop=trunc(iw*1280/1920):ih-trunc(ih*160/1080):0:trunc(ih*160/1080),format=gray",
-			"-update", "1",
-			bodyPNG,
-		}
-		if err := runFFmpegCommand(ctx, e.ffmpegBin(), bodyArgs); err != nil {
-			return "", err
-		}
-		return bodyPNG, nil
-	}, tabTitleHint)
+	visionID, fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, tabTitleHint)
 
 	res.YouTubeID = visionID
 	res.FullTitle = fullTitle
@@ -674,58 +614,45 @@ func (e *Extractor) captureFrameFromIndex(
 	return res, nil
 }
 
-// recoverUnavailableMetaFromFrame attempts Vision LLM extraction first (when configured)
-// and falls back to sparse Tesseract OCR (--psm 11) matched against tabTitleHint.
+// recoverUnavailableMetaFromFrame calls the configured Vision LLM to recover a video's
+// ID, full title, and channel name from a captured browser screenshot of an unavailable video.
 func (e *Extractor) recoverUnavailableMetaFromFrame(
 	ctx context.Context,
 	archiveID uuid.UUID,
 	offsetMS int64,
 	visionFrameJPEG []byte,
-	prepareBodyPNG func() (string, error),
 	tabTitleHint string,
 ) (visionYouTubeID string, fullTitle string, channelName string) {
-	if e.Vision != nil && len(visionFrameJPEG) > 0 {
-		vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
-		if err != nil {
-			e.logger.Warn("links vision metadata extraction failed; falling back to sparse ocr",
-				"archive_id", archiveID,
-				"offset_ms", offsetMS,
-				"error", err,
-			)
-		} else if vMeta != nil {
-			if vid := strings.TrimSpace(vMeta.YouTubeID); IsValidYouTubeID(vid) {
-				visionYouTubeID = vid
-			}
-			if vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
-				return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
-			}
-		}
+	if e.Vision == nil || len(visionFrameJPEG) == 0 {
+		return "", "", ""
 	}
-
-	cleanHint := cleanTabTitleHint(tabTitleHint)
-	if len([]rune(strings.TrimRight(cleanHint, ".… "))) < 8 || prepareBodyPNG == nil {
-		return visionYouTubeID, "", ""
-	}
-
-	bodyPNG, err := prepareBodyPNG()
+	vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
 	if err != nil {
-		e.logger.Warn("links failed to capture sparse ocr body crop",
+		e.logger.Warn("links vision metadata extraction failed",
 			"archive_id", archiveID,
 			"offset_ms", offsetMS,
 			"error", err,
 		)
-		return visionYouTubeID, "", ""
+		return "", "", ""
 	}
-	sparseText, err := e.sparseOCR(ctx, bodyPNG)
-	if err != nil {
-		e.logger.Warn("links sparse ocr failed",
-			"archive_id", archiveID,
-			"offset_ms", offsetMS,
-			"error", err,
-		)
-		return visionYouTubeID, "", ""
+	if vMeta == nil {
+		return "", "", ""
 	}
-	return visionYouTubeID, matchFullTitleFromSparseOCR(tabTitleHint, sparseText), ""
+	e.logger.Info("links vision metadata extracted",
+		"archive_id", archiveID,
+		"offset_ms", offsetMS,
+		"youtube_id", vMeta.YouTubeID,
+		"title_present", vMeta.TitlePresent,
+		"title", vMeta.Title,
+		"channel_name", vMeta.ChannelName,
+	)
+	if vid := strings.TrimSpace(vMeta.YouTubeID); IsValidYouTubeID(vid) {
+		visionYouTubeID = vid
+	}
+	if vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
+		return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
+	}
+	return visionYouTubeID, "", ""
 }
 
 // ResolveYouTubeLink parses a manually supplied YouTube URL (or 11-char video ID),
@@ -831,13 +758,13 @@ func splitWindowsIntoChunks(windows []scanWindow, maxChunkMS int64) []scanWindow
 	return out
 }
 
-type ocrSamplePoint struct {
+type visionSamplePoint struct {
 	frameIdx int
 	offsetMS int64
 	stripBuf []byte
 }
 
-type ocrFrameResult struct {
+type stripFrameResult struct {
 	youtubeID    string
 	ytStartSec   int
 	tabTitleHint string
@@ -899,7 +826,10 @@ func (e *Extractor) resolveAndMirrorSegment(
 			effectiveWatchedMS = seg.EndMS - seg.StartMS
 		}
 		cleanTitle := cleanTabTitleHint(seg.TabTitleHint)
-		if cleanTitle == "" && seg.Observations < 2 && effectiveWatchedMS < minPresenceMS {
+		if effectiveWatchedMS < minPresenceMS {
+			return db.ArchiveLink{}, false
+		}
+		if cleanTitle == "" && seg.Observations < 2 {
 			return db.ArchiveLink{}, false
 		}
 
@@ -929,8 +859,8 @@ func (e *Extractor) resolveAndMirrorSegment(
 					"error", capErr,
 				)
 			} else {
-				// If Vision LLM read a different valid 11-char video ID from the address bar
-				// (fixing multi-char Tesseract OCR errors), re-resolve it against YouTube first.
+				// If full-frame Vision read a different valid 11-char video ID from the address bar,
+				// re-resolve it against YouTube first.
 				if IsValidYouTubeID(captured.YouTubeID) && captured.YouTubeID != rawID {
 					if vMeta, vErr := e.Resolver.ResolveCandidateGroup(ctx, captured.YouTubeID, captured.FullTitle); vErr == nil && vMeta != nil {
 						meta = vMeta
@@ -955,7 +885,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 				title = fmt.Sprintf("YouTube Video (%s)", resolvedID)
 			}
 
-			e.logger.Info("persisted unavailable YouTube link using OCR fallback",
+			e.logger.Info("persisted unavailable YouTube link using Vision fallback",
 				"archive_id", archiveID,
 				"youtube_id", resolvedID,
 				"title", title,
@@ -1053,8 +983,9 @@ func (e *Extractor) scanChunk(
 	stripRect := layout.StripRect
 	relURLRect := layout.RelURLRect
 
-	// Single FFmpeg pass: stream 0.5 fps keyframe-only gray top-chrome strip covering both URL bar and tab title.
-	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=gray", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
+	// Single FFmpeg pass: stream 0.5 fps keyframe-only raw 1x RGB24 top-chrome strip
+	// covering both URL bar and tab title (zero scaling/upscaling).
+	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=rgb24", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
 	args := []string{
 		"-nostdin", "-hide_banner", "-loglevel", "error",
 		"-skip_frame", "nokey",
@@ -1065,7 +996,7 @@ func (e *Extractor) scanChunk(
 		"-an", "-sn", "-dn",
 		"-vf", vf,
 		"-f", "rawvideo",
-		"-pix_fmt", "gray",
+		"-pix_fmt", "rgb24",
 		"pipe:1",
 	}
 
@@ -1081,15 +1012,15 @@ func (e *Extractor) scanChunk(
 		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
 	}
 
-	frameSize := stripRect.W * stripRect.H
+	frameSize := layout.FrameBytes()
 	curBuf := make([]byte, frameSize)
 	prevBuf := make([]byte, frameSize)
 
 	var (
-		totalFrames   int
-		changedFrames int
-		lastOCRFrame  = -periodicOCRIntervalFrames
-		points        []ocrSamplePoint
+		totalFrames     int
+		changedFrames   int
+		lastVisionFrame = -periodicVisionIntervalFrames
+		points          []visionSamplePoint
 	)
 
 	for {
@@ -1099,23 +1030,23 @@ func (e *Extractor) scanChunk(
 		}
 		if readErr != nil {
 			_ = cmd.Wait()
-			return nil, 0, 0, fmt.Errorf("links: read raw gray frame %d: %w", totalFrames, readErr)
+			return nil, 0, 0, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
 		}
 
 		isChanged := totalFrames == 0 || meanAbsDiffRect(prevBuf, curBuf, stripRect.W, stripRect.H, relURLRect) > frameDiffThreshold
-		isPeriodic := totalFrames-lastOCRFrame >= periodicOCRIntervalFrames
+		isPeriodic := totalFrames-lastVisionFrame >= periodicVisionIntervalFrames
 		if isChanged || isPeriodic {
 			if isChanged {
 				changedFrames++
 			}
 			stripCopy := make([]byte, len(curBuf))
 			copy(stripCopy, curBuf)
-			points = append(points, ocrSamplePoint{
+			points = append(points, visionSamplePoint{
 				frameIdx: totalFrames,
 				offsetMS: chunk.StartMS + int64(totalFrames)*defaultSampleStepMS,
 				stripBuf: stripCopy,
 			})
-			lastOCRFrame = totalFrames
+			lastVisionFrame = totalFrames
 		}
 
 		copy(prevBuf, curBuf)
@@ -1130,60 +1061,167 @@ func (e *Extractor) scanChunk(
 		return nil, 0, 0, nil
 	}
 
-	// Upscale buffered transition / periodic strip crops 3x in pure Go and run OCR without re-seeking FFmpeg.
-	urlPNG := filepath.Join(chunkDir, "ocr_url.png")
-	tabPNG := filepath.Join(chunkDir, "ocr_tab.png")
+	obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, totalFrames, points, layout)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return obs, totalFrames, changedFrames, nil
+}
 
-	var ocrErrCount int
-	logOCRWarn := func(msg string, offsetMS int64, err error) {
-		ocrErrCount++
-		if ocrErrCount <= maxOCRWarnsPerChunk {
-			e.logger.Warn(msg,
+type stripBatchRange struct {
+	batchIdx   int
+	startIndex int
+	endIndex   int
+}
+
+// evaluateStripPoints batches sampled raw-1x RGB24 strips into vertical contact sheets of
+// up to visionStripBatchSize (8), runs up to visionBatchConcurrency (2) concurrent Vision
+// LLM calls, and expands results chronologically across all intervening static frames.
+func (e *Extractor) evaluateStripPoints(
+	ctx context.Context,
+	chunkIdx int,
+	chunkStartMS int64,
+	totalFrames int,
+	points []visionSamplePoint,
+	layout StripLayout,
+) ([]Observation, error) {
+	if e.Vision == nil {
+		return nil, fmt.Errorf("links: vision extractor is nil")
+	}
+	if totalFrames <= 0 {
+		return nil, nil
+	}
+
+	pointResults := make([]stripFrameResult, len(points))
+	if len(points) > 0 {
+		var batches []stripBatchRange
+		for start := 0; start < len(points); start += visionStripBatchSize {
+			end := start + visionStripBatchSize
+			if end > len(points) {
+				end = len(points)
+			}
+			batches = append(batches, stripBatchRange{
+				batchIdx:   len(batches),
+				startIndex: start,
+				endIndex:   end,
+			})
+		}
+
+		batchCh := make(chan stripBatchRange, len(batches))
+		for _, b := range batches {
+			batchCh <- b
+		}
+		close(batchCh)
+
+		workers := min(visionBatchConcurrency, len(batches))
+		var (
+			wg            sync.WaitGroup
+			errMu         sync.Mutex
+			visionWarns   int
+			failedBatches int
+			firstBatchErr error
+		)
+
+		logVisionWarn := func(msg string, b stripBatchRange, err error) {
+			errMu.Lock()
+			visionWarns++
+			count := visionWarns
+			if firstBatchErr == nil {
+				firstBatchErr = err
+			}
+			errMu.Unlock()
+			if count <= maxVisionWarnsPerChunk {
+				e.logger.Warn(msg,
+					"chunk", chunkIdx,
+					"batch", b.batchIdx,
+					"offset_ms", points[b.startIndex].offsetMS,
+					"rows", b.endIndex-b.startIndex,
+					"error", err,
+				)
+			}
+		}
+
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for b := range batchCh {
+					if ctx.Err() != nil {
+						return
+					}
+					rowCount := b.endIndex - b.startIndex
+					strips := make([][]byte, rowCount)
+					for k := 0; k < rowCount; k++ {
+						strips[k] = points[b.startIndex+k].stripBuf
+					}
+					sheetPNG, composeErr := composeContactSheetPNG(strips, layout.StripRect.W, layout.StripRect.H)
+					for k := 0; k < rowCount; k++ {
+						points[b.startIndex+k].stripBuf = nil
+					}
+					if composeErr != nil {
+						errMu.Lock()
+						failedBatches++
+						errMu.Unlock()
+						logVisionWarn("links compose strip contact sheet failed", b, composeErr)
+						continue
+					}
+
+					rows, visionErr := e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
+					if visionErr != nil {
+						if ctx.Err() != nil {
+							return
+						}
+						errMu.Lock()
+						failedBatches++
+						errMu.Unlock()
+						logVisionWarn("links vision batch strip extraction failed", b, visionErr)
+						continue
+					}
+
+					for _, row := range rows {
+						if row.Idx < 0 || row.Idx >= rowCount {
+							continue
+						}
+						pointResults[b.startIndex+row.Idx] = stripResultFromRow(row)
+					}
+				}
+			}()
+		}
+
+		wg.Wait()
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if visionWarns > maxVisionWarnsPerChunk {
+			e.logger.Warn("links vision batch errors suppressed in chunk",
 				"chunk", chunkIdx,
-				"offset_ms", offsetMS,
-				"error", err,
+				"total_errors", visionWarns,
+				"suppressed", visionWarns-maxVisionWarnsPerChunk,
 			)
 		}
-	}
-
-	pointResults := make([]ocrFrameResult, len(points))
-	for i := range points {
-		pt := &points[i]
-		if err := ctx.Err(); err != nil {
-			return nil, 0, 0, err
+		if failedBatches == len(batches) {
+			return nil, fmt.Errorf("links: all %d vision strip batches failed in chunk %d: %w", len(batches), chunkIdx, firstBatchErr)
 		}
-		pointResults[i] = ocrStripFrame(ctx, pt.stripBuf, layout, urlPNG, tabPNG, e.OCRFunc, func(msg string, err error) {
-			logOCRWarn(msg, pt.offsetMS, err)
-		})
-		pt.stripBuf = nil
 	}
 
-	if ocrErrCount > maxOCRWarnsPerChunk {
-		e.logger.Warn("links ocr errors suppressed in chunk",
-			"chunk", chunkIdx,
-			"total_errors", ocrErrCount,
-			"suppressed", ocrErrCount-maxOCRWarnsPerChunk,
-		)
-	}
-
-	// Expand cached OCR results across all consecutive static frames between transitions.
+	// Expand evaluated transition/periodic results across all consecutive static frames.
 	obs := make([]Observation, totalFrames)
 	ptCursor := 0
-	var active ocrFrameResult
+	var active stripFrameResult
 	for f := 0; f < totalFrames; f++ {
 		if ptCursor < len(points) && points[ptCursor].frameIdx == f {
 			active = pointResults[ptCursor]
 			ptCursor++
 		}
 		obs[f] = Observation{
-			OffsetMS:     chunk.StartMS + int64(f)*defaultSampleStepMS,
+			OffsetMS:     chunkStartMS + int64(f)*defaultSampleStepMS,
 			YouTubeID:    active.youtubeID,
 			YTStartSec:   active.ytStartSec,
 			TabTitleHint: active.tabTitleHint,
 		}
 	}
-
-	return obs, totalFrames, changedFrames, nil
+	return obs, nil
 }
 
 type segDownloadTask struct {
@@ -1369,10 +1407,11 @@ func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbUR
 	return key, nil
 }
 
-// meanAbsDiffRect computes the mean L1 grayscale difference strictly over rect
-// inside two strideW×strideH grayscale frame buffers.
+// meanAbsDiffRect computes the mean L1 per-channel RGB difference strictly over rect
+// inside two strideW×strideH RGB24 frame buffers.
 func meanAbsDiffRect(a, b []byte, strideW, strideH int, rect cropRect) float64 {
-	if strideW <= 0 || strideH <= 0 || len(a) != len(b) || len(a) < strideW*strideH {
+	frameBytes := strideW * strideH * stripBytesPerPixel
+	if strideW <= 0 || strideH <= 0 || len(a) != len(b) || len(a) < frameBytes {
 		return 255.0
 	}
 	x0 := max(0, rect.X)
@@ -1383,142 +1422,24 @@ func meanAbsDiffRect(a, b []byte, strideW, strideH int, rect cropRect) float64 {
 		return 255.0
 	}
 
+	rowStride := strideW * stripBytesPerPixel
+	x0Off := x0 * stripBytesPerPixel
+	x1Off := x1 * stripBytesPerPixel
+
 	var sum int64
 	for y := y0; y < y1; y++ {
-		rowOff := y * strideW
-		aRow := a[rowOff+x0 : rowOff+x1]
-		bRow := b[rowOff+x0 : rowOff+x1]
-		for x := range aRow {
-			d := int(aRow[x]) - int(bRow[x])
+		rowOff := y * rowStride
+		aRow := a[rowOff+x0Off : rowOff+x1Off]
+		bRow := b[rowOff+x0Off : rowOff+x1Off]
+		for i := range aRow {
+			d := int(aRow[i]) - int(bRow[i])
 			if d < 0 {
 				d = -d
 			}
 			sum += int64(d)
 		}
 	}
-	return float64(sum) / float64(int64(x1-x0)*int64(y1-y0))
-}
-
-type bicubicTap struct {
-	i0, i1, i2, i3 int
-	w0, w1, w2, w3 float64
-}
-
-func catmullRomWeights(f float64) (w0, w1, w2, w3 float64) {
-	f2 := f * f
-	f3 := f2 * f
-	w0 = -0.5*f3 + f2 - 0.5*f
-	w1 = 1.5*f3 - 2.5*f2 + 1.0
-	w2 = -1.5*f3 + 2.0*f2 + 0.5*f
-	w3 = 0.5*f3 - 0.5*f2
-	return
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-// upscaleGrayRectBicubic extracts rect from a strideW×strideH grayscale strip buffer
-// and upscales it by scale using separable Catmull-Rom bicubic interpolation.
-func upscaleGrayRectBicubic(strip []byte, stripW, stripH int, rect cropRect, scale int) (*image.Gray, error) {
-	if scale < 1 {
-		return nil, fmt.Errorf("links: invalid upscale factor %d", scale)
-	}
-	if stripW <= 0 || stripH <= 0 || len(strip) < stripW*stripH {
-		return nil, fmt.Errorf("links: invalid strip buffer (%dx%d, len=%d)", stripW, stripH, len(strip))
-	}
-	x0 := max(0, rect.X)
-	y0 := max(0, rect.Y)
-	x1 := min(stripW, rect.X+rect.W)
-	y1 := min(stripH, rect.Y+rect.H)
-	srcW := x1 - x0
-	srcH := y1 - y0
-	if srcW <= 0 || srcH <= 0 {
-		return nil, fmt.Errorf("links: empty crop rect %+v inside %dx%d strip", rect, stripW, stripH)
-	}
-
-	dstW := srcW * scale
-	dstH := srcH * scale
-	invScale := 1.0 / float64(scale)
-
-	xTaps := make([]bicubicTap, dstW)
-	for dx := 0; dx < dstW; dx++ {
-		srcX := (float64(dx)+0.5)*invScale - 0.5
-		ix := int(math.Floor(srcX))
-		fx := srcX - float64(ix)
-		w0, w1, w2, w3 := catmullRomWeights(fx)
-		xTaps[dx] = bicubicTap{
-			i0: x0 + clampInt(ix-1, 0, srcW-1),
-			i1: x0 + clampInt(ix, 0, srcW-1),
-			i2: x0 + clampInt(ix+1, 0, srcW-1),
-			i3: x0 + clampInt(ix+2, 0, srcW-1),
-			w0: w0,
-			w1: w1,
-			w2: w2,
-			w3: w3,
-		}
-	}
-
-	// Horizontal pass into float64 intermediate buffer (srcH × dstW).
-	tmp := make([]float64, srcH*dstW)
-	for sy := 0; sy < srcH; sy++ {
-		srcRow := strip[(y0+sy)*stripW:]
-		tmpRow := tmp[sy*dstW : (sy+1)*dstW]
-		for dx := 0; dx < dstW; dx++ {
-			t := xTaps[dx]
-			tmpRow[dx] = float64(srcRow[t.i0])*t.w0 +
-				float64(srcRow[t.i1])*t.w1 +
-				float64(srcRow[t.i2])*t.w2 +
-				float64(srcRow[t.i3])*t.w3
-		}
-	}
-
-	// Vertical pass into final *image.Gray (dstW × dstH).
-	out := image.NewGray(image.Rect(0, 0, dstW, dstH))
-	for dy := 0; dy < dstH; dy++ {
-		srcY := (float64(dy)+0.5)*invScale - 0.5
-		iy := int(math.Floor(srcY))
-		fy := srcY - float64(iy)
-		w0, w1, w2, w3 := catmullRomWeights(fy)
-
-		r0 := tmp[clampInt(iy-1, 0, srcH-1)*dstW:]
-		r1 := tmp[clampInt(iy, 0, srcH-1)*dstW:]
-		r2 := tmp[clampInt(iy+1, 0, srcH-1)*dstW:]
-		r3 := tmp[clampInt(iy+2, 0, srcH-1)*dstW:]
-		outRow := out.Pix[dy*out.Stride : dy*out.Stride+dstW]
-
-		for dx := 0; dx < dstW; dx++ {
-			v := r0[dx]*w0 + r1[dx]*w1 + r2[dx]*w2 + r3[dx]*w3
-			if v <= 0 {
-				outRow[dx] = 0
-			} else if v >= 255 {
-				outRow[dx] = 255
-			} else {
-				outRow[dx] = uint8(math.Round(v))
-			}
-		}
-	}
-
-	return out, nil
-}
-
-func writeGrayPNG(path string, img *image.Gray) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(f, img); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	return float64(sum) / float64(int64(x1-x0)*int64(y1-y0)*stripBytesPerPixel)
 }
 
 func runFFmpegCommand(ctx context.Context, ffmpegBin string, args []string) error {

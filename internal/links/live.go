@@ -3,8 +3,6 @@ package links
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +14,7 @@ import (
 
 const (
 	liveSegmentQueueCap = 6
-	liveOpTimeout       = 15 * time.Second
+	liveOpTimeout       = 20 * time.Second
 )
 
 type liveQueueItem struct {
@@ -45,7 +43,6 @@ type LiveSession struct {
 	store             LiveLinkStore
 	archiveID         uuid.UUID
 	layout            StripLayout
-	workDir           string
 	tracker           *StripTracker
 	coalescer         *SpanCoalescer
 	hideMergeWindowMS int64
@@ -70,6 +67,9 @@ func (e *Extractor) StartLiveSession(archiveID uuid.UUID, frameW, frameH int) (*
 	if e == nil {
 		return nil, fmt.Errorf("links: extractor is nil")
 	}
+	if e.Vision == nil {
+		return nil, fmt.Errorf("links: vision extractor is nil")
+	}
 	var linkStore LiveLinkStore
 	if e.store != nil {
 		linkStore = e.store
@@ -83,9 +83,11 @@ func (e *Extractor) startLiveSessionWithStore(
 	linkStore LiveLinkStore,
 	extractStripFn func(ctx context.Context, tsBytes []byte, layout StripLayout) ([]byte, error),
 ) (*LiveSession, error) {
-	workDir, err := e.ensureWorkDir(filepath.Join("links", "live-"+archiveID.String()+"-"+uuid.NewString()[:8]))
-	if err != nil {
-		return nil, err
+	if e == nil {
+		return nil, fmt.Errorf("links: extractor is nil")
+	}
+	if e.Vision == nil {
+		return nil, fmt.Errorf("links: vision extractor is nil")
 	}
 
 	layout := NewStripLayout(frameW, frameH)
@@ -102,8 +104,7 @@ func (e *Extractor) startLiveSessionWithStore(
 		store:             linkStore,
 		archiveID:         archiveID,
 		layout:            layout,
-		workDir:           workDir,
-		tracker:           NewStripTracker(layout, workDir, e.OCRFunc, e.logger),
+		tracker:           NewStripTracker(layout, e.Vision, e.logger),
 		coalescer:         NewSpanCoalescer(minPresenceMS, hideMergeWindowMS),
 		hideMergeWindowMS: hideMergeWindowMS,
 		metaCache:         make(map[string]*VideoMeta),
@@ -186,9 +187,8 @@ func (s *LiveSession) OnSegment(offsetMS int64, _ int64, tsBytes []byte, gameNam
 	}
 }
 
-// Close stops the background worker, drains queued segments, optionally flushes the
-// final open link span (true when broadcast finalized, false on restart checkpoint),
-// and removes the session scratch directory.
+// Close stops the background worker, drains queued segments, and optionally flushes the
+// final open link span (true when broadcast finalized, false on restart checkpoint).
 func (s *LiveSession) Close(finalize bool) {
 	if s == nil {
 		return
@@ -211,10 +211,6 @@ func (s *LiveSession) Close(finalize bool) {
 			s.persistFinalizedSegment(ctx, *seg)
 			cancel()
 		}
-	}
-
-	if s.workDir != "" {
-		_ = os.RemoveAll(s.workDir)
 	}
 }
 

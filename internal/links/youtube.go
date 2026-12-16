@@ -892,7 +892,7 @@ func normalizeAlphaNum(s string) string {
 }
 
 // cleanTabTitleHint strips Chrome's trailing " - YouTube" / " - You..." suffix and
-// normalizes whitespace from an OCR-extracted browser tab title. Returns "" when
+// normalizes whitespace from an extracted browser tab title. Returns "" when
 // no meaningful video title text remains.
 func cleanTabTitleHint(raw string) string {
 	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
@@ -904,99 +904,4 @@ func cleanTabTitleHint(raw string) string {
 		return ""
 	}
 	return s
-}
-
-func compactAlphaNum(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range strings.ToLower(s) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-// matchFullTitleFromSparseOCR searches multiline sparse OCR text (tesseract --psm 11)
-// from the lower browser page body for the full untruncated video title matching Chrome's
-// truncated tabTitleHint. Falls back cleanly to the cleaned tabHint if no longer match exists.
-func matchFullTitleFromSparseOCR(tabHint string, sparseOCR string) string {
-	cleanHint := cleanTabTitleHint(tabHint)
-	if cleanHint == "" {
-		return ""
-	}
-
-	baseHint := strings.TrimRight(cleanHint, ".… ")
-	baseHintRuneLen := len([]rune(baseHint))
-	if baseHintRuneLen < 8 {
-		return cleanHint
-	}
-
-	hintRunes := []rune(compactAlphaNum(baseHint))
-	if len(hintRunes) < 8 {
-		return cleanHint
-	}
-
-	var (
-		bestLine     string
-		bestAligned  int
-		bestPrefix   int
-		bestCleanLen int
-	)
-
-	for _, rawLine := range strings.Split(sparseOCR, "\n") {
-		cleanLine := strings.Join(strings.Fields(strings.TrimSpace(rawLine)), " ")
-		if cleanLine == "" {
-			continue
-		}
-		lineRuneLen := len([]rune(cleanLine))
-		if lineRuneLen <= baseHintRuneLen || lineRuneLen > 120 {
-			continue
-		}
-
-		lineRunes := []rune(compactAlphaNum(cleanLine))
-		if len(lineRunes) < len(hintRunes)-2 {
-			continue
-		}
-
-		compareLen := min(len(hintRunes), len(lineRunes))
-		prefixLen := 0
-		for prefixLen < compareLen && hintRunes[prefixLen] == lineRunes[prefixLen] {
-			prefixLen++
-		}
-
-		alignedHits := 0
-		for i := 0; i < compareLen; i++ {
-			if hintRunes[i] == lineRunes[i] {
-				alignedHits++
-			}
-		}
-
-		prefixRatio := float64(prefixLen) / float64(len(hintRunes))
-		alignedRatio := float64(alignedHits) / float64(len(hintRunes))
-
-		// Accept either a strong contiguous prefix (>=8 alnum chars and >=70% of tabHint,
-		// tolerating Chrome's right-edge fade-out glitches on the last 1-2 chars) or high
-		// positional agreement (>=85% over >=12 alnum chars) for a single mid-string OCR glitch.
-		matched := (prefixLen >= 8 && prefixRatio >= 0.70) ||
-			(len(hintRunes) >= 12 && prefixLen >= 4 && alignedRatio >= 0.85)
-		if !matched {
-			continue
-		}
-
-		if bestLine == "" ||
-			alignedHits > bestAligned ||
-			(alignedHits == bestAligned && prefixLen > bestPrefix) ||
-			(alignedHits == bestAligned && prefixLen == bestPrefix && lineRuneLen > bestCleanLen) {
-			bestLine = cleanLine
-			bestAligned = alignedHits
-			bestPrefix = prefixLen
-			bestCleanLen = lineRuneLen
-		}
-	}
-
-	if bestLine != "" {
-		return bestLine
-	}
-	return cleanHint
 }

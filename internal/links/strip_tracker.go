@@ -7,11 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
-// StripLayout holds the top-chrome grayscale bounding strip and relative URL/tab
+// StripLayout holds the raw 1x RGB24 top-chrome bounding strip and relative URL/tab
 // crop rectangles scaled to a stream's video resolution.
 type StripLayout struct {
 	FrameW     int
@@ -50,121 +49,88 @@ func NewStripLayout(frameW, frameH int) StripLayout {
 	}
 }
 
-// FrameBytes returns the expected raw 8-bit grayscale byte length of one strip frame.
+// FrameBytes returns the expected raw RGB24 byte length of one top-chrome strip frame.
 func (l StripLayout) FrameBytes() int {
-	return l.StripRect.W * l.StripRect.H
+	return l.StripRect.W * l.StripRect.H * stripBytesPerPixel
 }
 
-// ocrStripFrame upscales the URL bar crop 3x with Catmull-Rom bicubic interpolation,
-// runs OCR, parses the YouTube URL, and (only when a YouTube URL is detected) upscales
-// and OCRs the tab title crop from the same in-memory grayscale strip buffer.
-func ocrStripFrame(
-	ctx context.Context,
-	stripBuf []byte,
-	layout StripLayout,
-	urlPNG, tabPNG string,
-	ocrFn OCRFunc,
-	onWarn func(msg string, err error),
-) ocrFrameResult {
-	urlImg, err := upscaleGrayRectBicubic(stripBuf, layout.StripRect.W, layout.StripRect.H, layout.RelURLRect, ocrUpscaleFactor)
-	if err != nil {
-		if onWarn != nil {
-			onWarn("links url upscale failed", err)
-		}
-		return ocrFrameResult{}
+func stripResultFromRow(row VisionStripRow) stripFrameResult {
+	norm := normalizeVisionStripRow(row)
+	if !norm.IsYouTube || norm.YouTubeID == "" {
+		return stripFrameResult{}
 	}
-	if err := writeGrayPNG(urlPNG, urlImg); err != nil {
-		if onWarn != nil {
-			onWarn("links url png write failed", err)
-		}
-		return ocrFrameResult{}
-	}
-
-	urlText, err := ocrFn(ctx, urlPNG)
-	if err != nil {
-		if onWarn != nil {
-			onWarn("links url ocr failed", err)
-		}
-		return ocrFrameResult{}
-	}
-
-	ytID, ytStartSec, ok := ParseYouTubeURL(urlText)
-	if !ok {
-		return ocrFrameResult{}
-	}
-
-	var tabHint string
-	if tabImg, tabScaleErr := upscaleGrayRectBicubic(stripBuf, layout.StripRect.W, layout.StripRect.H, layout.RelTabRect, ocrUpscaleFactor); tabScaleErr != nil {
-		if onWarn != nil {
-			onWarn("links tab upscale failed", tabScaleErr)
-		}
-	} else if tabWriteErr := writeGrayPNG(tabPNG, tabImg); tabWriteErr != nil {
-		if onWarn != nil {
-			onWarn("links tab png write failed", tabWriteErr)
-		}
-	} else if tabText, tabErr := ocrFn(ctx, tabPNG); tabErr != nil {
-		if onWarn != nil {
-			onWarn("links tab ocr failed", tabErr)
-		}
-	} else {
-		tabHint = strings.TrimSpace(tabText)
-	}
-
-	return ocrFrameResult{
-		youtubeID:    ytID,
-		ytStartSec:   ytStartSec,
-		tabTitleHint: tabHint,
+	return stripFrameResult{
+		youtubeID:    norm.YouTubeID,
+		ytStartSec:   norm.StartSec,
+		tabTitleHint: norm.TabTitle,
 	}
 }
 
-// StripTracker incrementally processes top-chrome grayscale strip frames, gating OCR
-// via URL-bar L1 pixel diffs with periodic static sanity checks.
+func stripResultForIndex(rows []VisionStripRow, wantIdx int) stripFrameResult {
+	for _, r := range rows {
+		if r.Idx == wantIdx {
+			return stripResultFromRow(r)
+		}
+	}
+	return stripFrameResult{}
+}
+
+// StripTracker incrementally processes raw 1x RGB24 top-chrome strip frames, gating
+// single-row Vision LLM calls via URL-bar L1 RGB pixel diffs with periodic sanity checks.
 type StripTracker struct {
-	layout       StripLayout
-	urlPNG       string
-	tabPNG       string
-	ocrFn        OCRFunc
-	logger       *slog.Logger
-	prevBuf      []byte
-	frameCount   int
-	lastOCRFrame int
-	lastResult   ocrFrameResult
+	layout          StripLayout
+	vision          VisionExtractor
+	logger          *slog.Logger
+	prevBuf         []byte
+	frameCount      int
+	lastVisionFrame int
+	lastResult      stripFrameResult
 }
 
-// NewStripTracker constructs an incremental StripTracker writing transient OCR PNGs
-// inside workDir.
-func NewStripTracker(layout StripLayout, workDir string, ocrFn OCRFunc, logger *slog.Logger) *StripTracker {
+// NewStripTracker constructs an incremental in-memory StripTracker backed by vision.
+func NewStripTracker(layout StripLayout, vision VisionExtractor, logger *slog.Logger) *StripTracker {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &StripTracker{
-		layout:       layout,
-		urlPNG:       filepath.Join(workDir, "ocr_url.png"),
-		tabPNG:       filepath.Join(workDir, "ocr_tab.png"),
-		ocrFn:        ocrFn,
-		logger:       logger,
-		prevBuf:      make([]byte, layout.FrameBytes()),
-		lastOCRFrame: -periodicOCRIntervalFrames,
+		layout:          layout,
+		vision:          vision,
+		logger:          logger,
+		prevBuf:         make([]byte, layout.FrameBytes()),
+		lastVisionFrame: -periodicVisionIntervalFrames,
 	}
 }
 
-// ObserveStrip inspects one grayscale strip frame at offsetMS, running OCR only when
-// the URL sub-rectangle changes beyond frameDiffThreshold or on the periodic check
-// interval, and returns the resulting Observation.
+// ObserveStrip inspects one raw RGB24 strip frame at offsetMS, calling the Vision LLM
+// only when the URL sub-rectangle changes beyond frameDiffThreshold or on the periodic
+// check interval, and returns the resulting Observation.
 func (t *StripTracker) ObserveStrip(ctx context.Context, offsetMS int64, stripBuf []byte) (Observation, bool, error) {
+	if t.vision == nil {
+		return Observation{}, false, fmt.Errorf("links: vision extractor is nil")
+	}
 	wantLen := t.layout.FrameBytes()
 	if len(stripBuf) != wantLen {
 		return Observation{}, false, fmt.Errorf("links: strip frame size %d != expected %d", len(stripBuf), wantLen)
 	}
 
 	isChanged := t.frameCount == 0 || meanAbsDiffRect(t.prevBuf, stripBuf, t.layout.StripRect.W, t.layout.StripRect.H, t.layout.RelURLRect) > frameDiffThreshold
-	isPeriodic := t.frameCount-t.lastOCRFrame >= periodicOCRIntervalFrames
+	isPeriodic := t.frameCount-t.lastVisionFrame >= periodicVisionIntervalFrames
 
 	if isChanged || isPeriodic {
-		t.lastResult = ocrStripFrame(ctx, stripBuf, t.layout, t.urlPNG, t.tabPNG, t.ocrFn, func(msg string, err error) {
-			t.logger.Warn(msg, "offset_ms", offsetMS, "error", err)
-		})
-		t.lastOCRFrame = t.frameCount
+		sheetPNG, err := composeContactSheetPNG([][]byte{stripBuf}, t.layout.StripRect.W, t.layout.StripRect.H)
+		if err != nil {
+			t.logger.Warn("links compose live strip contact sheet failed", "offset_ms", offsetMS, "error", err)
+			t.lastResult = stripFrameResult{}
+		} else {
+			rows, err := t.vision.ExtractYouTubeStrips(ctx, sheetPNG, 1)
+			if err != nil {
+				t.logger.Warn("links vision strip extraction failed", "offset_ms", offsetMS, "error", err)
+				t.lastResult = stripFrameResult{}
+			} else {
+				t.lastResult = stripResultForIndex(rows, 0)
+			}
+		}
+		t.lastVisionFrame = t.frameCount
 	}
 
 	copy(t.prevBuf, stripBuf)
@@ -179,7 +145,7 @@ func (t *StripTracker) ObserveStrip(ctx context.Context, offsetMS int64, stripBu
 }
 
 // ExtractSingleKeyframeStrip decodes the first video keyframe from an in-memory MPEG-TS
-// segment via FFmpeg pipe:0 -> pipe:1 and returns its raw 8-bit grayscale top-chrome strip.
+// segment via FFmpeg pipe:0 -> pipe:1 and returns its raw 1x RGB24 top-chrome strip.
 func ExtractSingleKeyframeStrip(ctx context.Context, ffmpegBin string, tsBytes []byte, layout StripLayout) ([]byte, error) {
 	if len(tsBytes) == 0 {
 		return nil, fmt.Errorf("links: empty ts segment")
@@ -188,7 +154,7 @@ func ExtractSingleKeyframeStrip(ctx context.Context, ffmpegBin string, tsBytes [
 		ffmpegBin = "ffmpeg"
 	}
 
-	vf := fmt.Sprintf("crop=%d:%d:%d:%d,format=gray",
+	vf := fmt.Sprintf("crop=%d:%d:%d:%d,format=rgb24",
 		layout.StripRect.W, layout.StripRect.H, layout.StripRect.X, layout.StripRect.Y,
 	)
 	args := []string{
@@ -200,7 +166,7 @@ func ExtractSingleKeyframeStrip(ctx context.Context, ffmpegBin string, tsBytes [
 		"-an", "-sn", "-dn",
 		"-vf", vf,
 		"-f", "rawvideo",
-		"-pix_fmt", "gray",
+		"-pix_fmt", "rgb24",
 		"pipe:1",
 	}
 

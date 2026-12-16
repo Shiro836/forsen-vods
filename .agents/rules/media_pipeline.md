@@ -1,6 +1,6 @@
 ---
 trigger: model_decision
-description: "Media pipeline invariants for FFmpeg, zero-copy CUDA AV1 NVENC, MPEG-TS stitching, Twitch ingest/proxy quirks, and YouTube link OCR"
+description: "Media pipeline invariants for FFmpeg, zero-copy CUDA AV1 NVENC, MPEG-TS stitching, Twitch ingest/proxy quirks, and YouTube link Vision extraction"
 ---
 
 ## Zero-Copy CUDA AV1 NVENC (`internal/transcode/`)
@@ -25,9 +25,10 @@ description: "Media pipeline invariants for FFmpeg, zero-copy CUDA AV1 NVENC, MP
 - **Never overwrite unmuted live segments:** Gap stitching (`>= 15s` holes from live PDT timestamps) only splices missing segments as `stitch_XXXXXX.ts` and shifts chapter/viewer offsets + merges JustLog chat with boundary dedup.
 
 ## Links Extraction (`internal/links/`)
-- **Single-pass top-chrome strip (CPU-only, 0 VRAM):**
-  - Crop bounding strip `(0, 0, 740, 72)` at `0.5 fps` keyframes (`-skip_frame nokey`), covering 1080p Chrome URL bar `(154, 44, 586, 28)` and tab title `(68, 8, 184, 24)` — immune to video aspect ratio or scroll position.
-  - L1 pixel diff on the URL sub-rect gates OCR (`frameDiffThreshold = 2.5`, plus 30s periodic check). Upscale 3× in pure Go with Catmull-Rom bicubic interpolation and invoke `tesseract --psm 7 -l eng` (`OMP_THREAD_LIMIT=1`).
-  - Never use multi-output FFmpeg `-frames:v 1` for OCR crops (in FFmpeg `-frames:v 1` applies only to the first output). Always use `-update 1` on single-frame JPEG/PNG outputs (`CaptureFrameThumbnail`).
-- **Live + offline parity:** Both `LiveSession` and `ExtractArchiveLinks` share `StripLayout`, `StripTracker`, streaming `SpanCoalescer` (`minPresence = 4s`, `hideMergeWindow = 5m`), and `resolveAndMirrorSegment` (50-ID batched YouTube Data API v3 homoglyph expansion `I`/`l`/`1`, `O`/`0` + oEmbed fallback + deduplicated MinIO thumbnail `assets/yt/<id>.jpg`).
+- **Raw-1x RGB24 top-chrome contact-sheet Vision pipeline:**
+  - Crop raw 1x RGB24 bounding strip `(0, 0, 740, 76)` at `0.5 fps` keyframes (`-skip_frame nokey`), covering 1080p Chrome URL bar `(154, 44, 586, 32)` and tab title `(68, 8, 184, 24)` — zero upscaling, immune to video aspect ratio or scroll position.
+  - L1 per-channel RGB pixel diff on `RelURLRect` gates Vision calls (`frameDiffThreshold = 2.5`, plus 30s periodic check).
+  - Pure-Go `composeContactSheetPNG` stacks `1..8` raw 1x strips vertically in memory (`(stripW+40) × (N*(stripH+4))`) with a 40px black gutter, bright yellow `#FFD400` 15×21px bitmap digits `0..7`, and 4px black separators. Offline scans batch 8 rows × 2 concurrent `ExtractYouTubeStrips` calls (strict `json_schema`, `enable_thinking: false`); live tracking sends 1-row contact sheets. Unavailable videos run full-frame `ExtractYouTubeFrameMeta`.
+  - Always use `-update 1` on single-frame JPEG outputs (`CaptureFrameThumbnail` / Vision fallback frames).
+- **Live + offline parity:** Both `LiveSession` and `ExtractArchiveLinks` share `StripLayout`, `composeContactSheetPNG`, `VisionExtractor`, `StripTracker`, streaming `SpanCoalescer` (`minPresence = 4s`, `hideMergeWindow = 5m`), and `resolveAndMirrorSegment` (50-ID batched YouTube Data API v3 homoglyph expansion `I`/`l`/`1`, `O`/`0`/`Q` + oEmbed fallback + deduplicated MinIO thumbnail `assets/yt/<id>.jpg`). Both fail loudly if `Vision == nil`.
 - **Emit on switch:** Live links persist and push SSE `links.updated` when Forsen switches to a different video, hides >5m, leaves `Just Chatting`, or ends stream — so hiding & reopening the same video never duplicates. Post-stream `ReplaceAutoArchiveLinks` atomically replaces `source='auto'` rows while preserving admin `source='manual'` segments.

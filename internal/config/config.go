@@ -17,12 +17,13 @@ import (
 type Mode string
 
 const (
-	ModeServe     Mode = "serve"
-	ModeMigrate   Mode = "migrate"
-	ModeBackfill  Mode = "backfill"
-	ModeTranscode Mode = "transcode"
-	ModeBench     Mode = "bench"
-	ModeReap      Mode = "reap"
+	ModeServe        Mode = "serve"
+	ModeMigrate      Mode = "migrate"
+	ModeBackfill     Mode = "backfill"
+	ModeTranscode    Mode = "transcode"
+	ModeExtractLinks Mode = "extract-links"
+	ModeBench        Mode = "bench"
+	ModeReap         Mode = "reap"
 )
 
 // Config holds all runtime configuration for forsen-vods.
@@ -116,7 +117,6 @@ type Config struct {
 
 	// Links & Custom Segments Extraction
 	YouTubeAPIKey           string
-	TesseractBin            string
 	LinksExtractEnabled     bool
 	LinksHideMergeWindowSec int
 	LinksMinPresenceSec     int
@@ -194,7 +194,6 @@ func Defaults() Config {
 		CutTimeoutSec:           1800,
 		ClipRetentionHours:      24,
 		YouTubeAPIKey:           "",
-		TesseractBin:            "tesseract",
 		LinksExtractEnabled:     true,
 		LinksHideMergeWindowSec: 300,
 		LinksMinPresenceSec:     4,
@@ -413,7 +412,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 
 	// Links & Custom Segments Extraction
 	getStr("YOUTUBE_API_KEY", &cfg.YouTubeAPIKey)
-	getStr("TESSERACT_BIN", &cfg.TesseractBin)
 	getBool("LINKS_EXTRACT_ENABLED", &cfg.LinksExtractEnabled)
 	getInt("LINKS_HIDE_MERGE_WINDOW_SEC", &cfg.LinksHideMergeWindowSec)
 	getInt("LINKS_MIN_PRESENCE_SEC", &cfg.LinksMinPresenceSec)
@@ -646,6 +644,21 @@ func (c Config) Validate(mode Mode) error {
 		}
 	}
 
+	validateVisionURL := func() {
+		if raw := strings.TrimSpace(c.VisionLLMURL); raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" {
+				errs = append(errs, fmt.Sprintf("VISION_LLM_URL must be a valid http/https URL, got %q", raw))
+			} else {
+				switch strings.ToLower(u.Scheme) {
+				case "http", "https":
+				default:
+					errs = append(errs, fmt.Sprintf("VISION_LLM_URL scheme must be http or https, got %q", u.Scheme))
+				}
+			}
+		}
+	}
+
 	switch mode {
 	case ModeMigrate:
 		validateDB()
@@ -667,6 +680,22 @@ func (c Config) Validate(mode Mode) error {
 		validateMinIO()
 		validateTmp()
 		validateTranscode()
+	case ModeExtractLinks:
+		validateDB()
+		validateMinIO()
+		validateTmp()
+		requireNonEmpty("FFMPEG_BIN", c.FFmpegBin)
+		if c.LinksHideMergeWindowSec < 0 {
+			errs = append(errs, fmt.Sprintf("LINKS_HIDE_MERGE_WINDOW_SEC must be >= 0, got %d", c.LinksHideMergeWindowSec))
+		}
+		if c.LinksMinPresenceSec < 1 {
+			errs = append(errs, fmt.Sprintf("LINKS_MIN_PRESENCE_SEC must be >= 1, got %d", c.LinksMinPresenceSec))
+		}
+		if c.LinksExtractEnabled {
+			requireNonEmpty("VISION_LLM_URL", c.VisionLLMURL)
+			requireNonEmpty("VISION_LLM_MODEL", c.VisionLLMModel)
+		}
+		validateVisionURL()
 	case ModeBackfill:
 		validateDB()
 		validateMinIO()
@@ -724,9 +753,11 @@ func (c Config) Validate(mode Mode) error {
 		if c.LinksMinPresenceSec < 1 {
 			errs = append(errs, fmt.Sprintf("LINKS_MIN_PRESENCE_SEC must be >= 1, got %d", c.LinksMinPresenceSec))
 		}
-		if c.LinksExtractEnabled {
-			requireNonEmpty("TESSERACT_BIN", c.TesseractBin)
+		if c.LinksExtractEnabled && isProd {
+			requireNonEmpty("VISION_LLM_URL", c.VisionLLMURL)
+			requireNonEmpty("VISION_LLM_MODEL", c.VisionLLMModel)
 		}
+		validateVisionURL()
 	default:
 		errs = append(errs, fmt.Sprintf("unknown validation mode %q", mode))
 	}

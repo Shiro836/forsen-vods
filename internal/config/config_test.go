@@ -19,6 +19,8 @@ func validServeEnv() map[string]string {
 		"TWITCH_CLIENT_SECRET":     "twitch-client-secret",
 		"TWITCH_TURBO_OAUTH_TOKEN": "OAuth turbo-secret-token",
 		"CUT_NVENC_GPUS":           "0, 1",
+		"VISION_LLM_URL":           "http://127.0.0.1:8080/v1",
+		"VISION_LLM_MODEL":         "qwen36-hauhau",
 	}
 }
 
@@ -160,6 +162,30 @@ func TestValidateInvariants(t *testing.T) {
 			mutate: func(c *Config) { c.GrafanaDashboardURL = "javascript:alert(1)" },
 			want:   "GRAFANA_DASHBOARD_URL",
 		},
+		{
+			name:   "reject missing VISION_LLM_URL in prod serve when links extract enabled",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.VisionLLMURL = "" },
+			want:   "VISION_LLM_URL",
+		},
+		{
+			name:   "reject missing VISION_LLM_MODEL in prod serve when links extract enabled",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.VisionLLMModel = "" },
+			want:   "VISION_LLM_MODEL",
+		},
+		{
+			name:   "reject missing VISION_LLM_URL in extract-links mode",
+			mode:   ModeExtractLinks,
+			mutate: func(c *Config) { c.VisionLLMURL = "" },
+			want:   "VISION_LLM_URL",
+		},
+		{
+			name:   "reject invalid VISION_LLM_URL scheme",
+			mode:   ModeExtractLinks,
+			mutate: func(c *Config) { c.VisionLLMURL = "ftp://127.0.0.1:8080" },
+			want:   "VISION_LLM_URL",
+		},
 	}
 
 	for _, tc := range cases {
@@ -232,5 +258,21 @@ func TestNoLegacyAdminEnvFields(t *testing.T) {
 		if _, exists := cfgType.FieldByName(forbidden); exists {
 			t.Errorf("Config must not contain legacy env-auth field %q", forbidden)
 		}
+	}
+}
+
+func TestValidateVisionOptionalWhenLinksDisabled(t *testing.T) {
+	cfg, err := LoadFromLookup(mapLookup(validServeEnv()))
+	if err != nil {
+		t.Fatalf("LoadFromLookup: %v", err)
+	}
+	cfg.LinksExtractEnabled = false
+	cfg.VisionLLMURL = ""
+	cfg.VisionLLMModel = ""
+	if err := cfg.Validate(ModeServe); err != nil {
+		t.Fatalf("expected ModeServe to pass when LinksExtractEnabled=false without Vision LLM, got: %v", err)
+	}
+	if err := cfg.Validate(ModeExtractLinks); err != nil {
+		t.Fatalf("expected ModeExtractLinks to pass when LinksExtractEnabled=false without Vision LLM, got: %v", err)
 	}
 }

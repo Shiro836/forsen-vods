@@ -109,7 +109,7 @@ Commands:
   migrate     Apply pending embedded PostgreSQL migrations and exit
   backfill    Import past Twitch archive VODs (1080p source, chapters, chat replay)
   stitch        Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
-  extract-links Scan Just Chatting (or full VOD) for reacted YouTube links via OCR + YouTube API
+  extract-links Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
   import-chat   Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   transcode   Manually run sprite generation and SVT-AV1 transcode for one archive
   bench       Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
@@ -751,7 +751,7 @@ func runExtractLinks(args []string) error {
 		return fmt.Errorf("extract-links: invalid --archive-id: %w", err)
 	}
 
-	cfg, err := config.LoadForMode(config.ModeTranscode)
+	cfg, err := config.LoadForMode(config.ModeExtractLinks)
 	if err != nil {
 		return err
 	}

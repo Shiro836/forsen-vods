@@ -1,7 +1,7 @@
 # BAJ VODS (`forsen-vods`) — CLAUDE.md
 
 Self-hosted Twitch live DVR, 1080p60 AV1 VOD archive, clip cutter, lossless VOD gap stitcher, and YouTube reaction links tracker (`github.com/Shiro836/forsen-vods`, public MIT-licensed repo).
-Go backend + PostgreSQL 17 (including unified DAG job queue & RBAC) + MinIO S3 + HTMX + SSE + FFmpeg/NVENC + Tesseract.
+Go backend + PostgreSQL 17 (including unified DAG job queue & RBAC) + MinIO S3 + HTMX + SSE + FFmpeg/NVENC + Vision LLM.
 Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vods`, systemd unit `forsen-vods.service`).
 
 ## Docs to keep in sync
@@ -19,7 +19,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `revoke-role --role admin|mod --login <login> | --twitch-id <id>` — revoke a DB-backed role
   - `backfill [--vod-id <id>] [--limit N]` — import recent or specific Twitch VODs + JustLog chat
   - `stitch --archive-id <uuid>` — detect & losslessly splice missing Twitch VOD gaps (`>= 15s`) into a live archive
-  - `extract-links --archive-id <uuid> [--full-vod]` — run single-pass OCR + YouTube API v3 link extraction
+  - `extract-links --archive-id <uuid> [--full-vod]` — run raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 link extraction
   - `transcode --archive-id <uuid>` — run WebP hover sprites + 1080p60 AV1 CMAF transcode
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`
 - Deploy on `serv2`:
@@ -32,10 +32,10 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
 ## Architecture invariants
 - **No legacy / no fallback logic:** Everything runs strictly through the unified PostgreSQL DAG queue (`job_batches`, `jobs`, `job_dependencies` via `FOR UPDATE SKIP LOCKED`), and roles live strictly in PostgreSQL (`users` + `permissions`, zero `ADMIN_TWITCH_LOGINS` env fallback). Do not introduce parallel legacy queues, env-var bootstraps, or silent fallbacks; require explicit config/data and return clear `jobs.NewPermanentError` vs transient errors.
 - **1080p60 archival invariant:** Never silently downgrade live capture or VOD transcode below `1920x1080`. Live Twitch traffic routes through `TWITCH_PROXY_URL=socks5://127.0.0.1:1080` (`xray` -> Helsinki FI exit) to bypass regional 720p caps; VOD playback tokens omit synthetic `X-Device-Id` to avoid Twitch's 30s anti-bot slate.
-- **Scratch discipline:** All FFmpeg/sprite/cut/OCR scratch lives strictly under `TMP_DIR=/tmp/forsen-vods` (80 GiB tmpfs) guarded by `storage.QuotaGuard` (`TMP_MIN_FREE_GIB=15`). Never stage media on `/`.
+- **Scratch discipline:** All FFmpeg/sprite/cut/link-scan scratch lives strictly under `TMP_DIR=/tmp/forsen-vods` (80 GiB tmpfs) guarded by `storage.QuotaGuard` (`TMP_MIN_FREE_GIB=15`). Never stage media on `/`.
 - **Zero-copy CUDA NVENC:** `av1_nvenc` uses `-hwaccel cuda -hwaccel_output_format cuda -vf scale_cuda=format=p010le`, `NVENC_PRESET=p5`, `NVENC_MULTIPASS=disabled`, `NVENC_SLOTS=0,0,0,0,1,1` (saturates both RTX 4090 & RTX 4060 Ti to 100% NVENC at ~16x realtime; `gpu-guard.service` automatically pauses Pearl miners when NVENC runs).
 - **MPEG-TS PID/PSI & PTS continuity:** Twitch `.ts` streams are audio-first (`0x100=aac, 0x101=h264`). `TrimMPEGTSStreamCopy` passes `-map 0 -dn`, and `internal/transcode/mpegts_sig.go` performs full multi-packet PSI PAT/PMT reassembly and PES PTS monotonicity inspection in pure Go, splitting chunks into uniform monotonic runs across transcode, stitching, and WebP sprite generation.
-- **Unified links pipeline:** Both live stream tracking (`LiveSession`) and offline VOD scans (`ExtractArchiveLinks`) share `StripLayout`, `StripTracker`, streaming `SpanCoalescer`, and `resolveAndMirrorSegment` (with YouTube Data API v3 homoglyph/`Q` disambiguation and unavailable-video fallback). Live links emit on switch / >5m hide / category exit so reopening a hidden link never creates duplicates.
+- **Unified links pipeline:** Both live stream tracking (`LiveSession`) and offline VOD scans (`ExtractArchiveLinks`) share raw-1x RGB24 `(0, 0, 740, 76)` `StripLayout`, in-memory `composeContactSheetPNG` (40px black gutter + `#FFD400` row digits + 4px black separators, batched 8 rows × 2 concurrent offline, 1 row live), `VisionExtractor` (`ExtractYouTubeStrips` + `ExtractYouTubeFrameMeta`), `StripTracker`, streaming `SpanCoalescer`, and `resolveAndMirrorSegment` (with YouTube Data API v3 homoglyph/`Q` disambiguation and unavailable-video full-frame Vision fallback). Live links emit on switch / >5m hide / category exit so reopening a hidden link never creates duplicates.
 - **Live chat & deterministic player:** Live broadcasts push real-time IRC chat over `/sse?topic=chat` with a smooth sub-segment offset clock. Video player state transitions, keyboard/focus routing, and scroll policy live in pure zero-DOM `web/static/js/player_core.js` tested via `node --test`.
 - **Auth, RBAC & observability:** All app routes and `/sse` require Twitch OAuth2 login; `mod` (`/mod`) and `admin` (`/admin`, `topic=jobs`) roles are DB-backed (`users` + `permissions`, bootstrapped via `grant-role` CLI, zero env-var legacy). `/login`, `/metrics` (clean Grafana-only embed, no login-page Metrics link and no duplicated UI telemetry strip), and `/api/health` are public. Prometheus scrapes `:8188/metrics` via `forsen_ai_api`'s monitoring stack, and Grafana serves the embedded public dashboard.
 

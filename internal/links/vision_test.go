@@ -1,14 +1,298 @@
 package links
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestComposeContactSheetPNG(t *testing.T) {
+	t.Run("1 row and 8 rows exact dimensions, yellow gutter digits, black separators, verbatim 1x RGB pixels", func(t *testing.T) {
+		const (
+			stripW = 740
+			stripH = 76
+		)
+		for _, rowCount := range []int{1, 8} {
+			strips := make([][]byte, rowCount)
+			for r := 0; r < rowCount; r++ {
+				buf := make([]byte, stripW*stripH*3)
+				for y := 0; y < stripH; y++ {
+					for x := 0; x < stripW; x++ {
+						off := (y*stripW + x) * 3
+						buf[off] = uint8((r*31 + x) & 0xff)
+						buf[off+1] = uint8((r*17 + y*3) & 0xff)
+						buf[off+2] = uint8((r*53 + x + y) & 0xff)
+					}
+				}
+				strips[r] = buf
+			}
+
+			pngBytes, err := composeContactSheetPNG(strips, stripW, stripH)
+			if err != nil {
+				t.Fatalf("composeContactSheetPNG(%d rows) failed: %v", rowCount, err)
+			}
+
+			decoded, err := png.Decode(bytes.NewReader(pngBytes))
+			if err != nil {
+				t.Fatalf("png.Decode(%d rows) failed: %v", rowCount, err)
+			}
+			rgba, ok := decoded.(*image.RGBA)
+			if !ok {
+				// Handle NRGBA/other decode representations uniformly via At().
+				b := decoded.Bounds()
+				if b.Dx() != stripW+contactSheetGutterW || b.Dy() != rowCount*(stripH+contactSheetRowSepH) {
+					t.Fatalf("dims = %dx%d, want %dx%d", b.Dx(), b.Dy(), stripW+contactSheetGutterW, rowCount*(stripH+contactSheetRowSepH))
+				}
+			}
+
+			wantW := stripW + contactSheetGutterW
+			wantH := rowCount * (stripH + contactSheetRowSepH)
+			if decoded.Bounds().Dx() != wantW || decoded.Bounds().Dy() != wantH {
+				t.Fatalf("rows=%d: dims = %dx%d, want %dx%d", rowCount, decoded.Bounds().Dx(), decoded.Bounds().Dy(), wantW, wantH)
+			}
+
+			rowStride := stripH + contactSheetRowSepH
+			for r := 0; r < rowCount; r++ {
+				rowTop := r * rowStride
+
+				// Check raw 1x RGB pixels copied verbatim (corners + interior samples).
+				samplePts := [][2]int{{0, 0}, {stripW - 1, 0}, {0, stripH - 1}, {stripW - 1, stripH - 1}, {154, 44}, {420, 60}}
+				for _, pt := range samplePts {
+					sx, sy := pt[0], pt[1]
+					wantOff := (sy*stripW + sx) * 3
+					wantR := strips[r][wantOff]
+					wantG := strips[r][wantOff+1]
+					wantB := strips[r][wantOff+2]
+
+					pr, pg, pb, pa := decoded.At(contactSheetGutterW+sx, rowTop+sy).RGBA()
+					gotR, gotG, gotB, gotA := uint8(pr>>8), uint8(pg>>8), uint8(pb>>8), uint8(pa>>8)
+					if gotR != wantR || gotG != wantG || gotB != wantB || gotA != 0xff {
+						t.Fatalf("rows=%d row=%d pixel(%d,%d) = (%d,%d,%d,%d), want (%d,%d,%d,255)",
+							rowCount, r, sx, sy, gotR, gotG, gotB, gotA, wantR, wantG, wantB)
+					}
+				}
+
+				// Verify bright yellow #FFD400 digit pixels exist in the left 40px gutter.
+				yellowPixels := 0
+				for y := rowTop; y < rowTop+stripH; y++ {
+					for x := 0; x < contactSheetGutterW; x++ {
+						pr, pg, pb, pa := decoded.At(x, y).RGBA()
+						cr, cg, cb, ca := uint8(pr>>8), uint8(pg>>8), uint8(pb>>8), uint8(pa>>8)
+						if ca != 0xff {
+							t.Fatalf("gutter pixel(%d,%d) alpha=%d, want 255", x, y, ca)
+						}
+						if cr == 0xff && cg == 0xd4 && cb == 0x00 {
+							yellowPixels++
+						} else if cr != 0 || cg != 0 || cb != 0 {
+							t.Fatalf("unexpected non-black/non-yellow gutter pixel(%d,%d) = (%d,%d,%d)", x, y, cr, cg, cb)
+						}
+					}
+				}
+				if yellowPixels < 30 {
+					t.Errorf("rows=%d row=%d yellow digit pixels = %d, want >= 30", rowCount, r, yellowPixels)
+				}
+
+				// Verify 4px solid opaque black separator below each row.
+				for y := rowTop + stripH; y < rowTop+rowStride; y++ {
+					for _, x := range []int{0, 20, contactSheetGutterW, wantW - 1} {
+						pr, pg, pb, pa := decoded.At(x, y).RGBA()
+						if pr != 0 || pg != 0 || pb != 0 || uint8(pa>>8) != 0xff {
+							t.Fatalf("separator pixel(%d,%d) = (%d,%d,%d,%d), want solid black", x, y, pr>>8, pg>>8, pb>>8, pa>>8)
+						}
+					}
+				}
+			}
+			_ = rgba
+		}
+	})
+
+	t.Run("rejects invalid strip counts and dimensions", func(t *testing.T) {
+		validStrip := make([]byte, 10*10*3)
+		if _, err := composeContactSheetPNG(nil, 10, 10); err == nil {
+			t.Error("expected error for 0 strips")
+		}
+		nine := make([][]byte, 9)
+		for i := range nine {
+			nine[i] = validStrip
+		}
+		if _, err := composeContactSheetPNG(nine, 10, 10); err == nil {
+			t.Error("expected error for 9 strips (> 8)")
+		}
+		if _, err := composeContactSheetPNG([][]byte{validStrip}, 0, 10); err == nil {
+			t.Error("expected error for stripW=0")
+		}
+		if _, err := composeContactSheetPNG([][]byte{validStrip[:12]}, 10, 10); err == nil {
+			t.Error("expected error for mismatched strip length")
+		}
+	})
+}
+
+func TestVisionClientExtractYouTubeStrips(t *testing.T) {
+	samplePNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
+
+	t.Run("1-row request sends strict batch_youtube_strips json_schema, enable_thinking=false, and PNG data URL", func(t *testing.T) {
+		var gotAuth, gotPath string
+		var rawPayload map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&rawPayload); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{"rows":[{"idx":0,"is_youtube":true,"youtube_id":"  dQw4w9WgXcQ  ","start_sec":42,"tab_title":"  Rick Astley - YouTube  "}]}`,
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewVisionClient(VisionClientConfig{
+			BaseURL:    srv.URL + "/v1/",
+			Model:      "qwen36-hauhau",
+			APIKey:     "token-123",
+			HTTPClient: srv.Client(),
+		})
+
+		rows, err := client.ExtractYouTubeStrips(context.Background(), samplePNG, 1)
+		if err != nil {
+			t.Fatalf("ExtractYouTubeStrips(1) failed: %v", err)
+		}
+		if gotPath != "/v1/chat/completions" || gotAuth != "Bearer token-123" {
+			t.Errorf("unexpected path=%q auth=%q", gotPath, gotAuth)
+		}
+		if rawPayload["model"] != "qwen36-hauhau" {
+			t.Errorf("model = %v", rawPayload["model"])
+		}
+		if temp, ok := rawPayload["temperature"].(float64); !ok || temp != 0 {
+			t.Errorf("temperature = %v", rawPayload["temperature"])
+		}
+		ctk, _ := rawPayload["chat_template_kwargs"].(map[string]any)
+		if et, ok := ctk["enable_thinking"].(bool); !ok || et != false {
+			t.Errorf("chat_template_kwargs.enable_thinking = %v", ctk)
+		}
+		rf, _ := rawPayload["response_format"].(map[string]any)
+		js, _ := rf["json_schema"].(map[string]any)
+		if rf["type"] != "json_schema" || js["name"] != "batch_youtube_strips" || js["strict"] != true {
+			t.Fatalf("unexpected response_format: %v", rf)
+		}
+
+		msgs, _ := rawPayload["messages"].([]any)
+		content, _ := msgs[0].(map[string]any)["content"].([]any)
+		imgURLObj, _ := content[1].(map[string]any)["image_url"].(map[string]any)
+		imgURL, _ := imgURLObj["url"].(string)
+		const prefix = "data:image/png;base64,"
+		if !strings.HasPrefix(imgURL, prefix) {
+			t.Fatalf("image_url = %q, want %s prefix", imgURL, prefix)
+		}
+		decodedImg, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(imgURL, prefix))
+		if err != nil || !bytes.Equal(decodedImg, samplePNG) {
+			t.Errorf("PNG base64 round-trip mismatch")
+		}
+
+		if len(rows) != 1 || !rows[0].IsYouTube || rows[0].YouTubeID != "dQw4w9WgXcQ" || rows[0].StartSec != 42 || rows[0].TabTitle != "Rick Astley - YouTube" {
+			t.Fatalf("unexpected rows: %+v", rows)
+		}
+	})
+
+	t.Run("8-row batch prompt and URL-in-id / negative-start / invalid-id normalization", func(t *testing.T) {
+		var gotPrompt string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			msgs, _ := payload["messages"].([]any)
+			content, _ := msgs[0].(map[string]any)["content"].([]any)
+			gotPrompt, _ = content[0].(map[string]any)["text"].(string)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{"rows":[
+								{"idx":0,"is_youtube":true,"youtube_id":"https://www.youtube.com/watch?v=r-OLXiI9y8s&t=519s","start_sec":0,"tab_title":"Watch URL"},
+								{"idx":1,"is_youtube":false,"youtube_id":"shouldClear","start_sec":10,"tab_title":"Twitch"},
+								{"idx":2,"is_youtube":true,"youtube_id":"dQw4w9WgXcQ","start_sec":-5,"tab_title":"Clamped Start"},
+								{"idx":3,"is_youtube":true,"youtube_id":"not-valid","start_sec":0,"tab_title":"Bad ID"},
+								{"idx":4,"is_youtube":true,"youtube_id":"https://youtu.be/tE6EiUN6YmQ?t=12","start_sec":0,"tab_title":"Short URL"},
+								{"idx":5,"is_youtube":true,"youtube_id":"cUupEFjmHA0","start_sec":99,"tab_title":"Normal"},
+								{"idx":6,"is_youtube":false,"youtube_id":"","start_sec":0,"tab_title":""},
+								{"idx":7,"is_youtube":true,"youtube_id":"https://www.youtube.com/shorts/abcdefghijk","start_sec":0,"tab_title":"Shorts"}
+							]}`,
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewVisionClient(VisionClientConfig{BaseURL: srv.URL, Model: "qwen36-hauhau", HTTPClient: srv.Client()})
+		rows, err := client.ExtractYouTubeStrips(context.Background(), samplePNG, 8)
+		if err != nil {
+			t.Fatalf("ExtractYouTubeStrips(8) failed: %v", err)
+		}
+		if !strings.Contains(gotPrompt, "0..7") {
+			t.Errorf("expected multi-row prompt referencing 0..7, got %q", gotPrompt)
+		}
+		if len(rows) != 8 {
+			t.Fatalf("len(rows) = %d, want 8", len(rows))
+		}
+		if !rows[0].IsYouTube || rows[0].YouTubeID != "r-OLXiI9y8s" || rows[0].StartSec != 519 {
+			t.Errorf("row[0] = %+v, want parsed URL id=r-OLXiI9y8s start=519", rows[0])
+		}
+		if rows[1].IsYouTube || rows[1].YouTubeID != "" || rows[1].StartSec != 0 || rows[1].TabTitle != "" {
+			t.Errorf("row[1] = %+v, want cleared non-YouTube row", rows[1])
+		}
+		if !rows[2].IsYouTube || rows[2].StartSec != 0 {
+			t.Errorf("row[2] = %+v, want StartSec clamped to 0", rows[2])
+		}
+		if rows[3].IsYouTube || rows[3].YouTubeID != "" {
+			t.Errorf("row[3] = %+v, want invalid ID demoted to is_youtube=false", rows[3])
+		}
+		if !rows[4].IsYouTube || rows[4].YouTubeID != "tE6EiUN6YmQ" || rows[4].StartSec != 12 {
+			t.Errorf("row[4] = %+v, want youtu.be parsed id=tE6EiUN6YmQ start=12", rows[4])
+		}
+		if !rows[7].IsYouTube || rows[7].YouTubeID != "abcdefghijk" {
+			t.Errorf("row[7] = %+v, want shorts parsed id=abcdefghijk", rows[7])
+		}
+	})
+
+	t.Run("error handling on invalid args and server errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		c := NewVisionClient(VisionClientConfig{BaseURL: srv.URL, Model: "m", HTTPClient: srv.Client()})
+		if _, err := c.ExtractYouTubeStrips(context.Background(), samplePNG, 1); err == nil {
+			t.Error("expected error on HTTP 503")
+		}
+		if _, err := c.ExtractYouTubeStrips(context.Background(), nil, 1); err == nil {
+			t.Error("expected error on empty PNG")
+		}
+		if _, err := c.ExtractYouTubeStrips(context.Background(), samplePNG, 0); err == nil {
+			t.Error("expected error on rowCount=0")
+		}
+		cNoURL := NewVisionClient(VisionClientConfig{Model: "m"})
+		if _, err := cNoURL.ExtractYouTubeStrips(context.Background(), samplePNG, 1); err == nil {
+			t.Error("expected error on empty BaseURL")
+		}
+	})
+}
 
 func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 	sampleJPEG := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0xff, 0xd9}
