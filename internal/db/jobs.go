@@ -17,6 +17,21 @@ const clipSelectColumns = `
 	error_message, created_at, updated_at, expires_at
 `
 
+const findReusableClipQuery = `
+	SELECT ` + clipSelectColumns + `
+	FROM clips
+	WHERE archive_id = $1
+	  AND start_ms = $2
+	  AND end_ms = $3
+	  AND format = $4
+	  AND (
+	      status IN ('queued', 'running')
+	      OR (status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour')
+	  )
+	ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, created_at DESC
+	LIMIT 1
+`
+
 // CreateClipWithJobParams holds inputs for atomically inserting a clip row and
 // its backing DAG job in a single PostgreSQL transaction.
 type CreateClipWithJobParams struct {
@@ -131,6 +146,21 @@ func (s *Store) GetClip(ctx context.Context, id uuid.UUID) (*Clip, error) {
 	`, id))
 	if err != nil {
 		return nil, fmt.Errorf("db: get clip %s: %w", id, err)
+	}
+	return c, nil
+}
+
+// FindReusableClip returns an existing queued, running, or non-expiring ready clip
+// matching the exact archive, time range, and format, preferring ready > running > queued.
+// Returns ErrNotFound when no reusable clip exists.
+func (s *Store) FindReusableClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format string) (*Clip, error) {
+	format = strings.TrimSpace(format)
+	if archiveID == uuid.Nil || startMS < 0 || endMS <= startMS || format == "" {
+		return nil, ErrNotFound
+	}
+	c, err := scanClip(s.pool.QueryRow(ctx, findReusableClipQuery, archiveID, startMS, endMS, format))
+	if err != nil {
+		return nil, fmt.Errorf("db: find reusable clip %s [%d,%d) %s: %w", archiveID, startMS, endMS, format, err)
 	}
 	return c, nil
 }

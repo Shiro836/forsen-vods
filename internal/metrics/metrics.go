@@ -156,6 +156,8 @@ func NormalizeRoute(path string) string {
 			return "/vod/{id}/chat"
 		case strings.Contains(rest, "/partials/"):
 			return "/vod/{id}/partials/*"
+		case strings.HasSuffix(rest, "/download"):
+			return "/vod/{id}/download"
 		default:
 			return "/vod/{id}"
 		}

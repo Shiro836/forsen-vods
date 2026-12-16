@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -23,12 +24,34 @@ const (
 	containerFMP4   = "fmp4"
 	containerMPEGTS = "mpegts"
 
-	defaultDownloadConcurrency = 6
-	endClampToleranceMS        = 5000
-	minOutputHeight            = 1080
-	maxErrorMessageLen         = 1024
-	concatCopyBufSize          = 256 * 1024
-	clipJobPriority            = 10
+	endClampToleranceMS  = 5000
+	minOutputHeight      = 1080
+	maxErrorMessageLen   = 1024
+	clipJobPriority      = 10
+	maxCutTimeoutSeconds = 24 * 3600
+)
+
+type cutterDB interface {
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	FindReusableClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format string) (*db.Clip, error)
+	CreateClipWithJob(ctx context.Context, p db.CreateClipWithJobParams) (*db.Clip, error)
+	GetClip(ctx context.Context, id uuid.UUID) (*db.Clip, error)
+	MarkClipRunning(ctx context.Context, id uuid.UUID) error
+	CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, snappedEndMS *int64, filePath string, fileSizeBytes int64) error
+	FailClip(ctx context.Context, id uuid.UUID, errMsg string) error
+}
+
+type clipObjectStore interface {
+	streamStore
+	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
+	PutFile(ctx context.Context, key, filePath, contentType string) (int64, error)
+	PutStreamWithSize(ctx context.Context, key string, r io.Reader, size int64, contentType, contentEncoding string) (int64, error)
+	DeleteObject(ctx context.Context, key string) error
+}
+
+var (
+	_ cutterDB        = (*db.Store)(nil)
+	_ clipObjectStore = (*storage.Client)(nil)
 )
 
 // ErrInvalidCutRequest is returned when a clip submission fails input validation.
@@ -45,8 +68,8 @@ type ClipJobPayload struct {
 // executing strictly through the unified PostgreSQL DAG job pool.
 type Service struct {
 	cfg    config.Config
-	db     *db.Store
-	store  *storage.Client
+	db     cutterDB
+	store  clipObjectStore
 	quota  *storage.QuotaGuard
 	logger *slog.Logger
 
@@ -77,10 +100,19 @@ func NewService(
 		gpus = []int{0}
 	}
 
+	var dbStore cutterDB
+	if database != nil {
+		dbStore = database
+	}
+	var objStore clipObjectStore
+	if store != nil {
+		objStore = store
+	}
+
 	return &Service{
 		cfg:       cfg,
-		db:        database,
-		store:     store,
+		db:        dbStore,
+		store:     objStore,
 		quota:     quota,
 		logger:    logger,
 		nvencGPUs: gpus,
@@ -177,6 +209,22 @@ func (s *Service) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, 
 		return nil, err
 	}
 
+	existing, err := s.db.FindReusableClip(ctx, archiveID, startMS, clampedEndMS, format)
+	if err == nil && existing != nil {
+		s.logger.Info("reusing existing clip",
+			"clip_id", existing.ID,
+			"archive_id", archiveID,
+			"format", format,
+			"status", existing.Status,
+			"start_ms", startMS,
+			"end_ms", clampedEndMS,
+		)
+		return existing, nil
+	}
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return nil, fmt.Errorf("cutter: check reusable clip: %w", err)
+	}
+
 	jobType := jobs.TypeCutClipCopy
 	label := fmt.Sprintf("Cut clip (copy) %s-%s", formatTimestampHMS(startMS), formatTimestampHMS(clampedEndMS))
 	if format == db.ClipModeH264 {
@@ -184,10 +232,7 @@ func (s *Service) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, 
 		label = fmt.Sprintf("Cut clip (h264) %s-%s", formatTimestampHMS(startMS), formatTimestampHMS(clampedEndMS))
 	}
 
-	timeoutSec := int(s.cutTimeout().Seconds())
-	if timeoutSec <= 0 {
-		timeoutSec = 300
-	}
+	timeoutSec := computeCutTimeoutSeconds(s.cutTimeout(), clampedEndMS-startMS, format)
 
 	clip, err := s.db.CreateClipWithJob(ctx, db.CreateClipWithJobParams{
 		ArchiveID:      archiveID,
@@ -266,6 +311,22 @@ func validateAndClampCutRequest(
 	}
 
 	return clampedEnd, nil
+}
+
+func computeCutTimeoutSeconds(baseTimeout time.Duration, durMS int64, format string) int {
+	base := max(300, int(baseTimeout.Seconds()))
+	if durMS < 0 {
+		durMS = 0
+	}
+	durSec := int(durMS / 1000)
+	var needed int
+	switch format {
+	case db.ClipModeH264:
+		needed = durSec/2 + 600
+	default:
+		needed = durSec/4 + 300
+	}
+	return min(max(base, needed), maxCutTimeoutSeconds)
 }
 
 func (s *Service) cutTimeout() time.Duration {

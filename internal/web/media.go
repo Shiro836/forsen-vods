@@ -203,7 +203,8 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 		filename = cutter.DownloadFilename(archive, clip)
 	}
 
-	s.serveMinIOObject(w, r, clip.FilePath, false, "public, max-age=86400, immutable", filename)
+	// Bypass /_minio_cache/ so large clip downloads do not evict hot HLS segments from Nginx tmpfs RAM cache.
+	s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename)
 }
 
 func (s *Server) serveMinIOObject(

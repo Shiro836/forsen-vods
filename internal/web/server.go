@@ -21,6 +21,7 @@ const (
 	clipRateLimitWindow   = time.Minute
 	maxActiveClipsPerUser = 3
 	maxThumbCaptures      = 2
+	maxFullVODDownloads   = 8
 )
 
 // Server serves the SSR HTML UI, HTMX partials, media presign/X-Accel-Redirect
@@ -49,6 +50,7 @@ type Server struct {
 	clipLimiter *slidingWindowLimiter
 	sseLimiter  *sseConnLimiter
 	thumbSem    chan struct{}
+	fullVODSem  chan struct{}
 
 	healthCacheTTL time.Duration
 	healthMu       sync.Mutex
@@ -129,6 +131,7 @@ func NewServer(deps Deps) (*Server, error) {
 		clipLimiter:    newSlidingWindowLimiter(clipRateLimitMax, clipRateLimitWindow),
 		sseLimiter:     newSSEConnLimiter(defaultSSEGlobalLimit, defaultSSEUserLimit, defaultSSEIPLimit),
 		thumbSem:       make(chan struct{}, maxThumbCaptures),
+		fullVODSem:     make(chan struct{}, maxFullVODDownloads),
 		healthCacheTTL: defaultHealthCacheTTL,
 	}
 	s.cspHeader = s.buildCSPHeader()
@@ -165,7 +168,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /metrics", s.optionalUser(http.HandlerFunc(s.handleMetrics)))
 	mux.Handle("GET /vod/{id}/partials/links", s.optionalUser(http.HandlerFunc(s.handleVODLinksPartial)))
 
-	// Hot-path public partials, media, chat chunks, and clip downloads (zero cookie/DB auth overhead)
+	// Hot-path public partials, media, chat chunks, and clip/VOD downloads (zero cookie/DB auth overhead)
+	mux.HandleFunc("GET /vod/{id}/download", s.handleVODDownload)
+	mux.HandleFunc("HEAD /vod/{id}/download", s.handleVODDownload)
 	mux.HandleFunc("GET /vod/{id}/partials/header", s.handleVODHeaderPartial)
 	mux.HandleFunc("GET /vod/{id}/partials/chapters", s.handleVODChaptersPartial)
 	mux.HandleFunc("GET /vod/{id}/partials/clips", s.handleVODClipsPartial)

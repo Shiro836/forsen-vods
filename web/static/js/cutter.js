@@ -59,6 +59,7 @@ function initCutter() {
   const btnSetStart = document.getElementById('btn-set-start');
   const btnSetEnd = document.getElementById('btn-set-end');
   const btnToggleClip = document.getElementById('btn-toggle-clip');
+  const btnFullVodRange = document.getElementById('btn-full-vod-range');
   const btnPreviewRange = document.getElementById('btn-preview-range');
   const btnSubmit = document.getElementById('btn-submit-clip');
   const durationReadout = document.getElementById('clip-duration-readout');
@@ -227,6 +228,20 @@ function initCutter() {
       document.getElementById('cutter-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
     if (evt.detail > 0) btnToggleClip.blur();
+  });
+
+  btnFullVodRange?.addEventListener('click', (evt) => {
+    const dur = durationMs > 0
+      ? durationMs
+      : (Number.isFinite(video.duration) && video.duration > 0 ? Math.floor(video.duration * 1000) : 0);
+    if (dur <= 0) return;
+    durationMs = dur;
+    hasUserEditedRange = true;
+    window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+    startMs = 0;
+    endMs = durationMs;
+    showClipOverlay(true);
+    if (evt.detail > 0) btnFullVodRange.blur();
   });
 
   btnPreviewRange?.addEventListener('click', (evt) => {

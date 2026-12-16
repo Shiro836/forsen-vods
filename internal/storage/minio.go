@@ -144,6 +144,13 @@ func (c *Client) EnsureBucket(ctx context.Context) error {
 // PutStream uploads an object directly from an io.Reader.
 // Pass size = -1 if the total stream size is unknown.
 func (c *Client) PutStream(ctx context.Context, key string, r io.Reader, size int64, contentType, contentEncoding string) error {
+	_, err := c.PutStreamWithSize(ctx, key, r, size, contentType, contentEncoding)
+	return err
+}
+
+// PutStreamWithSize uploads an object directly from an io.Reader and returns the
+// total bytes uploaded. Pass size = -1 if the total stream size is unknown.
+func (c *Client) PutStreamWithSize(ctx context.Context, key string, r io.Reader, size int64, contentType, contentEncoding string) (int64, error) {
 	opts := minio.PutObjectOptions{
 		ContentType:     contentType,
 		ContentEncoding: contentEncoding,
@@ -151,10 +158,11 @@ func (c *Client) PutStream(ctx context.Context, key string, r io.Reader, size in
 	if size < 0 {
 		opts.PartSize = defaultMultipartPartSize
 	}
-	if _, err := c.mc.PutObject(ctx, c.bucket, key, r, size, opts); err != nil {
-		return fmt.Errorf("storage: put stream %q: %w", key, err)
+	info, err := c.mc.PutObject(ctx, c.bucket, key, r, size, opts)
+	if err != nil {
+		return 0, fmt.Errorf("storage: put stream %q: %w", key, err)
 	}
-	return nil
+	return info.Size, nil
 }
 
 // PutBytes uploads an in-memory byte slice to MinIO.
@@ -184,6 +192,26 @@ func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, Obje
 	if err != nil {
 		_ = obj.Close()
 		return nil, ObjectInfo{}, mapMinIOError("stat object", key, err)
+	}
+	return obj, objectInfoFromMinIO(info), nil
+}
+
+// GetStreamRange opens a streaming reader for a byte range of an object using
+// S3 Range semantics (minio.GetObjectOptions.SetRange) and immediately validates
+// metadata via Stat().
+func (c *Client) GetStreamRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, ObjectInfo, error) {
+	var opts minio.GetObjectOptions
+	if err := opts.SetRange(start, end); err != nil {
+		return nil, ObjectInfo{}, fmt.Errorf("storage: invalid range [%d, %d] for %q: %w", start, end, key, err)
+	}
+	obj, err := c.mc.GetObject(ctx, c.bucket, key, opts)
+	if err != nil {
+		return nil, ObjectInfo{}, mapMinIOError("get object range", key, err)
+	}
+	info, err := obj.Stat()
+	if err != nil {
+		_ = obj.Close()
+		return nil, ObjectInfo{}, mapMinIOError("stat object range", key, err)
 	}
 	return obj, objectInfoFromMinIO(info), nil
 }

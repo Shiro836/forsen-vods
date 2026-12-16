@@ -53,6 +53,7 @@ func TestNormalizeRoute(t *testing.T) {
 		{"/static/vendor/htmx.min.js", "/static/*"},
 		{"/media/archives/550e8400-e29b-41d4-a716-446655440000/av1/seg_000001.m4s", "/media/*"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000", "/vod/{id}"},
+		{"/vod/550e8400-e29b-41d4-a716-446655440000/download", "/vod/{id}/download"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000/chat/12", "/vod/{id}/chat"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000/partials/links", "/vod/{id}/partials/*"},
 		{"/vod/550e8400-e29b-41d4-a716-446655440000/partials/header", "/vod/{id}/partials/*"},
@@ -148,6 +149,8 @@ func TestMiddlewareServeMuxPatternExtraction(t *testing.T) {
 	}
 	mux.HandleFunc("GET /{$}", okHandler)
 	mux.HandleFunc("GET /vod/{id}", okHandler)
+	mux.HandleFunc("GET /vod/{id}/download", okHandler)
+	mux.HandleFunc("HEAD /vod/{id}/download", okHandler)
 	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", okHandler)
 	mux.HandleFunc("GET /static/{path...}", okHandler)
 	mux.HandleFunc("GET /media/{key...}", okHandler)
@@ -164,6 +167,8 @@ func TestMiddlewareServeMuxPatternExtraction(t *testing.T) {
 	}{
 		{http.MethodGet, "/", http.StatusOK, "/"},
 		{http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000", http.StatusOK, "/vod/{id}"},
+		{http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000/download", http.StatusOK, "/vod/{id}/download"},
+		{http.MethodHead, "/vod/550e8400-e29b-41d4-a716-446655440000/download", http.StatusOK, "/vod/{id}/download"},
 		{http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000/chat/0003", http.StatusOK, "/vod/{id}/chat"},
 		{http.MethodGet, "/static/js/player.js", http.StatusOK, "/static/*"},
 		{http.MethodGet, "/media/archives/abc/av1/seg_000001.m4s", http.StatusOK, "/media/*"},

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"strings"
 	"testing"
@@ -190,6 +191,25 @@ func TestClipAndLinkValidation(t *testing.T) {
 	}
 	if n, err := s.CountActiveClipsByUser(ctx, "   "); err != nil || n != 0 {
 		t.Errorf("CountActiveClipsByUser(blank) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	if _, err := s.FindReusableClip(ctx, uuid.Nil, 0, 1000, ClipModeCopy); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FindReusableClip(nil archive) err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.FindReusableClip(ctx, uuid.New(), 1000, 1000, ClipModeCopy); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FindReusableClip(empty range) err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.FindReusableClip(ctx, uuid.New(), 0, 1000, "   "); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FindReusableClip(blank format) err = %v, want ErrNotFound", err)
+	}
+	for _, needle := range []string{
+		"status IN ('queued', 'running')",
+		"status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour'",
+		"ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, created_at DESC",
+	} {
+		if !strings.Contains(findReusableClipQuery, needle) {
+			t.Errorf("findReusableClipQuery missing clause %q", needle)
+		}
 	}
 }
 

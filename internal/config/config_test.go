@@ -73,11 +73,11 @@ func TestDefaultsAndServeValidation(t *testing.T) {
 	if cfg.CutEncoder != "nvenc" {
 		t.Errorf("CutEncoder = %q, want nvenc", cfg.CutEncoder)
 	}
-	if cfg.CutMaxDurationCopySec != 600 {
-		t.Errorf("CutMaxDurationCopySec = %d, want 600", cfg.CutMaxDurationCopySec)
+	if cfg.CutMaxDurationCopySec != 0 {
+		t.Errorf("CutMaxDurationCopySec = %d, want 0 (unlimited)", cfg.CutMaxDurationCopySec)
 	}
-	if cfg.CutMaxDurationH264Sec != 180 {
-		t.Errorf("CutMaxDurationH264Sec = %d, want 180", cfg.CutMaxDurationH264Sec)
+	if cfg.CutMaxDurationH264Sec != 0 {
+		t.Errorf("CutMaxDurationH264Sec = %d, want 0 (unlimited)", cfg.CutMaxDurationH264Sec)
 	}
 	if !cfg.VisionDisableThinking {
 		t.Errorf("VisionDisableThinking = false, want true")
@@ -341,8 +341,8 @@ func TestValidateCutterLibx264AndDurationOverrides(t *testing.T) {
 	env := validServeEnv()
 	env["CUT_ENCODER"] = "libx264"
 	env["CUT_NVENC_GPUS"] = ""
-	env["CUT_MAX_DURATION_COPY_SEC"] = "0"
-	env["CUT_MAX_DURATION_H264_SEC"] = "0"
+	env["CUT_MAX_DURATION_COPY_SEC"] = "600"
+	env["CUT_MAX_DURATION_H264_SEC"] = "180"
 	env["VISION_DISABLE_THINKING"] = "false"
 	env["LINKS_URL_CROP_X"] = "0"
 	env["LINKS_URL_CROP_Y"] = "36"
@@ -355,13 +355,13 @@ func TestValidateCutterLibx264AndDurationOverrides(t *testing.T) {
 	}
 	cfg.CutNVENCGPUs = nil
 	if err := cfg.Validate(ModeServe); err != nil {
-		t.Fatalf("expected libx264 without GPUs and 0 duration caps to pass, got: %v", err)
+		t.Fatalf("expected libx264 without GPUs and explicit duration caps to pass, got: %v", err)
 	}
 	if cfg.CutEncoder != "libx264" {
 		t.Errorf("CutEncoder = %q, want libx264", cfg.CutEncoder)
 	}
-	if cfg.CutMaxDurationCopySec != 0 || cfg.CutMaxDurationH264Sec != 0 {
-		t.Errorf("duration caps = (%d, %d), want (0, 0)", cfg.CutMaxDurationCopySec, cfg.CutMaxDurationH264Sec)
+	if cfg.CutMaxDurationCopySec != 600 || cfg.CutMaxDurationH264Sec != 180 {
+		t.Errorf("duration caps = (%d, %d), want (600, 180)", cfg.CutMaxDurationCopySec, cfg.CutMaxDurationH264Sec)
 	}
 	if cfg.VisionDisableThinking {
 		t.Errorf("VisionDisableThinking = true, want false")

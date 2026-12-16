@@ -518,9 +518,29 @@ type fakeStore struct {
 	bucketErr       error
 	bucketCalls     int
 	objects         map[string][]byte
+	segIndices      map[string]*storage.SegmentIndex
+	getStreamCalls  []string
+	openReaders     int
+	maxOpenReaders  int
 	deletedKeys     []string
 	deletedPrefixes []string
 	deletePrefixErr error
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	onClose func()
+	closed  bool
+}
+
+func (t *trackingReadCloser) Close() error {
+	if !t.closed {
+		t.closed = true
+		if t.onClose != nil {
+			t.onClose()
+		}
+	}
+	return nil
 }
 
 func (f *fakeStore) EnsureBucket(_ context.Context) error {
@@ -541,15 +561,59 @@ func (f *fakeStore) PresignGetURI(_ context.Context, key string, _ time.Duration
 func (f *fakeStore) GetStream(_ context.Context, key string) (io.ReadCloser, storage.ObjectInfo, error) {
 	f.mu.Lock()
 	data, ok := f.objects[key]
+	if ok {
+		f.getStreamCalls = append(f.getStreamCalls, key)
+		f.openReaders++
+		if f.openReaders > f.maxOpenReaders {
+			f.maxOpenReaders = f.openReaders
+		}
+	}
 	f.mu.Unlock()
 	if !ok {
 		return nil, storage.ObjectInfo{}, storage.ErrNotFound
 	}
-	return io.NopCloser(bytes.NewReader(data)), storage.ObjectInfo{
+	return &trackingReadCloser{
+			Reader: bytes.NewReader(data),
+			onClose: func() {
+				f.mu.Lock()
+				f.openReaders--
+				f.mu.Unlock()
+			},
+		}, storage.ObjectInfo{
+			Key:         key,
+			Size:        int64(len(data)),
+			ContentType: "application/octet-stream",
+		}, nil
+}
+
+func (f *fakeStore) Head(_ context.Context, key string) (storage.ObjectInfo, error) {
+	f.mu.Lock()
+	data, ok := f.objects[key]
+	f.mu.Unlock()
+	if !ok {
+		return storage.ObjectInfo{}, storage.ErrNotFound
+	}
+	return storage.ObjectInfo{
 		Key:         key,
 		Size:        int64(len(data)),
 		ContentType: "application/octet-stream",
 	}, nil
+}
+
+func (f *fakeStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+	f.mu.Lock()
+	if f.segIndices != nil {
+		if idx, ok := f.segIndices[key]; ok {
+			f.mu.Unlock()
+			return idx, nil
+		}
+	}
+	data, ok := f.objects[key]
+	f.mu.Unlock()
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	return storage.UnmarshalSegmentIndex(data)
 }
 
 func (f *fakeStore) DeleteObject(_ context.Context, key string) error {
@@ -916,10 +980,10 @@ func TestMediaAccelRedirectAndCacheHeaders(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
-			name:           "clip download endpoint uses cache prefix and attachment disposition",
+			name:           "clip download endpoint uses nocache prefix and attachment disposition",
 			path:           "/clips/" + clipReadyID.String() + "/download",
 			wantStatus:     http.StatusOK,
-			wantPrefix:     "/_minio_cache/forsen-vods/archives/",
+			wantPrefix:     "/_minio_nocache/forsen-vods/archives/",
 			wantCacheMatch: "immutable",
 		},
 	}

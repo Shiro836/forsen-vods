@@ -114,6 +114,8 @@ type ObjectStore interface {
 	EnsureBucket(ctx context.Context) error
 	PresignGetURI(ctx context.Context, key string, ttl time.Duration, downloadFilename string) (string, error)
 	GetStream(ctx context.Context, key string) (io.ReadCloser, storage.ObjectInfo, error)
+	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
+	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
 	DeleteObject(ctx context.Context, key string) error
 	DeletePrefix(ctx context.Context, prefix string) (int, error)
 }

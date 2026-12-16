@@ -29,21 +29,28 @@
     </div>
   </div>
 
-  <div class="vod-stats-row tabular-nums">
-    {{if gt .PeakViewers 0}}
-    <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
-    {{end}}
-    {{if gt .AvgViewers 0}}
-    <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
-    {{end}}
-    {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
-    <span class="vod-stat">
-      <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
-      {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
-      {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
-    </span>
-    {{else if gt .Archive.SourceSizeBytes 0}}
-    <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
+  <div class="vod-header-aside">
+    <div class="vod-stats-row tabular-nums">
+      {{if gt .PeakViewers 0}}
+      <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
+      {{end}}
+      {{if gt .AvgViewers 0}}
+      <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
+      {{end}}
+      {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
+      <span class="vod-stat">
+        <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
+        {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
+        {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
+      </span>
+      {{else if gt .Archive.SourceSizeBytes 0}}
+      <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
+      {{end}}
+    </div>
+    {{if and (ne .Archive.Status "recording") (ne .Archive.SegmentIndexKey "")}}
+    <div class="vod-header-actions">
+      <a class="btn btn-sm btn-download-vod" href="/vod/{{.Archive.ID}}/download" download>Download Full VOD ({{if eq .Archive.ActiveCodec "av1"}}AV1 MP4{{else}}H.264 TS{{end}})</a>
+    </div>
     {{end}}
   </div>
 </header>

@@ -1921,6 +1921,29 @@
     font-size: 0.8rem;
   }
 
+  .vod-header-aside {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.65rem 1rem;
+  }
+
+  .vod-header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .btn-download-vod {
+    border-color: var(--border-btn);
+  }
+
+  .btn-download-vod:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+
   .vod-stats-row {
     display: flex;
     flex-wrap: wrap;
@@ -2037,6 +2060,13 @@
     margin-block-start: 0.2rem;
     font-size: 0.84rem;
     color: var(--text-muted);
+  }
+
+  .cutter-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
   }
 
   .cutter-form {

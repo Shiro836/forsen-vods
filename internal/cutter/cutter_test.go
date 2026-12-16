@@ -158,15 +158,33 @@ func TestValidateAndClampCutRequest(t *testing.T) {
 }
 
 func TestBuildCopyFFmpegArgs(t *testing.T) {
-	t.Run("fmp4", func(t *testing.T) {
-		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 2.5, 7.0)
+	assertSSAfterInput := func(t *testing.T, args []string) {
+		t.Helper()
+		wlIdx := slices.Index(args, "-protocol_whitelist")
+		iIdx := slices.Index(args, "-i")
+		ssIdx := slices.Index(args, "-ss")
+		if wlIdx < 0 || iIdx < 0 || ssIdx < 0 {
+			t.Fatalf("missing required flags in %v", args)
+		}
+		if wlIdx >= iIdx {
+			t.Fatalf("expected -protocol_whitelist before -i, got %v", args)
+		}
+		if ssIdx <= iIdx {
+			t.Fatalf("expected -ss after -i cut.m3u8, got ssIdx=%d iIdx=%d in %v", ssIdx, iIdx, args)
+		}
+	}
+
+	t.Run("fmp4 file faststart", func(t *testing.T) {
+		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 2.5, 7.0, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		assertSSAfterInput(t, args)
 		want := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "2.500",
-			"-i", "/tmp/work/raw.mp4",
 			"-t", "7.000",
 			"-c", "copy",
 			"-use_editlist", "1",
@@ -174,21 +192,43 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(args, want) {
-			t.Fatalf("fmp4 copy args mismatch:\ngot:  %v\nwant: %v", args, want)
+			t.Fatalf("fmp4 copy file args mismatch:\ngot:  %v\nwant: %v", args, want)
 		}
 	})
 
-	t.Run("mpegts", func(t *testing.T) {
-		args, err := buildCopyFFmpegArgs(containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 1.25, 12.0)
+	t.Run("fmp4 streaming pipe", func(t *testing.T) {
+		args, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/work/cut.m3u8", "", 2.5, 900.0, true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		assertSSAfterInput(t, args)
 		want := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
+			"-ss", "2.500",
+			"-t", "900.000",
+			"-c", "copy",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4",
+			"pipe:1",
+		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("fmp4 copy stream args mismatch:\ngot:  %v\nwant: %v", args, want)
+		}
+	})
+
+	t.Run("mpegts file and streaming pipe keep aac_adtstoasc", func(t *testing.T) {
+		argsFile, err := buildCopyFFmpegArgs(containerMPEGTS, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 1.25, 12.0, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertSSAfterInput(t, argsFile)
+		wantFile := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "1.250",
-			"-f", "concat",
-			"-safe", "0",
-			"-i", "/tmp/work/list.txt",
 			"-t", "12.000",
 			"-c", "copy",
 			"-bsf:a", "aac_adtstoasc",
@@ -196,40 +236,73 @@ func TestBuildCopyFFmpegArgs(t *testing.T) {
 			"-movflags", "+faststart",
 			"/tmp/work/out.mp4",
 		}
-		if !slices.Equal(args, want) {
-			t.Fatalf("mpegts copy args mismatch:\ngot:  %v\nwant: %v", args, want)
+		if !slices.Equal(argsFile, wantFile) {
+			t.Fatalf("mpegts copy file args mismatch:\ngot:  %v\nwant: %v", argsFile, wantFile)
+		}
+
+		argsStream, err := buildCopyFFmpegArgs(containerMPEGTS, "/tmp/work/cut.m3u8", "", 1.25, 1200.0, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertSSAfterInput(t, argsStream)
+		wantStream := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
+			"-ss", "1.250",
+			"-t", "1200.000",
+			"-c", "copy",
+			"-bsf:a", "aac_adtstoasc",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4",
+			"pipe:1",
+		}
+		if !slices.Equal(argsStream, wantStream) {
+			t.Fatalf("mpegts copy stream args mismatch:\ngot:  %v\nwant: %v", argsStream, wantStream)
 		}
 	})
 
-	t.Run("unsupported container", func(t *testing.T) {
-		if _, err := buildCopyFFmpegArgs("webm", "/tmp/in", "/tmp/out.mp4", 0, 5.0); err == nil {
+	t.Run("validation errors", func(t *testing.T) {
+		if _, err := buildCopyFFmpegArgs("webm", "/tmp/cut.m3u8", "/tmp/out.mp4", 0, 5.0, false); err == nil {
 			t.Fatal("expected error for unsupported container")
+		}
+		if _, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/cut.m3u8", "", 0, 5.0, false); err == nil {
+			t.Fatal("expected error for empty outPath when streamOut=false")
+		}
+		if _, err := buildCopyFFmpegArgs(containerFMP4, "/tmp/cut.m3u8", "/tmp/out.mp4", 0, 0, false); err == nil {
+			t.Fatal("expected error for zero duration")
 		}
 	})
 }
 
 func TestBuildH264FFmpegArgs(t *testing.T) {
-	assertNoScalingFilter := func(t *testing.T, args []string) {
+	assertNoScalingAndSSAfterInput := func(t *testing.T, args []string) {
 		t.Helper()
 		for _, arg := range args {
 			if arg == "-vf" || arg == "-filter:v" || arg == "-s" || strings.Contains(arg, "scale") {
 				t.Fatalf("Mode B args must not contain scaling filters, found %q in %v", arg, args)
 			}
 		}
+		iIdx := slices.Index(args, "-i")
+		ssIdx := slices.Index(args, "-ss")
+		if iIdx < 0 || ssIdx < 0 || ssIdx <= iIdx {
+			t.Fatalf("expected -ss after -i cut.m3u8, got ssIdx=%d iIdx=%d in %v", ssIdx, iIdx, args)
+		}
 	}
 
-	t.Run("nvenc fmp4 puts -ss before -i", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 4.25, 30.5)
+	t.Run("nvenc file faststart puts -ss after -i cut.m3u8", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 4.25, 30.5, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingFilter(t, args)
+		assertNoScalingAndSSAfterInput(t, args)
 
 		want := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-hwaccel", "cuda",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "4.250",
-			"-i", "/tmp/work/raw.mp4",
 			"-t", "30.500",
 			"-c:v", "h264_nvenc",
 			"-preset", "p6",
@@ -246,31 +319,24 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"/tmp/work/out.mp4",
 		}
 		if !slices.Equal(args, want) {
-			t.Fatalf("fmp4 h264 nvenc args mismatch:\ngot:  %v\nwant: %v", args, want)
-		}
-
-		ssIdx := slices.Index(args, "-ss")
-		iIdx := slices.Index(args, "-i")
-		if ssIdx < 0 || iIdx < 0 || ssIdx >= iIdx {
-			t.Fatalf("expected -ss before -i for fmp4, got ssIdx=%d iIdx=%d", ssIdx, iIdx)
+			t.Fatalf("h264 nvenc file args mismatch:\ngot:  %v\nwant: %v", args, want)
 		}
 	})
 
-	t.Run("nvenc mpegts puts -ss after -i for concat demuxer accuracy", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs("nvenc", containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 2.125, 15.0)
+	t.Run("nvenc streaming pipe emits fragmented mp4 to pipe:1", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("nvenc", containerMPEGTS, "/tmp/work/cut.m3u8", "", 2.125, 1800.0, true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingFilter(t, args)
+		assertNoScalingAndSSAfterInput(t, args)
 
 		want := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 			"-hwaccel", "cuda",
-			"-f", "concat",
-			"-safe", "0",
-			"-i", "/tmp/work/list.txt",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "2.125",
-			"-t", "15.000",
+			"-t", "1800.000",
 			"-c:v", "h264_nvenc",
 			"-preset", "p6",
 			"-tune", "hq",
@@ -282,30 +348,29 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"-pix_fmt", "yuv420p",
 			"-c:a", "aac",
 			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"/tmp/work/out.mp4",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4",
+			"pipe:1",
 		}
 		if !slices.Equal(args, want) {
-			t.Fatalf("mpegts h264 nvenc args mismatch:\ngot:  %v\nwant: %v", args, want)
-		}
-
-		ssIdx := slices.Index(args, "-ss")
-		iIdx := slices.Index(args, "-i")
-		if ssIdx < 0 || iIdx < 0 || ssIdx <= iIdx {
-			t.Fatalf("expected -ss after -i for mpegts concat, got ssIdx=%d iIdx=%d", ssIdx, iIdx)
+			t.Fatalf("h264 nvenc stream args mismatch:\ngot:  %v\nwant: %v", args, want)
 		}
 	})
 
-	t.Run("libx264 fmp4 and mpegts emit clean software args without cuda", func(t *testing.T) {
-		argsFMP4, err := buildH264FFmpegArgs("libx264", containerFMP4, "/tmp/work/raw.mp4", "/tmp/work/out.mp4", 4.25, 30.5)
+	t.Run("libx264 file and streaming pipe emit clean software args without cuda", func(t *testing.T) {
+		argsFile, err := buildH264FFmpegArgs("libx264", containerFMP4, "/tmp/work/cut.m3u8", "/tmp/work/out.mp4", 4.25, 30.5, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingFilter(t, argsFMP4)
-		wantFMP4 := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
+		assertNoScalingAndSSAfterInput(t, argsFile)
+		if slices.Contains(argsFile, "-hwaccel") {
+			t.Fatalf("libx264 must not pass -hwaccel: %v", argsFile)
+		}
+		wantFile := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "4.250",
-			"-i", "/tmp/work/raw.mp4",
 			"-t", "30.500",
 			"-c:v", "libx264",
 			"-preset", "medium",
@@ -316,38 +381,38 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			"-movflags", "+faststart",
 			"/tmp/work/out.mp4",
 		}
-		if !slices.Equal(argsFMP4, wantFMP4) {
-			t.Fatalf("fmp4 libx264 args mismatch:\ngot:  %v\nwant: %v", argsFMP4, wantFMP4)
+		if !slices.Equal(argsFile, wantFile) {
+			t.Fatalf("libx264 file args mismatch:\ngot:  %v\nwant: %v", argsFile, wantFile)
 		}
 
-		argsTS, err := buildH264FFmpegArgs("libx264", containerMPEGTS, "/tmp/work/list.txt", "/tmp/work/out.mp4", 2.125, 15.0)
+		argsStream, err := buildH264FFmpegArgs("libx264", containerMPEGTS, "/tmp/work/cut.m3u8", "", 2.125, 1800.0, true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		assertNoScalingFilter(t, argsTS)
-		wantTS := []string{
-			"-hide_banner", "-loglevel", "error", "-y",
-			"-f", "concat",
-			"-safe", "0",
-			"-i", "/tmp/work/list.txt",
+		assertNoScalingAndSSAfterInput(t, argsStream)
+		wantStream := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-protocol_whitelist", "file,http,tcp",
+			"-i", "/tmp/work/cut.m3u8",
 			"-ss", "2.125",
-			"-t", "15.000",
+			"-t", "1800.000",
 			"-c:v", "libx264",
 			"-preset", "medium",
 			"-crf", "20",
 			"-pix_fmt", "yuv420p",
 			"-c:a", "aac",
 			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"/tmp/work/out.mp4",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4",
+			"pipe:1",
 		}
-		if !slices.Equal(argsTS, wantTS) {
-			t.Fatalf("mpegts libx264 args mismatch:\ngot:  %v\nwant: %v", argsTS, wantTS)
+		if !slices.Equal(argsStream, wantStream) {
+			t.Fatalf("libx264 stream args mismatch:\ngot:  %v\nwant: %v", argsStream, wantStream)
 		}
 	})
 
-	t.Run("clamps negative relStartSec, defaults empty encoder to nvenc, rejects invalid duration and encoder", func(t *testing.T) {
-		args, err := buildH264FFmpegArgs("", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", -1.5, 5.0)
+	t.Run("clamps negative relStartSec, defaults empty encoder to nvenc, rejects invalid inputs", func(t *testing.T) {
+		args, err := buildH264FFmpegArgs("", containerFMP4, "/tmp/cut.m3u8", "/tmp/out.mp4", -1.5, 5.0, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -359,11 +424,17 @@ func TestBuildH264FFmpegArgs(t *testing.T) {
 			t.Fatalf("expected empty encoder to default to h264_nvenc, got %v", args)
 		}
 
-		if _, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", 0, 0); err == nil {
+		if _, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/cut.m3u8", "/tmp/out.mp4", 0, 0, false); err == nil {
 			t.Fatal("expected error for zero duration")
 		}
-		if _, err := buildH264FFmpegArgs("qsv", containerFMP4, "/tmp/raw.mp4", "/tmp/out.mp4", 0, 5.0); err == nil {
+		if _, err := buildH264FFmpegArgs("qsv", containerFMP4, "/tmp/cut.m3u8", "/tmp/out.mp4", 0, 5.0, false); err == nil {
 			t.Fatal("expected error for unsupported cut encoder")
+		}
+		if _, err := buildH264FFmpegArgs("nvenc", "webm", "/tmp/cut.m3u8", "/tmp/out.mp4", 0, 5.0, false); err == nil {
+			t.Fatal("expected error for unsupported container")
+		}
+		if _, err := buildH264FFmpegArgs("nvenc", containerFMP4, "/tmp/cut.m3u8", "", 0, 5.0, false); err == nil {
+			t.Fatal("expected error for empty outPath when streamOut=false")
 		}
 	})
 }

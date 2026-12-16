@@ -350,3 +350,162 @@ func TestMinIOClientNotFoundAndDeletePrefixRace(t *testing.T) {
 		t.Fatalf("DeletePrefix deleted = %d, want 2", deleted)
 	}
 }
+
+func TestPutStreamWithSizeAndGetStreamRange(t *testing.T) {
+	const payload = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+	var (
+		gotRangeHeader string
+		gotPutBody     []byte
+		gotPutCT       string
+		gotMultipart   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.Method {
+		case http.MethodPost:
+			// Initiate multipart upload (POST ?uploads=)
+			if q.Has("uploads") {
+				gotMultipart = true
+				gotPutCT = r.Header.Get("Content-Type")
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>forsen-vods</Bucket>
+  <Key>archives/a/clips/c1.mp4</Key>
+  <UploadId>test-upload-id</UploadId>
+</InitiateMultipartUploadResult>`)
+				return
+			}
+			// Complete multipart upload (POST ?uploadId=...)
+			if q.Get("uploadId") != "" {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Bucket>forsen-vods</Bucket>
+  <Key>archives/a/clips/c1.mp4</Key>
+  <ETag>"stream-etag"</ETag>
+</CompleteMultipartUploadResult>`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			gotPutBody = append(gotPutBody, body...)
+			if ct := r.Header.Get("Content-Type"); ct != "" {
+				gotPutCT = ct
+			}
+			w.Header().Set("ETag", `"part-etag"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead, http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, "/missing.mp4") {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>`)
+				}
+				return
+			}
+			rng := r.Header.Get("Range")
+			if rng != "" {
+				gotRangeHeader = rng
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("ETag", `"range-etag"`)
+			w.Header().Set("Last-Modified", time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC).Format(http.TimeFormat))
+			if rng == "bytes=4-11" {
+				slice := payload[4:12]
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 4-11/%d", len(payload)))
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, slice)
+				}
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = io.WriteString(w, payload)
+			}
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	c, err := NewWithParams(endpoint, "access", "secret", "forsen-vods", "us-east-1", false)
+	if err != nil {
+		t.Fatalf("NewWithParams: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// PutStreamWithSize with unknown size (-1) uses multipart streaming and returns exact uploaded byte count.
+	uploaded, err := c.PutStreamWithSize(ctx, "archives/a/clips/c1.mp4", strings.NewReader(payload), -1, "video/mp4", "")
+	if err != nil {
+		t.Fatalf("PutStreamWithSize(-1): %v", err)
+	}
+	if uploaded != int64(len(payload)) {
+		t.Fatalf("PutStreamWithSize(-1) size = %d, want %d", uploaded, len(payload))
+	}
+	if !gotMultipart {
+		t.Fatal("expected size=-1 PutStreamWithSize to initiate multipart upload")
+	}
+	if !strings.Contains(string(gotPutBody), payload) {
+		t.Fatalf("uploaded multipart body %q does not contain %q", string(gotPutBody), payload)
+	}
+	if gotPutCT != "video/mp4" {
+		t.Fatalf("uploaded Content-Type = %q, want video/mp4", gotPutCT)
+	}
+
+	// PutStreamWithSize with known size also returns exact uploaded byte count.
+	gotPutBody = nil
+	uploadedKnown, err := c.PutStreamWithSize(ctx, "archives/a/clips/c2.mp4", strings.NewReader(payload), int64(len(payload)), "video/mp4", "")
+	if err != nil {
+		t.Fatalf("PutStreamWithSize(known): %v", err)
+	}
+	if uploadedKnown != int64(len(payload)) {
+		t.Fatalf("PutStreamWithSize(known) size = %d, want %d", uploadedKnown, len(payload))
+	}
+	if !strings.Contains(string(gotPutBody), payload) {
+		t.Fatalf("uploaded known-size body %q does not contain %q", string(gotPutBody), payload)
+	}
+
+	// GetStreamRange forwards Range header and streams only the requested slice.
+	rc, info, err := c.GetStreamRange(ctx, "archives/a/clips/c1.mp4", 4, 11)
+	if err != nil {
+		t.Fatalf("GetStreamRange(4, 11): %v", err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read range body: %v", err)
+	}
+	if gotRangeHeader != "bytes=4-11" {
+		t.Fatalf("Range header = %q, want bytes=4-11", gotRangeHeader)
+	}
+	if string(data) != payload[4:12] {
+		t.Fatalf("range data = %q, want %q", string(data), payload[4:12])
+	}
+	if info.Size != int64(len(payload[4:12])) {
+		t.Fatalf("range ObjectInfo.Size = %d, want %d", info.Size, len(payload[4:12]))
+	}
+
+	// Invalid range is rejected cleanly before hitting S3.
+	if _, _, err := c.GetStreamRange(ctx, "archives/a/clips/c1.mp4", 10, 5); err == nil {
+		t.Fatal("expected error for invalid inverted range [10, 5]")
+	}
+
+	// Missing object maps to ErrNotFound.
+	if _, _, err := c.GetStreamRange(ctx, "missing.mp4", 0, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetStreamRange(missing.mp4) err = %v, want ErrNotFound", err)
+	}
+}
