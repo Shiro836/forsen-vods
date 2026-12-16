@@ -519,7 +519,7 @@ func TestBuildNVENCAV1ChunkArgsZeroCopy(t *testing.T) {
 		"-hwaccel cuda",
 		"-hwaccel_output_format cuda",
 		"-f concat -safe 0 -i /tmp/list.txt",
-		"-vf scale_cuda=format=nv12",
+		"-vf scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
 		"-c:v av1_nvenc",
 		"-preset p5",
 		"-multipass disabled",
@@ -740,4 +740,49 @@ func TestRealTwitchSample8BitAV1CMAFPipeline(t *testing.T) {
 		t.Fatalf("unexpectedly low VMAF on real Twitch sample: mean=%.2f p5=%.2f", vmafStats.Mean, vmafStats.P5)
 	}
 	t.Logf("Real Twitch 8-bit AV1 CMAF verified: pix_fmt=%s mean_vmaf=%.2f p5=%.2f", res.PixFmt, vmafStats.Mean, vmafStats.P5)
+}
+
+func TestNVENC8BitAV1HandlesUnknownColorimetryInput(t *testing.T) {
+	ffmpegPath, err1 := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err1 != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	untaggedTS := filepath.Join(dir, "untagged_outro.ts")
+	outMP4 := filepath.Join(dir, "out_av1.mp4")
+
+	// Simulate Twitch's untagged outro slate (color_range=unknown, color_space=unknown).
+	// Without setparams after scale_cuda=format=nv12, FFmpeg 9 inserts auto_scale_0 and
+	// crashes with -38 (Function not implemented).
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30:d=1",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+		"-map", "0:v:0", "-map", "1:a:0",
+		"-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+		"-c:a", "aac", "-shortest", "-f", "mpegts", untaggedTS,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate untagged ts: %v (%s)", err, string(out))
+	}
+
+	cfg := config.Defaults()
+	prof := SelectProfileForChapter("World of Warcraft", cfg)
+	nvArgs := buildNVENCAV1ChunkArgs(untaggedTS, outMP4, false, false, prof, 30.0, cfg)
+	if err := mediautil.RunFFmpeg(ctx, ffmpegPath, nvArgs, "CUDA_VISIBLE_DEVICES=0"); err != nil {
+		if strings.Contains(err.Error(), "Cannot load libcuda") || strings.Contains(err.Error(), "No CUDA") || strings.Contains(err.Error(), "Device creation failed") {
+			t.Skipf("CUDA NVENC unavailable on host: %v", err)
+		}
+		t.Fatalf("buildNVENCAV1ChunkArgs failed on untagged colorimetry input: %v", err)
+	}
+
+	res, err := VerifyAV1Output(ctx, ffprobePath, outMP4, 1920, 1080, 0)
+	if err != nil {
+		t.Fatalf("VerifyAV1Output failed on untagged-input AV1 output: %v", err)
+	}
+	if res.PixFmt != "yuv420p" {
+		t.Fatalf("pix_fmt = %q, want yuv420p", res.PixFmt)
+	}
 }

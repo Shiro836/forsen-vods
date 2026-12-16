@@ -300,7 +300,7 @@ func buildNVENCAV1ChunkArgs(
 	args = append(args,
 		"-map", "0:v:0",
 		"-map", "0:a:0",
-		"-vf", "scale_cuda=format=nv12",
+		"-vf", "scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
 		"-c:v", "av1_nvenc",
 		"-preset", nvPreset,
 		"-tune", nvTune,

@@ -91,7 +91,7 @@ func buildH264FFmpegArgs(encoder, container, playlistPath, outPath string, relSt
 	case "nvenc":
 		useCUDA = true
 		encodeArgs = []string{
-			"-vf", "scale_cuda=format=nv12",
+			"-vf", "scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
 			"-c:v", "h264_nvenc",
 			"-preset", "p5",
 			"-tune", "hq",
@@ -174,7 +174,7 @@ func buildH264VideoChunkFFmpegArgs(container, playlistPath, outPath string, relS
 	}
 	args = append(args,
 		"-map", "0:v:0",
-		"-vf", "scale_cuda=format=nv12",
+		"-vf", "scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
 		"-c:v", "h264_nvenc",
 		"-preset", "p5",
 		"-tune", "hq",

@@ -287,7 +287,7 @@ func benchAV1NVENC(
 		"-hwaccel_output_format", "cuda",
 		"-i", samplePath,
 		"-map", "0:v:0",
-		"-vf", "scale_cuda=format=nv12",
+		"-vf", "scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
 		"-c:v", "av1_nvenc",
 		"-preset", "p5",
 		"-tune", "hq",
