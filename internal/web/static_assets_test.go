@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/andybalholm/brotli"
 
@@ -176,5 +177,48 @@ func TestHTMLResponsivenessETagThemeCookieHTMXTabsAndSpeculationRules(t *testing
 		if gridRec.Code != http.StatusOK || strings.Contains(gridBody, `id="main-content"`) || !strings.Contains(gridBody, `id="`+tc.gridID+`"`) {
 			t.Errorf("HTMX grid GET %s (HX-Target: %s) should return partial only: status=%d", tc.path, tc.gridID, gridRec.Code)
 		}
+	}
+}
+
+func TestStaticAssetsRewritesESModuleImportsAndRevalidatesUnversioned(t *testing.T) {
+	assets := prebuiltStaticAssets()
+	playerBody := string(assets["/static/js/player.js"].raw)
+	hlsHash := assets["/static/js/player_hls.js"].hash
+	controlsHash := assets["/static/js/player_controls.js"].hash
+	if !strings.Contains(playerBody, "'./player_hls.js?v="+hlsHash+"'") {
+		t.Fatalf("player.js missing versioned player_hls.js import (want hash %s)", hlsHash)
+	}
+	if !strings.Contains(playerBody, "'./player_controls.js?v="+controlsHash+"'") {
+		t.Fatalf("player.js missing versioned player_controls.js import (want hash %s)", controlsHash)
+	}
+
+	// Unversioned JS requests must revalidate via ETag instead of max-age=3600.
+	h := staticAssetsHandler(assets)
+	req := httptest.NewRequest(http.MethodGet, "/static/js/player_hls.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/js/player_hls.js status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "public, no-cache" {
+		t.Fatalf("unversioned Cache-Control = %q, want %q", got, "public, no-cache")
+	}
+
+	// Updating a leaf module must transitively change the importing module's hash.
+	fs1 := fstest.MapFS{
+		"static/js/leaf.js": {Data: []byte("export const v = 1;\n")},
+		"static/js/main.js": {Data: []byte("import { v } from './leaf.js';\nconsole.log(v);\n")},
+	}
+	fs2 := fstest.MapFS{
+		"static/js/leaf.js": {Data: []byte("export const v = 2;\n")},
+		"static/js/main.js": {Data: []byte("import { v } from './leaf.js';\nconsole.log(v);\n")},
+	}
+	a1 := buildStaticAssets(fs1)
+	a2 := buildStaticAssets(fs2)
+	if a1["/static/js/leaf.js"].hash == a2["/static/js/leaf.js"].hash {
+		t.Fatal("expected leaf.js hash to change")
+	}
+	if a1["/static/js/main.js"].hash == a2["/static/js/main.js"].hash {
+		t.Fatal("expected main.js hash to change transitively when leaf.js changes")
 	}
 }

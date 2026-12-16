@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,11 @@ import (
 )
 
 const staticCompressMinBytes = 1024
+
+// esRelativeImportRe matches static relative ES module specifiers like
+// `from './player_hls.js'` or `import './foo.js'` so embedded JS modules
+// resolve to the exact content-hashed URLs emitted by {{asset ...}}.
+var esRelativeImportRe = regexp.MustCompile(`(\b(?:from|import)\s+['"])(\./[^'"?]+\.js)(['"])`)
 
 type staticAsset struct {
 	hash        string
@@ -36,7 +42,7 @@ var prebuiltStaticAssets = sync.OnceValue(func() map[string]*staticAsset {
 })
 
 func buildStaticAssets(fsys fs.FS) map[string]*staticAsset {
-	assets := make(map[string]*staticAsset)
+	rawFiles := make(map[string][]byte)
 	_ = fs.WalkDir(fsys, "static", func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -45,10 +51,54 @@ func buildStaticAssets(fsys fs.FS) map[string]*staticAsset {
 		if err != nil {
 			return nil
 		}
+		rawFiles["/"+name] = data
+		return nil
+	})
+
+	assets := make(map[string]*staticAsset, len(rawFiles))
+	visiting := make(map[string]bool)
+
+	var buildOne func(key string) *staticAsset
+	buildOne = func(key string) *staticAsset {
+		if existing, ok := assets[key]; ok {
+			return existing
+		}
+		data, ok := rawFiles[key]
+		if !ok {
+			return nil
+		}
+
+		visiting[key] = true
+		if strings.HasPrefix(key, "/static/js/") && strings.HasSuffix(key, ".js") {
+			dir := path.Dir(key)
+			data = esRelativeImportRe.ReplaceAllFunc(data, func(match []byte) []byte {
+				parts := esRelativeImportRe.FindSubmatch(match)
+				if len(parts) != 4 {
+					return match
+				}
+				rel := string(parts[2])
+				targetKey := path.Clean(path.Join(dir, rel))
+				if _, exists := rawFiles[targetKey]; !exists || visiting[targetKey] {
+					return match
+				}
+				dep := buildOne(targetKey)
+				if dep == nil || dep.hash == "" {
+					return match
+				}
+				var out bytes.Buffer
+				out.Write(parts[1])
+				out.WriteString(rel)
+				out.WriteString("?v=")
+				out.WriteString(dep.hash)
+				out.Write(parts[3])
+				return out.Bytes()
+			})
+		}
+		delete(visiting, key)
 
 		sum := sha256.Sum256(data)
 		etagBase := hex.EncodeToString(sum[:16])
-		ct := mime.TypeByExtension(path.Ext(name))
+		ct := mime.TypeByExtension(path.Ext(key))
 		if ct == "" {
 			ct = http.DetectContentType(data)
 		}
@@ -71,9 +121,13 @@ func buildStaticAssets(fsys fs.FS) map[string]*staticAsset {
 			}
 		}
 
-		assets["/"+name] = a
-		return nil
-	})
+		assets[key] = a
+		return a
+	}
+
+	for key := range rawFiles {
+		buildOne(key)
+	}
 	return assets
 }
 
@@ -188,7 +242,7 @@ func staticAssetsHandler(assets map[string]*staticAsset) http.Handler {
 		if strings.HasPrefix(cleanPath, "/static/vendor/") || r.URL.Query().Get("v") != "" {
 			h.Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
-			h.Set("Cache-Control", "public, max-age=3600")
+			h.Set("Cache-Control", "public, no-cache")
 		}
 
 		body := a.raw
