@@ -141,7 +141,9 @@ func (c *SpanCoalescer) Push(o Observation) *RawSegment {
 				c.cur.lastVisibleMS = o.OffsetMS
 			}
 			c.cur.observations++
-			if hint := strings.TrimSpace(o.TabTitleHint); len(hint) > len(c.cur.tabTitleHint) {
+			if hint := strings.TrimSpace(o.TabTitleHint); len(hint) >= 4 || len(hint) > len(c.cur.tabTitleHint) {
+				// Prefer the latest non-trivial tab title because YouTube playlist
+				// auto-advance updates the URL 1-2s before the tab title updates.
 				c.cur.tabTitleHint = hint
 			}
 			if c.cur.ytStartSec == 0 && o.YTStartSec > 0 {

@@ -31,11 +31,11 @@ const (
 	baseFrameWidth  = 1920
 	baseFrameHeight = 1080
 
-	// 1080p Forsen Chrome layout crop coordinates (extra vertical margin avoids clipping address-bar descenders).
+	// 1080p Forsen Chrome layout crop coordinates (calibrated against live stream captures).
 	urlCropX = 154
-	urlCropY = 42
+	urlCropY = 44
 	urlCropW = 586
-	urlCropH = 36
+	urlCropH = 28
 
 	tabCropX = 68
 	tabCropY = 8
@@ -517,6 +517,7 @@ func (e *Extractor) CaptureFrameThumbnail(ctx context.Context, archiveID uuid.UU
 
 type unavailableFallbackCapture struct {
 	ThumbnailKey string
+	YouTubeID    string
 	FullTitle    string
 	ChannelName  string
 }
@@ -648,7 +649,7 @@ func (e *Extractor) captureFrameFromIndex(
 		}
 	}
 
-	fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, func() (string, error) {
+	visionID, fullTitle, channelName := e.recoverUnavailableMetaFromFrame(ctx, archiveID, offsetMS, visionFrameJPEG, func() (string, error) {
 		bodyPNG := filepath.Join(workDir, "body.png")
 		bodyArgs := []string{
 			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -667,6 +668,7 @@ func (e *Extractor) captureFrameFromIndex(
 		return bodyPNG, nil
 	}, tabTitleHint)
 
+	res.YouTubeID = visionID
 	res.FullTitle = fullTitle
 	res.ChannelName = channelName
 	return res, nil
@@ -681,7 +683,7 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 	visionFrameJPEG []byte,
 	prepareBodyPNG func() (string, error),
 	tabTitleHint string,
-) (fullTitle string, channelName string) {
+) (visionYouTubeID string, fullTitle string, channelName string) {
 	if e.Vision != nil && len(visionFrameJPEG) > 0 {
 		vMeta, err := e.Vision.ExtractYouTubeFrameMeta(ctx, visionFrameJPEG, tabTitleHint)
 		if err != nil {
@@ -690,14 +692,19 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 				"offset_ms", offsetMS,
 				"error", err,
 			)
-		} else if vMeta != nil && vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
-			return strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
+		} else if vMeta != nil {
+			if vid := strings.TrimSpace(vMeta.YouTubeID); IsValidYouTubeID(vid) {
+				visionYouTubeID = vid
+			}
+			if vMeta.TitlePresent && strings.TrimSpace(vMeta.Title) != "" {
+				return visionYouTubeID, strings.TrimSpace(vMeta.Title), strings.TrimSpace(vMeta.ChannelName)
+			}
 		}
 	}
 
 	cleanHint := cleanTabTitleHint(tabTitleHint)
 	if len([]rune(strings.TrimRight(cleanHint, ".… "))) < 8 || prepareBodyPNG == nil {
-		return "", ""
+		return visionYouTubeID, "", ""
 	}
 
 	bodyPNG, err := prepareBodyPNG()
@@ -707,7 +714,7 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 			"offset_ms", offsetMS,
 			"error", err,
 		)
-		return "", ""
+		return visionYouTubeID, "", ""
 	}
 	sparseText, err := e.sparseOCR(ctx, bodyPNG)
 	if err != nil {
@@ -716,9 +723,9 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 			"offset_ms", offsetMS,
 			"error", err,
 		)
-		return "", ""
+		return visionYouTubeID, "", ""
 	}
-	return matchFullTitleFromSparseOCR(tabTitleHint, sparseText), ""
+	return visionYouTubeID, matchFullTitleFromSparseOCR(tabTitleHint, sparseText), ""
 }
 
 // ResolveYouTubeLink parses a manually supplied YouTube URL (or 11-char video ID),
@@ -898,13 +905,21 @@ func (e *Extractor) resolveAndMirrorSegment(
 
 		title := cleanTitle
 		channelName := unavailableYouTubeChannelName
+		resolvedID := rawID
 		var thumbKey string
 		if fallbackCapture != nil {
 			spanMS := seg.EndMS - seg.StartMS
 			if spanMS < 0 {
 				spanMS = 0
 			}
-			captureOffsetMS := seg.StartMS + min(int64(5000), spanMS/2)
+			// Sample near the latter half of short segments so playlist SPA title/UI updates finish.
+			offsetWithin := spanMS / 2
+			if spanMS >= 2000 && spanMS <= 10000 {
+				offsetWithin = spanMS - 1000
+			} else if offsetWithin > 5000 {
+				offsetWithin = 5000
+			}
+			captureOffsetMS := seg.StartMS + offsetWithin
 			captured, capErr := fallbackCapture(ctx, captureOffsetMS, seg.TabTitleHint)
 			if capErr != nil {
 				e.logger.Warn("links failed to capture fallback frame thumbnail",
@@ -914,6 +929,18 @@ func (e *Extractor) resolveAndMirrorSegment(
 					"error", capErr,
 				)
 			} else {
+				// If Vision LLM read a different valid 11-char video ID from the address bar
+				// (fixing multi-char Tesseract OCR errors), re-resolve it against YouTube first.
+				if IsValidYouTubeID(captured.YouTubeID) && captured.YouTubeID != rawID {
+					if vMeta, vErr := e.Resolver.ResolveCandidateGroup(ctx, captured.YouTubeID, captured.FullTitle); vErr == nil && vMeta != nil {
+						meta = vMeta
+						if metaCache != nil {
+							metaCache[cacheKey] = vMeta
+						}
+					} else {
+						resolvedID = captured.YouTubeID
+					}
+				}
 				thumbKey = captured.ThumbnailKey
 				if recovered := strings.TrimSpace(captured.FullTitle); recovered != "" {
 					title = recovered
@@ -923,34 +950,36 @@ func (e *Extractor) resolveAndMirrorSegment(
 				}
 			}
 		}
-		if title == "" {
-			title = fmt.Sprintf("YouTube Video (%s)", rawID)
+		if meta == nil {
+			if title == "" {
+				title = fmt.Sprintf("YouTube Video (%s)", resolvedID)
+			}
+
+			e.logger.Info("persisted unavailable YouTube link using OCR fallback",
+				"archive_id", archiveID,
+				"youtube_id", resolvedID,
+				"title", title,
+				"channel_name", channelName,
+				"start_ms", seg.StartMS,
+				"watched_ms", seg.WatchedMS,
+				"thumbnail_key", thumbKey,
+			)
+
+			return db.ArchiveLink{
+				ArchiveID:    archiveID,
+				Kind:         db.LinkKindYouTube,
+				Source:       db.LinkSourceAuto,
+				YouTubeID:    resolvedID,
+				URL:          "https://www.youtube.com/watch?v=" + resolvedID,
+				Title:        title,
+				ChannelName:  channelName,
+				ThumbnailKey: thumbKey,
+				StartMS:      seg.StartMS,
+				EndMS:        seg.EndMS,
+				WatchedMS:    seg.WatchedMS,
+				YTStartSec:   seg.YTStartSec,
+			}, true
 		}
-
-		e.logger.Info("persisted unavailable YouTube link using OCR fallback",
-			"archive_id", archiveID,
-			"youtube_id", rawID,
-			"title", title,
-			"channel_name", channelName,
-			"start_ms", seg.StartMS,
-			"watched_ms", seg.WatchedMS,
-			"thumbnail_key", thumbKey,
-		)
-
-		return db.ArchiveLink{
-			ArchiveID:    archiveID,
-			Kind:         db.LinkKindYouTube,
-			Source:       db.LinkSourceAuto,
-			YouTubeID:    rawID,
-			URL:          "https://www.youtube.com/watch?v=" + rawID,
-			Title:        title,
-			ChannelName:  channelName,
-			ThumbnailKey: thumbKey,
-			StartMS:      seg.StartMS,
-			EndMS:        seg.EndMS,
-			WatchedMS:    seg.WatchedMS,
-			YTStartSec:   seg.YTStartSec,
-		}, true
 	}
 
 	var thumbKey string

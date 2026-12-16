@@ -38,7 +38,7 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 				"choices": []map[string]any{
 					{
 						"message": map[string]any{
-							"content": `{"title_present": true, "title": "  Creeping Out the Cheesecake Factory  ", "channel_name": "  CoolCreator  "}`,
+							"content": `{"youtube_id": "  cUupEFjmHA0  ", "title_present": true, "title": "  Creeping Out the Cheesecake Factory  ", "channel_name": "  CoolCreator  "}`,
 						},
 					},
 				},
@@ -100,7 +100,7 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing schema.properties: %v", schema)
 		}
-		for _, field := range []string{"title_present", "title", "channel_name"} {
+		for _, field := range []string{"youtube_id", "title_present", "title", "channel_name"} {
 			if _, exists := props[field]; !exists {
 				t.Errorf("schema.properties missing %q", field)
 			}
@@ -131,7 +131,7 @@ func TestVisionClientExtractYouTubeFrameMeta(t *testing.T) {
 		}
 
 		// Verify parsed result.
-		if !meta.TitlePresent || meta.Title != "Creeping Out the Cheesecake Factory" || meta.ChannelName != "CoolCreator" {
+		if meta.YouTubeID != "cUupEFjmHA0" || !meta.TitlePresent || meta.Title != "Creeping Out the Cheesecake Factory" || meta.ChannelName != "CoolCreator" {
 			t.Errorf("unexpected meta: %+v", meta)
 		}
 	})

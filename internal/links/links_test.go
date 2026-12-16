@@ -612,8 +612,8 @@ func TestComputeStripRect(t *testing.T) {
 	url1080 := scaledCropRect(1920, 1080, urlCropX, urlCropY, urlCropW, urlCropH)
 	tab1080 := scaledCropRect(1920, 1080, tabCropX, tabCropY, tabCropW, tabCropH)
 	strip1080 := computeStripRect(1920, 1080, url1080, tab1080)
-	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 78}) {
-		t.Fatalf("1080p strip = %+v, want {0 0 740 78}", strip1080)
+	if strip1080 != (cropRect{X: 0, Y: 0, W: 740, H: 72}) {
+		t.Fatalf("1080p strip = %+v, want {0 0 740 72}", strip1080)
 	}
 
 	// Verify clamping when frame dimensions are smaller than rects.
@@ -626,7 +626,7 @@ func TestComputeStripRect(t *testing.T) {
 func TestMeanAbsDiffRect(t *testing.T) {
 	const (
 		stripW = 740
-		stripH = 78
+		stripH = 72
 	)
 	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
 	tabRect := cropRect{X: tabCropX, Y: tabCropY, W: tabCropW, H: tabCropH}
@@ -858,16 +858,16 @@ func TestUpscaleGrayRectBicubicWithTesseract(t *testing.T) {
 
 	const (
 		stripW = 740
-		stripH = 78
+		stripH = 72
 	)
 	urlRect := cropRect{X: urlCropX, Y: urlCropY, W: urlCropW, H: urlCropH}
 
-	// Render a 1x 740x78 grayscale strip with a YouTube URL placed inside urlRect.
+	// Render a 1x 740x72 grayscale strip with a YouTube URL placed inside urlRect.
 	cmd := exec.Command(
 		ffmpegPath,
 		"-nostdin", "-hide_banner", "-loglevel", "error",
 		"-f", "lavfi",
-		"-i", "color=c=white:s=740x78:d=1",
+		"-i", "color=c=white:s=740x72:d=1",
 		"-vf", "drawtext=text='youtube.com/watch?v=dQw4w9WgXcQ&t=90s':fontcolor=black:fontsize=16:x=162:y=50,format=gray",
 		"-frames:v", "1",
 		"-f", "rawvideo",
@@ -1459,9 +1459,9 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		if got.ThumbnailKey != "" {
 			t.Errorf("ThumbnailKey = %q, want empty on capture error", got.ThumbnailKey)
 		}
-		// span=6000 -> min(5000, 3000) = 3000 -> 10000 + 3000 = 13000
-		if capturedOffset != 13000 {
-			t.Errorf("capture offset = %d, want 13000", capturedOffset)
+		// Short span=6000 samples near the end (span-1000=5000 -> 15000) so playlist SPA title updates finish.
+		if capturedOffset != 15000 {
+			t.Errorf("capture offset = %d, want 15000", capturedOffset)
 		}
 	})
 
@@ -1763,13 +1763,13 @@ func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
 			return "Creeping Out the Cheesecake Factory", nil
 		}
 
-		title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG,
 			func() (string, error) { return "/tmp/unused.png", nil },
 			"Creeping Out the Cheeseca",
 		)
-		if title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" {
-			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, VisionChannel)", title, ch)
+		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "VisionChannel" {
+			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, VisionChannel)", vid, title, ch)
 		}
 		if vision.calls != 1 {
 			t.Errorf("vision calls = %d, want 1", vision.calls)
@@ -1788,13 +1788,13 @@ func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
 			return "Subscribe\nCreeping Out the Cheesecake Factory\nComments", nil
 		}
 
-		title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG,
 			func() (string, error) { return "/tmp/body.png", nil },
 			"Creeping Out the Cheeseca",
 		)
-		if title != "Creeping Out the Cheesecake Factory" || ch != "" {
-			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, \"\")", title, ch)
+		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "" {
+			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, \"\")", vid, title, ch)
 		}
 	})
 
@@ -1807,13 +1807,70 @@ func TestRecoverUnavailableMetaFromFramePriority(t *testing.T) {
 			return "Random noise\nCreeping Out the Cheesecake Factory", nil
 		}
 
-		title, ch := ext.recoverUnavailableMetaFromFrame(
+		vid, title, ch := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG,
 			func() (string, error) { return "/tmp/body.png", nil },
 			"Creeping Out the Cheeseca",
 		)
-		if title != "Creeping Out the Cheesecake Factory" || ch != "" {
-			t.Fatalf("got (%q, %q), want (Creeping Out the Cheesecake Factory, \"\")", title, ch)
+		if vid != "" || title != "Creeping Out the Cheesecake Factory" || ch != "" {
+			t.Fatalf("got (%q, %q, %q), want (\"\", Creeping Out the Cheesecake Factory, \"\")", vid, title, ch)
+		}
+	})
+
+	t.Run("Vision youtube_id re-resolves multi-char OCR error against YouTube and coalescer keeps latest playlist tab title", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ids := strings.Split(r.URL.Query().Get("id"), ",")
+			w.Header().Set("Content-Type", "application/json")
+			for _, id := range ids {
+				if id == "tE6EiUN6YmQ" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{{
+							"id": "tE6EiUN6YmQ",
+							"snippet": map[string]any{
+								"title":        "Oh, I'm gonna~",
+								"channelTitle": "konekoto suya",
+								"channelId":    "UCtest",
+								"thumbnails":   map[string]any{"high": map[string]any{"url": "https://i.ytimg.com/vi/tE6EiUN6YmQ/hqdefault.jpg"}},
+							},
+							"contentDetails": map[string]any{"duration": "PT6M26S"},
+						}},
+					})
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		}))
+		defer srv.Close()
+
+		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		ext.Resolver = NewYouTubeResolver("test-key", srv.Client())
+		ext.Resolver.apiBaseURL = srv.URL
+		ext.Resolver.oembedBaseURL = srv.URL
+
+		seg := RawSegment{
+			YouTubeID:    "tEGEIUN6YmQ",
+			StartMS:      1940000,
+			EndMS:        1944000,
+			WatchedMS:    4000,
+			TabTitleHint: "I just wanted to simulate a",
+			Observations: 2,
+		}
+		got, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, seg, make(map[string]*VideoMeta), func(_ context.Context, _ int64, _ string) (unavailableFallbackCapture, error) {
+			return unavailableFallbackCapture{YouTubeID: "tE6EiUN6YmQ", FullTitle: "Oh, I'm gonna~"}, nil
+		})
+		if !ok {
+			t.Fatal("expected Vision-corrected youtube_id to resolve")
+		}
+		if got.YouTubeID != "tE6EiUN6YmQ" || got.Title != "Oh, I'm gonna~" || got.ChannelName != "konekoto suya" {
+			t.Fatalf("unexpected resolved link: %+v", got)
+		}
+
+		c := NewSpanCoalescer(4000, 300000)
+		c.Push(Observation{OffsetMS: 1940000, YouTubeID: "tE6EiUN6YmQ", TabTitleHint: "I just wanted to simulate a single drop of water"})
+		c.Push(Observation{OffsetMS: 1942000, YouTubeID: "tE6EiUN6YmQ", TabTitleHint: "Oh, I'm gonna~"})
+		flushed := c.Flush()
+		if flushed == nil || flushed.TabTitleHint != "Oh, I'm gonna~" {
+			t.Fatalf("expected latest tab title hint, got %+v", flushed)
 		}
 	})
 }

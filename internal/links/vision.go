@@ -15,6 +15,7 @@ import (
 // VisionFrameMeta holds structured YouTube watch-page metadata extracted from a VOD frame
 // by an OpenAI-compatible Vision LLM.
 type VisionFrameMeta struct {
+	YouTubeID    string `json:"youtube_id"`
 	TitlePresent bool   `json:"title_present"`
 	Title        string `json:"title"`
 	ChannelName  string `json:"channel_name"`
@@ -107,18 +108,19 @@ var youtubeFrameMetadataResponseFormat = visionRespFormat{
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"youtube_id":    map[string]any{"type": "string"},
 				"title_present": map[string]any{"type": "boolean"},
 				"title":         map[string]any{"type": "string"},
 				"channel_name":  map[string]any{"type": "string"},
 			},
-			"required":             []string{"title_present", "title", "channel_name"},
+			"required":             []string{"youtube_id", "title_present", "title", "channel_name"},
 			"additionalProperties": false,
 		},
 	},
 }
 
 // ExtractYouTubeFrameMeta sends frameJPEG as an inline base64 data URL to <BaseURL>/chat/completions
-// and parses the strict JSON response describing the currently open YouTube video's title and channel.
+// and parses the strict JSON response describing the currently open YouTube video's ID, title, and channel.
 func (c *VisionClient) ExtractYouTubeFrameMeta(ctx context.Context, frameJPEG []byte, tabTitleHint string) (*VisionFrameMeta, error) {
 	if c == nil || c.baseURL == "" {
 		return nil, fmt.Errorf("links: vision client base URL is empty")
@@ -127,9 +129,9 @@ func (c *VisionClient) ExtractYouTubeFrameMeta(ctx context.Context, frameJPEG []
 		return nil, fmt.Errorf("links: vision frame JPEG is empty")
 	}
 
-	prompt := "Read the currently open YouTube video's exact full title and channel name displayed below the video player in this browser screenshot. Ignore recommended sidebar videos and overlays. If the video is fullscreen or no YouTube video title is visible, set title_present to false and leave title and channel_name empty."
+	prompt := "Inspect this browser screenshot of YouTube. Read: (1) youtube_id: the exact 11-character case-sensitive video ID from v=<id> in the browser address bar (empty string if not visible), and (2) title and channel_name of the currently playing video shown below the video player (ignore recommended sidebar videos and overlays; set title_present to false and leave title/channel_name empty if fullscreen or not visible)."
 	if cleanHint := cleanTabTitleHint(tabTitleHint); cleanHint != "" {
-		prompt += fmt.Sprintf(" The browser tab shows the truncated title prefix %q.", cleanHint)
+		prompt += fmt.Sprintf(" The browser tab shows %q (note: on playlist transitions this may lag by 1-2s).", cleanHint)
 	}
 
 	dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(frameJPEG)
@@ -201,6 +203,7 @@ func (c *VisionClient) ExtractYouTubeFrameMeta(ctx context.Context, frameJPEG []
 	if err := json.Unmarshal([]byte(content), &meta); err != nil {
 		return nil, fmt.Errorf("links: decode vision metadata json: %w", err)
 	}
+	meta.YouTubeID = strings.TrimSpace(meta.YouTubeID)
 	meta.Title = strings.TrimSpace(meta.Title)
 	meta.ChannelName = strings.TrimSpace(meta.ChannelName)
 	if !meta.TitlePresent {
