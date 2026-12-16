@@ -132,7 +132,9 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		FilterCodec: codec,
 	}
 
-	if r.Header.Get("HX-Request") == "true" {
+	if r.Header.Get("HX-Request") == "true" &&
+		r.Header.Get("HX-Target") != "main-content" &&
+		r.Header.Get("HX-History-Restore-Request") != "true" {
 		s.renderPartial(w, "vod_grid", http.StatusOK, view)
 		return
 	}

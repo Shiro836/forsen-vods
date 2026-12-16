@@ -143,4 +143,38 @@ func TestHTMLResponsivenessETagThemeCookieHTMXTabsAndSpeculationRules(t *testing
 			t.Errorf("If-None-Match=%q -> status=%d len=%d, want 304 empty", inm, rec304.Code, rec304.Body.Len())
 		}
 	}
+
+	// 3. HTMX sidebar tab swaps (HX-Target: main-content) MUST return full #main-content
+	//    while grid-targeted requests (HX-Target: vod-grid-partial / links-grid-partial) return inner partials.
+	for _, tc := range []struct {
+		path      string
+		gridID    string
+		searchID  string
+	}{
+		{path: "/vods", gridID: "vod-grid-partial", searchID: "filter-q"},
+		{path: "/links", gridID: "links-grid-partial", searchID: "filter-links-q"},
+	} {
+		tabReq := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		tabReq.Header.Set("HX-Request", "true")
+		tabReq.Header.Set("HX-Target", "main-content")
+		tabRec := httptest.NewRecorder()
+		srv.ServeHTTP(tabRec, tabReq)
+		tabBody := tabRec.Body.String()
+		if tabRec.Code != http.StatusOK || !strings.Contains(tabBody, `id="main-content"`) || !strings.Contains(tabBody, `id="`+tc.searchID+`"`) || !strings.Contains(tabBody, `id="`+tc.gridID+`"`) {
+			t.Errorf("HTMX tab GET %s (HX-Target: main-content) missing #main-content or search bar: status=%d", tc.path, tabRec.Code)
+		}
+		if vary := tabRec.Header().Get("Vary"); !strings.Contains(vary, "HX-Target") {
+			t.Errorf("GET %s missing Vary: HX-Target, got %q", tc.path, vary)
+		}
+
+		gridReq := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		gridReq.Header.Set("HX-Request", "true")
+		gridReq.Header.Set("HX-Target", tc.gridID)
+		gridRec := httptest.NewRecorder()
+		srv.ServeHTTP(gridRec, gridReq)
+		gridBody := gridRec.Body.String()
+		if gridRec.Code != http.StatusOK || strings.Contains(gridBody, `id="main-content"`) || !strings.Contains(gridBody, `id="`+tc.gridID+`"`) {
+			t.Errorf("HTMX grid GET %s (HX-Target: %s) should return partial only: status=%d", tc.path, tc.gridID, gridRec.Code)
+		}
+	}
 }

@@ -30,6 +30,7 @@ func (s *Server) renderPage(w http.ResponseWriter, name string, status int, data
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Add("Vary", "HX-Request, HX-Target, Cookie")
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
 }
@@ -51,6 +52,7 @@ func (s *Server) renderPartial(w http.ResponseWriter, name string, status int, d
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Add("Vary", "HX-Request, HX-Target, Cookie")
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
 }

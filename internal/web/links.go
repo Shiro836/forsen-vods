@@ -91,7 +91,9 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 		FilterKind:  kind,
 	}
 
-	if r.Header.Get("HX-Request") == "true" {
+	if r.Header.Get("HX-Request") == "true" &&
+		r.Header.Get("HX-Target") != "main-content" &&
+		r.Header.Get("HX-History-Restore-Request") != "true" {
 		s.renderPartial(w, "links_grid", http.StatusOK, view)
 		return
 	}
