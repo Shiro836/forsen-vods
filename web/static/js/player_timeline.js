@@ -67,18 +67,13 @@ export function createTimelineController({
       scrubChaptersEl.textContent = '';
       if (!zoomed && chapters.length > 1) {
         const frag = document.createDocumentFragment();
-        chapters.forEach((ch, idx) => {
+        chapters.forEach((ch) => {
+          if (ch.offset_ms <= 0) return;
           const startPct = Math.max(0, Math.min(100, (ch.offset_ms / durMs) * 100));
-          const nextOffset = idx + 1 < chapters.length ? chapters[idx + 1].offset_ms : durMs;
-          const endMs = ch.duration_ms > 0 ? Math.min(durMs, ch.offset_ms + ch.duration_ms) : nextOffset;
-          const widthPct = Math.max(0.2, Math.min(100 - startPct, ((endMs - ch.offset_ms) / durMs) * 100));
-
-          const seg = document.createElement('span');
-          seg.className = 'scrub-chapter-seg';
-          seg.style.insetInlineStart = `${startPct}%`;
-          seg.style.inlineSize = `${widthPct}%`;
-          seg.style.backgroundColor = CHAPTER_PALETTE[idx % CHAPTER_PALETTE.length];
-          frag.appendChild(seg);
+          const tick = document.createElement('span');
+          tick.className = 'scrub-chapter-tick';
+          tick.style.insetInlineStart = `${startPct}%`;
+          frag.appendChild(tick);
         });
         scrubChaptersEl.appendChild(frag);
       }
@@ -199,16 +194,27 @@ export function createTimelineController({
   }
 
   if (scrubContainer) {
+    const updateHoverFill = (clientX) => {
+      const rect = scrubContainer.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+      scrubContainer.style.setProperty('--hover-pct', `${pct}%`);
+    };
+
     scrubContainer.addEventListener('pointermove', (evt) => {
+      updateHoverFill(evt.clientX);
       updateTooltip(evt.clientX);
-      if (controller.getState().isScrubbing) {
+      if (core.isScrubbingState(controller.getState())) {
         const { sec } = pointerToSeconds(evt.clientX);
         dispatchAction({ type: 'REQUEST_SEEK', seconds: sec });
       }
     });
 
     scrubContainer.addEventListener('pointerleave', () => {
-      if (!controller.getState().isScrubbing && scrubTooltip) scrubTooltip.hidden = true;
+      if (!core.isScrubbingState(controller.getState())) {
+        scrubContainer.style.setProperty('--hover-pct', '0%');
+        if (scrubTooltip) scrubTooltip.hidden = true;
+      }
     });
 
     scrubContainer.addEventListener('pointerdown', (evt) => {
@@ -218,19 +224,23 @@ export function createTimelineController({
       dispatchAction({ type: 'SCRUB_START' });
       scrubContainer.classList.add('is-dragging');
       scrubContainer.setPointerCapture(evt.pointerId);
+      updateHoverFill(evt.clientX);
       const { sec } = pointerToSeconds(evt.clientX);
       dispatchAction({ type: 'REQUEST_SEEK', seconds: sec });
       updateTooltip(evt.clientX);
     });
 
     const endScrub = (evt) => {
-      if (!controller.getState().isScrubbing) return;
+      if (!core.isScrubbingState(controller.getState())) return;
       dispatchAction({ type: 'SCRUB_END' });
       scrubContainer.classList.remove('is-dragging');
       if (scrubContainer.hasPointerCapture(evt.pointerId)) {
         scrubContainer.releasePointerCapture(evt.pointerId);
       }
       if (scrubTooltip) scrubTooltip.hidden = true;
+      if (document.activeElement === scrubContainer) {
+        scrubContainer.blur();
+      }
     };
 
     scrubContainer.addEventListener('pointerup', endScrub);

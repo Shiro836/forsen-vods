@@ -2,16 +2,25 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CONTROLS_HOLD,
+  CONTROLS_STATE,
   IDLE_HIDE_DELAY_MS,
+  POINTER_STATE,
   SPEED_STEPS,
   VodPlayerCore,
+  computeForwardBufferSec,
   computeInitialSeekTarget,
   computeZoomBounds,
   createPlayerController,
   createPlayerState,
   describeKeyEvent,
+  formatBitrate,
   formatDeepLinkTime,
   formatTime,
+  hasControlsFocus,
+  hasControlsMenuOpen,
+  isControlsVisible,
+  isScrubbingState,
   parseDeepLinkSeconds,
   reducePlayerState,
   resolveKeyAction,
@@ -81,13 +90,29 @@ describe('VodPlayerCore exports & formatting helpers', () => {
   });
 
   it('steps playback speed within SPEED_STEPS bounds', () => {
-    assert.deepEqual([...SPEED_STEPS], [0.5, 0.75, 1, 1.25, 1.5, 2]);
+    assert.deepEqual([...SPEED_STEPS], [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
     assert.equal(stepPlaybackSpeed(1, 1), 1.25);
     assert.equal(stepPlaybackSpeed(1, -1), 0.75);
-    assert.equal(stepPlaybackSpeed(0.5, -1), 0.5);
+    assert.equal(stepPlaybackSpeed(0.25, -1), 0.25);
     assert.equal(stepPlaybackSpeed(2, 1), 2);
     assert.equal(stepPlaybackSpeed(1.1, 1), 1.25);
     assert.equal(stepPlaybackSpeed(1.1, -1), 1);
+  });
+
+  it('formats bitrates and computes forward buffer accurately for Stats for Nerds', () => {
+    assert.equal(formatBitrate(0), '—');
+    assert.equal(formatBitrate(NaN), '—');
+    assert.equal(formatBitrate(512), '512 bps');
+    assert.equal(formatBitrate(640_000), '640 kbps');
+    assert.equal(formatBitrate(4_820_000), '4.82 Mbps');
+
+    const ranges = [
+      { start: 0, end: 10 },
+      { start: 25, end: 58.4 },
+    ];
+    assert.equal(computeForwardBufferSec(ranges, 30), 28.4);
+    assert.equal(computeForwardBufferSec(ranges, 15), 0);
+    assert.equal(computeForwardBufferSec([], 0), 0);
   });
 });
 
@@ -274,7 +299,8 @@ describe('Autoplay Lifecycle State Machine', () => {
     ctrl.dispatch({ type: 'VIDEO_PLAY' });
     ctrl.dispatch({ type: 'VIDEO_ENDED' });
     assert.equal(ctrl.getState().playbackState, 'ended');
-    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.equal(isControlsVisible(ctrl.getState()), true);
 
     const err = ctrl.dispatch({ type: 'VIDEO_ERROR', message: 'Decode failed', fatal: true });
     assert.equal(ctrl.getState().playbackState, 'error');
@@ -355,6 +381,7 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
       { tagName: 'DIV', isContentEditable: true },
       { tagName: 'DIV', role: 'textbox' },
       { tagName: 'SELECT', id: 'playback-speed', inPlayer: true },
+      { tagName: 'BUTTON', role: 'menuitemradio', inPlayer: true },
     ];
 
     for (const target of textTargets) {
@@ -478,6 +505,9 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     assert.equal(resolveKeyAction(baseState, makeKey('c')).type, 'toggle_chat');
     assert.equal(resolveKeyAction(baseState, makeKey('C')).type, 'toggle_chat');
     assert.equal(resolveKeyAction(baseState, makeKey('c', { repeat: true })).type, 'noop');
+    assert.equal(resolveKeyAction(baseState, makeKey('i')).type, 'toggle_stats');
+    assert.equal(resolveKeyAction(baseState, makeKey('I')).type, 'toggle_stats');
+    assert.equal(resolveKeyAction(baseState, makeKey('i', { repeat: true })).type, 'noop');
     assert.deepEqual(resolveKeyAction(baseState, makeKey('5')), {
       type: 'seek_percent', percent: 0.5, preventDefault: true, stopPropagation: false,
     });
@@ -503,6 +533,7 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
 
   it('decides pointer blur and scroll-into-view policy accurately', () => {
     assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'DIV', id: 'player-container', inPlayer: true }), true);
+    assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'DIV', id: 'scrub-container', role: 'slider', inPlayer: true }), true);
     assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'BUTTON', id: 'btn-mute', inPlayer: true }), true);
     assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'SELECT', id: 'playback-speed', inPlayer: true }), true);
     assert.equal(shouldBlurAfterPointerInteraction({ tagName: 'INPUT', id: 'volume-slider', type: 'range', inPlayer: true }), true);
@@ -737,65 +768,146 @@ describe('Segment Focus Mode (Option C) & Live-Edge State Machine', () => {
   });
 });
 
-describe('Controls Idle Visibility Lifecycle (play, pause, pointer, focusin/focusout, scrub)', () => {
-  it('hides controls after idle timeout while playing, and keeps visible when paused', () => {
+describe('Controls Visibility State Machine (pinned / armed / hidden)', () => {
+  it('transitions pinned -> armed -> hidden on play/timeout, and back to pinned on pause', () => {
     const ctrl = createPlayerController({ durationSec: 3600 });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.UNKNOWN);
+    assert.deepEqual(ctrl.getState().controlsHolds, []);
 
     const play = ctrl.dispatch({ type: 'VIDEO_PLAY' });
-    assert.equal(ctrl.getState().controlsVisible, true);
-    assert.equal(ctrl.getState().idleTimerActive, true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+    assert.equal(isControlsVisible(ctrl.getState()), true);
     assert.deepEqual(play.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
 
-    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, false);
+    const timeout = ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.equal(isControlsVisible(ctrl.getState()), false);
+    assert.deepEqual(timeout.effects, []);
 
-    // Pointer activity restores controls and reschedules timer.
+    // Pointer activity transitions hidden -> armed and schedules timer.
     const move = ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
-    assert.equal(ctrl.getState().controlsVisible, true);
-    assert.equal(move.effects[0].type, 'schedule_idle_hide');
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.INSIDE);
+    assert.deepEqual(move.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
 
-    // Pause cancels timer and prevents hiding.
+    // Pause transitions armed -> pinned and cancels timer; timeout while pinned is a no-op.
     const pause = ctrl.dispatch({ type: 'VIDEO_PAUSE' });
-    assert.equal(pause.effects[0].type, 'cancel_idle_hide');
-    ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(pause.effects, [{ type: 'cancel_idle_hide' }]);
+    const staleTimeout = ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(staleTimeout.effects, []);
   });
 
-  it('keeps controls visible on focusin and resumes idle timer on focusout', () => {
+  it('pins controls while focus hold is active and arms again on focusout', () => {
     const ctrl = createPlayerController({ durationSec: 3600 });
     ctrl.dispatch({ type: 'VIDEO_PLAY' });
 
     const fi = ctrl.dispatch({ type: 'CONTROLS_FOCUS_IN' });
-    assert.equal(ctrl.getState().hasFocusWithin, true);
-    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(hasControlsFocus(ctrl.getState()), true);
+    assert.deepEqual(ctrl.getState().controlsHolds, [CONTROLS_HOLD.FOCUS]);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
     assert.deepEqual(fi.effects, [{ type: 'cancel_idle_hide' }]);
 
-    // Even if an idle timeout fires while focused inside, controls stay visible.
+    // Even if a stale idle timeout fires while pinned, controls stay pinned.
     ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
 
-    // Leaving focus restarts idle timer and allows hiding.
+    // Leaving focus releases hold -> armed -> hidden on timeout.
     const fo = ctrl.dispatch({ type: 'CONTROLS_FOCUS_OUT' });
-    assert.equal(ctrl.getState().hasFocusWithin, false);
+    assert.equal(hasControlsFocus(ctrl.getState()), false);
+    assert.deepEqual(ctrl.getState().controlsHolds, []);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
     assert.deepEqual(fo.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
 
     ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, false);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+
+    // Spurious focusout without an active focus hold does not wake hidden controls.
+    const spurious = ctrl.dispatch({ type: 'CONTROLS_FOCUS_OUT' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.deepEqual(spurious.effects, []);
   });
 
-  it('keeps controls visible while scrubbing and resumes idle timer after scrub ends', () => {
+  it('pins controls while scrub hold is active and arms again after scrub ends', () => {
     const ctrl = createPlayerController({ durationSec: 3600 });
     ctrl.dispatch({ type: 'VIDEO_PLAY' });
 
     const start = ctrl.dispatch({ type: 'SCRUB_START' });
-    assert.equal(start.effects[0].type, 'cancel_idle_hide');
+    assert.equal(isScrubbingState(ctrl.getState()), true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(start.effects, [{ type: 'cancel_idle_hide' }]);
     ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
 
     const end = ctrl.dispatch({ type: 'SCRUB_END' });
-    assert.equal(end.effects[0].type, 'schedule_idle_hide');
+    assert.equal(isScrubbingState(ctrl.getState()), false);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+    assert.deepEqual(end.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
     ctrl.dispatch({ type: 'IDLE_TIMEOUT' });
-    assert.equal(ctrl.getState().controlsVisible, false);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+  });
+
+  it('transitions armed -> hidden immediately on POINTER_LEAVE and hidden -> armed on POINTER_ACTIVITY', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.INSIDE);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+
+    const leave = ctrl.dispatch({ type: 'POINTER_LEAVE' });
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.OUTSIDE);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.deepEqual(leave.effects, [{ type: 'cancel_idle_hide' }]);
+
+    const enter = ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.INSIDE);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+    assert.deepEqual(enter.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
+  });
+
+  it('stays pinned on POINTER_LEAVE while paused, scrubbing, or focused, then transitions directly to hidden when unlocked', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+
+    // Paused: leaving player keeps pinned; resuming while outside transitions pinned -> hidden directly.
+    ctrl.dispatch({ type: 'VIDEO_PAUSE' });
+    const leavePaused = ctrl.dispatch({ type: 'POINTER_LEAVE' });
+    assert.equal(ctrl.getState().pointerState, POINTER_STATE.OUTSIDE);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(leavePaused.effects, []);
+
+    const resumeOutside = ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.deepEqual(resumeOutside.effects, []);
+
+    // Overlapping scrub + focus holds dragged outside: stays pinned until BOTH holds release, then hides immediately.
+    ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
+    ctrl.dispatch({ type: 'SCRUB_START' });
+    ctrl.dispatch({ type: 'CONTROLS_FOCUS_IN' });
+    ctrl.dispatch({ type: 'POINTER_LEAVE' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+
+    const scrubEnd = ctrl.dispatch({ type: 'SCRUB_END' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(scrubEnd.effects, []);
+
+    const focusOut = ctrl.dispatch({ type: 'CONTROLS_FOCUS_OUT' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.deepEqual(focusOut.effects, []);
+
+    // Open speed menu pins controls even when pointer leaves, then hides immediately on menu close.
+    ctrl.dispatch({ type: 'POINTER_ACTIVITY' });
+    const menuOpen = ctrl.dispatch({ type: 'CONTROLS_MENU_OPEN' });
+    assert.equal(hasControlsMenuOpen(ctrl.getState()), true);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(menuOpen.effects, [{ type: 'cancel_idle_hide' }]);
+    ctrl.dispatch({ type: 'POINTER_LEAVE' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    const menuClose = ctrl.dispatch({ type: 'CONTROLS_MENU_CLOSE' });
+    assert.equal(hasControlsMenuOpen(ctrl.getState()), false);
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.deepEqual(menuClose.effects, []);
   });
 });
 

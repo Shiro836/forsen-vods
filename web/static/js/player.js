@@ -18,6 +18,7 @@ import { createTimelineController } from './player_timeline.js';
 import { createHlsController } from './player_hls.js';
 import { buildLinkExternalURL, createSegmentsController } from './player_segments.js';
 import { createControlsController } from './player_controls.js';
+import { createStatsController } from './player_stats.js';
 
 export { buildLinkExternalURL, formatDeepLinkTime, formatTime };
 
@@ -78,6 +79,7 @@ function initPlayer(core) {
   let segments = null;
   let controls = null;
   let hlsCtrl = null;
+  let statsCtrl = null;
 
   function dispatch(name, detail) {
     window.dispatchEvent(new CustomEvent(name, { detail }));
@@ -107,7 +109,7 @@ function initPlayer(core) {
   }
 
   function syncControlsVisibilityUI() {
-    container.classList.toggle('is-controls-idle', !controller.getState().controlsVisible);
+    container.classList.toggle('is-controls-idle', !core.isControlsVisible(controller.getState()));
   }
 
   const timeline = createTimelineController({
@@ -132,10 +134,15 @@ function initPlayer(core) {
     },
   });
 
-  function syncProgressUI(emitTimeUpdate = true) {
+  function syncProgressUI(emitTimeUpdate = true, overrideSec = null) {
     const dur = getDurationSec();
-    const cur = Math.max(0, video.currentTime || 0);
     const state = controller.getState();
+    const rawCur = Number.isFinite(overrideSec)
+      ? overrideSec
+      : core.isScrubbingState(state)
+        ? state.currentTimeSec
+        : video.currentTime || 0;
+    const cur = Math.max(0, rawCur);
 
     const zoomed = core.isZoomedState(state);
     const total = zoomed ? Math.max(0.1, state.zoomEndSec - state.zoomStartSec) : dur;
@@ -203,7 +210,7 @@ function initPlayer(core) {
       switch (eff.type) {
         case 'seek_video':
           video.currentTime = eff.seconds;
-          syncProgressUI(true);
+          syncProgressUI(true, eff.seconds);
           break;
         case 'emit_seeked':
           dispatch('vod:seeked', {
@@ -318,6 +325,27 @@ function initPlayer(core) {
     },
   });
 
+  statsCtrl = createStatsController({
+    core,
+    video,
+    cfg,
+    getHlsStats: () => hlsCtrl?.getStats() ?? null,
+    elements: {
+      overlay: document.getElementById('player-stats-overlay'),
+      toggleBtn: document.getElementById('btn-stats'),
+      closeBtn: document.getElementById('btn-close-stats'),
+      resolutionEl: document.getElementById('stats-resolution'),
+      viewportEl: document.getElementById('stats-viewport'),
+      codecsEl: document.getElementById('stats-codecs'),
+      droppedEl: document.getElementById('stats-dropped'),
+      bufferEl: document.getElementById('stats-buffer'),
+      bandwidthEl: document.getElementById('stats-bandwidth'),
+      speedEl: document.getElementById('stats-speed'),
+      streamEl: document.getElementById('stats-stream'),
+      archiveEl: document.getElementById('stats-archive'),
+    },
+  });
+
   controls = createControlsController({
     core,
     controller,
@@ -330,6 +358,7 @@ function initPlayer(core) {
     dispatchAction,
     showStatus,
     exitSegmentFocusUI: () => segments.exitSegmentFocusUI(),
+    toggleStats: () => statsCtrl.toggle(),
     elements: {
       centerPlayBtn: document.getElementById('player-center-play'),
       playBtn,
@@ -341,7 +370,9 @@ function initPlayer(core) {
       iconVolOn: muteBtn?.querySelector('.icon-vol-on'),
       iconVolOff: muteBtn?.querySelector('.icon-vol-off'),
       volumeSlider: document.getElementById('volume-slider'),
-      speedSelect: document.getElementById('playback-speed'),
+      speedBtn: document.getElementById('btn-speed'),
+      speedMenu: document.getElementById('speed-menu'),
+      statsBtn: document.getElementById('btn-stats'),
       pipBtn: document.getElementById('btn-pip'),
       theaterBtn: document.getElementById('btn-theater'),
       fullscreenBtn: document.getElementById('btn-fullscreen'),
@@ -349,7 +380,6 @@ function initPlayer(core) {
       liveEdgeBtn,
       shortcutsBtn: document.getElementById('btn-shortcuts'),
       shortcutsDialog: document.getElementById('shortcuts-dialog'),
-      toggleChatBtn: document.getElementById('btn-toggle-chat'),
     },
   });
 
@@ -444,11 +474,12 @@ function initPlayer(core) {
     }
   });
 
-  // Persist resume position and tear down HLS cleanly on pagehide.
+  // Persist resume position and tear down HLS/stats cleanly on pagehide.
   window.addEventListener('pagehide', () => {
     if (!controller.getState().isLive) {
       saveResumePosition(cfg.archiveId, video.currentTime, getDurationSec());
     }
+    statsCtrl?.destroy();
     hlsCtrl.destroy();
   });
 }

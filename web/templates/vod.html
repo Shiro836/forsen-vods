@@ -28,6 +28,7 @@
 <link rel="modulepreload" href="{{asset "/static/js/player_hls.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_segments.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_controls.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_stats.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/cutter.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/chat_core.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/chat.js"}}">
@@ -74,6 +75,24 @@
 
         <div id="player-status-overlay" class="player-status-overlay" hidden role="status" aria-live="polite"></div>
 
+        <aside id="player-stats-overlay" class="player-stats-overlay" hidden aria-label="Stats for nerds">
+          <div class="player-stats-header">
+            <span class="player-stats-title">Stats for Nerds</span>
+            <button id="btn-close-stats" type="button" class="player-stats-close" aria-label="Close stats for nerds">&times;</button>
+          </div>
+          <dl class="player-stats-grid tabular-nums">
+            <dt>Video</dt><dd id="stats-resolution">&mdash;</dd>
+            <dt>Viewport</dt><dd id="stats-viewport">&mdash;</dd>
+            <dt>Codecs</dt><dd id="stats-codecs">&mdash;</dd>
+            <dt>Dropped</dt><dd id="stats-dropped">&mdash;</dd>
+            <dt>Buffer</dt><dd id="stats-buffer">&mdash;</dd>
+            <dt>Bandwidth</dt><dd id="stats-bandwidth">&mdash;</dd>
+            <dt>Speed</dt><dd id="stats-speed">1x</dd>
+            <dt>Stream</dt><dd id="stats-stream">&mdash;</dd>
+            <dt>Archive</dt><dd id="stats-archive">&mdash;</dd>
+          </dl>
+        </aside>
+
         <button id="player-center-play" type="button" class="player-center-play" aria-label="Play video">
           <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" aria-hidden="true">
             <path d="M8 5v14l11-7z"/>
@@ -100,9 +119,10 @@
 
             <div class="scrub-track">
               <div id="scrub-buffered" class="scrub-buffered"></div>
-              <div id="scrub-chapters" class="scrub-chapters"></div>
+              <div id="scrub-hover" class="scrub-hover"></div>
               <div id="scrub-muted" class="scrub-muted"></div>
               <div id="scrub-played" class="scrub-played"></div>
+              <div id="scrub-chapters" class="scrub-chapters"></div>
               <div id="scrub-clip-range" class="scrub-clip-range" hidden>
                 <button id="clip-handle-in" type="button" class="clip-handle clip-handle-in" aria-label="Clip start handle" title="Drag clip start"></button>
                 <button id="clip-handle-out" type="button" class="clip-handle clip-handle-out" aria-label="Clip end handle" title="Drag clip end"></button>
@@ -147,15 +167,28 @@
             <div class="controls-group">
               <button id="btn-share-ts" type="button" class="ctrl-btn ctrl-btn-text ctrl-btn-desktop" title="Copy timestamp link">Share</button>
 
-              <label class="sr-only" for="playback-speed">Playback speed</label>
-              <select id="playback-speed" class="ctrl-select tabular-nums" title="Playback speed (< / >)">
-                <option value="0.5">0.5x</option>
-                <option value="0.75">0.75x</option>
-                <option value="1" selected>1x</option>
-                <option value="1.25">1.25x</option>
-                <option value="1.5">1.5x</option>
-                <option value="2">2x</option>
-              </select>
+              <div class="ctrl-menu-wrap">
+                <button id="btn-speed"
+                        type="button"
+                        class="ctrl-btn ctrl-btn-text ctrl-speed-btn tabular-nums"
+                        aria-haspopup="menu"
+                        aria-expanded="false"
+                        aria-controls="speed-menu"
+                        title="Playback speed (< / >)">1x</button>
+                <div id="speed-menu" class="ctrl-menu" hidden>
+                  <div class="ctrl-menu-header">Playback Speed</div>
+                  <div class="ctrl-menu-list" role="menu" aria-labelledby="btn-speed">
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.25"><span>0.25x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.5"><span>0.5x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.75"><span>0.75x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="true" data-speed="1"><span>1x</span><span class="ctrl-menu-hint">Normal</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="1.25"><span>1.25x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="1.5"><span>1.5x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="1.75"><span>1.75x</span></button>
+                    <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="2"><span>2x</span></button>
+                  </div>
+                </div>
+              </div>
 
               <button id="btn-toggle-clip" type="button" class="ctrl-btn ctrl-btn-accent ctrl-btn-desktop" aria-pressed="false" title="Toggle clip range selector on timeline">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -163,6 +196,12 @@
                   <path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>
                 </svg>
                 <span>Cut Clip</span>
+              </button>
+
+              <button id="btn-stats" type="button" class="ctrl-btn ctrl-btn-desktop" aria-pressed="false" aria-label="Stats for nerds" title="Stats for nerds (I)">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 12h4l3-7 4 14 3-7h4"/>
+                </svg>
               </button>
 
               <button id="btn-shortcuts" type="button" class="ctrl-btn ctrl-btn-desktop" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
@@ -181,12 +220,6 @@
                 </svg>
               </button>
 
-              <button id="btn-toggle-chat" type="button" class="ctrl-btn ctrl-btn-desktop" aria-expanded="true" aria-controls="chat-sidebar" aria-label="Toggle chat panel" title="Toggle chat panel (C)">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-                </svg>
-              </button>
-
               <button id="btn-fullscreen" type="button" class="ctrl-btn" aria-label="Fullscreen" title="Fullscreen (F)">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
@@ -196,6 +229,19 @@
           </div>
         </div>
       </div>
+      <button id="btn-expand-chat"
+              type="button"
+              class="chat-expand-btn"
+              aria-expanded="true"
+              aria-controls="chat-sidebar"
+              aria-label="Expand chat"
+              title="Expand chat (C)">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 5v14"/>
+          <path d="M15 12H5"/>
+          <path d="M9 8l-4 4 4 4"/>
+        </svg>
+      </button>
     </section>
 
     <div id="segment-focus-bar" class="segment-focus-bar"{{if not .ActiveLink}} hidden{{end}} role="region" aria-label="Segment focus mode">
@@ -430,17 +476,23 @@
 
   <aside id="chat-sidebar" class="chat-sidebar" aria-label="Chat replay">
     <div class="chat-header">
+      <button id="btn-close-chat"
+              type="button"
+              class="ctrl-btn ctrl-btn-xs chat-collapse-btn"
+              aria-expanded="true"
+              aria-controls="chat-sidebar"
+              aria-label="Collapse chat"
+              title="Collapse chat (C)">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 5v14"/>
+          <path d="M9 12h10"/>
+          <path d="M15 8l4 4-4 4"/>
+        </svg>
+      </button>
       <h2 class="chat-heading">Chat Replay</h2>
-      <div class="chat-header-actions">
-        <span id="chat-status-badge" class="chat-status-text">
-          {{if .ChatManifestURL}}Syncing&hellip;{{else}}Unavailable{{end}}
-        </span>
-        <button id="btn-close-chat" type="button" class="ctrl-btn ctrl-btn-xs chat-close-btn" aria-label="Collapse chat">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M18 6L6 18M6 6l12 12"/>
-          </svg>
-        </button>
-      </div>
+      <span id="chat-status-badge" class="chat-status-text">
+        {{if .ChatManifestURL}}Syncing&hellip;{{else}}Unavailable{{end}}
+      </span>
     </div>
 
     <div class="chat-toolbar">
@@ -482,6 +534,7 @@
     <div class="shortcut-row"><dt><kbd>F</kbd></dt><dd>Toggle Fullscreen</dd></div>
     <div class="shortcut-row"><dt><kbd>T</kbd></dt><dd>Toggle Theater Mode</dd></div>
     <div class="shortcut-row"><dt><kbd>C</kbd></dt><dd>Toggle Chat Panel</dd></div>
+    <div class="shortcut-row"><dt><kbd>I</kbd></dt><dd>Toggle Stats for Nerds</dd></div>
     <div class="shortcut-row"><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Set Clip Start / End</dd></div>
   </dl>
 </dialog>

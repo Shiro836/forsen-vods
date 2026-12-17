@@ -26,6 +26,9 @@ export function createHlsController({
 }) {
   let hls = null;
   let mediaRecoveryCooldown = 0;
+  let engineName = 'HLS';
+  let lastFragSn = null;
+  let lastFragLoadMs = null;
 
   function handleNativeVideoError() {
     const err = video.error;
@@ -71,11 +74,25 @@ export function createHlsController({
         };
       }
       hls = new window.Hls(hlsConfig);
+      engineName = 'HLS.js';
+      lastFragSn = null;
+      lastFragLoadMs = null;
       hls.loadSource(hlsUrl);
       hls.attachMedia(video);
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
         dispatchAction({ type: 'MEDIA_READY' });
+      });
+
+      hls.on(window.Hls.Events.FRAG_LOADED, (_evt, data) => {
+        const frag = data?.frag;
+        const stats = data?.frag?.stats || data?.stats;
+        if (frag && Number.isFinite(frag.sn)) {
+          lastFragSn = frag.sn;
+        }
+        if (stats && stats.loading && Number.isFinite(stats.loading.end) && Number.isFinite(stats.loading.start)) {
+          lastFragLoadMs = Math.max(0, stats.loading.end - stats.loading.start);
+        }
       });
 
       hls.on(window.Hls.Events.LEVEL_UPDATED, (_evt, data) => {
@@ -113,6 +130,7 @@ export function createHlsController({
         }
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      engineName = 'Native HLS';
       video.src = hlsUrl;
       video.addEventListener(
         'loadedmetadata',
@@ -147,6 +165,29 @@ export function createHlsController({
     return hls && Number.isFinite(hls.liveSyncPosition) ? hls.liveSyncPosition : null;
   }
 
+  function getStats() {
+    let level = null;
+    if (hls && Array.isArray(hls.levels) && hls.levels.length > 0) {
+      const idx = hls.currentLevel >= 0 ? hls.currentLevel : 0;
+      level = hls.levels[idx] || hls.levels[0] || null;
+    }
+    const liveLatencySec =
+      hls && Number.isFinite(hls.latency) && hls.latency >= 0
+        ? hls.latency
+        : null;
+    return {
+      engine: engineName,
+      videoCodec: level?.videoCodec || level?.codecSet || '',
+      audioCodec: level?.audioCodec || '',
+      levelBitrate: level?.bitrate || 0,
+      fps: level?.frameRate || 0,
+      bandwidthEstimate: hls && Number.isFinite(hls.bandwidthEstimate) ? hls.bandwidthEstimate : 0,
+      fragSn: lastFragSn,
+      fragLoadMs: lastFragLoadMs,
+      liveLatencySec,
+    };
+  }
+
   function destroy() {
     if (hls) {
       try {
@@ -162,6 +203,7 @@ export function createHlsController({
 
   return {
     getLiveSyncPosition,
+    getStats,
     reloadOfflineManifest,
     destroy,
   };

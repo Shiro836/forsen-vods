@@ -52,7 +52,7 @@ function initChat(core) {
   const listEl = document.getElementById('chat-messages');
   const statusEl = document.getElementById('chat-status-badge');
   const resumeBtn = document.getElementById('btn-chat-resume');
-  const toggleChatBtn = document.getElementById('btn-toggle-chat');
+  const expandChatBtn = document.getElementById('btn-expand-chat');
   const closeChatBtn = document.getElementById('btn-close-chat');
   const filterInput = document.getElementById('chat-filter-input');
   const offsetSlider = document.getElementById('chat-offset-slider');
@@ -63,12 +63,17 @@ function initChat(core) {
 
   const setChatCollapsed = (collapsed) => {
     shell?.classList.toggle('is-chat-collapsed', collapsed);
-    toggleChatBtn?.setAttribute('aria-expanded', String(!collapsed));
+    expandChatBtn?.setAttribute('aria-expanded', String(!collapsed));
+    closeChatBtn?.setAttribute('aria-expanded', String(!collapsed));
   };
-  toggleChatBtn?.addEventListener('click', () => {
-    setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
+  expandChatBtn?.addEventListener('click', (evt) => {
+    setChatCollapsed(false);
+    if (evt.detail > 0) expandChatBtn.blur();
   });
-  closeChatBtn?.addEventListener('click', () => setChatCollapsed(true));
+  closeChatBtn?.addEventListener('click', (evt) => {
+    setChatCollapsed(true);
+    if (evt.detail > 0) closeChatBtn.blur();
+  });
   window.addEventListener('vod:togglechat', () => {
     setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
   });

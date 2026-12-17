@@ -22,6 +22,7 @@ export function createControlsController({
   dispatchAction,
   showStatus,
   exitSegmentFocusUI,
+  toggleStats,
   elements,
 }) {
   const {
@@ -35,7 +36,9 @@ export function createControlsController({
     iconVolOn,
     iconVolOff,
     volumeSlider,
-    speedSelect,
+    speedBtn,
+    speedMenu,
+    statsBtn,
     pipBtn,
     theaterBtn,
     fullscreenBtn,
@@ -43,8 +46,9 @@ export function createControlsController({
     liveEdgeBtn,
     shortcutsBtn,
     shortcutsDialog,
-    toggleChatBtn,
   } = elements;
+
+  const speedItems = speedMenu ? Array.from(speedMenu.querySelectorAll('[data-speed]')) : [];
 
   let lastPointerType = 'mouse';
 
@@ -75,7 +79,33 @@ export function createControlsController({
   }
 
   function syncSpeedUI(rate) {
-    if (speedSelect) speedSelect.value = String(rate);
+    if (speedBtn) {
+      speedBtn.textContent = `${rate}x`;
+      speedBtn.classList.toggle('is-custom-speed', rate !== 1);
+    }
+    speedItems.forEach((item) => {
+      const itemRate = Number(item.getAttribute('data-speed'));
+      item.setAttribute('aria-checked', String(itemRate === rate));
+    });
+  }
+
+  function isSpeedMenuOpen() {
+    return Boolean(speedMenu && !speedMenu.hidden);
+  }
+
+  function setSpeedMenuOpen(open, { focusMenu = false, restoreTriggerFocus = false } = {}) {
+    if (!speedMenu || !speedBtn) return;
+    const next = Boolean(open);
+    if (next === isSpeedMenuOpen()) return;
+    speedMenu.hidden = !next;
+    speedBtn.setAttribute('aria-expanded', String(next));
+    dispatchAction({ type: next ? 'CONTROLS_MENU_OPEN' : 'CONTROLS_MENU_CLOSE' });
+    if (next && focusMenu) {
+      const checked = speedItems.find((item) => item.getAttribute('aria-checked') === 'true') || speedItems[0];
+      checked?.focus({ preventScroll: true });
+    } else if (!next && restoreTriggerFocus) {
+      speedBtn.focus({ preventScroll: true });
+    }
   }
 
   function togglePlay() {
@@ -102,9 +132,16 @@ export function createControlsController({
 
   function setTheaterMode(enabled, persist = true) {
     if (!shell) return;
-    shell.classList.toggle('is-theater', Boolean(enabled));
-    theaterBtn?.setAttribute('aria-pressed', String(Boolean(enabled)));
-    if (persist) saveTheaterMode(Boolean(enabled));
+    const active = Boolean(enabled);
+    shell.classList.toggle('is-theater', active);
+    document.body.classList.toggle('is-theater-mode', active);
+    theaterBtn?.setAttribute('aria-pressed', String(active));
+    if (theaterBtn) {
+      const label = active ? 'Exit theater mode' : 'Theater mode';
+      theaterBtn.setAttribute('aria-label', label);
+      theaterBtn.setAttribute('title', `${label} (T)`);
+    }
+    if (persist) saveTheaterMode(active);
   }
 
   function togglePiP() {
@@ -134,8 +171,8 @@ export function createControlsController({
     lastPointerType = evt.pointerType || 'mouse';
   });
   video.addEventListener('click', (evt) => {
-    if (lastPointerType === 'touch' && !video.paused && !controller.getState().controlsVisible) {
-      dispatchAction({ type: 'POINTER_ACTIVITY' });
+    if (lastPointerType === 'touch' && !video.paused && !core.isControlsVisible(controller.getState())) {
+      dispatchAction({ type: 'POINTER_ACTIVITY', pointerType: 'touch' });
       return;
     }
     togglePlay();
@@ -182,19 +219,79 @@ export function createControlsController({
       volumePointerActive = false;
       volumeSlider.blur();
     };
-    volumeSlider.addEventListener('pointerup', finishVolumePointer);
-    volumeSlider.addEventListener('pointercancel', finishVolumePointer);
+    window.addEventListener('pointerup', finishVolumePointer);
+    window.addEventListener('pointercancel', finishVolumePointer);
     volumeSlider.addEventListener('input', () => {
       dispatchAction({ type: 'USER_SET_VOLUME', volume: Number(volumeSlider.value) });
     });
   }
 
-  speedSelect?.addEventListener('change', () => {
-    const val = Number(speedSelect.value);
-    if (Number.isFinite(val) && val > 0) {
-      dispatchAction({ type: 'SET_SPEED', rate: val });
-    }
-    speedSelect.blur();
+  if (speedBtn && speedMenu) {
+    speedBtn.addEventListener('click', (evt) => {
+      const openedByKeyboard = evt.detail === 0;
+      const opening = !isSpeedMenuOpen();
+      setSpeedMenuOpen(opening, { focusMenu: opening && openedByKeyboard });
+      blurOnPointerClick(evt, speedBtn);
+    });
+
+    speedBtn.addEventListener('keydown', (evt) => {
+      if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+        evt.preventDefault();
+        evt.stopPropagation();
+        setSpeedMenuOpen(true, { focusMenu: true });
+      }
+    });
+
+    speedItems.forEach((item, idx) => {
+      item.addEventListener('click', (evt) => {
+        const val = Number(item.getAttribute('data-speed'));
+        if (Number.isFinite(val) && val > 0) {
+          dispatchAction({ type: 'SET_SPEED', rate: val });
+        }
+        const fromPointer = evt.detail > 0;
+        setSpeedMenuOpen(false, { restoreTriggerFocus: !fromPointer });
+        blurOnPointerClick(evt, item);
+      });
+
+      item.addEventListener('keydown', (evt) => {
+        if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
+          evt.preventDefault();
+          evt.stopPropagation();
+          let nextIdx = idx;
+          if (evt.key === 'Home') nextIdx = 0;
+          else if (evt.key === 'End') nextIdx = speedItems.length - 1;
+          else nextIdx = (idx + (evt.key === 'ArrowUp' ? -1 : 1) + speedItems.length) % speedItems.length;
+          speedItems[nextIdx]?.focus({ preventScroll: true });
+        } else if (evt.key === 'Escape') {
+          evt.preventDefault();
+          evt.stopPropagation();
+          setSpeedMenuOpen(false, { restoreTriggerFocus: true });
+        } else if (evt.key === 'Tab') {
+          setSpeedMenuOpen(false);
+        }
+      });
+    });
+
+    document.addEventListener('pointerdown', (evt) => {
+      if (!isSpeedMenuOpen()) return;
+      if (evt.target instanceof Node && (speedMenu.contains(evt.target) || speedBtn.contains(evt.target))) {
+        return;
+      }
+      setSpeedMenuOpen(false);
+    });
+
+    document.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Escape' && isSpeedMenuOpen()) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        setSpeedMenuOpen(false, { restoreTriggerFocus: true });
+      }
+    });
+  }
+
+  statsBtn?.addEventListener('click', (evt) => {
+    toggleStats?.();
+    blurOnPointerClick(evt, statsBtn);
   });
 
   pipBtn?.addEventListener('click', (evt) => {
@@ -208,9 +305,6 @@ export function createControlsController({
   fullscreenBtn?.addEventListener('click', (evt) => {
     toggleFullscreen();
     blurOnPointerClick(evt, fullscreenBtn);
-  });
-  toggleChatBtn?.addEventListener('click', (evt) => {
-    blurOnPointerClick(evt, toggleChatBtn);
   });
   liveEdgeBtn?.addEventListener('click', (evt) => {
     dispatchAction({ type: 'JUMP_TO_LIVE', liveSyncPosition: getLiveSyncPosition() });
@@ -261,7 +355,30 @@ export function createControlsController({
   });
 
   // Controls idle hide/show lifecycle.
-  container.addEventListener('pointermove', () => dispatchAction({ type: 'POINTER_ACTIVITY' }));
+  // Track pointer coordinates so synthetic zero-delta pointermove events
+  // (e.g. toggling pointer-events/cursor under a stationary mouse) never wake hidden controls.
+  let lastPointerX = null;
+  let lastPointerY = null;
+
+  container.addEventListener('pointerenter', (evt) => {
+    if (evt.pointerType === 'touch') return;
+    lastPointerX = evt.clientX;
+    lastPointerY = evt.clientY;
+    dispatchAction({ type: 'POINTER_ACTIVITY', pointerType: evt.pointerType });
+  });
+  container.addEventListener('pointermove', (evt) => {
+    if (evt.pointerType === 'touch') return;
+    if (evt.clientX === lastPointerX && evt.clientY === lastPointerY) return;
+    lastPointerX = evt.clientX;
+    lastPointerY = evt.clientY;
+    dispatchAction({ type: 'POINTER_ACTIVITY', pointerType: evt.pointerType });
+  });
+  container.addEventListener('pointerleave', (evt) => {
+    if (evt.pointerType === 'touch') return;
+    lastPointerX = null;
+    lastPointerY = null;
+    dispatchAction({ type: 'POINTER_LEAVE' });
+  });
   container.addEventListener('focusin', (evt) => {
     if (evt.target !== container) dispatchAction({ type: 'CONTROLS_FOCUS_IN' });
   });
@@ -312,6 +429,9 @@ export function createControlsController({
         break;
       case 'toggle_chat':
         dispatch('vod:togglechat');
+        break;
+      case 'toggle_stats':
+        toggleStats?.();
         break;
       case 'step_speed':
         dispatchAction({ type: 'STEP_SPEED', direction: action.direction });

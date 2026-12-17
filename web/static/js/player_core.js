@@ -2,10 +2,28 @@
 // for the BAJ VODS video player. Zero DOM globals required at import time so it
 // runs identically in browsers (ES module + window.VodPlayerCore) and Node tests.
 
-export const SPEED_STEPS = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 2]);
+export const SPEED_STEPS = Object.freeze([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
 export const IDLE_HIDE_DELAY_MS = 2800;
 export const LIVE_EDGE_THRESHOLD_SEC = 12;
 export const NATIVE_SEEK_DEDUP_TOLERANCE_SEC = 1.5;
+
+export const CONTROLS_STATE = Object.freeze({
+  PINNED: 'pinned',
+  ARMED: 'armed',
+  HIDDEN: 'hidden',
+});
+
+export const POINTER_STATE = Object.freeze({
+  UNKNOWN: 'unknown',
+  INSIDE: 'inside',
+  OUTSIDE: 'outside',
+});
+
+export const CONTROLS_HOLD = Object.freeze({
+  FOCUS: 'focus',
+  SCRUB: 'scrub',
+  MENU: 'menu',
+});
 
 export const TEXT_INPUT_TYPES = Object.freeze(new Set([
   '',
@@ -115,8 +133,45 @@ export function isPlayingState(state) {
   );
 }
 
+export function formatBitrate(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} Mbps`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)} kbps`;
+  return `${Math.round(n)} bps`;
+}
+
+export function computeForwardBufferSec(ranges, currentTimeSec) {
+  const cur = Number.isFinite(currentTimeSec) ? Math.max(0, currentTimeSec) : 0;
+  if (!ranges || typeof ranges.length !== 'number' || ranges.length === 0) return 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const start = typeof ranges.start === 'function' ? ranges.start(i) : ranges[i].start;
+    const end = typeof ranges.end === 'function' ? ranges.end(i) : ranges[i].end;
+    if (Number.isFinite(start) && Number.isFinite(end) && start <= cur + 0.5 && end >= cur) {
+      return Math.max(0, end - cur);
+    }
+  }
+  return 0;
+}
+
+export function isScrubbingState(state) {
+  return Boolean(state && Array.isArray(state.controlsHolds) && state.controlsHolds.includes(CONTROLS_HOLD.SCRUB));
+}
+
+export function hasControlsFocus(state) {
+  return Boolean(state && Array.isArray(state.controlsHolds) && state.controlsHolds.includes(CONTROLS_HOLD.FOCUS));
+}
+
+export function hasControlsMenuOpen(state) {
+  return Boolean(state && Array.isArray(state.controlsHolds) && state.controlsHolds.includes(CONTROLS_HOLD.MENU));
+}
+
+export function isControlsVisible(state) {
+  return Boolean(!state || state.controlsState !== CONTROLS_STATE.HIDDEN);
+}
+
 export function canAutoHideControls(state) {
-  return isPlayingState(state) && !state.isScrubbing && !state.hasFocusWithin;
+  return isPlayingState(state) && Boolean(state && state.controlsHolds.length === 0);
 }
 
 export function computeInitialSeekTarget(state) {
@@ -270,10 +325,16 @@ export function isScrubSliderTarget(rawTarget) {
   return t.id === 'scrub-container' || (t.inPlayer && t.role === 'slider');
 }
 
+export function isMenuItemTarget(rawTarget) {
+  const t = normalizeTargetInfo(rawTarget);
+  return t.role === 'menuitem' || t.role === 'menuitemradio' || t.role === 'menuitemcheckbox';
+}
+
 export function shouldBlurAfterPointerInteraction(rawTarget) {
   const t = normalizeTargetInfo(rawTarget);
   if (!t.inPlayer) return false;
   if (t.id === 'player-container') return true;
+  if (isScrubSliderTarget(t)) return true;
   if (t.tagName === 'BUTTON' || t.tagName === 'SELECT') return true;
   if (t.tagName === 'INPUT' && t.type === 'range') return true;
   return false;
@@ -343,6 +404,7 @@ export function resolveKeyAction(state, keyEvent) {
   const target = normalizeTargetInfo(keyEvent.target);
   if (target.inDialog) return noop;
   if (isTextEntryTarget(target)) return noop;
+  if (isMenuItemTarget(target)) return noop;
 
   const key = keyEvent.key;
   const isSpace = key === ' ' || key === 'Spacebar' || keyEvent.code === 'Space';
@@ -443,6 +505,11 @@ export function resolveKeyAction(state, keyEvent) {
   if (key === 'c' || key === 'C') {
     if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
     return { type: 'toggle_chat', preventDefault: true, stopPropagation: false };
+  }
+
+  if (key === 'i' || key === 'I') {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    return { type: 'toggle_stats', preventDefault: true, stopPropagation: false };
   }
 
   if (key.length === 1 && key >= '0' && key <= '9') {
@@ -547,10 +614,9 @@ export function createPlayerState(options = {}) {
     segmentAutoPaused: false,
     segmentNextReady: false,
 
-    controlsVisible: true,
-    hasFocusWithin: false,
-    isScrubbing: false,
-    idleTimerActive: false,
+    controlsState: CONTROLS_STATE.PINNED,
+    pointerState: POINTER_STATE.UNKNOWN,
+    controlsHolds: [],
 
     seekToken: 0,
     pendingSeek: null,
@@ -581,13 +647,42 @@ function applySeekTransition(state, targetSec, effects) {
   return nextState;
 }
 
-function updateControlsTimer(nextState, effects) {
-  if (canAutoHideControls(nextState)) {
-    effects.push({ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS });
-    return { ...nextState, controlsVisible: true, idleTimerActive: true };
+function addControlsHold(holds, hold) {
+  return holds.includes(hold) ? holds : [...holds, hold];
+}
+
+function removeControlsHold(holds, hold) {
+  return holds.includes(hold) ? holds.filter((h) => h !== hold) : holds;
+}
+
+// Single authoritative FSM transition for controlsState (`pinned` | `armed` | `hidden`).
+// Timer effects are derived strictly from state entry/exit so state and timer can never diverge.
+function transitionControls(nextState, prevControlsState, event, effects) {
+  const unlocked = canAutoHideControls(nextState);
+  let target;
+
+  if (!unlocked) {
+    target = CONTROLS_STATE.PINNED;
+  } else if (event === 'leave' || event === 'timeout') {
+    target = CONTROLS_STATE.HIDDEN;
+  } else if (event === 'activity') {
+    target = CONTROLS_STATE.ARMED;
+  } else if (
+    prevControlsState === CONTROLS_STATE.HIDDEN ||
+    nextState.pointerState === POINTER_STATE.OUTSIDE
+  ) {
+    target = CONTROLS_STATE.HIDDEN;
+  } else {
+    target = CONTROLS_STATE.ARMED;
   }
-  effects.push({ type: 'cancel_idle_hide' });
-  return { ...nextState, controlsVisible: true, idleTimerActive: false };
+
+  if (target === CONTROLS_STATE.ARMED && (prevControlsState !== CONTROLS_STATE.ARMED || event === 'activity')) {
+    effects.push({ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS });
+  } else if (prevControlsState === CONTROLS_STATE.ARMED && target !== CONTROLS_STATE.ARMED && event !== 'timeout') {
+    effects.push({ type: 'cancel_idle_hide' });
+  }
+
+  return target === nextState.controlsState ? nextState : { ...nextState, controlsState: target };
 }
 
 export function reducePlayerState(state, action) {
@@ -619,8 +714,12 @@ export function reducePlayerState(state, action) {
 
     case 'AUTOPLAY_RESOLVED': {
       const playbackState = state.policyMuted ? 'playing_muted_fallback' : 'playing';
-      let nextState = { ...state, playbackState };
-      nextState = updateControlsTimer(nextState, effects);
+      const nextState = transitionControls(
+        { ...state, playbackState },
+        state.controlsState,
+        'sync',
+        effects,
+      );
       return { state: nextState, effects };
     }
 
@@ -643,13 +742,15 @@ export function reducePlayerState(state, action) {
         effects.push({ type: 'retry_autoplay_muted' });
         return { state: nextState, effects };
       }
-      const nextState = {
-        ...state,
-        playbackState: isPlayingState(state) ? state.playbackState : 'paused',
-        controlsVisible: true,
-        idleTimerActive: false,
-      };
-      effects.push({ type: 'cancel_idle_hide' });
+      const nextState = transitionControls(
+        {
+          ...state,
+          playbackState: isPlayingState(state) ? state.playbackState : 'paused',
+        },
+        state.controlsState,
+        'sync',
+        effects,
+      );
       return { state: nextState, effects };
     }
 
@@ -687,12 +788,20 @@ export function reducePlayerState(state, action) {
           ? reducePlayerState(state, { type: 'NEXT_SEGMENT' })
           : reducePlayerState(state, { type: 'EXIT_SEGMENT_FOCUS', currentTimeSec: curSec });
         const nextEffects = transitioned.effects.slice();
-        let nextState = { ...transitioned.state, playbackState };
-        nextState = updateControlsTimer(nextState, nextEffects);
+        const nextState = transitionControls(
+          { ...transitioned.state, playbackState },
+          transitioned.state.controlsState,
+          'sync',
+          nextEffects,
+        );
         return { state: nextState, effects: nextEffects };
       }
-      let nextState = { ...state, playbackState };
-      nextState = updateControlsTimer(nextState, effects);
+      const nextState = transitionControls(
+        { ...state, playbackState },
+        state.controlsState,
+        'sync',
+        effects,
+      );
       return { state: nextState, effects };
     }
 
@@ -701,29 +810,23 @@ export function reducePlayerState(state, action) {
         state.playbackState === 'ended' || state.playbackState === 'error'
           ? state.playbackState
           : 'paused';
-      effects.push({ type: 'cancel_idle_hide' });
-      return {
-        state: {
-          ...state,
-          playbackState,
-          controlsVisible: true,
-          idleTimerActive: false,
-        },
+      const nextState = transitionControls(
+        { ...state, playbackState },
+        state.controlsState,
+        'sync',
         effects,
-      };
+      );
+      return { state: nextState, effects };
     }
 
     case 'VIDEO_ENDED': {
-      effects.push({ type: 'cancel_idle_hide' });
-      return {
-        state: {
-          ...state,
-          playbackState: 'ended',
-          controlsVisible: true,
-          idleTimerActive: false,
-        },
+      const nextState = transitionControls(
+        { ...state, playbackState: 'ended' },
+        state.controlsState,
+        'sync',
         effects,
-      };
+      );
+      return { state: nextState, effects };
     }
 
     case 'VIDEO_ERROR': {
@@ -731,16 +834,13 @@ export function reducePlayerState(state, action) {
       const fatal = Boolean(action.fatal);
       effects.push({ type: 'show_status', message, persist: fatal });
       if (fatal) {
-        effects.push({ type: 'cancel_idle_hide' });
-        return {
-          state: {
-            ...state,
-            playbackState: 'error',
-            controlsVisible: true,
-            idleTimerActive: false,
-          },
+        const nextState = transitionControls(
+          { ...state, playbackState: 'error' },
+          state.controlsState,
+          'sync',
           effects,
-        };
+        );
+        return { state: nextState, effects };
       }
       return { state, effects };
     }
@@ -936,7 +1036,7 @@ export function reducePlayerState(state, action) {
       }
 
       if (isZoomedState(nextState)) {
-        if (!paused && !nextState.isScrubbing && curSec >= nextState.zoomEndSec) {
+        if (!paused && !isScrubbingState(nextState) && curSec >= nextState.zoomEndSec) {
           if (!nextState.segmentAutoPaused) {
             const hasNext =
               nextState.activeLinkIndex >= 0 && nextState.activeLinkIndex < nextState.links.length - 1;
@@ -946,9 +1046,7 @@ export function reducePlayerState(state, action) {
             nextState.segmentAutoPaused = true;
             nextState.segmentNextReady = hasNext;
             nextState.playbackState = 'paused';
-            nextState.controlsVisible = true;
-            nextState.idleTimerActive = false;
-            effects.push({ type: 'cancel_idle_hide' });
+            nextState = transitionControls(nextState, state.controlsState, 'sync', effects);
             effects.push({ type: 'pause_video' });
             effects.push({
               type: 'show_status',
@@ -1112,65 +1210,100 @@ export function reducePlayerState(state, action) {
     }
 
     case 'POINTER_ACTIVITY': {
-      const nextState = updateControlsTimer(state, effects);
+      const pointerState =
+        action.pointerType === 'touch' ? state.pointerState : POINTER_STATE.INSIDE;
+      const nextState = transitionControls(
+        { ...state, pointerState },
+        state.controlsState,
+        'activity',
+        effects,
+      );
+      return { state: nextState, effects };
+    }
+
+    case 'POINTER_LEAVE': {
+      const nextState = transitionControls(
+        { ...state, pointerState: POINTER_STATE.OUTSIDE },
+        state.controlsState,
+        'leave',
+        effects,
+      );
       return { state: nextState, effects };
     }
 
     case 'CONTROLS_FOCUS_IN': {
-      effects.push({ type: 'cancel_idle_hide' });
-      return {
-        state: {
-          ...state,
-          hasFocusWithin: true,
-          controlsVisible: true,
-          idleTimerActive: false,
-        },
+      const controlsHolds = addControlsHold(state.controlsHolds, CONTROLS_HOLD.FOCUS);
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
         effects,
-      };
+      );
+      return { state: nextState, effects };
     }
 
     case 'CONTROLS_FOCUS_OUT': {
-      const base = { ...state, hasFocusWithin: false };
-      if (canAutoHideControls(base)) {
-        effects.push({ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS });
-        return { state: { ...base, idleTimerActive: true }, effects };
-      }
-      return { state: base, effects };
+      const controlsHolds = removeControlsHold(state.controlsHolds, CONTROLS_HOLD.FOCUS);
+      if (controlsHolds === state.controlsHolds) return { state, effects };
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
+        effects,
+      );
+      return { state: nextState, effects };
     }
 
     case 'SCRUB_START': {
-      effects.push({ type: 'cancel_idle_hide' });
-      return {
-        state: {
-          ...state,
-          isScrubbing: true,
-          controlsVisible: true,
-          idleTimerActive: false,
-        },
+      const controlsHolds = addControlsHold(state.controlsHolds, CONTROLS_HOLD.SCRUB);
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
         effects,
-      };
+      );
+      return { state: nextState, effects };
     }
 
     case 'SCRUB_END': {
-      const base = { ...state, isScrubbing: false };
-      if (canAutoHideControls(base)) {
-        effects.push({ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS });
-        return { state: { ...base, idleTimerActive: true }, effects };
-      }
-      return { state: base, effects };
+      const controlsHolds = removeControlsHold(state.controlsHolds, CONTROLS_HOLD.SCRUB);
+      if (controlsHolds === state.controlsHolds) return { state, effects };
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
+        effects,
+      );
+      return { state: nextState, effects };
+    }
+
+    case 'CONTROLS_MENU_OPEN': {
+      const controlsHolds = addControlsHold(state.controlsHolds, CONTROLS_HOLD.MENU);
+      if (controlsHolds === state.controlsHolds) return { state, effects };
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
+        effects,
+      );
+      return { state: nextState, effects };
+    }
+
+    case 'CONTROLS_MENU_CLOSE': {
+      const controlsHolds = removeControlsHold(state.controlsHolds, CONTROLS_HOLD.MENU);
+      if (controlsHolds === state.controlsHolds) return { state, effects };
+      const nextState = transitionControls(
+        { ...state, controlsHolds },
+        state.controlsState,
+        'sync',
+        effects,
+      );
+      return { state: nextState, effects };
     }
 
     case 'IDLE_TIMEOUT': {
-      if (canAutoHideControls(state)) {
-        return {
-          state: { ...state, controlsVisible: false, idleTimerActive: false },
-          effects,
-        };
-      }
-      return {
-        state: { ...state, controlsVisible: true, idleTimerActive: false },
-        effects,
-      };
+      const nextState = transitionControls(state, state.controlsState, 'timeout', effects);
+      return { state: nextState, effects };
     }
 
     default:
@@ -1200,14 +1333,23 @@ export const VodPlayerCore = Object.freeze({
   IDLE_HIDE_DELAY_MS,
   LIVE_EDGE_THRESHOLD_SEC,
   NATIVE_SEEK_DEDUP_TOLERANCE_SEC,
+  CONTROLS_STATE,
+  POINTER_STATE,
+  CONTROLS_HOLD,
   TEXT_INPUT_TYPES,
   formatTime,
   formatDeepLinkTime,
+  formatBitrate,
+  computeForwardBufferSec,
   parseDeepLinkSeconds,
   computeZoomBounds,
   isZoomedState,
   isAtSegmentEnd,
   isPlayingState,
+  isScrubbingState,
+  hasControlsFocus,
+  hasControlsMenuOpen,
+  isControlsVisible,
   canAutoHideControls,
   computeInitialSeekTarget,
   clampSeekTarget,
@@ -1221,6 +1363,7 @@ export const VodPlayerCore = Object.freeze({
   isRangeInputTarget,
   isFormSpaceTarget,
   isScrubSliderTarget,
+  isMenuItemTarget,
   shouldBlurAfterPointerInteraction,
   describeKeyEvent,
   resolveKeyAction,
