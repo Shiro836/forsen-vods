@@ -511,7 +511,10 @@ def run_single_vod(
             scp_file(binary_path, host, port, "/tmp/forsen-vods", timeout_s=240)
             scp_file(job_path, host, port, "/tmp/job.json", timeout_s=60)
 
-            remote_script = f"""set -euo pipefail
+            remote_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+exec </dev/null >/workspace/worker.log 2>&1
+trap 'echo $? > /workspace/worker.rc' EXIT
 mkdir -p /workspace/work /workspace/bin
 mv /tmp/forsen-vods /workspace/bin/forsen-vods
 chmod +x /workspace/bin/forsen-vods
@@ -533,10 +536,7 @@ timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode
   --work-dir /workspace/work \\
   --download-concurrency {args.download_concurrency} \\
   --ffmpeg /workspace/bin/ffmpeg \\
-  --ffprobe /workspace/bin/ffprobe </dev/null
-rc=$?
-echo "$rc" > /workspace/worker.rc
-exit "$rc"
+  --ffprobe /workspace/bin/ffprobe
 """
             log_file = log_dir / f"vod_{vod_id}_inst_{inst_id}.log"
             script_local = log_dir / f"run_{vod_id}_inst_{inst_id}.sh"
@@ -549,11 +549,12 @@ exit "$rc"
                 ssh_base_cmd(host, port) + [
                     "mkdir -p /workspace && mv /tmp/run.sh /workspace/run.sh && chmod +x /workspace/run.sh && "
                     "rm -f /workspace/worker.rc /workspace/worker.log && test -s /workspace/run.sh && "
-                    "nohup setsid bash -c 'bash /workspace/run.sh > /workspace/worker.log 2>&1; echo $? > /workspace/worker.rc' </dev/null >/dev/null 2>&1 & "
-                    "sleep 1 && echo LAUNCHED"
+                    "systemctl reset-failed vodworker 2>/dev/null || true; "
+                    "systemd-run --unit=vodworker --no-block -p StandardOutput=file:/workspace/worker.log -p StandardError=file:/workspace/worker.log /workspace/run.sh && "
+                    "echo LAUNCHED"
                 ],
                 capture_output=True,
-                timeout=60,
+                timeout=30,
                 text=True,
             )
             if launch.returncode != 0 or "LAUNCHED" not in launch.stdout:
