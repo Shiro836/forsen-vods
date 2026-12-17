@@ -259,7 +259,21 @@ def search_offers(
         query += " vms_enabled=true cpu_arch=amd64"
     if not include_unverified:
         query += " verified=true"
-    res = run_cmd([vastai, "search", "offers", query, "-o", "dph+", "--limit", "500", "--raw"], timeout=30)
+    res = None
+    last_err: Exception | None = None
+    for _ in range(5):
+        try:
+            r = run_cmd([vastai, "search", "offers", query, "-o", "dph+", "--limit", "500", "--raw"], timeout=45, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                res = r
+                break
+            last_err = RuntimeError(f"vastai search rc={r.returncode}: {r.stderr.strip()}")
+        except Exception as exc:
+            last_err = exc
+        time.sleep(10)
+    if res is None:
+        log(f"warn: search_offers failed after 5 retries: {last_err}")
+        return []
     rows = json.loads(res.stdout)
     filtered: list[dict[str, Any]] = []
     for r in rows:
@@ -513,21 +527,74 @@ timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode
   --download-concurrency {args.download_concurrency} \\
   --ffmpeg /workspace/bin/ffmpeg \\
   --ffprobe /workspace/bin/ffprobe </dev/null
+rc=$?
+echo "$rc" > /workspace/worker.rc
+exit "$rc"
 """
             log_file = log_dir / f"vod_{vod_id}_inst_{inst_id}.log"
-            log(f"VOD {vod_id}: running remote-transcode on {inst_id} (log: {log_file})")
-            with log_file.open("w", encoding="utf-8") as lf:
-                proc = subprocess.run(
-                    ssh_base_cmd(host, port) + ["mkdir -p /workspace && cat > /workspace/run.sh && chmod +x /workspace/run.sh && bash /workspace/run.sh </dev/null"],
-                    input=remote_script,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    timeout=args.timeout + 300,
+            log(f"VOD {vod_id}: launching detached remote-transcode on {inst_id} (log: {log_file})")
+            launch = subprocess.run(
+                ssh_base_cmd(host, port) + [
+                    "mkdir -p /workspace && rm -f /workspace/worker.rc && cat > /workspace/run.sh && chmod +x /workspace/run.sh && "
+                    "setsid bash -c 'bash /workspace/run.sh > /workspace/worker.log 2>&1; echo $? > /workspace/worker.rc' </dev/null >/dev/null 2>&1 &"
+                ],
+                input=remote_script,
+                capture_output=True,
+                timeout=60,
+                text=True,
+            )
+            if launch.returncode != 0:
+                raise RuntimeError(f"launch failed (rc={launch.returncode}): {launch.stderr.strip()}")
+
+            poll_deadline = time.monotonic() + args.timeout + 300
+            unreachable_since: float | None = None
+            worker_rc: int | None = None
+            while time.monotonic() < poll_deadline and not _stop_event.is_set():
+                time.sleep(30)
+                try:
+                    chk = subprocess.run(
+                        ssh_base_cmd(host, port) + [
+                            "if [ -f /workspace/worker.rc ]; then echo RC=$(cat /workspace/worker.rc); "
+                            "elif pgrep -f '[r]un.sh|[r]emote-transcode' >/dev/null; then echo RUNNING; "
+                            "else echo RC=137; fi"
+                        ],
+                        capture_output=True,
+                        timeout=15,
+                        text=True,
+                    )
+                except subprocess.TimeoutExpired:
+                    chk = None
+                if chk is None or chk.returncode == 255:
+                    if unreachable_since is None:
+                        unreachable_since = time.monotonic()
+                        log(f"VOD {vod_id}: transient SSH drop on {inst_id}; worker keeps running, will keep polling...")
+                    elif time.monotonic() - unreachable_since > 1200:
+                        raise RuntimeError("SSH_UNREACHABLE: lost SSH contact for >20m")
+                    continue
+                unreachable_since = None
+                out = chk.stdout.strip()
+                if "RC=" in out:
+                    rc_str = out.split("RC=")[-1].strip().splitlines()[0]
+                    worker_rc = int(rc_str) if rc_str.isdigit() else 1
+                    break
+
+            # Pull worker log locally (best effort)
+            try:
+                dl_log = subprocess.run(
+                    ssh_base_cmd(host, port) + ["cat /workspace/worker.log 2>/dev/null || true"],
+                    capture_output=True,
+                    timeout=30,
                     text=True,
                 )
-            if proc.returncode != 0:
-                tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
-                raise RuntimeError(f"exit {proc.returncode}: {' | '.join(tail)}")
+                log_file.write_text(dl_log.stdout, encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+            if worker_rc is None:
+                raise RuntimeError(f"timed out after {args.timeout + 300}s")
+            if worker_rc != 0:
+                tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:] if log_file.exists() else []
+                raise RuntimeError(f"exit {worker_rc}: {' | '.join(tail)}")
 
             log(f"VOD {vod_id}: SUCCESS on instance {inst_id} (machine={mid}, {gpu})")
             return True
@@ -535,7 +602,9 @@ timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode
             reason = str(exc)
             log(f"VOD {vod_id}: FAILED on instance {inst_id} (machine={mid}): {reason}")
             low = reason.lower()
-            if inst_id is not None or not any(k in low for k in ("no_such_ask", "not available", "already rented", "invalid_args")):
+            is_transient_local = "ssh_unreachable" in low or "exit 255" in low
+            is_offer_race = inst_id is None and any(k in low for k in ("no_such_ask", "not available", "already rented", "invalid_args"))
+            if not is_transient_local and not is_offer_race:
                 bad_hosts.record_failure(offer, reason, vod_id)
         finally:
             if inst_id is not None:
