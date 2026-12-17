@@ -60,7 +60,7 @@ func (s *Server) maxBodyMiddleware(next http.Handler) http.Handler {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
 		default:
-			if r.Body != nil {
+			if r.Body != nil && !isRemoteBundleUploadPath(r.URL.Path) {
 				r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 			}
 		}

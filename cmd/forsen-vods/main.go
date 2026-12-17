@@ -29,6 +29,10 @@ func run(args []string) int {
 		return exitOnErr(runMigrate(args[1:]))
 	case "backfill":
 		return exitOnErr(runBackfill(args[1:]))
+	case "prepare-remote":
+		return exitOnErr(runPrepareRemote(args[1:]))
+	case "remote-transcode":
+		return exitOnErr(runRemoteTranscode(args[1:]))
 	case "stitch":
 		return exitOnErr(runStitch(args[1:]))
 	case "extract-links":
@@ -75,6 +79,8 @@ Commands:
   serve            Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
   migrate          Apply pending embedded PostgreSQL migrations and exit
   backfill         Import past Twitch archive VODs (1080p source, chapters, chat replay)
+  prepare-remote   Resolve VOD playlists + chat into signed remote-transcode job manifests
+  remote-transcode Standalone worker: download .ts, encode AV1 + sprites, upload tar bundle
   stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
   extract-links    Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
   import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive

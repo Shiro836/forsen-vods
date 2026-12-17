@@ -219,6 +219,7 @@ func runServe(args []string) error {
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
 	transcodeWorker.SetEventBus(eventBus)
+	bundleImporter := transcode.NewBundleImporter(cfg, store, minioClient, quota, logger)
 	clipSvc := cutter.NewService(cfg, store, minioClient, quota, logger.With("component", "cutter"))
 	clipSvc.SetEventBus(eventBus)
 	clipSvc.RegisterJobHandlers(jobPool)
@@ -255,8 +256,9 @@ func runServe(args []string) error {
 		Quota:       quota,
 		Cutter:      clipSvc,
 		Ingest:      ingestAdapter,
-		Transcode:   transcodeWorker,
-		EventBus:    eventBus,
+		Transcode:      transcodeWorker,
+		BundleImporter: bundleImporter,
+		EventBus:       eventBus,
 		Jobs:        jobSvc,
 		Pipeline:    ingestAdapter,
 		LinkHelper:  linkExtractor,

@@ -16,6 +16,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/transcode"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -38,6 +39,12 @@ type IngestController interface {
 // TranscodeController decouples internal/web from internal/transcode.
 type TranscodeController interface {
 	RunningCount() int
+}
+
+// RemoteBundleImporter validates, uploads, and promotes an AV1 tar bundle from a remote worker.
+// Satisfied directly by *transcode.BundleImporter.
+type RemoteBundleImporter interface {
+	ImportAV1Bundle(ctx context.Context, archiveID uuid.UUID, r io.Reader) (*transcode.BundleImportResult, error)
 }
 
 // JobController decouples internal/web from internal/jobs.
@@ -142,7 +149,8 @@ var (
 	_ ClipController     = (*cutter.Service)(nil)
 	_ JobController      = (*jobs.Service)(nil)
 	_ LinkHelper         = (*links.Extractor)(nil)
-	_ TwitchUserResolver = (*twitch.HelixClient)(nil)
+	_ TwitchUserResolver   = (*twitch.HelixClient)(nil)
+	_ RemoteBundleImporter = (*transcode.BundleImporter)(nil)
 )
 
 // Deps holds all dependencies for constructing a web.Server cleanly in one call.
@@ -153,8 +161,9 @@ type Deps struct {
 	Quota       ScratchQuota
 	Cutter      ClipController
 	Ingest      IngestController
-	Transcode   TranscodeController
-	EventBus    *events.Bus
+	Transcode      TranscodeController
+	BundleImporter RemoteBundleImporter
+	EventBus       *events.Bus
 	Jobs        JobController
 	Pipeline    PipelineController
 	LinkHelper  LinkHelper

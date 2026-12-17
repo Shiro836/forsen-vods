@@ -181,6 +181,8 @@ func NormalizeRoute(path string) string {
 		return "/admin/transcode/{id}"
 	case strings.HasPrefix(path, "/api/batches/"):
 		return "/api/batches/{id}"
+	case strings.HasPrefix(path, "/api/internal/archives/") && strings.HasSuffix(path, "/av1-bundle"):
+		return "/api/internal/archives/{id}/av1-bundle"
 	default:
 		return "/other"
 	}

@@ -32,8 +32,9 @@ type Server struct {
 	quota       ScratchQuota
 	cutter      ClipController
 	ingest      IngestController
-	transcode   TranscodeController
-	eventBus    *events.Bus
+	transcode      TranscodeController
+	bundleImporter RemoteBundleImporter
+	eventBus       *events.Bus
 	jobs        JobController
 	pipeline    PipelineController
 	linkHelper  LinkHelper
@@ -48,8 +49,9 @@ type Server struct {
 
 	clipLimiter *slidingWindowLimiter
 	sseLimiter  *sseConnLimiter
-	thumbSem    chan struct{}
-	fullVODSem  chan struct{}
+	thumbSem        chan struct{}
+	fullVODSem      chan struct{}
+	bundleUploadSem chan struct{}
 
 	healthCacheTTL time.Duration
 	healthMu       sync.Mutex
@@ -87,6 +89,9 @@ func NewServer(deps Deps) (*Server, error) {
 	if isTypedNil(deps.Transcode) {
 		deps.Transcode = noopTranscodeController{}
 	}
+	if isTypedNil(deps.BundleImporter) {
+		deps.BundleImporter = nil
+	}
 	if isTypedNil(deps.Jobs) {
 		deps.Jobs = nil
 	}
@@ -117,8 +122,9 @@ func NewServer(deps Deps) (*Server, error) {
 		quota:          deps.Quota,
 		cutter:         deps.Cutter,
 		ingest:         deps.Ingest,
-		transcode:      deps.Transcode,
-		eventBus:       deps.EventBus,
+		transcode:       deps.Transcode,
+		bundleImporter:  deps.BundleImporter,
+		eventBus:        deps.EventBus,
 		jobs:           deps.Jobs,
 		pipeline:       deps.Pipeline,
 		linkHelper:     deps.LinkHelper,
@@ -129,8 +135,9 @@ func NewServer(deps Deps) (*Server, error) {
 		assetVersion:   assetVersion,
 		clipLimiter:    newSlidingWindowLimiter(clipRateLimitMax, clipRateLimitWindow),
 		sseLimiter:     newSSEConnLimiter(defaultSSEGlobalLimit, defaultSSEUserLimit, defaultSSEIPLimit),
-		thumbSem:       make(chan struct{}, maxThumbCaptures),
-		fullVODSem:     make(chan struct{}, maxFullVODDownloads),
+		thumbSem:        make(chan struct{}, maxThumbCaptures),
+		fullVODSem:      make(chan struct{}, maxFullVODDownloads),
+		bundleUploadSem: make(chan struct{}, maxRemoteBundleUploads),
 		healthCacheTTL: defaultHealthCacheTTL,
 	}
 	s.cspHeader = s.buildCSPHeader()
@@ -157,6 +164,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("POST /api/internal/archives/{id}/av1-bundle", s.handleUploadAV1Bundle)
 
 	// Public viewing pages (optionalUser hydrates .User if logged in; zero login wall)
 	mux.Handle("GET /{$}", s.optionalUser(http.HandlerFunc(s.handleIndex)))
