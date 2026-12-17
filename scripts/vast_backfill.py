@@ -504,21 +504,21 @@ if [ ! -x /workspace/bin/ffmpeg ]; then
   chmod +x /workspace/bin/ffmpeg /workspace/bin/ffprobe
 fi
 export CUDA_VISIBLE_DEVICES=0
-/workspace/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=black:s=640x360:r=30:d=0.5 -c:v libx264 -preset ultrafast -f mpegts /tmp/probe.ts \\
-  && /workspace/bin/ffmpeg -hide_banner -loglevel error -y -hwaccel cuda -hwaccel_output_format cuda -i /tmp/probe.ts -vf scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv -c:v av1_nvenc -preset p5 -f null - \\
+/workspace/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i color=c=black:s=640x360:r=30:d=0.5 -c:v libx264 -preset ultrafast -f mpegts /tmp/probe.ts </dev/null \\
+  && /workspace/bin/ffmpeg -nostdin -hide_banner -loglevel error -y -hwaccel cuda -hwaccel_output_format cuda -i /tmp/probe.ts -vf scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv -c:v av1_nvenc -preset p5 -f null - </dev/null \\
   && rm -f /tmp/probe.ts && echo "NVENC_PROBE_OK" || {{ rm -f /tmp/probe.ts; echo "ERR: av1_nvenc/cuvid probe failed"; exit 42; }}
 timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode \\
   --job /workspace/job.json \\
   --work-dir /workspace/work \\
   --download-concurrency {args.download_concurrency} \\
   --ffmpeg /workspace/bin/ffmpeg \\
-  --ffprobe /workspace/bin/ffprobe
+  --ffprobe /workspace/bin/ffprobe </dev/null
 """
             log_file = log_dir / f"vod_{vod_id}_inst_{inst_id}.log"
             log(f"VOD {vod_id}: running remote-transcode on {inst_id} (log: {log_file})")
             with log_file.open("w", encoding="utf-8") as lf:
                 proc = subprocess.run(
-                    ssh_base_cmd(host, port) + ["bash -s"],
+                    ssh_base_cmd(host, port) + ["mkdir -p /workspace && cat > /workspace/run.sh && chmod +x /workspace/run.sh && bash /workspace/run.sh </dev/null"],
                     input=remote_script,
                     stdout=lf,
                     stderr=subprocess.STDOUT,
