@@ -25,6 +25,7 @@ export function createHlsController({
   onDurationUpdated,
 }) {
   let hls = null;
+  let currentUrl = cfg.hlsUrl || '';
   let mediaRecoveryCooldown = 0;
   let engineName = 'HLS';
   let lastFragSn = null;
@@ -49,12 +50,22 @@ export function createHlsController({
 
   video.addEventListener('error', handleNativeVideoError);
 
-  function loadSource(hlsUrl, startPosition = -1) {
+  function loadSource(hlsUrl, startPosition = -1, { isRestore = false, autoPlay = true } = {}) {
     destroy();
     if (!hlsUrl) {
       dispatchAction({ type: 'VIDEO_ERROR', message: 'Stream playlist is not ready yet.', fatal: true });
       return;
     }
+    currentUrl = hlsUrl;
+
+    const readyAction = () =>
+      isRestore
+        ? {
+            type: 'MEDIA_RESTORED',
+            autoPlay,
+            seconds: Number.isFinite(startPosition) && startPosition >= 0 ? startPosition : null,
+          }
+        : { type: 'MEDIA_READY' };
 
     dispatchAction({ type: 'LOAD_START' });
 
@@ -81,7 +92,7 @@ export function createHlsController({
       hls.attachMedia(video);
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-        dispatchAction({ type: 'MEDIA_READY' });
+        dispatchAction(readyAction());
       });
 
       hls.on(window.Hls.Events.FRAG_LOADED, (_evt, data) => {
@@ -135,7 +146,7 @@ export function createHlsController({
       video.addEventListener(
         'loadedmetadata',
         () => {
-          dispatchAction({ type: 'MEDIA_READY' });
+          dispatchAction(readyAction());
         },
         { once: true },
       );
@@ -188,6 +199,10 @@ export function createHlsController({
     };
   }
 
+  function restore(startPosition = -1, { autoPlay = true } = {}) {
+    loadSource(currentUrl || cfg.hlsUrl, startPosition, { isRestore: true, autoPlay });
+  }
+
   function destroy() {
     if (hls) {
       try {
@@ -205,6 +220,7 @@ export function createHlsController({
     getLiveSyncPosition,
     getStats,
     reloadOfflineManifest,
+    restore,
     destroy,
   };
 }

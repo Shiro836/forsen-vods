@@ -712,6 +712,31 @@ export function reducePlayerState(state, action) {
       return { state: nextState, effects };
     }
 
+    case 'MEDIA_RESTORED': {
+      const targetSec =
+        action.seconds !== undefined && action.seconds !== null && Number.isFinite(action.seconds) && action.seconds >= 0
+          ? clampSeekTarget(state, action.seconds)
+          : null;
+      if (action.autoPlay) {
+        let nextState = { ...state };
+        if (targetSec !== null) {
+          nextState = applySeekTransition(nextState, targetSec, effects);
+        }
+        effects.push({ type: 'attempt_autoplay' });
+        return { state: nextState, effects };
+      }
+      let nextState = transitionControls(
+        { ...state, playbackState: 'paused' },
+        state.controlsState,
+        'sync',
+        effects,
+      );
+      if (targetSec !== null) {
+        nextState = applySeekTransition(nextState, targetSec, effects);
+      }
+      return { state: nextState, effects };
+    }
+
     case 'AUTOPLAY_RESOLVED': {
       const playbackState = state.policyMuted ? 'playing_muted_fallback' : 'playing';
       const nextState = transitionControls(

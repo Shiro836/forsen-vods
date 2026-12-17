@@ -474,13 +474,37 @@ function initPlayer(core) {
     }
   });
 
-  // Persist resume position and tear down HLS/stats cleanly on pagehide.
-  window.addEventListener('pagehide', () => {
-    if (!controller.getState().isLive) {
-      saveResumePosition(cfg.archiveId, video.currentTime, getDurationSec());
+  // Persist resume position, tear down cleanly on pagehide, and restore HLS on bfcache pageshow.
+  let bfcacheSnapshot = null;
+
+  window.addEventListener('pagehide', (evt) => {
+    const state = controller.getState();
+    const curSec = Number.isFinite(video.currentTime) && video.currentTime > 0
+      ? video.currentTime
+      : state.currentTimeSec;
+    if (!state.isLive) {
+      saveResumePosition(cfg.archiveId, curSec, getDurationSec());
     }
+    bfcacheSnapshot = evt.persisted
+      ? {
+          timeSec: state.isLive && state.atLiveEdge ? -1 : curSec,
+          autoPlay: !video.paused && !video.ended,
+          statsWasOpen: Boolean(statsCtrl?.isOpen()),
+        }
+      : null;
+    video.pause();
     statsCtrl?.destroy();
     hlsCtrl.destroy();
+  });
+
+  window.addEventListener('pageshow', (evt) => {
+    if (!evt.persisted || !bfcacheSnapshot) return;
+    const snap = bfcacheSnapshot;
+    bfcacheSnapshot = null;
+    hlsCtrl.restore(snap.timeSec, { autoPlay: snap.autoPlay });
+    if (snap.statsWasOpen) {
+      statsCtrl?.setOpen(true);
+    }
   });
 }
 

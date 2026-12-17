@@ -306,6 +306,25 @@ describe('Autoplay Lifecycle State Machine', () => {
     assert.equal(ctrl.getState().playbackState, 'error');
     assert.equal(err.effects[0].persist, true);
   });
+
+  it('restores playback or paused video frame cleanly after bfcache pageshow via MEDIA_RESTORED', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'LOAD_START' });
+    ctrl.dispatch({ type: 'MEDIA_READY' });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+
+    // Playing restore: seeks to saved timestamp and triggers autoplay even though appliedInitialSeek is already true.
+    const restoredPlay = ctrl.dispatch({ type: 'MEDIA_RESTORED', autoPlay: true, seconds: 1234 });
+    assert.equal(restoredPlay.effects.some((e) => e.type === 'seek_video' && e.seconds === 1234), true);
+    assert.equal(restoredPlay.effects.some((e) => e.type === 'attempt_autoplay'), true);
+
+    // Paused restore: stays paused, pins controls, and seeks so browser paints the paused frame instead of black.
+    const restoredPaused = ctrl.dispatch({ type: 'MEDIA_RESTORED', autoPlay: false, seconds: 1234 });
+    assert.equal(ctrl.getState().playbackState, 'paused');
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.equal(restoredPaused.effects.some((e) => e.type === 'seek_video' && e.seconds === 1234), true);
+    assert.equal(restoredPaused.effects.some((e) => e.type === 'attempt_autoplay'), false);
+  });
 });
 
 describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusions)', () => {

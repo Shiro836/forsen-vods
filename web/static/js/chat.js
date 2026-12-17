@@ -548,7 +548,25 @@ function initChat(core) {
   }
 
   window.addEventListener('pagehide', cleanup);
-  window.addEventListener('beforeunload', cleanup);
+  window.addEventListener('pageshow', (evt) => {
+    if (!evt.persisted) return;
+    activeAbort = new AbortController();
+    chunkRetryAfter.clear();
+    if (window.__bajSseSource) {
+      bindSharedSseSource(window.__bajSseSource);
+    }
+    syncPlayheadFromVideo();
+    if (isLive) {
+      if (video && !video.paused && !video.ended) {
+        startLiveTicker();
+      }
+      if (!manifestIntervalId) {
+        manifestIntervalId = window.setInterval(refreshManifest, 15000);
+      }
+      refreshManifest();
+    }
+    scheduleRender();
+  });
 
   activeAbort = new AbortController();
   syncPlayheadFromVideo();
