@@ -37,8 +37,9 @@ from typing import Any
 
 DEFAULT_BAD_HOSTS = Path.home() / ".config" / "forsen-vods" / "vast_bad_hosts.json"
 DEFAULT_LOG_DIR = Path("/tmp/vast_backfill_logs")
-DEFAULT_IMAGE = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
-FFMPEG_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+DEFAULT_IMAGE = "nvidia/cuda:12.8.1-runtime-ubuntu24.04"
+DEFAULT_VM_TEMPLATE = "2c18cabd8f2f0525c2ff8446f5d4e063"  # Official Vast.ai Ubuntu 22.04 KVM VM
+FFMPEG_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"
 
 AV1_GPUS = [
     "RTX_4060", "RTX_4060_Ti", "RTX_4070", "RTX_4070S",
@@ -245,6 +246,7 @@ def search_offers(
     claimed_offers: set[int],
     max_cost_per_vod: float,
     include_unverified: bool,
+    use_vm: bool = True,
     duration_hours: float = 6.0,
 ) -> list[dict[str, Any]]:
     gpu_list = ",".join(AV1_GPUS)
@@ -253,6 +255,8 @@ def search_offers(
         f"inet_down>={min_bw_mbps} inet_up>={min_bw_mbps} "
         f"disk_space>={disk_gb} rentable=true"
     )
+    if use_vm:
+        query += " vms_enabled=true cpu_arch=amd64"
     if not include_unverified:
         query += " verified=true"
     res = run_cmd([vastai, "search", "offers", query, "-o", "dph+", "--limit", "500", "--raw"], timeout=30)
@@ -285,12 +289,22 @@ def search_offers(
 
 
 def destroy_instance(vastai: str, inst_id: int) -> None:
-    try:
-        run_cmd([vastai, "destroy", "instance", str(inst_id)], timeout=30, check=False)
-        log(f"destroyed instance {inst_id}")
-    finally:
-        with _active_lock:
-            _active_instances.discard(inst_id)
+    destroyed = False
+    for attempt in range(1, 6):
+        try:
+            res = run_cmd([vastai, "destroy", "instance", "-y", str(inst_id), "--raw"], timeout=30, check=False)
+            if res.returncode == 0:
+                log(f"destroyed instance {inst_id}")
+                destroyed = True
+                break
+            log(f"warn: destroy instance {inst_id} attempt {attempt}/5 failed (rc={res.returncode}): {res.stderr.strip()}")
+        except Exception as exc:
+            log(f"warn: destroy instance {inst_id} attempt {attempt}/5 error: {exc}")
+        time.sleep(5)
+    if not destroyed:
+        log(f"ERROR: failed to destroy instance {inst_id} after 5 attempts — run: vastai destroy instance {inst_id}")
+    with _active_lock:
+        _active_instances.discard(inst_id)
 
 
 def destroy_all_active(vastai: str) -> None:
@@ -300,16 +314,26 @@ def destroy_all_active(vastai: str) -> None:
         destroy_instance(vastai, iid)
 
 
-def create_instance(vastai: str, offer_id: int, disk_gb: int, image: str, label: str) -> int:
-    cmd = [
-        vastai, "create", "instance", str(offer_id),
-        "--image", image,
-        "--disk", str(disk_gb),
-        "--ssh", "--direct",
-        "--env", "-e NVIDIA_DRIVER_CAPABILITIES=all",
-        "--label", label,
-        "--raw",
-    ]
+def create_instance(vastai: str, offer_id: int, disk_gb: int, image: str, label: str, *, use_vm: bool = True, vm_template: str = DEFAULT_VM_TEMPLATE) -> int:
+    if use_vm:
+        cmd = [
+            vastai, "create", "instance", str(offer_id),
+            "--template_hash", vm_template,
+            "--disk", str(disk_gb),
+            "--ssh", "--direct", "--cancel-unavail",
+            "--label", label,
+            "--raw",
+        ]
+    else:
+        cmd = [
+            vastai, "create", "instance", str(offer_id),
+            "--image", image,
+            "--disk", str(disk_gb),
+            "--ssh", "--direct", "--cancel-unavail",
+            "--env=-e NVIDIA_DRIVER_CAPABILITIES=all",
+            "--label", label,
+            "--raw",
+        ]
     res = run_cmd(cmd, timeout=45)
     data = json.loads(res.stdout)
     inst_id = int(data["new_contract"])
@@ -325,16 +349,27 @@ def wait_for_ssh(vastai: str, inst_id: int, timeout_s: int = 300) -> tuple[str, 
         if res.returncode == 0 and res.stdout.strip():
             info = json.loads(res.stdout)
             status = str(info.get("actual_status", info.get("cur_state", "")))
-            ssh_host = str(info.get("ssh_host") or "")
-            ssh_port = int(info.get("ssh_port") or 0)
-            if status == "running" and ssh_host and ssh_port > 0:
-                probe = run_cmd(
-                    ssh_base_cmd(ssh_host, ssh_port) + ["echo ok"],
-                    timeout=15,
-                    check=False,
-                )
-                if probe.returncode == 0 and "ok" in probe.stdout:
-                    return ssh_host, ssh_port
+            if status == "running":
+                candidates: list[tuple[str, int]] = []
+                pub_ip = str(info.get("public_ipaddr") or "").strip()
+                ports = info.get("ports") or {}
+                tcp22 = ports.get("22/tcp") if isinstance(ports, dict) else None
+                if pub_ip and isinstance(tcp22, list) and tcp22:
+                    hp = int(tcp22[0].get("HostPort") or 0)
+                    if hp > 0:
+                        candidates.append((pub_ip, hp))
+                ssh_host = str(info.get("ssh_host") or "").strip()
+                ssh_port = int(info.get("ssh_port") or 0)
+                if ssh_host and ssh_port > 0:
+                    candidates.append((ssh_host, ssh_port))
+                for host, port in candidates:
+                    probe = run_cmd(
+                        ssh_base_cmd(host, port) + ["echo ok"],
+                        timeout=10,
+                        check=False,
+                    )
+                    if probe.returncode == 0 and "ok" in probe.stdout:
+                        return host, port
         time.sleep(5)
     raise RuntimeError(f"SSH not ready within {timeout_s}s")
 
@@ -408,7 +443,8 @@ def run_single_vod(
     job = json.loads(job_path.read_text(encoding="utf-8"))
     vod_id = str(job["twitch_vod_id"])
     dur_h = max(float(job.get("duration_ms", 0)) / 3_600_000.0, 0.5)
-    needed_disk = max(args.disk, int(dur_h * 9.5) + 15)
+    os_overhead = 35 if args.vm else 15
+    needed_disk = max(args.disk, int(dur_h * 9.5) + os_overhead)
 
     for attempt in range(1, args.max_retries + 1):
         if _stop_event.is_set():
@@ -424,6 +460,7 @@ def run_single_vod(
                 claimed_offers=claimed_offers,
                 max_cost_per_vod=args.max_cost,
                 include_unverified=args.include_unverified,
+                use_vm=args.vm,
                 duration_hours=dur_h,
             )
             if not offers:
@@ -445,7 +482,7 @@ def run_single_vod(
 
         inst_id: int | None = None
         try:
-            inst_id = create_instance(vastai, oid, needed_disk, args.image, f"vod-{vod_id}")
+            inst_id = create_instance(vastai, oid, needed_disk, args.image, f"vod-{vod_id}", use_vm=args.vm, vm_template=args.vm_template)
             log(f"VOD {vod_id}: instance {inst_id} created, waiting for SSH...")
             host, port = wait_for_ssh(vastai, inst_id, timeout_s=args.boot_timeout)
             log(f"VOD {vod_id}: instance {inst_id} SSH ready at {host}:{port}")
@@ -466,7 +503,10 @@ if [ ! -x /workspace/bin/ffmpeg ]; then
   curl -fsSL --retry 3 "{FFMPEG_URL}" | tar -xJ -C /workspace/bin --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
   chmod +x /workspace/bin/ffmpeg /workspace/bin/ffprobe
 fi
-/workspace/bin/ffmpeg -hide_banner -encoders | grep -q av1_nvenc || {{ echo "ERR: av1_nvenc missing"; exit 42; }}
+export CUDA_VISIBLE_DEVICES=0
+/workspace/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=black:s=640x360:r=30:d=0.5 -c:v libx264 -preset ultrafast -f mpegts /tmp/probe.ts \\
+  && /workspace/bin/ffmpeg -hide_banner -loglevel error -y -hwaccel cuda -hwaccel_output_format cuda -i /tmp/probe.ts -vf scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv -c:v av1_nvenc -preset p5 -f null - \\
+  && rm -f /tmp/probe.ts && echo "NVENC_PROBE_OK" || {{ rm -f /tmp/probe.ts; echo "ERR: av1_nvenc/cuvid probe failed"; exit 42; }}
 timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode \\
   --job /workspace/job.json \\
   --work-dir /workspace/work \\
@@ -514,15 +554,17 @@ def main() -> int:
     parser.add_argument("--job-file", help="Use an existing local job JSON file instead of running prepare-remote")
     parser.add_argument("--concurrency", type=int, default=8, help="Max simultaneous Vast.ai instances (default: 8)")
     parser.add_argument("--stagger", type=int, default=90, help="Seconds between launching instances (default: 90)")
-    parser.add_argument("--disk", type=int, default=65, help="Minimum instance disk GB (default: 65)")
+    parser.add_argument("--disk", type=int, default=95, help="Minimum instance disk GB (default: 95)")
     parser.add_argument("--min-bw", type=int, default=500, help="Minimum inet_down/inet_up Mbps (default: 500)")
-    parser.add_argument("--max-cost", type=float, default=0.35, help="Max estimated USD per 6h VOD (default: 0.35)")
+    parser.add_argument("--max-cost", type=float, default=0.50, help="Max estimated USD per 6h VOD (default: 0.50)")
     parser.add_argument("--eu-only", action="store_true", help="Restrict offers to European countries")
     parser.add_argument("--include-unverified", action="store_true", help="Include unverified Vast.ai hosts")
+    parser.add_argument("--docker", dest="vm", action="store_false", default=True, help="Use Docker container instead of KVM VM (many Vast.ai hosts block NVENC in Docker)")
+    parser.add_argument("--vm-template", default=DEFAULT_VM_TEMPLATE, help=f"Vast.ai KVM VM template hash (default: {DEFAULT_VM_TEMPLATE})")
     parser.add_argument("--exclude-countries", default=",".join(sorted(DEFAULT_EXCLUDED_COUNTRIES)), help="Comma-separated country codes to skip")
-    parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"Docker image (default: {DEFAULT_IMAGE})")
+    parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"Docker image when --docker is set (default: {DEFAULT_IMAGE})")
     parser.add_argument("--download-concurrency", type=int, default=16, help="Concurrent .ts downloads per worker")
-    parser.add_argument("--boot-timeout", type=int, default=300, help="Seconds to wait for SSH (default: 300)")
+    parser.add_argument("--boot-timeout", type=int, default=420, help="Seconds to wait for SSH (default: 420)")
     parser.add_argument("--timeout", type=int, default=5400, help="Max worker transcode+upload seconds (default: 5400)")
     parser.add_argument("--max-retries", type=int, default=3, help="Max retries per VOD on different hosts")
     parser.add_argument("--ssh-host", default="serv2", help="SSH host alias for serv2 (default: serv2)")
@@ -559,6 +601,7 @@ def main() -> int:
             claimed_offers=set(),
             max_cost_per_vod=args.max_cost,
             include_unverified=args.include_unverified,
+            use_vm=args.vm,
         )
         print(f"Eligible offers: {len(offers)} (showing top 15)")
         for o in offers[:15]:
