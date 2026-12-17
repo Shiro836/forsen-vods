@@ -444,6 +444,13 @@ def prepare_jobs_on_serv2(ssh_host: str, vod_id: str | None, limit: int, skip_ch
     return paths
 
 
+def check_vod_ready_on_serv2(ssh_host: str, vod_id: str) -> bool:
+    sql = f"SELECT status FROM archives WHERE twitch_vod_id = '{vod_id}' LIMIT 1;"
+    cmd = f'docker exec forsen-vods-postgres sh -c "psql -tAc \\"{sql}\\" -U \\"\\$POSTGRES_USER\\" -d \\"\\$POSTGRES_DB\\""'
+    r = run_cmd(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host, cmd], timeout=20, check=False)
+    return r.returncode == 0 and r.stdout.strip() == "ready"
+
+
 def run_single_vod(
     vastai: str,
     job_path: Path,
@@ -532,18 +539,24 @@ echo "$rc" > /workspace/worker.rc
 exit "$rc"
 """
             log_file = log_dir / f"vod_{vod_id}_inst_{inst_id}.log"
+            script_local = log_dir / f"run_{vod_id}_inst_{inst_id}.sh"
+            script_local.write_text(remote_script, encoding="utf-8")
+            scp_file(script_local, host, port, "/tmp/run.sh", timeout_s=30)
+            script_local.unlink(missing_ok=True)
+
             log(f"VOD {vod_id}: launching detached remote-transcode on {inst_id} (log: {log_file})")
             launch = subprocess.run(
                 ssh_base_cmd(host, port) + [
-                    "mkdir -p /workspace && rm -f /workspace/worker.rc && cat > /workspace/run.sh && chmod +x /workspace/run.sh && "
-                    "setsid bash -c 'bash /workspace/run.sh > /workspace/worker.log 2>&1; echo $? > /workspace/worker.rc' </dev/null >/dev/null 2>&1 &"
+                    "mkdir -p /workspace && mv /tmp/run.sh /workspace/run.sh && chmod +x /workspace/run.sh && "
+                    "rm -f /workspace/worker.rc /workspace/worker.log && test -s /workspace/run.sh && "
+                    "nohup setsid bash -c 'bash /workspace/run.sh > /workspace/worker.log 2>&1; echo $? > /workspace/worker.rc' </dev/null >/dev/null 2>&1 & "
+                    "sleep 1 && echo LAUNCHED"
                 ],
-                input=remote_script,
                 capture_output=True,
                 timeout=60,
                 text=True,
             )
-            if launch.returncode != 0:
+            if launch.returncode != 0 or "LAUNCHED" not in launch.stdout:
                 raise RuntimeError(f"launch failed (rc={launch.returncode}): {launch.stderr.strip()}")
 
             poll_deadline = time.monotonic() + args.timeout + 300
@@ -595,6 +608,9 @@ exit "$rc"
             if worker_rc != 0:
                 tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:] if log_file.exists() else []
                 raise RuntimeError(f"exit {worker_rc}: {' | '.join(tail)}")
+            if not check_vod_ready_on_serv2(args.ssh_host, vod_id):
+                tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:] if log_file.exists() else []
+                raise RuntimeError(f"worker exited 0 but VOD {vod_id} is NOT ready on {args.ssh_host}: {' | '.join(tail)}")
 
             log(f"VOD {vod_id}: SUCCESS on instance {inst_id} (machine={mid}, {gpu})")
             return True
