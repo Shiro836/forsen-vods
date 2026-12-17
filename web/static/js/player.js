@@ -354,6 +354,7 @@ function initPlayer(core) {
     shell,
     getDurationSec,
     getLiveSyncPosition: () => hlsCtrl?.getLiveSyncPosition() ?? null,
+    getFrameRate: () => hlsCtrl?.getStats()?.fps || core.DEFAULT_FRAME_RATE,
     dispatch,
     dispatchAction,
     showStatus,

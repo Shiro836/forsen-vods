@@ -67,15 +67,6 @@ export function splitTextWithLinks(text) {
   return out;
 }
 
-export function matchesChatFilter(msg, rawQuery) {
-  const q = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
-  if (!q) return true;
-  if (!msg || typeof msg !== 'object') return false;
-  const user = String(msg.u || msg.display_name || msg.login || '').toLowerCase();
-  const text = String(msg.m || msg.text || '').toLowerCase();
-  return user.includes(q) || text.includes(q);
-}
-
 export function clampChatOffsetMs(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n)) return 0;
@@ -593,7 +584,6 @@ export const VodChatCore = Object.freeze({
   CHAT_OFFSET_MAX_MS,
   FALLBACK_COLORS,
   splitTextWithLinks,
-  matchesChatFilter,
   clampChatOffsetMs,
   applyChatOffsetMs,
   formatChatTime,

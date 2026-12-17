@@ -18,6 +18,7 @@ export function createControlsController({
   shell,
   getDurationSec,
   getLiveSyncPosition,
+  getFrameRate,
   dispatch,
   dispatchAction,
   showStatus,
@@ -435,6 +436,14 @@ export function createControlsController({
         break;
       case 'step_speed':
         dispatchAction({ type: 'STEP_SPEED', direction: action.direction });
+        break;
+      case 'step_frame':
+        dispatchAction({
+          type: 'REQUEST_FRAME_STEP',
+          direction: action.direction,
+          fps: typeof getFrameRate === 'function' ? getFrameRate() : core.DEFAULT_FRAME_RATE,
+          currentTimeSec: video.currentTime || 0,
+        });
         break;
       case 'clip_hotkey':
         if (core.isZoomedState(controller.getState())) exitSegmentFocusUI();

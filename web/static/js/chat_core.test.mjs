@@ -13,7 +13,6 @@ import {
   computeScrollTrimPlan,
   createChatTimeline,
   formatChatTime,
-  matchesChatFilter,
   mergeManifestEmotes,
   mergeSortedMessages,
   messageKey,
@@ -329,12 +328,11 @@ describe('scroll-up drift preservation', () => {
     assert.equal(typeof VodChatCore.createChatTimeline, 'function');
     assert.equal(typeof VodChatCore.computeScrollTrimPlan, 'function');
     assert.equal(typeof VodChatCore.splitTextWithLinks, 'function');
-    assert.equal(typeof VodChatCore.matchesChatFilter, 'function');
     assert.equal(typeof VodChatCore.applyChatOffsetMs, 'function');
   });
 });
 
-describe('chat links, filtering, and sync offset helpers', () => {
+describe('chat links and sync offset helpers', () => {
   it('splits safe http(s) URLs while stripping trailing punctuation and rejecting non-http schemes', () => {
     const segs = splitTextWithLinks('watch https://youtu.be/dQw4w9WgXcQ?t=10s, also http://example.com/a! javascript:alert(1)');
     assert.deepEqual(segs, [
@@ -346,16 +344,6 @@ describe('chat links, filtering, and sync offset helpers', () => {
     ]);
     assert.deepEqual(splitTextWithLinks('plain text only'), [{ type: 'text', value: 'plain text only' }]);
     assert.deepEqual(splitTextWithLinks(''), []);
-  });
-
-  it('filters chat messages case-insensitively by author or message text', () => {
-    const sample = { id: '1', t: 1000, u: 'ForsenBaj', m: 'LULE good clip' };
-    assert.equal(matchesChatFilter(sample, ''), true);
-    assert.equal(matchesChatFilter(sample, '   '), true);
-    assert.equal(matchesChatFilter(sample, 'forsenbaj'), true);
-    assert.equal(matchesChatFilter(sample, 'CLIP'), true);
-    assert.equal(matchesChatFilter(sample, 'missing'), false);
-    assert.equal(matchesChatFilter(null, 'a'), false);
   });
 
   it('clamps and applies chat sync offset within [-10s, +10s] without going below 0', () => {

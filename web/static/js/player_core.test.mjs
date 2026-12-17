@@ -325,6 +325,31 @@ describe('Autoplay Lifecycle State Machine', () => {
     assert.equal(restoredPaused.effects.some((e) => e.type === 'seek_video' && e.seconds === 1234), true);
     assert.equal(restoredPaused.effects.some((e) => e.type === 'attempt_autoplay'), false);
   });
+
+  it('steps frame by frame via REQUEST_FRAME_STEP, pausing first when playing and accumulating rapid steps', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    ctrl.dispatch({ type: 'TIME_UPDATE', currentTimeSec: 100, paused: false });
+
+    // First step while playing pauses video and advances 1 frame from exact currentTimeSec.
+    const step1 = ctrl.dispatch({ type: 'REQUEST_FRAME_STEP', direction: 1, fps: 60, currentTimeSec: 100.2 });
+    assert.equal(ctrl.getState().playbackState, 'paused');
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.equal(step1.effects.some((e) => e.type === 'pause_video'), true);
+    const seek1 = step1.effects.find((e) => e.type === 'seek_video');
+    assert.ok(Math.abs(seek1.seconds - (100.2 + 1 / 60)) < 1e-6);
+
+    // Rapid second step while already paused accumulates from state.currentTimeSec without re-pausing.
+    const step2 = ctrl.dispatch({ type: 'REQUEST_FRAME_STEP', direction: 1, fps: 60, currentTimeSec: 100.2 });
+    assert.equal(step2.effects.some((e) => e.type === 'pause_video'), false);
+    const seek2 = step2.effects.find((e) => e.type === 'seek_video');
+    assert.ok(Math.abs(seek2.seconds - (100.2 + 2 / 60)) < 1e-6);
+
+    // Stepping backward at 30fps steps -1/30s cleanly.
+    const stepBack = ctrl.dispatch({ type: 'REQUEST_FRAME_STEP', direction: -1, fps: 30, currentTimeSec: seek2.seconds });
+    const seekBack = stepBack.effects.find((e) => e.type === 'seek_video');
+    assert.ok(Math.abs(seekBack.seconds - (seek2.seconds - 1 / 30)) < 1e-6);
+  });
 });
 
 describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusions)', () => {
@@ -535,6 +560,12 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     });
     assert.deepEqual(resolveKeyAction(baseState, makeKey('>')), {
       type: 'step_speed', direction: 1, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey(',')), {
+      type: 'step_frame', direction: -1, preventDefault: true, stopPropagation: false,
+    });
+    assert.deepEqual(resolveKeyAction(baseState, makeKey('.')), {
+      type: 'step_frame', direction: 1, preventDefault: true, stopPropagation: false,
     });
     assert.deepEqual(resolveKeyAction(baseState, makeKey('[')), {
       type: 'clip_hotkey', which: 'start', preventDefault: true, stopPropagation: false,

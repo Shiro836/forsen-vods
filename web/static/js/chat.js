@@ -50,11 +50,9 @@ function initChat(core) {
   const shell = document.getElementById('vod-app');
   const viewport = document.getElementById('chat-viewport');
   const listEl = document.getElementById('chat-messages');
-  const statusEl = document.getElementById('chat-status-badge');
   const resumeBtn = document.getElementById('btn-chat-resume');
   const expandChatBtn = document.getElementById('btn-expand-chat');
   const closeChatBtn = document.getElementById('btn-close-chat');
-  const filterInput = document.getElementById('chat-filter-input');
   const offsetSlider = document.getElementById('chat-offset-slider');
   const offsetValueEl = document.getElementById('chat-offset-value');
   const video = document.getElementById('vod-video');
@@ -92,13 +90,10 @@ function initChat(core) {
   let chunkCount = cfg.chatChunkCount || 0;
   let manifestLoaded = false;
   let lastManifestAttemptAt = 0;
-  let liveConnected = false;
-  let liveConnecting = Boolean(isLive && cfg.archiveId);
   let manifest = isLive
     ? { version: 1, bucket_ms: bucketMs, chunk_count: chunkCount, badges: {}, emotes: {} }
     : null;
 
-  let filterQuery = '';
   let syncOffsetMs = loadSavedOffsetMs(core);
 
   if (offsetSlider) {
@@ -120,7 +115,6 @@ function initChat(core) {
     twitchEmoteById,
     listEl,
     viewport,
-    getFilterQuery: () => filterQuery,
   });
 
   const inFlight = new Map();
@@ -137,25 +131,6 @@ function initChat(core) {
 
   function effectiveTimeMs() {
     return core.applyChatOffsetMs(currentTimeMs, syncOffsetMs);
-  }
-
-  function updateStatusBadge() {
-    if (!statusEl) return;
-    if (isLive) {
-      if (liveConnected) {
-        statusEl.textContent = 'Live';
-      } else if (liveConnecting) {
-        statusEl.textContent = 'Connecting\u2026';
-      } else {
-        statusEl.textContent = 'Reconnecting\u2026';
-      }
-      return;
-    }
-    if (manifestLoaded) {
-      statusEl.textContent = 'Synced';
-    } else if (!manifest) {
-      statusEl.textContent = 'Unavailable';
-    }
   }
 
   function indexManifest(incoming) {
@@ -189,7 +164,6 @@ function initChat(core) {
     }
 
     manifestLoaded = true;
-    updateStatusBadge();
   }
 
   async function fetchManifest(forceNoStore = false) {
@@ -200,14 +174,13 @@ function initChat(core) {
         cache: isLive || forceNoStore ? 'no-store' : 'default',
       });
       if (!res.ok) {
-        updateStatusBadge();
         return;
       }
       const data = await res.json();
       indexManifest(data);
       scheduleRender();
     } catch {
-      updateStatusBadge();
+      // Manifest may not exist yet for a newly started stream.
     }
   }
 
@@ -364,27 +337,17 @@ function initChat(core) {
   function transitionLiveToOffline() {
     if (!isLive) return;
     isLive = false;
-    liveConnected = false;
-    liveConnecting = false;
     stopLiveTicker();
     if (manifestIntervalId) {
       window.clearInterval(manifestIntervalId);
       manifestIntervalId = 0;
     }
-    fetchManifest(true).then(() => {
-      if (statusEl) statusEl.textContent = 'Synced';
-    });
+    fetchManifest(true);
   }
 
   function bindSharedSseSource(source) {
     if (!source || source === boundSseSource) return;
     boundSseSource = source;
-
-    if (isLive) {
-      liveConnected = true;
-      liveConnecting = false;
-      updateStatusBadge();
-    }
 
     source.addEventListener('chat.messages', (evt) => {
       if (!isLive) return;
@@ -431,24 +394,11 @@ function initChat(core) {
     bindSharedSseSource(evt.detail?.source);
   });
 
-  window.addEventListener('baj:sse-error', () => {
-    if (isLive) {
-      liveConnected = false;
-      liveConnecting = false;
-      updateStatusBadge();
-    }
-  });
-
   if (window.__bajSseSource) {
     bindSharedSseSource(window.__bajSseSource);
   }
 
-  // Filter input & sync offset slider.
-  filterInput?.addEventListener('input', () => {
-    filterQuery = filterInput.value || '';
-    renderer.applyFilterToRendered(filterQuery);
-  });
-
+  // Sync offset slider.
   offsetSlider?.addEventListener('input', () => {
     const sec = Number(offsetSlider.value);
     syncOffsetMs = core.clampChatOffsetMs(Math.round((Number.isFinite(sec) ? sec : 0) * 1000));
@@ -483,9 +433,31 @@ function initChat(core) {
     }
   });
 
+  let lastViewportHeight = viewport.clientHeight;
+  const keepPinnedOnResize = () => {
+    const nextHeight = viewport.clientHeight;
+    if (nextHeight === lastViewportHeight) return false;
+    lastViewportHeight = nextHeight;
+    if (!isUserScrolledUp && nextHeight > 0) {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+    return true;
+  };
+
+  let resizeObserver = null;
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => {
+      keepPinnedOnResize();
+    });
+    resizeObserver.observe(viewport);
+  }
+
   viewport.addEventListener(
     'scroll',
     () => {
+      // Shrinking the chat container (e.g. exiting theater mode) can fire scroll before
+      // ResizeObserver with an old scrollTop; re-pin instead of falsely pausing auto-scroll.
+      if (keepPinnedOnResize()) return;
       const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
       const scrolledUp = distanceFromBottom > 48;
       if (scrolledUp !== isUserScrolledUp) {
@@ -550,6 +522,7 @@ function initChat(core) {
   window.addEventListener('pagehide', cleanup);
   window.addEventListener('pageshow', (evt) => {
     if (!evt.persisted) return;
+    lastViewportHeight = viewport.clientHeight;
     activeAbort = new AbortController();
     chunkRetryAfter.clear();
     if (window.__bajSseSource) {
@@ -570,7 +543,6 @@ function initChat(core) {
 
   activeAbort = new AbortController();
   syncPlayheadFromVideo();
-  updateStatusBadge();
 
   if (isLive) {
     if (video && !video.paused && !video.ended) {

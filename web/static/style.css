@@ -2660,12 +2660,7 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-muted);
-  }
-
-  .chat-status-text {
-    justify-self: end;
-    font-size: 0.74rem;
-    color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .chat-collapse-btn {
@@ -2678,39 +2673,17 @@
     color: var(--text-primary);
   }
 
-  .chat-toolbar {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-    padding: 0.45rem 0.7rem;
-    border-block-end: 1px solid var(--border-ui);
-    background: var(--bg-panel);
-  }
-
-  .chat-filter-input {
-    inline-size: 100%;
-    block-size: 1.9rem;
-    padding: 0.2rem 0.55rem;
-    font-size: 0.8rem;
-  }
-
   .chat-offset-control {
+    justify-self: end;
     display: flex;
     align-items: center;
-    gap: 0.45rem;
-    font-size: 0.75rem;
+    gap: 0.3rem;
+    font-size: 0.72rem;
     color: var(--text-muted);
   }
 
-  .chat-offset-label {
-    flex-shrink: 0;
-    font-weight: 600;
-  }
-
   .chat-offset-slider {
-    flex: 1 1 auto;
-    min-inline-size: 0;
+    inline-size: 4.25rem;
     block-size: 4px;
     accent-color: var(--color-accent);
     cursor: pointer;
@@ -2718,7 +2691,7 @@
 
   .chat-offset-value {
     flex-shrink: 0;
-    min-inline-size: 2.8rem;
+    min-inline-size: 2.3rem;
     text-align: end;
     font-weight: 600;
     color: var(--text-secondary);

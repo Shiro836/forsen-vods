@@ -1,5 +1,5 @@
 // Pure-DOM chat message renderer (zero innerHTML) with 7TV/BTTV/FFZ/Twitch emotes,
-// safe clickable http(s) URLs, client-side filtering, and scroll-anchor trimming.
+// safe clickable http(s) URLs, and scroll-anchor trimming.
 
 export function createChatRenderer({
   core,
@@ -7,7 +7,6 @@ export function createChatRenderer({
   twitchEmoteById,
   listEl,
   viewport,
-  getFilterQuery,
 }) {
   function createEmoteImg(url, code, provider, width, height, isZeroWidth) {
     const img = document.createElement('img');
@@ -99,8 +98,6 @@ export function createChatRenderer({
     const manifest = getManifest();
     const row = document.createElement('div');
     row.className = msg.sys ? 'chat-msg is-system' : 'chat-msg';
-    row._chatMsg = msg;
-    row.hidden = !core.matchesChatFilter(msg, getFilterQuery());
 
     if (msg.sys) {
       const sysEl = document.createElement('span');
@@ -204,15 +201,6 @@ export function createChatRenderer({
     return row;
   }
 
-  function applyFilterToRendered(query) {
-    const children = listEl.children;
-    for (let i = 0; i < children.length; i += 1) {
-      const node = children[i];
-      if (!node || !node._chatMsg) continue;
-      node.hidden = !core.matchesChatFilter(node._chatMsg, query);
-    }
-  }
-
   function trimToNormalCapAndPin() {
     while (listEl.childElementCount > core.MAX_DOM_NODES) {
       listEl.removeChild(listEl.firstElementChild);
@@ -263,7 +251,6 @@ export function createChatRenderer({
 
   return {
     appendMessages,
-    applyFilterToRendered,
     trimToNormalCapAndPin,
   };
 }

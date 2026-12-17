@@ -3,6 +3,7 @@
 // runs identically in browsers (ES module + window.VodPlayerCore) and Node tests.
 
 export const SPEED_STEPS = Object.freeze([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
+export const DEFAULT_FRAME_RATE = 60;
 export const IDLE_HIDE_DELAY_MS = 2800;
 export const LIVE_EDGE_THRESHOLD_SEC = 12;
 export const NATIVE_SEEK_DEDUP_TOLERANCE_SEC = 1.5;
@@ -533,6 +534,14 @@ export function resolveKeyAction(state, keyEvent) {
     return { type: 'step_speed', direction: 1, preventDefault: true, stopPropagation: false };
   }
 
+  if (key === ',') {
+    return { type: 'step_frame', direction: -1, preventDefault: true, stopPropagation: false };
+  }
+
+  if (key === '.') {
+    return { type: 'step_frame', direction: 1, preventDefault: true, stopPropagation: false };
+  }
+
   if (key === '[') {
     return { type: 'clip_hotkey', which: 'start', preventDefault: true, stopPropagation: false };
   }
@@ -993,6 +1002,32 @@ export function reducePlayerState(state, action) {
       return { state: nextState, effects };
     }
 
+    case 'REQUEST_FRAME_STEP': {
+      const dir = action.direction < 0 ? -1 : 1;
+      const fps = Number.isFinite(action.fps) && action.fps > 0 ? action.fps : DEFAULT_FRAME_RATE;
+      const deltaSec = dir / fps;
+      let nextState = state;
+      const wasPlaying = isPlayingState(state);
+      if (wasPlaying) {
+        nextState = transitionControls(
+          { ...state, playbackState: 'paused' },
+          state.controlsState,
+          'sync',
+          effects,
+        );
+        effects.push({ type: 'pause_video' });
+      }
+      const useVideoTime =
+        Number.isFinite(action.currentTimeSec) &&
+        (wasPlaying || Math.abs(action.currentTimeSec - nextState.currentTimeSec) > 0.5);
+      const baseState = useVideoTime
+        ? { ...nextState, currentTimeSec: Math.max(0, action.currentTimeSec) }
+        : nextState;
+      const target = computeRelativeSeekTarget(baseState, deltaSec);
+      nextState = applySeekTransition(baseState, target, effects);
+      return { state: nextState, effects };
+    }
+
     case 'REQUEST_PERCENT_SEEK': {
       const target = computePercentSeekTarget(state, action.percent);
       if (target === null) return { state, effects };
@@ -1355,6 +1390,7 @@ export function createPlayerController(options = {}) {
 
 export const VodPlayerCore = Object.freeze({
   SPEED_STEPS,
+  DEFAULT_FRAME_RATE,
   IDLE_HIDE_DELAY_MS,
   LIVE_EDGE_THRESHOLD_SEC,
   NATIVE_SEEK_DEDUP_TOLERANCE_SEC,

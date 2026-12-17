@@ -488,16 +488,7 @@
         </svg>
       </button>
       <h2 class="chat-heading">Chat Replay</h2>
-      <span id="chat-status-badge" class="chat-status-text">
-        {{if .ChatManifestURL}}Syncing&hellip;{{else}}Unavailable{{end}}
-      </span>
-    </div>
-
-    <div class="chat-toolbar">
-      <label class="sr-only" for="chat-filter-input">Filter chat messages</label>
-      <input id="chat-filter-input" class="input chat-filter-input" type="search" placeholder="Filter user or text..." autocomplete="off">
-      <div class="chat-offset-control" title="Adjust chat sync offset">
-        <label class="chat-offset-label" for="chat-offset-slider">Sync</label>
+      <div class="chat-offset-control" title="Chat sync offset (-10s to +10s)">
         <input id="chat-offset-slider" class="chat-offset-slider" type="range" min="-10" max="10" step="0.5" value="0" aria-label="Chat sync offset in seconds">
         <span id="chat-offset-value" class="chat-offset-value tabular-nums">0s</span>
       </div>
@@ -525,6 +516,7 @@
     <div class="shortcut-row"><dt><kbd>J</kbd> / <kbd>L</kbd></dt><dd>Seek &minus;10s / +10s</dd></div>
     <div class="shortcut-row"><dt><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Seek &minus;5s / +5s</dd></div>
     <div class="shortcut-row"><dt><kbd>Shift</kbd> + <kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Seek &minus;30s / +30s</dd></div>
+    <div class="shortcut-row"><dt><kbd>,</kbd> / <kbd>.</kbd></dt><dd>Previous / Next frame</dd></div>
     <div class="shortcut-row"><dt><kbd>0</kbd>&ndash;<kbd>9</kbd></dt><dd>Seek to 0%&ndash;90%</dd></div>
     <div class="shortcut-row"><dt><kbd>&lt;</kbd> / <kbd>&gt;</kbd></dt><dd>Decrease / Increase speed</dd></div>
     <div class="shortcut-row"><dt><kbd>M</kbd></dt><dd>Mute / Unmute</dd></div>
