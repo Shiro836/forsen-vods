@@ -3,6 +3,7 @@
 
 import { VodChatCore } from './chat_core.js';
 import { createChatRenderer } from './chat_render.js';
+import { getSharedSseSource, onSharedSseOpen } from './player_sse.js';
 
 const LIVE_TICK_MS = 100;
 const CHUNK_RETRY_BACKOFF_MS = 5000;
@@ -390,13 +391,7 @@ function initChat(core) {
     });
   }
 
-  window.addEventListener('baj:sse-open', (evt) => {
-    bindSharedSseSource(evt.detail?.source);
-  });
-
-  if (window.__bajSseSource) {
-    bindSharedSseSource(window.__bajSseSource);
-  }
+  onSharedSseOpen(bindSharedSseSource);
 
   // Sync offset slider.
   offsetSlider?.addEventListener('input', () => {
@@ -525,8 +520,9 @@ function initChat(core) {
     lastViewportHeight = viewport.clientHeight;
     activeAbort = new AbortController();
     chunkRetryAfter.clear();
-    if (window.__bajSseSource) {
-      bindSharedSseSource(window.__bajSseSource);
+    const sharedSource = getSharedSseSource();
+    if (sharedSource) {
+      bindSharedSseSource(sharedSource);
     }
     syncPlayheadFromVideo();
     if (isLive) {
@@ -534,9 +530,9 @@ function initChat(core) {
         startLiveTicker();
       }
       if (!manifestIntervalId) {
-        manifestIntervalId = window.setInterval(refreshManifest, 15000);
+        manifestIntervalId = window.setInterval(() => fetchManifest(true), 15000);
       }
-      refreshManifest();
+      fetchManifest(true);
     }
     scheduleRender();
   });

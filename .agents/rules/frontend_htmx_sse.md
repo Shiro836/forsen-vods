@@ -13,11 +13,10 @@ description: "HTMX-first templates, zero-JS-by-default patterns, full-site multi
   - **Strict CSP & template escaping:** Never use HTMX bracket JS filters (`[expr]` in `hx-trigger`, blocked by `script-src 'self'`). Never wrap values in `urlQuery` inside `href="...?k={{.V}}"` (`html/template` auto-escapes URLs and double-encodes `%`); only use `urlQuery` on non-URL attributes like `hx-get`.
 - Do **not** introduce frontend frameworks, bundlers, JSON-to-DOM renderers, or new JS files for filters, popovers, forms, pagination, or navigation.
 - Client-side JS (`web/static/js/`) is strictly reserved for stateful/media capabilities HTML/HTMX cannot express:
-  - `player.js` / `player_core.js` / `player_*.js` (HLS.js video player, custom scrub bar, hover sprites, Option C zoomed segment focus mode, autoplay)
+  - `player.js` / `player_core.js` / `player_*.js` (HLS.js video player, custom scrub bar, hover sprites, Option C zoomed segment focus mode, autoplay, shared watch-page `EventSource` hook)
   - `chat.js` / `chat_core.js` / `chat_render.js` (synchronized chat + 7TV/BTTV/FFZ/Twitch emote replay)
   - `cutter.js` (timeline drag handles & clip range picker)
-  - `sse.js` (high-frequency `<progress>` updates without DOM thrash + `content-visibility` pause)
-  - `app.js` (theme cookie + View Transition toggle, active sidebar tab sync, local `<time>` formatting, poster sprite fallback, `/admin` inline archive form wiring)
+  - `app.js` (theme cookie + View Transition toggle, local `<time>` formatting, poster sprite fallback)
 
 ## Full-Site SSE Discipline
 - Every page and panel whose underlying server state can change **must** update live over `/sse` — never leave static tables or fall back to blind `every Ns` polling.

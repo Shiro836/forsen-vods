@@ -26,6 +26,7 @@
 <link rel="modulepreload" href="{{asset "/static/js/player_storage.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_timeline.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_hls.js"}}">
+<link rel="modulepreload" href="{{asset "/static/js/player_sse.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_segments.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_controls.js"}}">
 <link rel="modulepreload" href="{{asset "/static/js/player_stats.js"}}">
@@ -172,11 +173,12 @@
                         class="ctrl-btn ctrl-btn-text ctrl-speed-btn tabular-nums"
                         aria-haspopup="menu"
                         aria-expanded="false"
-                        aria-controls="speed-menu"
+                        commandfor="speed-menu"
+                        command="toggle-popover"
                         title="Playback speed (< / >)">1x</button>
-                <div id="speed-menu" class="ctrl-menu" hidden>
+                <div id="speed-menu" class="ctrl-menu" popover="auto">
                   <div class="ctrl-menu-header">Playback Speed</div>
-                  <div class="ctrl-menu-list" role="menu" aria-labelledby="btn-speed">
+                  <div class="ctrl-menu-list" focusgroup="menu nomemory" aria-labelledby="btn-speed">
                     <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.25"><span>0.25x</span></button>
                     <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.5"><span>0.5x</span></button>
                     <button type="button" class="ctrl-menu-item tabular-nums" role="menuitemradio" aria-checked="false" data-speed="0.75"><span>0.75x</span></button>
@@ -203,7 +205,13 @@
                 </svg>
               </button>
 
-              <button id="btn-shortcuts" type="button" class="ctrl-btn ctrl-btn-desktop" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+              <button id="btn-shortcuts"
+                      type="button"
+                      class="ctrl-btn ctrl-btn-desktop"
+                      commandfor="shortcuts-dialog"
+                      command="show-modal"
+                      aria-label="Keyboard shortcuts"
+                      title="Keyboard shortcuts (?)">?</button>
 
               <button id="btn-pip" type="button" class="ctrl-btn ctrl-btn-desktop" aria-label="Picture in Picture" title="Picture in Picture">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">

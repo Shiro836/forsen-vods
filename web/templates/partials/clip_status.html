@@ -10,11 +10,9 @@
 {{- else if .Job -}}
 <div id="clip-status-card"
      class="clip-status-card is-{{.Job.Status}}"
-     data-clip-id="{{.Job.ID}}"
-     data-clip-status="{{.Job.Status}}"
      {{- if or (eq .Job.Status "queued") (eq .Job.Status "running") }}
      hx-get="/clips/{{.Job.ID}}"
-     hx-trigger="sse:clip.status_changed"
+     hx-trigger="sse:clip.status_changed{{if .InitialSubmit}}, load delay:400ms{{end}}"
      hx-swap="outerHTML"
      {{- end }}
      role="status"

@@ -1,11 +1,11 @@
 {{define "admin_batch_jobs"}}
 <div id="batch-jobs-panel"
      hx-get="/admin/partials/batch/{{.Batch.ID}}"
-     hx-trigger="sse:job.status_changed delay:200ms, sse:batch.updated delay:200ms"
+     hx-trigger="sse:job.status_changed delay:200ms, sse:batch.updated delay:200ms, sse:job.progress throttle:1s"
      hx-swap="outerHTML">
   <section class="panel batch-summary-panel" aria-label="Batch summary">
     <div class="batch-summary-head">
-      <div class="batch-summary-stats tabular-nums">
+      <div class="batch-summary-stats tabular-nums" role="status" aria-live="polite">
         <strong class="batch-summary-pct">{{.Summary.OverallPct}}%</strong>
         <span class="text-muted">{{.Summary.Completed}} of {{.Summary.Total}} jobs completed</span>
         {{- if gt .Summary.Running 0 -}}<span class="status-pill is-running"><span class="status-dot" aria-hidden="true"></span>{{.Summary.Running}} running</span>{{- end -}}
@@ -104,17 +104,15 @@
         <div class="job-progress-row">
           {{- if isIndeterminateJob $job -}}
           <progress class="job-progress is-{{$job.Status}}"
-                    data-job-progress="{{$job.ID}}"
                     max="100"
                     aria-label="Progress for {{if $job.Label}}{{$job.Label}}{{else}}{{$job.JobType}}{{end}}"></progress>
           {{- else -}}
           <progress class="job-progress is-{{$job.Status}}"
-                    data-job-progress="{{$job.ID}}"
                     value="{{$job.ProgressPct}}"
                     max="100"
                     aria-label="Progress for {{if $job.Label}}{{$job.Label}}{{else}}{{$job.JobType}}{{end}}"></progress>
           {{- end -}}
-          <span class="job-progress-pct tabular-nums" data-job-pct="{{$job.ID}}">
+          <span class="job-progress-pct tabular-nums">
             {{- if isIndeterminateJob $job -}}Working&hellip;{{- else -}}{{$job.ProgressPct}}%{{- end -}}
           </span>
         </div>
@@ -123,9 +121,9 @@
           <span class="cell-mono">{{shortID $job.ID}}</span>
           <span>Attempts: {{$job.Attempts}}/{{$job.MaxRetries}}</span>
           {{- if and $job.Progress $job.Progress.Message -}}
-          <span class="job-progress-msg" data-job-msg="{{$job.ID}}">{{$job.Progress.Message}}</span>
+          <span class="job-progress-msg">{{$job.Progress.Message}}</span>
           {{- else -}}
-          <span class="job-progress-msg" data-job-msg="{{$job.ID}}"></span>
+          <span class="job-progress-msg"></span>
           {{- end -}}
           {{- if $job.WorkerID -}}
           <span class="text-muted">Worker: {{derefStr $job.WorkerID}}</span>

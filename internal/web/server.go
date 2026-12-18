@@ -210,6 +210,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /admin/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchesPartial)))
 	mux.Handle("GET /admin/partials/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchJobsPartial)))
 	mux.Handle("GET /admin/partials/failed-archives", s.requireAdminAuth(http.HandlerFunc(s.handleAdminFailedArchivesPartial)))
+	mux.Handle("GET /admin/partials/manage-archive", s.requireAdminAuth(http.HandlerFunc(s.handleAdminManageArchivePartial)))
+	mux.Handle("GET /admin/partials/archive-options", s.requireAdminAuth(http.HandlerFunc(s.handleAdminArchiveOptionsPartial)))
 	mux.Handle("GET /admin/partials/permissions", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPermissionsPartial)))
 	mux.Handle("POST /admin/permissions/grant", s.requireAdminAuth(http.HandlerFunc(s.handleAdminGrantPermission)))
 	mux.Handle("POST /admin/permissions/revoke", s.requireAdminAuth(http.HandlerFunc(s.handleAdminRevokePermission)))

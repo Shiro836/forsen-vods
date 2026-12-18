@@ -940,3 +940,81 @@ func TestBoundedThumbnailCaptureSemaphore(t *testing.T) {
 		t.Errorf("final max concurrent captures = %d, want <= %d", got, maxThumbCaptures)
 	}
 }
+
+func TestAdminManageArchiveHTMXPartials(t *testing.T) {
+	archID, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	srv := newTestServerWithDeps(t, Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{},
+		Transcode: &fakeTranscode{},
+	})
+	mustGrantRole(t, fdb, "adminuser", db.RoleAdmin)
+	mustGrantRole(t, fdb, "moduser", db.RoleMod)
+
+	adminCookie := mustSessionCookie(t, srv, "adminuser")
+	modCookie := mustSessionCookie(t, srv, "moduser")
+
+	// Non-admin (mod) is rejected with 403.
+	modReq := httptest.NewRequest(http.MethodGet, "/admin/partials/manage-archive?archive_id="+archID.String(), nil)
+	modReq.AddCookie(modCookie)
+	modRec := httptest.NewRecorder()
+	srv.ServeHTTP(modRec, modReq)
+	if modRec.Code != http.StatusForbidden {
+		t.Fatalf("mod GET /admin/partials/manage-archive status = %d, want 403", modRec.Code)
+	}
+
+	// Empty selection renders disabled controls and hidden Open VOD OOB link.
+	emptyReq := httptest.NewRequest(http.MethodGet, "/admin/partials/manage-archive", nil)
+	emptyReq.AddCookie(adminCookie)
+	emptyRec := httptest.NewRecorder()
+	srv.ServeHTTP(emptyRec, emptyReq)
+	emptyBody := emptyRec.Body.String()
+	if emptyRec.Code != http.StatusOK ||
+		!strings.Contains(emptyBody, `id="admin-archive-controls"`) ||
+		!strings.Contains(emptyBody, `disabled`) ||
+		!strings.Contains(emptyBody, `id="manage-archive-view-link"`) ||
+		!strings.Contains(emptyBody, `hx-swap-oob="outerHTML"`) ||
+		!strings.Contains(emptyBody, `hidden`) {
+		t.Fatalf("empty manage-archive partial unexpected: status=%d body=%s", emptyRec.Code, emptyBody)
+	}
+
+	// Selected archive renders real hx-post endpoints, pre-filled title, and visible Open VOD OOB link.
+	selReq := httptest.NewRequest(http.MethodGet, "/admin/partials/manage-archive?archive_id="+archID.String(), nil)
+	selReq.AddCookie(adminCookie)
+	selRec := httptest.NewRecorder()
+	srv.ServeHTTP(selRec, selReq)
+	selBody := selRec.Body.String()
+	for _, want := range []string{
+		`id="admin-archive-controls"`,
+		`hx-post="/admin/archives/` + archID.String() + `/title"`,
+		`hx-post="/admin/archives/` + archID.String() + `/import-chat"`,
+		`hx-post="/admin/archives/` + archID.String() + `/extract-links"`,
+		`hx-post="/admin/archives/` + archID.String() + `/delete"`,
+		`value="Games and Shit &lt;/script&gt;`,
+		`href="/vod/` + archID.String() + `"`,
+		`hx-swap-oob="outerHTML"`,
+	} {
+		if !strings.Contains(selBody, want) {
+			t.Errorf("selected manage-archive partial missing %q:\n%s", want, selBody)
+		}
+	}
+
+	// Filtering out the selected archive via /admin/partials/archive-options resets controls via OOB.
+	filterReq := httptest.NewRequest(http.MethodGet, "/admin/partials/archive-options?q=NoSuchStreamXYZ&archive_id="+archID.String(), nil)
+	filterReq.AddCookie(adminCookie)
+	filterRec := httptest.NewRecorder()
+	srv.ServeHTTP(filterRec, filterReq)
+	filterBody := filterRec.Body.String()
+	if filterRec.Code != http.StatusOK ||
+		!strings.Contains(filterBody, `Select an archive`) ||
+		!strings.Contains(filterBody, `id="admin-archive-controls"`) ||
+		!strings.Contains(filterBody, `hx-swap-oob="outerHTML"`) {
+		t.Fatalf("filtered-out archive-options partial should OOB-reset controls: status=%d body=%s", filterRec.Code, filterBody)
+	}
+}

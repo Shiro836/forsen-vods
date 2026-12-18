@@ -1,9 +1,7 @@
 // Consolidated BAJ VODS shell helpers:
 //   1. Cookie-backed color-scheme toggle with compositor startViewTransition
-//   2. Active sidebar tab syncing across HTMX in-place swaps & popstate
-//   3. Local timezone <time datetime="..." data-fmt="..."> formatting
-//   4. CSP-safe VOD poster fallback (including eager broken-image sweep)
-//   5. Delegated /admin inline archive management wiring across HTMX swaps
+//   2. Local timezone <time datetime="..." data-fmt="..."> formatting
+//   3. CSP-safe VOD poster fallback (including eager broken-image sweep)
 (function () {
   'use strict';
 
@@ -23,13 +21,6 @@
     return getSystemScheme();
   }
 
-  function syncThemeButtonLabel() {
-    var btn = document.getElementById('light_switch');
-    if (!btn) return;
-    var rendered = getRenderedScheme();
-    btn.setAttribute('aria-label', rendered === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
-  }
-
   function setThemeCookie(val) {
     if (val === 'light' || val === 'dark') {
       document.cookie = THEME_COOKIE + '=' + val + '; max-age=31536000; path=/; SameSite=Lax';
@@ -42,7 +33,6 @@
     if (!metaColorScheme) return;
     var update = function () {
       metaColorScheme.content = value;
-      syncThemeButtonLabel();
     };
     var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (useTransition && typeof document.startViewTransition === 'function' && !reduceMotion) {
@@ -70,42 +60,10 @@
     if (btn && !btn.dataset.themeBound) {
       btn.dataset.themeBound = '1';
       btn.addEventListener('click', toggleTheme);
-      syncThemeButtonLabel();
     }
   }
 
-  // --- 2. Active sidebar tab highlighting (HTMX in-place swaps + history) ---
-  function updateActiveTab() {
-    var tabs = document.querySelectorAll('#tabs [data-path]');
-    if (!tabs.length) return;
-    var curPath = window.location.pathname;
-    var best = null;
-    var bestLen = -1;
-    for (var i = 0; i < tabs.length; i += 1) {
-      var tab = tabs[i];
-      var patterns = (tab.getAttribute('data-path') || '').split(',');
-      for (var j = 0; j < patterns.length; j += 1) {
-        var p = patterns[j].trim();
-        if (!p) continue;
-        var match = p === '/' ? curPath === '/' : (curPath === p || curPath.indexOf(p + '/') === 0);
-        if (match && p.length > bestLen) {
-          best = tab;
-          bestLen = p.length;
-        }
-      }
-    }
-    for (var k = 0; k < tabs.length; k += 1) {
-      var isActive = tabs[k] === best;
-      tabs[k].classList.toggle('tab-active', isActive);
-      if (isActive) {
-        tabs[k].setAttribute('aria-current', 'page');
-      } else {
-        tabs[k].removeAttribute('aria-current');
-      }
-    }
-  }
-
-  // --- 3. Local timezone <time datetime="..." data-fmt="..."> formatting ---
+  // --- 2. Local timezone <time datetime="..." data-fmt="..."> formatting ---
   var timeFormatters = {};
 
   function getTimeFormatter(kind) {
@@ -157,7 +115,7 @@
     }
   }
 
-  // --- 4. CSP-safe VOD poster fallback (poster.webp -> sprite_000.webp -> boxart) ---
+  // --- 3. CSP-safe VOD poster fallback (poster.webp -> sprite_000.webp -> boxart) ---
   function applyPosterFallback(target) {
     if (!(target instanceof HTMLImageElement)) return;
 
@@ -207,78 +165,10 @@
     applyPosterFallback(evt.target);
   }, true);
 
-  // --- 5. Admin inline archive management wiring (works after HTMX tab swaps too) ---
-  function initAdminArchives(root) {
-    var scope = root && typeof root.querySelector === 'function' ? root : document;
-    var select = scope.querySelector('#manage-archive-id') || document.getElementById('manage-archive-id');
-    if (!select) return;
-
-    function syncEndpoints() {
-      var id = (select.value || '').trim();
-      var hasId = id.length > 0;
-      var encId = encodeURIComponent(id);
-
-      var titleForm = document.getElementById('admin-archive-title-form');
-      var titleInput = document.getElementById('manage-archive-title');
-      var btnTitle = document.getElementById('btn-manage-archive-title');
-      var btnImportChat = document.getElementById('btn-manage-import-chat');
-      var btnExtractLinks = document.getElementById('btn-manage-extract-links');
-      var btnFullVodLinks = document.getElementById('btn-manage-extract-links-full');
-      var btnDelete = document.getElementById('btn-manage-delete-archive');
-      var linkView = document.getElementById('manage-archive-view-link');
-
-      if (titleForm) {
-        titleForm.setAttribute('action', hasId ? '/admin/archives/' + encId + '/title' : '#');
-        titleForm.setAttribute('hx-post', hasId ? '/admin/archives/' + encId + '/title' : '');
-        if (window.htmx) window.htmx.process(titleForm);
-      }
-      if (btnTitle) btnTitle.disabled = !hasId;
-      if (titleInput) titleInput.disabled = !hasId;
-
-      if (btnImportChat) {
-        btnImportChat.disabled = !hasId;
-        btnImportChat.setAttribute('hx-post', hasId ? '/admin/archives/' + encId + '/import-chat' : '');
-        if (window.htmx) window.htmx.process(btnImportChat);
-      }
-      if (btnExtractLinks) {
-        btnExtractLinks.disabled = !hasId;
-        btnExtractLinks.setAttribute('hx-post', hasId ? '/admin/archives/' + encId + '/extract-links' : '');
-        if (window.htmx) window.htmx.process(btnExtractLinks);
-      }
-      if (btnFullVodLinks) {
-        btnFullVodLinks.disabled = !hasId;
-        btnFullVodLinks.setAttribute('hx-post', hasId ? '/admin/archives/' + encId + '/extract-links' : '');
-        if (window.htmx) window.htmx.process(btnFullVodLinks);
-      }
-      if (btnDelete) {
-        btnDelete.disabled = !hasId;
-        btnDelete.setAttribute('hx-post', hasId ? '/admin/archives/' + encId + '/delete' : '');
-        if (window.htmx) window.htmx.process(btnDelete);
-      }
-      if (linkView) {
-        if (hasId) {
-          linkView.href = '/vod/' + encId;
-          linkView.hidden = false;
-        } else {
-          linkView.href = '#';
-          linkView.hidden = true;
-        }
-      }
-    }
-
-    if (!select.dataset.adminArchivesBound) {
-      select.dataset.adminArchivesBound = '1';
-      select.addEventListener('change', syncEndpoints);
-    }
-    syncEndpoints();
-  }
-
   function hydrate(root) {
     bindThemeToggle();
-    updateActiveTab();
     formatLocalTimes(root);
     scanBrokenPosters(root);
-    initAdminArchives(root);
   }
 
   if (document.readyState === 'loading') {
@@ -289,9 +179,6 @@
     hydrate(document);
   }
 
-  window.addEventListener('popstate', updateActiveTab);
-  document.addEventListener('htmx:pushedIntoHistory', updateActiveTab);
-  document.addEventListener('htmx:replacedInHistory', updateActiveTab);
   document.addEventListener('htmx:afterSwap', function (evt) {
     var target = evt.detail && evt.detail.target ? evt.detail.target : (evt.target || document);
     hydrate(target);

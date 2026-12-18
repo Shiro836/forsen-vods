@@ -502,6 +502,44 @@ func (s *Server) captureFrameThumbnailBounded(ctx context.Context, archiveID uui
 	return s.linkHelper.CaptureFrameThumbnail(capCtx, archiveID, offsetMS)
 }
 
+func (s *Server) renderArchiveOptionsHTML(ctx context.Context, q, selected string) ([]byte, bool, error) {
+	res, err := s.db.ListArchives(ctx, db.ArchiveFilter{
+		Query:   q,
+		Page:    1,
+		PerPage: adminArchiveDropdownLimit,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	var items []db.ArchiveSummary
+	if res != nil {
+		items = res.Items
+	}
+
+	selectedPresent := false
+	if selected != "" {
+		for _, item := range items {
+			if item.ID.String() == selected {
+				selectedPresent = true
+				break
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := archiveOptionsTmpl.Execute(&buf, struct {
+		Items    []db.ArchiveSummary
+		Selected string
+	}{
+		Items:    items,
+		Selected: selected,
+	}); err != nil {
+		return nil, false, err
+	}
+	return buf.Bytes(), selectedPresent, nil
+}
+
 func (s *Server) handleModArchiveOptionsPartial(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
 		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
@@ -514,39 +552,17 @@ func (s *Server) handleModArchiveOptionsPartial(w http.ResponseWriter, r *http.R
 		selected = strings.TrimSpace(r.URL.Query().Get("archive_id"))
 	}
 
-	res, err := s.db.ListArchives(r.Context(), db.ArchiveFilter{
-		Query:   q,
-		Page:    1,
-		PerPage: adminArchiveDropdownLimit,
-	})
+	opts, _, err := s.renderArchiveOptionsHTML(r.Context(), q, selected)
 	if err != nil {
-		s.logger.Error("mod archive options query failed", "query", q, "error", err)
+		s.logger.Error("mod archive options render failed", "query", q, "error", err)
 		http.Error(w, "Failed to load archives", http.StatusInternalServerError)
-		return
-	}
-
-	var items []db.ArchiveSummary
-	if res != nil {
-		items = res.Items
-	}
-
-	var buf bytes.Buffer
-	if err := archiveOptionsTmpl.Execute(&buf, struct {
-		Items    []db.ArchiveSummary
-		Selected string
-	}{
-		Items:    items,
-		Selected: selected,
-	}); err != nil {
-		s.logger.Error("render mod archive options failed", "error", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
-	_, _ = buf.WriteTo(w)
+	_, _ = w.Write(opts)
 }
 
 func (s *Server) handleModLinkDismiss(w http.ResponseWriter, r *http.Request) {

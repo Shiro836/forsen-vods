@@ -120,6 +120,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/admin_permissions.html",
 			"templates/partials/admin_batches.html",
 			"templates/partials/admin_failed_archives.html",
+			"templates/partials/admin_manage_archive_controls.html",
 			"templates/admin.html",
 		},
 		"admin_batch": {
@@ -155,9 +156,10 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"admin_notice":          "templates/partials/admin_notice.html",
 		"admin_permissions":     "templates/partials/admin_permissions.html",
 		"admin_batches":         "templates/partials/admin_batches.html",
-		"admin_batch_jobs":      "templates/partials/admin_batch_jobs.html",
-		"admin_failed_archives": "templates/partials/admin_failed_archives.html",
-		"mod_link_warnings":     "templates/partials/mod_link_warnings.html",
+		"admin_batch_jobs":              "templates/partials/admin_batch_jobs.html",
+		"admin_failed_archives":         "templates/partials/admin_failed_archives.html",
+		"admin_manage_archive_controls": "templates/partials/admin_manage_archive_controls.html",
+		"mod_link_warnings":             "templates/partials/mod_link_warnings.html",
 	}
 
 	partials = make(map[string]*template.Template, len(partialSpecs))

@@ -1,0 +1,90 @@
+{{define "admin_manage_archive_view_link"}}
+<a id="manage-archive-view-link"
+   class="btn btn-secondary btn-sm"
+   href="{{if .ArchiveID}}/vod/{{.ArchiveID}}{{else}}#{{end}}"
+   {{- if not .ArchiveID}} hidden{{end}}
+   {{- if .SwapLinkOOB}} hx-swap-oob="outerHTML"{{end}}>Open VOD &rarr;</a>
+{{end}}
+
+{{define "admin_manage_archive_controls"}}
+<div id="admin-archive-controls"{{if .SwapOOB}} hx-swap-oob="outerHTML"{{end}}>
+  <form id="admin-archive-title-form"
+        class="admin-form admin-archive-title-form"
+        action="{{if .ArchiveID}}/admin/archives/{{.ArchiveID}}/title{{else}}#{{end}}"
+        method="POST"
+        {{- if .ArchiveID}}
+        hx-post="/admin/archives/{{.ArchiveID}}/title"
+        {{- end}}
+        hx-target="#admin-archive-manage-result"
+        hx-swap="innerHTML">
+    <div class="form-row">
+      <div class="form-group">
+        <label class="label" for="manage-archive-title">Update Archive Title</label>
+        <input id="manage-archive-title"
+               class="input"
+               type="text"
+               name="title"
+               maxlength="200"
+               value="{{.Title}}"
+               placeholder="New broadcast title..."
+               {{if not .ArchiveID}}disabled {{end}}required>
+      </div>
+      <div class="form-group form-group-btn">
+        <button id="btn-manage-archive-title" type="submit" class="btn btn-secondary"{{if not .ArchiveID}} disabled{{end}}>Save Title</button>
+      </div>
+    </div>
+  </form>
+
+  <div class="admin-archive-actions-row">
+    <button id="btn-manage-import-chat"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            {{- if .ArchiveID}}
+            hx-post="/admin/archives/{{.ArchiveID}}/import-chat"
+            {{- end}}
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML"
+            {{- if not .ArchiveID}} disabled{{end}}>
+      Re-import Chat
+    </button>
+    <button id="btn-manage-extract-links"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            {{- if .ArchiveID}}
+            hx-post="/admin/archives/{{.ArchiveID}}/extract-links"
+            {{- end}}
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML"
+            {{- if not .ArchiveID}} disabled{{end}}>
+      Re-scan Links
+    </button>
+    <button id="btn-manage-extract-links-full"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            {{- if .ArchiveID}}
+            hx-post="/admin/archives/{{.ArchiveID}}/extract-links"
+            {{- end}}
+            hx-vals='{"full_vod":"1"}'
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML"
+            {{- if not .ArchiveID}} disabled{{end}}>
+      Full VOD Link Scan
+    </button>
+    <button id="btn-manage-delete-archive"
+            type="button"
+            class="btn btn-danger-ghost btn-sm"
+            {{- if .ArchiveID}}
+            hx-post="/admin/archives/{{.ArchiveID}}/delete"
+            {{- end}}
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML"
+            hx-confirm="Permanently delete this archive and all its media files from storage? This cannot be undone."
+            {{- if not .ArchiveID}} disabled{{end}}>
+      Delete Archive
+    </button>
+  </div>
+</div>
+{{- if .SwapLinkOOB}}
+{{template "admin_manage_archive_view_link" .}}
+{{- end}}
+{{end}}

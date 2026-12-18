@@ -45,10 +45,10 @@ export function createControlsController({
     fullscreenBtn,
     shareBtn,
     liveEdgeBtn,
-    shortcutsBtn,
     shortcutsDialog,
   } = elements;
 
+  const speedList = speedMenu?.querySelector('.ctrl-menu-list') || null;
   const speedItems = speedMenu ? Array.from(speedMenu.querySelectorAll('[data-speed]')) : [];
 
   let lastPointerType = 'mouse';
@@ -88,25 +88,6 @@ export function createControlsController({
       const itemRate = Number(item.getAttribute('data-speed'));
       item.setAttribute('aria-checked', String(itemRate === rate));
     });
-  }
-
-  function isSpeedMenuOpen() {
-    return Boolean(speedMenu && !speedMenu.hidden);
-  }
-
-  function setSpeedMenuOpen(open, { focusMenu = false, restoreTriggerFocus = false } = {}) {
-    if (!speedMenu || !speedBtn) return;
-    const next = Boolean(open);
-    if (next === isSpeedMenuOpen()) return;
-    speedMenu.hidden = !next;
-    speedBtn.setAttribute('aria-expanded', String(next));
-    dispatchAction({ type: next ? 'CONTROLS_MENU_OPEN' : 'CONTROLS_MENU_CLOSE' });
-    if (next && focusMenu) {
-      const checked = speedItems.find((item) => item.getAttribute('aria-checked') === 'true') || speedItems[0];
-      checked?.focus({ preventScroll: true });
-    } else if (!next && restoreTriggerFocus) {
-      speedBtn.focus({ preventScroll: true });
-    }
   }
 
   function togglePlay() {
@@ -228,66 +209,76 @@ export function createControlsController({
   }
 
   if (speedBtn && speedMenu) {
-    speedBtn.addEventListener('click', (evt) => {
-      const openedByKeyboard = evt.detail === 0;
-      const opening = !isSpeedMenuOpen();
-      setSpeedMenuOpen(opening, { focusMenu: opening && openedByKeyboard });
-      blurOnPointerClick(evt, speedBtn);
+    let enterSpeedMenuOnOpen = false;
+
+    speedBtn.addEventListener('pointerdown', () => {
+      enterSpeedMenuOnOpen = false;
     });
 
     speedBtn.addEventListener('keydown', (evt) => {
-      if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+      if (evt.key === 'Enter' || evt.key === ' ') {
+        enterSpeedMenuOnOpen = true;
+      } else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
         evt.preventDefault();
         evt.stopPropagation();
-        setSpeedMenuOpen(true, { focusMenu: true });
+        enterSpeedMenuOnOpen = true;
+        if (speedMenu.matches(':popover-open')) {
+          const checked = speedItems.find((item) => item.getAttribute('aria-checked') === 'true') || speedItems[0];
+          checked?.focus({ preventScroll: true });
+          enterSpeedMenuOnOpen = false;
+        } else {
+          speedBtn.click();
+        }
       }
     });
 
-    speedItems.forEach((item, idx) => {
+    speedMenu.addEventListener('toggle', (evt) => {
+      const open = evt.newState === 'open';
+      speedBtn.setAttribute('aria-expanded', String(open));
+      dispatchAction({ type: open ? 'CONTROLS_MENU_OPEN' : 'CONTROLS_MENU_CLOSE' });
+      if (open && enterSpeedMenuOnOpen) {
+        const checked = speedItems.find((item) => item.getAttribute('aria-checked') === 'true') || speedItems[0];
+        checked?.focus({ preventScroll: true });
+      }
+      enterSpeedMenuOnOpen = false;
+    });
+
+    speedItems.forEach((item) => {
       item.addEventListener('click', (evt) => {
         const val = Number(item.getAttribute('data-speed'));
         if (Number.isFinite(val) && val > 0) {
           dispatchAction({ type: 'SET_SPEED', rate: val });
         }
         const fromPointer = evt.detail > 0;
-        setSpeedMenuOpen(false, { restoreTriggerFocus: !fromPointer });
-        blurOnPointerClick(evt, item);
-      });
-
-      item.addEventListener('keydown', (evt) => {
-        if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
-          evt.preventDefault();
-          evt.stopPropagation();
-          let nextIdx = idx;
-          if (evt.key === 'Home') nextIdx = 0;
-          else if (evt.key === 'End') nextIdx = speedItems.length - 1;
-          else nextIdx = (idx + (evt.key === 'ArrowUp' ? -1 : 1) + speedItems.length) % speedItems.length;
-          speedItems[nextIdx]?.focus({ preventScroll: true });
-        } else if (evt.key === 'Escape') {
-          evt.preventDefault();
-          evt.stopPropagation();
-          setSpeedMenuOpen(false, { restoreTriggerFocus: true });
-        } else if (evt.key === 'Tab') {
-          setSpeedMenuOpen(false);
+        if (typeof speedMenu.hidePopover === 'function') {
+          speedMenu.hidePopover();
+        }
+        if (fromPointer) {
+          blurOnPointerClick(evt, item);
+        } else {
+          speedBtn.focus({ preventScroll: true });
         }
       });
     });
 
-    document.addEventListener('pointerdown', (evt) => {
-      if (!isSpeedMenuOpen()) return;
-      if (evt.target instanceof Node && (speedMenu.contains(evt.target) || speedBtn.contains(evt.target))) {
-        return;
-      }
-      setSpeedMenuOpen(false);
-    });
-
-    document.addEventListener('keydown', (evt) => {
-      if (evt.key === 'Escape' && isSpeedMenuOpen()) {
+    // Fallback for browsers without native focusgroup (Firefox/Safari).
+    if (speedList && !('focusGroup' in HTMLElement.prototype)) {
+      speedList.setAttribute('role', 'menu');
+      speedList.addEventListener('keydown', (evt) => {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(evt.key)) return;
+        const current = speedItems.indexOf(document.activeElement);
+        if (current < 0) return;
+        const nextIdx =
+          evt.key === 'Home'
+            ? 0
+            : evt.key === 'End'
+              ? speedItems.length - 1
+              : (current + (evt.key === 'ArrowUp' ? -1 : 1) + speedItems.length) % speedItems.length;
         evt.preventDefault();
         evt.stopPropagation();
-        setSpeedMenuOpen(false, { restoreTriggerFocus: true });
-      }
-    });
+        speedItems[nextIdx]?.focus({ preventScroll: true });
+      });
+    }
   }
 
   statsBtn?.addEventListener('click', (evt) => {
@@ -333,13 +324,6 @@ export function createControlsController({
     } catch {
       window.history.replaceState(null, '', url.toString());
       showStatus('Updated URL with current timestamp');
-    }
-  });
-
-  shortcutsBtn?.addEventListener('click', (evt) => {
-    blurOnPointerClick(evt, shortcutsBtn);
-    if (shortcutsDialog && typeof shortcutsDialog.showModal === 'function') {
-      shortcutsDialog.showModal();
     }
   });
 

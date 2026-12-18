@@ -1331,6 +1331,18 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	if parsedCfg.ArchiveID != archID.String() || len(parsedCfg.Chapters) != 2 || len(parsedCfg.MutedSegments) != 1 {
 		t.Errorf("unexpected vod-config payload: %+v", parsedCfg)
 	}
+	for _, want := range []string{
+		`commandfor="speed-menu"`,
+		`command="toggle-popover"`,
+		`id="speed-menu" class="ctrl-menu" popover="auto"`,
+		`focusgroup="menu nomemory"`,
+		`commandfor="shortcuts-dialog"`,
+		`command="show-modal"`,
+	} {
+		if !strings.Contains(vodBody, want) {
+			t.Errorf("GET /vod/{id} missing native control markup %q", want)
+		}
+	}
 
 	// 4. Clip status partials: queued listens on page's single SSE (no nested sse-connect or polling), ready stops trigger & shows download
 	rec = httptest.NewRecorder()
@@ -1338,9 +1350,8 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	queuedBody := rec.Body.String()
 	if rec.Code != http.StatusOK ||
 		strings.Contains(queuedBody, `sse-connect`) ||
-		!strings.Contains(queuedBody, `data-clip-id="`+clipQueuedID.String()+`"`) ||
-		!strings.Contains(queuedBody, `data-clip-status="queued"`) ||
 		!strings.Contains(queuedBody, `hx-trigger="sse:clip.status_changed"`) ||
+		strings.Contains(queuedBody, `load delay:`) ||
 		strings.Contains(queuedBody, `every 1s`) {
 		t.Errorf("queued clip partial should listen on page SSE without nested sse-connect or polling: %s", queuedBody)
 	}
@@ -1374,8 +1385,11 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	postReq.AddCookie(userCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, postReq)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="clip-status-card"`) {
-		t.Fatalf("POST /clips failed: status=%d body=%s", rec.Code, rec.Body.String())
+	postBody := rec.Body.String()
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(postBody, `id="clip-status-card"`) ||
+		!strings.Contains(postBody, `hx-trigger="sse:clip.status_changed, load delay:400ms"`) {
+		t.Fatalf("POST /clips should render clip-status-card with one-shot load reconciliation trigger: status=%d body=%s", rec.Code, postBody)
 	}
 
 	// 7. Live banner partial (live vs idle)
@@ -1423,7 +1437,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		"/static/vendor/htmx-ext-sse.js",
 		"/static/vendor/hls.min.js",
 		"/static/js/app.js",
-		"/static/js/sse.js",
+		"/static/js/player_sse.js",
 		"/static/js/player.js",
 		"/static/js/cutter.js",
 		"/static/js/chat.js",
@@ -1438,6 +1452,11 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 				t.Errorf("GET %s Content-Type = %q, want image/png", assetPath, ct)
 			}
 		}
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/js/sse.js", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("removed /static/js/sse.js status = %d, want 404", rec.Code)
 	}
 }
 
@@ -2235,8 +2254,11 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	if !strings.Contains(batchBody, "after: Reconcile VOD") {
 		t.Errorf("batch detail missing dependency pill 'after: Reconcile VOD'")
 	}
-	if !strings.Contains(batchBody, `data-job-progress="`+jobChildID.String()+`"`) {
-		t.Errorf("batch detail missing data-job-progress attribute")
+	if !strings.Contains(batchBody, `sse:job.progress throttle:1s`) {
+		t.Errorf("batch detail missing HTMX sse:job.progress throttle trigger")
+	}
+	if strings.Contains(batchBody, `data-sse-job-progress`) {
+		t.Errorf("batch detail should not render removed data-sse-job-progress attribute")
 	}
 	if !strings.Contains(batchBody, errMsg) {
 		t.Errorf("batch detail missing failed job error message")
@@ -2248,12 +2270,15 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 		t.Errorf("jobs not in topological order: rootIdx=%d childIdx=%d", rootIdx, childIdx)
 	}
 
-	// 3. Admin HTMX partials (and verify removed /admin/partials/metrics returns 404)
+	// 3. Admin HTMX partials (including HTMX-driven archive management controls)
 	for _, path := range []string{
 		"/admin/partials/batches",
 		"/admin/partials/batch/" + batchID.String(),
 		"/admin/partials/permissions",
 		"/admin/partials/failed-archives",
+		"/admin/partials/manage-archive",
+		"/admin/partials/manage-archive?archive_id=" + archID.String(),
+		"/admin/partials/archive-options?q=Games",
 	} {
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, adminReq(http.MethodGet, path, nil))

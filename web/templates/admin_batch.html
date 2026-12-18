@@ -1,7 +1,6 @@
 {{define "title"}}Batch {{if .Batch.Name}}{{.Batch.Name}}{{else}}{{shortID .Batch.ID}}{{end}} &middot; Admin &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-admin page-admin-batch{{end}}
 {{define "sse_url"}}/sse?topic=live,jobs&amp;batch_id={{.Batch.ID}}{{end}}
-{{define "main_attrs"}} data-sse-job-progress="true"{{end}}
 
 {{define "content"}}
 <div class="page-head">
@@ -26,8 +25,6 @@
     <a class="btn btn-secondary btn-sm" href="/admin">All Batches</a>
   </div>
 </div>
-
-<div id="sse-live-status" class="sr-only" role="status" aria-live="polite"></div>
 
 <div id="batch-sse-root">
   {{template "admin_batch_jobs" .}}

@@ -379,7 +379,6 @@ function initPlayer(core) {
       fullscreenBtn: document.getElementById('btn-fullscreen'),
       shareBtn: document.getElementById('btn-share-ts'),
       liveEdgeBtn,
-      shortcutsBtn: document.getElementById('btn-shortcuts'),
       shortcutsDialog: document.getElementById('shortcuts-dialog'),
     },
   });

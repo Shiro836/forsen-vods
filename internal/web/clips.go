@@ -15,8 +15,9 @@ import (
 )
 
 type clipStatusViewData struct {
-	Job   *db.Clip
-	Error string
+	Job           *db.Clip
+	Error         string
+	InitialSubmit bool
 }
 
 func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +97,10 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.renderPartial(w, "clip_status", http.StatusOK, clipStatusViewData{Job: clip})
+	s.renderPartial(w, "clip_status", http.StatusOK, clipStatusViewData{
+		Job:           clip,
+		InitialSubmit: true,
+	})
 }
 
 func (s *Server) handleClipStatus(w http.ResponseWriter, r *http.Request) {

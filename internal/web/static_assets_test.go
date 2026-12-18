@@ -119,13 +119,24 @@ func TestHTMLResponsivenessETagThemeCookieHTMXTabsAndSpeculationRules(t *testing
 	for _, want := range []string{
 		`<meta name="color-scheme" content="dark">`,
 		`hx-select="#main-content"`,
+		`hx-select-oob="#tabs"`,
 		`hx-target="#main-content"`,
 		`hx-sync="#tabs:abort"`,
 		`<script type="speculationrules">`,
 		`fetchpriority="high"`,
+		`theme-label-light`,
+		`theme-label-dark`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /vods missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`/static/js/sse.js`,
+		`data-path=`,
+	} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("GET /vods should not contain %q", unwanted)
 		}
 	}
 	etag := rec.Header().Get("ETag")

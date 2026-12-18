@@ -4,6 +4,7 @@
 import { formatTime } from './player_core.js';
 import { saveSegmentAutoplay } from './player_storage.js';
 import { blurOnPointerClick } from './player_controls.js';
+import { onSharedSseOpen } from './player_sse.js';
 
 function formatCompactClockMs(ms) {
   const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
@@ -250,10 +251,7 @@ export function createSegmentsController({
     });
   }
 
-  if (window.__bajSseSource) attachArchiveSSE(window.__bajSseSource);
-  window.addEventListener('baj:sse-open', (evt) => {
-    attachArchiveSSE(evt.detail?.source);
-  });
+  onSharedSseOpen(attachArchiveSSE);
 
   // Exit segment focus when Cut Clip tools engage.
   [btnToggleClip, btnSetStart, btnSetEnd].forEach((el) => {

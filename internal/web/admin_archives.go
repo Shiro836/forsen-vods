@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,6 +18,13 @@ import (
 
 const adminArchiveDropdownLimit = 100
 
+type adminManageArchiveViewData struct {
+	ArchiveID   string
+	Title       string
+	SwapLinkOOB bool
+	SwapOOB     bool
+}
+
 type adminViewData struct {
 	baseViewData
 	Permissions    permissionsViewData
@@ -24,6 +32,7 @@ type adminViewData struct {
 	Batches        []*jobs.BatchSummary
 	RecentArchives []db.ArchiveSummary
 	FailedArchives []db.ArchiveSummary
+	ManageArchive  adminManageArchiveViewData
 	HasPipeline    bool
 }
 
@@ -98,6 +107,60 @@ func (s *Server) handleAdminFailedArchivesPartial(w http.ResponseWriter, r *http
 	s.renderPartial(w, "admin_failed_archives", http.StatusOK, adminViewData{
 		FailedArchives: failedItems,
 	})
+}
+
+func (s *Server) handleAdminManageArchivePartial(w http.ResponseWriter, r *http.Request) {
+	view := adminManageArchiveViewData{
+		SwapLinkOOB: true,
+	}
+	rawID := strings.TrimSpace(r.URL.Query().Get("archive_id"))
+	if rawID != "" && s.db != nil {
+		if archiveID, err := uuid.Parse(rawID); err == nil {
+			if arch, err := s.db.GetArchiveByID(r.Context(), archiveID); err == nil && arch != nil {
+				view.ArchiveID = arch.ID.String()
+				view.Title = arch.Title
+			} else if err != nil && !errors.Is(err, db.ErrNotFound) {
+				s.logger.Warn("admin manage archive lookup failed", "archive_id", archiveID, "error", err)
+			}
+		}
+	}
+	s.renderPartial(w, "admin_manage_archive_controls", http.StatusOK, view)
+}
+
+func (s *Server) handleAdminArchiveOptionsPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	selected := strings.TrimSpace(r.URL.Query().Get("archive_id"))
+
+	opts, selectedPresent, err := s.renderArchiveOptionsHTML(r.Context(), q, selected)
+	if err != nil {
+		s.logger.Error("admin archive options render failed", "query", q, "error", err)
+		http.Error(w, "Failed to load archives", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	_, _ = buf.Write(opts)
+	if selected != "" && !selectedPresent {
+		if tmpl, ok := s.partials["admin_manage_archive_controls"]; ok {
+			if execErr := tmpl.ExecuteTemplate(&buf, "admin_manage_archive_controls", adminManageArchiveViewData{
+				SwapOOB:     true,
+				SwapLinkOOB: true,
+			}); execErr != nil {
+				s.logger.Warn("render admin manage archive oob reset failed", "error", execErr)
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Add("Vary", "HX-Request, HX-Target, Cookie")
+	w.WriteHeader(http.StatusOK)
+	_, _ = buf.WriteTo(w)
 }
 
 func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
