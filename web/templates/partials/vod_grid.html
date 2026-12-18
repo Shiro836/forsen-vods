@@ -111,33 +111,7 @@
     {{end}}
   </div>
 
-  {{if gt .Result.TotalPages 1}}
-  <nav class="pagination" aria-label="VOD pages">
-    {{if gt .Result.Page 1}}
-    <a class="btn btn-secondary btn-sm"
-       href="{{pageURL .Filter (sub .Result.Page 1)}}"
-       hx-get="{{pageURL .Filter (sub .Result.Page 1)}}"
-       hx-target="#vod-grid-partial"
-       hx-swap="outerHTML"
-       hx-push-url="true">&larr; Previous</a>
-    {{else}}
-    <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">&larr; Previous</span>
-    {{end}}
-
-    <span class="pagination-info tabular-nums">Page {{.Result.Page}} / {{.Result.TotalPages}}</span>
-
-    {{if lt .Result.Page .Result.TotalPages}}
-    <a class="btn btn-secondary btn-sm"
-       href="{{pageURL .Filter (add .Result.Page 1)}}"
-       hx-get="{{pageURL .Filter (add .Result.Page 1)}}"
-       hx-target="#vod-grid-partial"
-       hx-swap="outerHTML show:window:top"
-       hx-push-url="true">Next &rarr;</a>
-    {{else}}
-    <span class="btn btn-secondary btn-sm is-disabled" aria-disabled="true">Next &rarr;</span>
-    {{end}}
-  </nav>
-  {{end}}
+  {{template "pagination" .Pagination}}
   {{end}}
 </div>
 {{end}}

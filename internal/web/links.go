@@ -321,9 +321,10 @@ func (f linksFilterState) ToFilterBar() filterBarData {
 
 type linksViewData struct {
 	baseViewData
-	Result    *db.LinkListResult
-	Filter    linksFilterState
-	FilterBar filterBarData
+	Result     *db.LinkListResult
+	Filter     linksFilterState
+	FilterBar  filterBarData
+	Pagination paginationData
 }
 
 func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
@@ -368,9 +369,10 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		Result:    res,
-		Filter:    filterState,
-		FilterBar: filterState.ToFilterBar(),
+		Result:     res,
+		Filter:     filterState,
+		FilterBar:  filterState.ToFilterBar(),
+		Pagination: buildPagination("Links pages", "#links-grid-partial", res.Page, res.TotalPages, filterState.PageURL),
 	}
 
 	if isPartial {

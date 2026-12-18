@@ -1,0 +1,55 @@
+{{define "pagination"}}
+{{- if gt .TotalPages 1 -}}
+<nav class="pagination" aria-label="{{.Label}}">
+  <ol class="pagination-list">
+    <li class="pagination-nav-item">
+      {{- if .HasPrev -}}
+      <a class="btn btn-sm pagination-nav"
+         rel="prev"
+         href="{{.PrevURL}}"
+         hx-get="{{.PrevURL}}"
+         hx-target="{{.Target}}"
+         hx-swap="outerHTML"
+         hx-push-url="true"
+         aria-label="Previous page"><span aria-hidden="true">&larr;</span><span class="pagination-nav-label">Previous</span></a>
+      {{- else -}}
+      <span class="btn btn-sm pagination-nav is-disabled" aria-disabled="true"><span aria-hidden="true">&larr;</span><span class="pagination-nav-label">Previous</span></span>
+      {{- end -}}
+    </li>
+
+    {{- range .Items -}}
+    <li>
+      {{- if .Ellipsis -}}
+      <span class="pagination-ellipsis" aria-hidden="true">&hellip;</span>
+      {{- else if .Current -}}
+      <span class="pagination-page is-current tabular-nums" aria-current="page">{{.Page}}</span>
+      {{- else -}}
+      <a class="pagination-page tabular-nums"
+         href="{{.URL}}"
+         hx-get="{{.URL}}"
+         hx-target="{{$.Target}}"
+         hx-swap="{{if .ScrollTop}}outerHTML show:window:top{{else}}outerHTML{{end}}"
+         hx-push-url="true"
+         aria-label="Page {{.Page}}">{{.Page}}</a>
+      {{- end -}}
+    </li>
+    {{- end -}}
+
+    <li class="pagination-nav-item">
+      {{- if .HasNext -}}
+      <a class="btn btn-sm pagination-nav"
+         rel="next"
+         href="{{.NextURL}}"
+         hx-get="{{.NextURL}}"
+         hx-target="{{.Target}}"
+         hx-swap="outerHTML show:window:top"
+         hx-push-url="true"
+         aria-label="Next page"><span class="pagination-nav-label">Next</span><span aria-hidden="true">&rarr;</span></a>
+      {{- else -}}
+      <span class="btn btn-sm pagination-nav is-disabled" aria-disabled="true"><span class="pagination-nav-label">Next</span><span aria-hidden="true">&rarr;</span></span>
+      {{- end -}}
+    </li>
+  </ol>
+</nav>
+{{- end -}}
+{{end}}

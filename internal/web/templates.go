@@ -76,6 +76,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/live_banner.html",
 			"templates/partials/filter_picker_items.html",
 			"templates/partials/filter_bar.html",
+			"templates/partials/pagination.html",
 			"templates/partials/vod_grid.html",
 			"templates/index.html",
 		},
@@ -84,6 +85,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/live_banner.html",
 			"templates/partials/filter_picker_items.html",
 			"templates/partials/filter_bar.html",
+			"templates/partials/pagination.html",
 			"templates/partials/links_grid.html",
 			"templates/links.html",
 		},
@@ -159,6 +161,8 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		files := []string{file}
 		if name == "admin_permissions" {
 			files = append(files, "templates/partials/admin_notice.html")
+		} else if name == "vod_grid" || name == "links_grid" {
+			files = append(files, "templates/partials/pagination.html")
 		}
 		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
 		if parseErr != nil {

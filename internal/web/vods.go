@@ -216,9 +216,10 @@ func (f vodsFilterState) ToFilterBar(gamesPicker *filterPickerData) filterBarDat
 
 type indexViewData struct {
 	baseViewData
-	Result    *db.ArchiveListResult
-	Filter    vodsFilterState
-	FilterBar filterBarData
+	Result     *db.ArchiveListResult
+	Filter     vodsFilterState
+	FilterBar  filterBarData
+	Pagination paginationData
 }
 
 type vodPlayerConfig struct {
@@ -319,9 +320,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		Result:    res,
-		Filter:    filterState,
-		FilterBar: filterState.ToFilterBar(gamesPicker),
+		Result:     res,
+		Filter:     filterState,
+		FilterBar:  filterState.ToFilterBar(gamesPicker),
+		Pagination: buildPagination("VOD pages", "#vod-grid-partial", res.Page, res.TotalPages, filterState.PageURL),
 	}
 
 	if isPartial {

@@ -323,12 +323,7 @@
     }
 
     function applyFilters() {
-      if (filtersBtn) {
-      filtersBtn.addEventListener('pointerenter', prefetchPickers, { passive: true });
-      filtersBtn.addEventListener('focus', prefetchPickers);
-    }
-
-    syncUI();
+      syncUI();
       if (window.htmx) {
         window.htmx.trigger(form, 'lfb:apply');
       } else {

@@ -159,3 +159,96 @@ func buildFilterURL(basePath string, vals url.Values, page int) string {
 	}
 	return basePath + "?" + enc
 }
+
+type paginationItem struct {
+	Page      int
+	URL       string
+	Current   bool
+	Ellipsis  bool
+	ScrollTop bool
+}
+
+type paginationData struct {
+	Label      string
+	Target     string
+	Page       int
+	TotalPages int
+	HasPrev    bool
+	PrevURL    string
+	HasNext    bool
+	NextURL    string
+	Items      []paginationItem
+}
+
+func buildPagination(label, target string, page, totalPages int, urlFn func(int) string) paginationData {
+	if totalPages <= 1 {
+		return paginationData{}
+	}
+	if page < 1 {
+		page = 1
+	} else if page > totalPages {
+		page = totalPages
+	}
+	data := paginationData{
+		Label:      label,
+		Target:     target,
+		Page:       page,
+		TotalPages: totalPages,
+		HasPrev:    page > 1,
+		HasNext:    page < totalPages,
+	}
+	if data.HasPrev {
+		data.PrevURL = urlFn(page - 1)
+	}
+	if data.HasNext {
+		data.NextURL = urlFn(page + 1)
+	}
+
+	addPage := func(n int) {
+		data.Items = append(data.Items, paginationItem{
+			Page:      n,
+			URL:       urlFn(n),
+			Current:   n == page,
+			ScrollTop: n > page,
+		})
+	}
+	addEllipsis := func() {
+		data.Items = append(data.Items, paginationItem{Ellipsis: true})
+	}
+
+	if totalPages <= 7 {
+		for n := 1; n <= totalPages; n++ {
+			addPage(n)
+		}
+		return data
+	}
+
+	start := max(2, page-1)
+	end := min(totalPages-1, page+1)
+	if page <= 3 {
+		end = max(end, 4)
+	}
+	if page >= totalPages-2 {
+		start = min(start, totalPages-3)
+	}
+	// Never emit a single-page gap like "1 … 3".
+	if start <= 3 {
+		start = 2
+	}
+	if end >= totalPages-2 {
+		end = totalPages - 1
+	}
+
+	addPage(1)
+	if start > 2 {
+		addEllipsis()
+	}
+	for n := start; n <= end; n++ {
+		addPage(n)
+	}
+	if end < totalPages-1 {
+		addEllipsis()
+	}
+	addPage(totalPages)
+	return data
+}

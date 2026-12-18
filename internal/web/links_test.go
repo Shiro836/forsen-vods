@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -280,5 +281,68 @@ func TestHandleVODsFiltersAndGamesPicker(t *testing.T) {
 	gBody := gRec.Body.String()
 	if !strings.Contains(gBody, "18122-40x53.jpg") || !strings.Contains(gBody, "lfb-avatar-rect") || !strings.Contains(gBody, `aria-checked="true"`) || strings.Contains(gBody, "Just Chatting") {
 		t.Errorf("unexpected games partial body: %s", gBody)
+	}
+}
+
+func TestBuildPagination(t *testing.T) {
+	urlFn := func(p int) string {
+		if p <= 1 {
+			return "/links"
+		}
+		return "/links?page=" + strconv.Itoa(p)
+	}
+	renderTokens := func(d paginationData) string {
+		parts := make([]string, 0, len(d.Items))
+		for _, it := range d.Items {
+			if it.Ellipsis {
+				parts = append(parts, "...")
+			} else if it.Current {
+				parts = append(parts, "["+strconv.Itoa(it.Page)+"]")
+			} else {
+				parts = append(parts, strconv.Itoa(it.Page))
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+
+	if got := buildPagination("Links pages", "#g", 1, 1, urlFn); got.TotalPages != 0 || len(got.Items) != 0 {
+		t.Fatalf("totalPages=1 expected empty pagination, got %+v", got)
+	}
+
+	cases := []struct {
+		page, total int
+		want        string
+	}{
+		{1, 2, "[1] 2"},
+		{2, 2, "1 [2]"},
+		{4, 7, "1 2 3 [4] 5 6 7"},
+		{1, 29, "[1] 2 3 4 ... 29"},
+		{3, 29, "1 2 [3] 4 ... 29"},
+		{4, 29, "1 2 3 [4] 5 ... 29"},
+		{5, 29, "1 ... 4 [5] 6 ... 29"},
+		{15, 29, "1 ... 14 [15] 16 ... 29"},
+		{25, 29, "1 ... 24 [25] 26 ... 29"},
+		{26, 29, "1 ... 25 [26] 27 28 29"},
+		{27, 29, "1 ... 26 [27] 28 29"},
+		{29, 29, "1 ... 26 27 28 [29]"},
+	}
+	for _, tc := range cases {
+		got := buildPagination("Links pages", "#g", tc.page, tc.total, urlFn)
+		if tok := renderTokens(got); tok != tc.want {
+			t.Errorf("buildPagination(%d, %d) = %q, want %q", tc.page, tc.total, tok, tc.want)
+		}
+		for _, it := range got.Items {
+			if it.Ellipsis {
+				continue
+			}
+			if wantScroll := it.Page > tc.page; it.ScrollTop != wantScroll {
+				t.Errorf("page=%d item=%d ScrollTop=%v, want %v", tc.page, it.Page, it.ScrollTop, wantScroll)
+			}
+		}
+	}
+
+	mid := buildPagination("Links pages", "#g", 2, 5, urlFn)
+	if !mid.HasPrev || mid.PrevURL != "/links" || !mid.HasNext || mid.NextURL != "/links?page=3" {
+		t.Errorf("unexpected prev/next: %+v", mid)
 	}
 }
