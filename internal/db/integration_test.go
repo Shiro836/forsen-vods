@@ -259,11 +259,11 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 		t.Fatalf("views ASC NULLS LAST failed: got %+v (err=%v)", byViewsAsc, err)
 	}
 
-	// Combined filter: channel + duration=short + min_watched=60s.
+	// Combined filter: channel + duration=medium (2-5m; preserved is 212s = 3m32s) + min_watched=60s.
 	filtered, err := store.ListLinksFeed(ctx, db.LinkFilter{
 		ArchiveID:    &arch.ID,
 		Channel:      "testchan",
-		Duration:     db.LinkDurationShort,
+		Duration:     db.LinkDurationMedium,
 		MinWatchedMS: 60_000,
 	})
 	if err != nil || filtered.TotalCount != 1 || filtered.Items[0].ID != preservedID {

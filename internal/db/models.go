@@ -65,24 +65,19 @@ const (
 	SortDirDesc = "desc"
 	SortDirAsc  = "asc"
 
-	LinkDurationShort  = "short"
-	LinkDurationMedium = "medium"
-	LinkDurationLong   = "long"
+	LinkDurationShort  = "short"  // < 2m
+	LinkDurationMedium = "medium" // 2–5m
+	LinkDurationLong   = "long"   // 5–15m
+	LinkDurationXLong  = "xlong"  // 15m+
 
 	ArchiveSortDate     = "date"
 	ArchiveSortDuration = "duration"
 	ArchiveSortLinks    = "links"
 	ArchiveSortTitle    = "title"
 
-	ArchiveDurationShort  = "short"
-	ArchiveDurationMedium = "medium"
-	ArchiveDurationLong   = "long"
-
-	ArchiveMutedClean = "clean"
-	ArchiveMutedHas   = "muted"
-
-	ArchiveHasLinksYes = "yes"
-	ArchiveHasLinksNo  = "no"
+	ArchiveDurationShort  = "short"  // < 5h
+	ArchiveDurationNormal = "normal" // 5–7h
+	ArchiveDurationLong   = "long"   // 7h+
 )
 
 // Archive links scan statuses.
@@ -261,12 +256,9 @@ type ArchiveFilter struct {
 	Game     string
 	Codec    string
 	Status   string
-	Source   string
 	DateFrom *time.Time
 	DateTo   *time.Time
 	Duration string
-	Muted    string
-	HasLinks string
 	Sort     string
 	Dir      string
 	Page     int
@@ -343,7 +335,6 @@ type LinkFilter struct {
 	Query        string
 	Kind         string
 	Channel      string
-	Source       string
 	Tag          string
 	DateFrom     *time.Time
 	DateTo       *time.Time

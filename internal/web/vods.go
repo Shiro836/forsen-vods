@@ -35,9 +35,6 @@ type vodsFilterState struct {
 	DateFrom   string
 	DateTo     string
 	Duration   string
-	Muted      string
-	HasLinks   string
-	Source     string
 	Codec      string
 	Sort       string
 	Dir        string
@@ -45,8 +42,7 @@ type vodsFilterState struct {
 
 func (f vodsFilterState) HasFilters() bool {
 	return f.Query != "" || f.Game != "" || f.DateFrom != "" || f.DateTo != "" ||
-		f.Duration != "" || f.Muted != "" || f.HasLinks != "" || f.Source != "" ||
-		(f.Codec != "" && f.Codec != "all")
+		f.Duration != "" || (f.Codec != "" && f.Codec != "all")
 }
 
 func (f vodsFilterState) HasAnyCustom() bool {
@@ -58,11 +54,11 @@ func (f vodsFilterState) HasAnyCustom() bool {
 func (f vodsFilterState) DurationLabel() string {
 	switch f.Duration {
 	case db.ArchiveDurationShort:
-		return "Short (< 2h)"
-	case db.ArchiveDurationMedium:
-		return "Medium (2–5h)"
+		return "Under 5h"
+	case db.ArchiveDurationNormal:
+		return "5–7h"
 	case db.ArchiveDurationLong:
-		return "Long (5h+)"
+		return "7h+"
 	default:
 		return ""
 	}
@@ -98,15 +94,6 @@ func (f vodsFilterState) PageURL(page int) string {
 	if f.Duration != "" {
 		vals.Set("duration", f.Duration)
 	}
-	if f.Muted != "" {
-		vals.Set("muted", f.Muted)
-	}
-	if f.HasLinks != "" {
-		vals.Set("has_links", f.HasLinks)
-	}
-	if f.Source != "" {
-		vals.Set("source", f.Source)
-	}
 	if f.Codec != "" && f.Codec != "all" {
 		vals.Set("codec", f.Codec)
 	}
@@ -136,25 +123,10 @@ func parseVODsFilter(q url.Values) (vodsFilterState, db.ArchiveFilter) {
 		state.Codec = codec
 		dbFilter.Codec = codec
 	}
-	switch src := strings.ToLower(strings.TrimSpace(q.Get("source"))); src {
-	case db.SourceLive, db.SourceVODBackfill:
-		state.Source = src
-		dbFilter.Source = src
-	}
 	switch dur := strings.ToLower(strings.TrimSpace(q.Get("duration"))); dur {
-	case db.ArchiveDurationShort, db.ArchiveDurationMedium, db.ArchiveDurationLong:
+	case db.ArchiveDurationShort, db.ArchiveDurationNormal, db.ArchiveDurationLong:
 		state.Duration = dur
 		dbFilter.Duration = dur
-	}
-	switch muted := strings.ToLower(strings.TrimSpace(q.Get("muted"))); muted {
-	case db.ArchiveMutedClean, db.ArchiveMutedHas:
-		state.Muted = muted
-		dbFilter.Muted = muted
-	}
-	switch hl := strings.ToLower(strings.TrimSpace(q.Get("has_links"))); hl {
-	case db.ArchiveHasLinksYes, db.ArchiveHasLinksNo:
-		state.HasLinks = hl
-		dbFilter.HasLinks = hl
 	}
 	state.DateFrom, state.DateTo, dbFilter.DateFrom, dbFilter.DateTo = parseDateRange(q)
 	switch sortBy := strings.ToLower(strings.TrimSpace(q.Get("sort"))); sortBy {
@@ -175,24 +147,6 @@ func (f vodsFilterState) ToFilterBar() filterBarData {
 		gameArt = boxArtURL(f.GameBoxArt, 40, 53)
 	}
 	dr := formatDateRangeLabel(f.DateFrom, f.DateTo)
-	mutedDisp := ""
-	if f.Muted == db.ArchiveMutedClean {
-		mutedDisp = "Unmuted"
-	} else if f.Muted == db.ArchiveMutedHas {
-		mutedDisp = "Has muted"
-	}
-	hlDisp := ""
-	if f.HasLinks == db.ArchiveHasLinksYes {
-		hlDisp = "Has links"
-	} else if f.HasLinks == db.ArchiveHasLinksNo {
-		hlDisp = "No links"
-	}
-	srcDisp := ""
-	if f.Source == db.SourceLive {
-		srcDisp = "Live"
-	} else if f.Source == db.SourceVODBackfill {
-		srcDisp = "Backfill"
-	}
 
 	var chips []filterChip
 	if f.Game != "" {
@@ -203,15 +157,6 @@ func (f vodsFilterState) ToFilterBar() filterBarData {
 	}
 	if f.DurationLabel() != "" {
 		chips = append(chips, filterChip{Group: "duration", Label: "Duration", Value: f.DurationLabel(), SubID: "vfb-sub-duration", Title: "Change duration filter"})
-	}
-	if hlDisp != "" {
-		chips = append(chips, filterChip{Group: "has_links", Label: "Links", Value: hlDisp, SubID: "vfb-sub-links", Title: "Change links filter"})
-	}
-	if mutedDisp != "" {
-		chips = append(chips, filterChip{Group: "muted", Label: "Audio", Value: mutedDisp, SubID: "vfb-sub-muted", Title: "Change audio filter"})
-	}
-	if srcDisp != "" {
-		chips = append(chips, filterChip{Group: "source", Label: "Source", Value: srcDisp, SubID: "vfb-sub-source", Title: "Change source filter"})
 	}
 
 	return filterBarData{
@@ -235,9 +180,6 @@ func (f vodsFilterState) ToFilterBar() filterBarData {
 			{Name: "from", Value: f.DateFrom, ChipGroup: "date", ChipLabel: "Date", ChipSub: "vfb-sub-date"},
 			{Name: "to", Value: f.DateTo, ChipGroup: "date", ChipLabel: "Date", ChipSub: "vfb-sub-date"},
 			{Name: "duration", Value: f.Duration, Display: f.DurationLabel(), ChipGroup: "duration", ChipLabel: "Duration", ChipSub: "vfb-sub-duration"},
-			{Name: "has_links", Value: f.HasLinks, Display: hlDisp, ChipGroup: "has_links", ChipLabel: "Links", ChipSub: "vfb-sub-links"},
-			{Name: "muted", Value: f.Muted, Display: mutedDisp, ChipGroup: "muted", ChipLabel: "Audio", ChipSub: "vfb-sub-muted"},
-			{Name: "source", Value: f.Source, Display: srcDisp, ChipGroup: "source", ChipLabel: "Source", ChipSub: "vfb-sub-source"},
 		},
 		Chips: chips,
 		Categories: []filterCategory{
@@ -256,36 +198,9 @@ func (f vodsFilterState) ToFilterBar() filterBarData {
 				Active: f.Duration != "", Kind: "radio",
 				Options: []filterOption{
 					{Value: "", Label: "Any duration", Checked: f.Duration == ""},
-					{Value: db.ArchiveDurationShort, Label: "Short (< 2h)", ChipLabel: "Short (< 2h)", Checked: f.Duration == db.ArchiveDurationShort},
-					{Value: db.ArchiveDurationMedium, Label: "Medium (2–5h)", ChipLabel: "Medium (2–5h)", Checked: f.Duration == db.ArchiveDurationMedium},
-					{Value: db.ArchiveDurationLong, Label: "Long (5h+)", ChipLabel: "Long (5h+)", Checked: f.Duration == db.ArchiveDurationLong},
-				},
-			},
-			{
-				ID: "vfb-cat-links", SubID: "vfb-sub-links", Group: "has_links", Label: "Links", Icon: "link",
-				Active: f.HasLinks != "", Kind: "radio",
-				Options: []filterOption{
-					{Value: "", Label: "Any", Checked: f.HasLinks == ""},
-					{Value: db.ArchiveHasLinksYes, Label: "Has links", ChipLabel: "Has links", Checked: f.HasLinks == db.ArchiveHasLinksYes},
-					{Value: db.ArchiveHasLinksNo, Label: "No links", ChipLabel: "No links", Checked: f.HasLinks == db.ArchiveHasLinksNo},
-				},
-			},
-			{
-				ID: "vfb-cat-muted", SubID: "vfb-sub-muted", Group: "muted", Label: "Audio", Icon: "volume",
-				Active: f.Muted != "", Kind: "radio",
-				Options: []filterOption{
-					{Value: "", Label: "Any audio", Checked: f.Muted == ""},
-					{Value: db.ArchiveMutedClean, Label: "Unmuted only", ChipLabel: "Unmuted", Checked: f.Muted == db.ArchiveMutedClean},
-					{Value: db.ArchiveMutedHas, Label: "Has muted parts", ChipLabel: "Has muted", Checked: f.Muted == db.ArchiveMutedHas},
-				},
-			},
-			{
-				ID: "vfb-cat-source", SubID: "vfb-sub-source", Group: "source", Label: "Source", Icon: "sparkle",
-				Active: f.Source != "", Kind: "radio",
-				Options: []filterOption{
-					{Value: "", Label: "All sources", Checked: f.Source == ""},
-					{Value: db.SourceLive, Label: "Live recording", ChipLabel: "Live", Checked: f.Source == db.SourceLive},
-					{Value: db.SourceVODBackfill, Label: "VOD backfill", ChipLabel: "Backfill", Checked: f.Source == db.SourceVODBackfill},
+					{Value: db.ArchiveDurationShort, Label: "Under 5h", ChipLabel: "Under 5h", Checked: f.Duration == db.ArchiveDurationShort},
+					{Value: db.ArchiveDurationNormal, Label: "5–7h", ChipLabel: "5–7h", Checked: f.Duration == db.ArchiveDurationNormal},
+					{Value: db.ArchiveDurationLong, Label: "7h+", ChipLabel: "7h+", Checked: f.Duration == db.ArchiveDurationLong},
 				},
 			},
 		},

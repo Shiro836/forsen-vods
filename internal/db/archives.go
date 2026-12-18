@@ -589,34 +589,20 @@ func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuild
 	if status := strings.TrimSpace(filter.Status); status != "" {
 		b = b.Where(sq.Eq{"a.status": status})
 	}
-	if src := strings.TrimSpace(filter.Source); src != "" {
-		b = b.Where(sq.Eq{"a.source": src})
-	}
 	if filter.DateFrom != nil && !filter.DateFrom.IsZero() {
 		b = b.Where(sq.GtOrEq{"a.started_at": filter.DateFrom.UTC()})
 	}
 	if filter.DateTo != nil && !filter.DateTo.IsZero() {
 		b = b.Where(sq.Lt{"a.started_at": filter.DateTo.UTC()})
 	}
+	// Buckets reflect Forsen's ~6h stream schedule (p25=5.8h, p50=5.9h, p75=6.1h).
 	switch strings.ToLower(strings.TrimSpace(filter.Duration)) {
 	case ArchiveDurationShort:
-		b = b.Where(sq.Gt{"a.duration_ms": 0}).Where(sq.Lt{"a.duration_ms": 2 * 60 * 60 * 1000})
-	case ArchiveDurationMedium:
-		b = b.Where(sq.GtOrEq{"a.duration_ms": 2 * 60 * 60 * 1000}).Where(sq.LtOrEq{"a.duration_ms": 5 * 60 * 60 * 1000})
+		b = b.Where(sq.Gt{"a.duration_ms": 0}).Where(sq.Lt{"a.duration_ms": 5 * 60 * 60 * 1000})
+	case ArchiveDurationNormal:
+		b = b.Where(sq.GtOrEq{"a.duration_ms": 5 * 60 * 60 * 1000}).Where(sq.LtOrEq{"a.duration_ms": 7 * 60 * 60 * 1000})
 	case ArchiveDurationLong:
-		b = b.Where(sq.Gt{"a.duration_ms": 5 * 60 * 60 * 1000})
-	}
-	switch strings.ToLower(strings.TrimSpace(filter.Muted)) {
-	case ArchiveMutedClean:
-		b = b.Where("jsonb_array_length(a.muted_segments) = 0")
-	case ArchiveMutedHas:
-		b = b.Where("jsonb_array_length(a.muted_segments) > 0")
-	}
-	switch strings.ToLower(strings.TrimSpace(filter.HasLinks)) {
-	case ArchiveHasLinksYes:
-		b = b.Where("EXISTS (SELECT 1 FROM archive_links l WHERE l.archive_id = a.id)")
-	case ArchiveHasLinksNo:
-		b = b.Where("NOT EXISTS (SELECT 1 FROM archive_links l WHERE l.archive_id = a.id)")
+		b = b.Where(sq.Gt{"a.duration_ms": 7 * 60 * 60 * 1000})
 	}
 	return b
 }

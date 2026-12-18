@@ -535,9 +535,6 @@ func applyLinkFilter(b sq.SelectBuilder, filter LinkFilter) sq.SelectBuilder {
 	if ch := strings.TrimSpace(filter.Channel); ch != "" {
 		b = b.Where(sq.ILike{"l.channel_name": "%" + ch + "%"})
 	}
-	if src := strings.TrimSpace(filter.Source); src != "" {
-		b = b.Where(sq.Eq{"l.source": src})
-	}
 	if tag := strings.TrimSpace(filter.Tag); tag != "" {
 		b = b.Where(sq.Expr("lower(l.tag) = lower(?)", tag))
 	}
@@ -547,13 +544,16 @@ func applyLinkFilter(b sq.SelectBuilder, filter LinkFilter) sq.SelectBuilder {
 	if filter.DateTo != nil && !filter.DateTo.IsZero() {
 		b = b.Where(sq.Lt{"a.started_at": filter.DateTo.UTC()})
 	}
+	// Buckets align with real video-length quartiles (p25=2.1m, p50=4.6m, p75=12.5m).
 	switch strings.ToLower(strings.TrimSpace(filter.Duration)) {
 	case LinkDurationShort:
-		b = b.Where(sq.Gt{"l.yt_duration_ms": 0}).Where(sq.Lt{"l.yt_duration_ms": 5 * 60 * 1000})
+		b = b.Where(sq.Gt{"l.yt_duration_ms": 0}).Where(sq.Lt{"l.yt_duration_ms": 2 * 60 * 1000})
 	case LinkDurationMedium:
-		b = b.Where(sq.GtOrEq{"l.yt_duration_ms": 5 * 60 * 1000}).Where(sq.LtOrEq{"l.yt_duration_ms": 20 * 60 * 1000})
+		b = b.Where(sq.GtOrEq{"l.yt_duration_ms": 2 * 60 * 1000}).Where(sq.Lt{"l.yt_duration_ms": 5 * 60 * 1000})
 	case LinkDurationLong:
-		b = b.Where(sq.Gt{"l.yt_duration_ms": 20 * 60 * 1000})
+		b = b.Where(sq.GtOrEq{"l.yt_duration_ms": 5 * 60 * 1000}).Where(sq.Lt{"l.yt_duration_ms": 15 * 60 * 1000})
+	case LinkDurationXLong:
+		b = b.Where(sq.GtOrEq{"l.yt_duration_ms": 15 * 60 * 1000})
 	}
 	if filter.MinWatchedMS > 0 {
 		b = b.Where(sq.GtOrEq{"l.watched_ms": filter.MinWatchedMS})

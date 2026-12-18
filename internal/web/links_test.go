@@ -17,7 +17,7 @@ import (
 func TestParseLinksFilterAndPageURL(t *testing.T) {
 	// Defaults.
 	state, dbf := parseLinksFilter(url.Values{})
-	if state.Kind != "all" || state.Source != "all" || state.Sort != db.LinkSortDate || state.Dir != db.SortDirDesc {
+	if state.Kind != "all" || state.Sort != db.LinkSortDate || state.Dir != db.SortDirDesc {
 		t.Fatalf("unexpected default state: %+v", state)
 	}
 	if state.HasFilters() || state.HasAnyCustom() {
@@ -51,7 +51,7 @@ func TestParseLinksFilterAndPageURL(t *testing.T) {
 	if !state.HasFilters() || !state.HasAnyCustom() {
 		t.Fatalf("expected active filters on %+v", state)
 	}
-	if dbf.Query != "cats" || dbf.Channel != "Juno" || dbf.Kind != db.LinkKindYouTube || dbf.Source != db.LinkSourceManual {
+	if dbf.Query != "cats" || dbf.Channel != "Juno" || dbf.Kind != db.LinkKindYouTube {
 		t.Fatalf("unexpected dbFilter basics: %+v", dbf)
 	}
 	if dbf.Duration != db.LinkDurationMedium || dbf.MinWatchedMS != 120_000 {
@@ -78,7 +78,6 @@ func TestParseLinksFilterAndPageURL(t *testing.T) {
 		"from":        "2026-12-01",
 		"to":          "2026-12-18",
 		"kind":        "youtube",
-		"source":      "manual",
 		"duration":    "medium",
 		"min_watched": "120",
 		"sort":        "views",
@@ -179,7 +178,7 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/links?channel=Juno&from=2026-12-01&to=2026-12-18&sort=views&dir=asc&duration=short&min_watched=30", nil)
+	req := httptest.NewRequest(http.MethodGet, "/links?channel=Juno&from=2026-12-01&to=2026-12-18&sort=views&dir=asc&duration=short&min_watched=60", nil)
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /links status = %d, want 200", rec.Code)
@@ -196,8 +195,8 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 		`data-chip="duration"`,
 		`data-chip="min_watched"`,
 		"2026-12-01",
-		"Short (&lt; 5m)",
-		"30s&#43;",
+		"Under 2m",
+		"1m&#43;",
 		`data-fb-role="sort-label">Views<`,
 	} {
 		if !strings.Contains(body, needle) {
@@ -250,7 +249,7 @@ func TestHandleVODsFiltersAndGamesPicker(t *testing.T) {
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
 
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods?game=World+of+Warcraft&duration=medium&muted=clean&has_links=yes&sort=duration&dir=asc", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods?game=World+of+Warcraft&duration=normal&sort=duration&dir=asc", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /vods status = %d, want 200", rec.Code)
 	}
@@ -261,16 +260,15 @@ func TestHandleVODsFiltersAndGamesPicker(t *testing.T) {
 		`id="vfb-sub-game"`,
 		`data-chip="game"`,
 		`data-chip="duration"`,
-		`data-chip="muted"`,
-		`data-chip="has_links"`,
 		"18122-40x53.jpg",
+		"5–7h",
 		`data-fb-role="sort-label">Duration<`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("GET /vods body missing %q", needle)
 		}
 	}
-	if fdb.lastArchiveFilter.Game != "World of Warcraft" || fdb.lastArchiveFilter.Duration != db.ArchiveDurationMedium || fdb.lastArchiveFilter.Muted != db.ArchiveMutedClean || fdb.lastArchiveFilter.HasLinks != db.ArchiveHasLinksYes || fdb.lastArchiveFilter.Sort != db.ArchiveSortDuration || fdb.lastArchiveFilter.Dir != db.SortDirAsc {
+	if fdb.lastArchiveFilter.Game != "World of Warcraft" || fdb.lastArchiveFilter.Duration != db.ArchiveDurationNormal || fdb.lastArchiveFilter.Sort != db.ArchiveSortDuration || fdb.lastArchiveFilter.Dir != db.SortDirAsc {
 		t.Errorf("lastArchiveFilter = %+v", fdb.lastArchiveFilter)
 	}
 

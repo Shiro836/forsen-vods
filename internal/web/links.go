@@ -38,7 +38,6 @@ type linksFilterState struct {
 	DateFrom         string
 	DateTo           string
 	Kind             string
-	Source           string
 	Duration         string
 	MinWatched       int
 	Sort             string
@@ -54,9 +53,6 @@ func (f linksFilterState) ActiveFilterCount() int {
 		n++
 	}
 	if f.Kind != "" && f.Kind != "all" {
-		n++
-	}
-	if f.Source != "" && f.Source != "all" {
 		n++
 	}
 	if f.Duration != "" {
@@ -107,7 +103,6 @@ func (f linksFilterState) HasFilters() bool {
 		f.DateFrom != "" ||
 		f.DateTo != "" ||
 		(f.Kind != "" && f.Kind != "all") ||
-		(f.Source != "" && f.Source != "all") ||
 		f.Duration != "" ||
 		f.MinWatched > 0
 }
@@ -135,9 +130,6 @@ func (f linksFilterState) PageURL(page int) string {
 	if f.Kind != "" && f.Kind != "all" {
 		vals.Set("kind", f.Kind)
 	}
-	if f.Source != "" && f.Source != "all" {
-		vals.Set("source", f.Source)
-	}
 	if f.Duration != "" {
 		vals.Set("duration", f.Duration)
 	}
@@ -163,11 +155,13 @@ func (f linksFilterState) PageURL(page int) string {
 func (f linksFilterState) DurationLabel() string {
 	switch f.Duration {
 	case db.LinkDurationShort:
-		return "Short (< 5m)"
+		return "Under 2m"
 	case db.LinkDurationMedium:
-		return "Medium (5–20m)"
+		return "2–5m"
 	case db.LinkDurationLong:
-		return "Long (20m+)"
+		return "5–15m"
+	case db.LinkDurationXLong:
+		return "15m+"
 	default:
 		return ""
 	}
@@ -188,7 +182,6 @@ func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
 		Query:   strings.TrimSpace(q.Get("q")),
 		Channel: strings.TrimSpace(q.Get("channel")),
 		Kind:    "all",
-		Source:  "all",
 		Sort:    db.LinkSortDate,
 		Dir:     db.SortDirDesc,
 	}
@@ -203,14 +196,8 @@ func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
 		dbFilter.Kind = kind
 	}
 
-	switch src := strings.ToLower(strings.TrimSpace(q.Get("source"))); src {
-	case db.LinkSourceAuto, db.LinkSourceManual:
-		state.Source = src
-		dbFilter.Source = src
-	}
-
 	switch dur := strings.ToLower(strings.TrimSpace(q.Get("duration"))); dur {
-	case db.LinkDurationShort, db.LinkDurationMedium, db.LinkDurationLong:
+	case db.LinkDurationShort, db.LinkDurationMedium, db.LinkDurationLong, db.LinkDurationXLong:
 		state.Duration = dur
 		dbFilter.Duration = dur
 	}
@@ -244,20 +231,6 @@ func (f linksFilterState) ToFilterBar() filterBarData {
 	if f.ChannelAvatarKey != "" {
 		chAvatar = "/media/" + f.ChannelAvatarKey
 	}
-	kindVal := ""
-	kindDisp := ""
-	if f.Kind == db.LinkKindYouTube {
-		kindVal, kindDisp = f.Kind, "YouTube"
-	} else if f.Kind == db.LinkKindCustom {
-		kindVal, kindDisp = f.Kind, "Custom"
-	}
-	srcVal := ""
-	srcDisp := ""
-	if f.Source == db.LinkSourceAuto {
-		srcVal, srcDisp = f.Source, "Auto"
-	} else if f.Source == db.LinkSourceManual {
-		srcVal, srcDisp = f.Source, "Manual"
-	}
 	mwVal := ""
 	if f.MinWatched > 0 {
 		mwVal = strconv.Itoa(f.MinWatched)
@@ -270,12 +243,6 @@ func (f linksFilterState) ToFilterBar() filterBarData {
 	}
 	if dr != "" {
 		chips = append(chips, filterChip{Group: "date", Label: "Date", Value: dr, SubID: "lfb-sub-date", Title: "Change date range"})
-	}
-	if kindDisp != "" {
-		chips = append(chips, filterChip{Group: "kind", Label: "Type", Value: kindDisp, SubID: "lfb-sub-kind", Title: "Change type filter"})
-	}
-	if srcDisp != "" {
-		chips = append(chips, filterChip{Group: "source", Label: "Source", Value: srcDisp, SubID: "lfb-sub-source", Title: "Change source filter"})
 	}
 	if f.DurationLabel() != "" {
 		chips = append(chips, filterChip{Group: "duration", Label: "Length", Value: f.DurationLabel(), SubID: "lfb-sub-duration", Title: "Change video length filter"})
@@ -304,8 +271,6 @@ func (f linksFilterState) ToFilterBar() filterBarData {
 			{Name: "channel", Value: f.Channel, Display: f.Channel, Avatar: chAvatar, ChipGroup: "channel", ChipSub: "lfb-sub-channel"},
 			{Name: "from", Value: f.DateFrom, ChipGroup: "date", ChipLabel: "Date", ChipSub: "lfb-sub-date"},
 			{Name: "to", Value: f.DateTo, ChipGroup: "date", ChipLabel: "Date", ChipSub: "lfb-sub-date"},
-			{Name: "kind", Value: kindVal, Display: kindDisp, ChipGroup: "kind", ChipLabel: "Type", ChipSub: "lfb-sub-kind"},
-			{Name: "source", Value: srcVal, Display: srcDisp, ChipGroup: "source", ChipLabel: "Source", ChipSub: "lfb-sub-source"},
 			{Name: "duration", Value: f.Duration, Display: f.DurationLabel(), ChipGroup: "duration", ChipLabel: "Length", ChipSub: "lfb-sub-duration"},
 			{Name: "min_watched", Value: mwVal, Display: f.MinWatchedLabel(), ChipGroup: "min_watched", ChipLabel: "Watched", ChipSub: "lfb-sub-watched"},
 		},
@@ -322,42 +287,24 @@ func (f linksFilterState) ToFilterBar() filterBarData {
 				Active: dr != "", Kind: "date", DateFrom: f.DateFrom, DateTo: f.DateTo,
 			},
 			{
-				ID: "lfb-cat-kind", SubID: "lfb-sub-kind", Group: "kind", Label: "Type", Icon: "video",
-				Active: kindVal != "", Kind: "radio",
-				Options: []filterOption{
-					{Value: "", Label: "All types", Checked: kindVal == ""},
-					{Value: db.LinkKindYouTube, Label: "YouTube", ChipLabel: "YouTube", Checked: f.Kind == db.LinkKindYouTube},
-					{Value: db.LinkKindCustom, Label: "Custom", ChipLabel: "Custom", Checked: f.Kind == db.LinkKindCustom},
-				},
-			},
-			{
-				ID: "lfb-cat-source", SubID: "lfb-sub-source", Group: "source", Label: "Source", Icon: "sparkle",
-				Active: srcVal != "", Kind: "radio",
-				Options: []filterOption{
-					{Value: "", Label: "All sources", Checked: srcVal == ""},
-					{Value: db.LinkSourceAuto, Label: "Auto-detected", ChipLabel: "Auto", Checked: f.Source == db.LinkSourceAuto},
-					{Value: db.LinkSourceManual, Label: "Manual", ChipLabel: "Manual", Checked: f.Source == db.LinkSourceManual},
-				},
-			},
-			{
 				ID: "lfb-cat-duration", SubID: "lfb-sub-duration", Group: "duration", Label: "Video length", Icon: "clock",
 				Active: f.Duration != "", Kind: "radio",
 				Options: []filterOption{
 					{Value: "", Label: "Any length", Checked: f.Duration == ""},
-					{Value: db.LinkDurationShort, Label: "Short (< 5m)", ChipLabel: "Short (< 5m)", Checked: f.Duration == db.LinkDurationShort},
-					{Value: db.LinkDurationMedium, Label: "Medium (5–20m)", ChipLabel: "Medium (5–20m)", Checked: f.Duration == db.LinkDurationMedium},
-					{Value: db.LinkDurationLong, Label: "Long (20m+)", ChipLabel: "Long (20m+)", Checked: f.Duration == db.LinkDurationLong},
+					{Value: db.LinkDurationShort, Label: "Under 2m", ChipLabel: "Under 2m", Checked: f.Duration == db.LinkDurationShort},
+					{Value: db.LinkDurationMedium, Label: "2–5m", ChipLabel: "2–5m", Checked: f.Duration == db.LinkDurationMedium},
+					{Value: db.LinkDurationLong, Label: "5–15m", ChipLabel: "5–15m", Checked: f.Duration == db.LinkDurationLong},
+					{Value: db.LinkDurationXLong, Label: "15m+", ChipLabel: "15m+", Checked: f.Duration == db.LinkDurationXLong},
 				},
 			},
 			{
 				ID: "lfb-cat-watched", SubID: "lfb-sub-watched", Group: "min_watched", Label: "Watched time", Icon: "eye",
 				Active: f.MinWatched > 0, Kind: "radio",
 				Options: []filterOption{
-					{Value: "", Label: "Any watched", Checked: f.MinWatched == 0},
-					{Value: "30", Label: "30s+", ChipLabel: "30s+", Checked: f.MinWatched == 30},
-					{Value: "120", Label: "2m+", ChipLabel: "2m+", Checked: f.MinWatched == 120},
+					{Value: "", Label: "Any", Checked: f.MinWatched == 0},
+					{Value: "60", Label: "1m+", ChipLabel: "1m+", Checked: f.MinWatched == 60},
+					{Value: "180", Label: "3m+", ChipLabel: "3m+", Checked: f.MinWatched == 180},
 					{Value: "300", Label: "5m+", ChipLabel: "5m+", Checked: f.MinWatched == 300},
-					{Value: "600", Label: "10m+", ChipLabel: "10m+", Checked: f.MinWatched == 600},
 				},
 			},
 		},
