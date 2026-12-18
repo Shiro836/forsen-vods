@@ -109,12 +109,24 @@ function initChat(core) {
     setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
   });
 
-  // --- Drag-to-resize chat width on desktop ---
+  // --- Drag-to-resize chat width on desktop (double-click resets to auto-fit 16:9) ---
   const applyChatWidth = (px, persist = false) => {
     if (!shell) return;
     const clamped = core.clampChatWidthPx(px);
+    shell.classList.add('has-custom-chat-width');
     shell.style.setProperty('--chat-width', `${clamped}px`);
     if (persist) safeSet(STORAGE_KEY_WIDTH, clamped);
+  };
+
+  const resetAutoChatWidth = () => {
+    if (!shell) return;
+    shell.classList.remove('has-custom-chat-width');
+    shell.style.removeProperty('--chat-width');
+    try {
+      localStorage.removeItem(STORAGE_KEY_WIDTH);
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   const savedWidth = safeGet(STORAGE_KEY_WIDTH);
@@ -147,9 +159,7 @@ function initChat(core) {
     };
     resizeHandle.addEventListener('pointerup', finishResize);
     resizeHandle.addEventListener('pointercancel', finishResize);
-    resizeHandle.addEventListener('dblclick', () => {
-      applyChatWidth(352, true);
-    });
+    resizeHandle.addEventListener('dblclick', resetAutoChatWidth);
   }
 
   // --- Chat display preferences (timestamps, badges, text size) ---

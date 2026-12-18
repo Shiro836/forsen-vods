@@ -530,10 +530,14 @@
   /* Watch Page Full-Bleed Workspace (Single Unified Mode) */
   body.page-vod {
     --vod-header-height: 3.5rem;
+    overflow-anchor: none;
   }
 
   body.page-vod .site-header {
     position: sticky;
+    block-size: var(--vod-header-height);
+    display: flex;
+    align-items: center;
     background: var(--bg-page);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
@@ -545,8 +549,7 @@
   }
 
   body.page-vod .header-inner {
-    padding: 0.4rem 0;
-    min-block-size: var(--vod-header-height);
+    padding: 0;
   }
 
   body.page-vod .brand-text {
@@ -561,15 +564,25 @@
   }
 
   .watch-shell {
+    --player-max-h: calc(100dvh - var(--vod-header-height) - 5.25rem);
+    --player-ideal-w: calc(var(--player-max-h) * 16 / 9);
     display: grid;
-    grid-template-columns: minmax(0, 1fr) var(--chat-width);
+    grid-template-columns: minmax(0, var(--player-ideal-w)) minmax(20rem, 1fr);
     align-items: start;
     flex: 1 0 auto;
     inline-size: 100%;
+    max-inline-size: calc(var(--player-ideal-w) + 34rem);
+    margin-inline: auto;
+  }
+
+  .watch-shell.has-custom-chat-width {
+    grid-template-columns: minmax(0, 1fr) var(--chat-width);
+    max-inline-size: none;
   }
 
   .watch-shell.is-chat-collapsed {
     grid-template-columns: minmax(0, 1fr);
+    max-inline-size: none;
   }
 
   .watch-main {
@@ -630,10 +643,12 @@
 
   @media (max-width: 1080px) {
     .watch-shell,
+    .watch-shell.has-custom-chat-width,
     .watch-shell.is-chat-collapsed {
       display: flex;
       flex-direction: column;
       min-block-size: calc(100dvh - var(--vod-header-height));
+      max-inline-size: none;
     }
 
     .watch-main {
@@ -2393,7 +2408,7 @@
     position: relative;
     inline-size: 100%;
     aspect-ratio: 16 / 9;
-    max-block-size: calc(100dvh - var(--vod-header-height, 3.5rem) - 5.25rem);
+    max-block-size: var(--player-max-h, calc(100dvh - var(--vod-header-height, 3.5rem) - 5.25rem));
     margin-inline: auto;
     background: #000000;
     color: var(--text-primary);
@@ -4472,6 +4487,7 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
+    overflow-anchor: none;
     contain: strict;
     scrollbar-width: thin;
   }
@@ -6195,7 +6211,7 @@
       transform: scale(0.98);
     }
 
-    #main-content {
+    body:not(.page-vod) #main-content {
       animation: content-fade-in 0.18s ease-out;
     }
   }
