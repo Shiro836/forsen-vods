@@ -747,8 +747,7 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 			},
 		}
 
-		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(vision)
+		ext := NewExtractor(ExtractorDeps{Config: config.Defaults(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Vision: vision})
 
 		// 19 sampled points across 40 total frames (gaps between points test static frame propagation).
 		// Expect 3 batches of sizes 8, 8, 3.
@@ -824,8 +823,7 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 			},
 		}
 
-		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(partialVision)
+		ext := NewExtractor(ExtractorDeps{Config: config.Defaults(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Vision: partialVision})
 
 		makePoints := func(n int) []visionSamplePoint {
 			pts := make([]visionSamplePoint, n)
@@ -853,7 +851,7 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 				return nil, errors.New("llama-server unavailable")
 			},
 		}
-		ext.SetVisionExtractor(allFailVision)
+		ext = NewExtractor(ExtractorDeps{Config: config.Defaults(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Vision: allFailVision})
 		if _, err := ext.evaluateStripPoints(context.Background(), 0, 0, 10, makePoints(10), layout); err == nil {
 			t.Fatal("expected error when ALL vision strip batches fail")
 		}
@@ -874,8 +872,7 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 			},
 		}
 
-		ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(vision)
+		ext := NewExtractor(ExtractorDeps{Config: config.Defaults(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Vision: vision})
 
 		pts := make([]visionSamplePoint, 4)
 		for i := range pts {
@@ -930,7 +927,7 @@ func TestEvaluateStripPointsBatchedConcurrencyAndOrder(t *testing.T) {
 }
 
 func TestExtractorFailsLoudWithoutVision(t *testing.T) {
-	ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ext := NewExtractor(ExtractorDeps{Config: config.Defaults(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if ext.Vision != nil {
 		t.Fatalf("expected nil Vision with empty config defaults, got %T", ext.Vision)
 	}
@@ -1049,6 +1046,32 @@ func (f *fakeLiveLinkStore) UpdateArchiveLinkSpan(_ context.Context, id uuid.UUI
 	return nil, db.ErrNotFound
 }
 
+func (f *fakeLiveLinkStore) UpgradeArchiveLink(_ context.Context, link db.ArchiveLink) (*db.ArchiveLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.links {
+		if f.links[i].ID == link.ID {
+			f.links[i].YouTubeID = link.YouTubeID
+			f.links[i].URL = link.URL
+			f.links[i].Title = link.Title
+			f.links[i].ChannelName = link.ChannelName
+			f.links[i].ChannelURL = link.ChannelURL
+			if link.ThumbnailKey != "" {
+				f.links[i].ThumbnailKey = link.ThumbnailKey
+			}
+			f.links[i].StartMS = link.StartMS
+			f.links[i].EndMS = link.EndMS
+			f.links[i].WatchedMS = link.WatchedMS
+			f.links[i].YTDurationMS = link.YTDurationMS
+			f.links[i].YTStartSec = link.YTStartSec
+			f.updates++
+			cp := f.links[i]
+			return &cp, nil
+		}
+	}
+	return nil, db.ErrNotFound
+}
+
 func TestLiveSessionSwitchHideReopenAndCategoryExit(t *testing.T) {
 	// Mock YouTube Data API v3 server returning metadata for Video A (r-OLXiI9y8s) and Video B (dQw4w9WgXcQ).
 	ytSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1102,9 +1125,8 @@ func TestLiveSessionSwitchHideReopenAndCategoryExit(t *testing.T) {
 	defer bus.Close()
 	linkEvCh := bus.Subscribe(context.Background(), events.TopicLinks)
 
-	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ext.SetEventBus(bus)
-	ext.Resolver.apiBaseURL = ytSrv.URL + "/videos"
+	ytResolver := NewYouTubeResolver("test-key", ytSrv.Client())
+	ytResolver.apiBaseURL = ytSrv.URL + "/videos"
 
 	// Encode the synthetic Vision row via pixel intensity in each raw RGB24 strip so
 	// StripTracker detects pixel changes cleanly and passes the composed contact-sheet PNG
@@ -1115,17 +1137,23 @@ func TestLiveSessionSwitchHideReopenAndCategoryExit(t *testing.T) {
 		30: {Idx: 0, IsYouTube: true, YouTubeID: "r-OLXil9y8s", TabTitle: "Video Alpha"}, // homoglyph l instead of I
 		40: {Idx: 0, IsYouTube: true, YouTubeID: "dQw4w9WgXcQ", TabTitle: "Video Beta"},
 	}
-	ext.SetVisionExtractor(&fakeVisionExtractor{
-		stripsFn: func(_ context.Context, sheetPNG []byte, rowCount int) ([]VisionStripRow, error) {
-			if rowCount != 1 {
-				t.Errorf("live StripTracker rowCount = %d, want 1", rowCount)
-			}
-			img, err := png.Decode(bytes.NewReader(sheetPNG))
-			if err != nil {
-				return nil, err
-			}
-			pr, _, _, _ := img.At(contactSheetGutterW+5, 5).RGBA()
-			return []VisionStripRow{tagRows[byte(pr>>8)]}, nil
+	ext := NewExtractor(ExtractorDeps{
+		Config:   cfg,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		EventBus: bus,
+		Resolver: ytResolver,
+		Vision: &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, sheetPNG []byte, rowCount int) ([]VisionStripRow, error) {
+				if rowCount != 1 {
+					t.Errorf("live StripTracker rowCount = %d, want 1", rowCount)
+				}
+				img, err := png.Decode(bytes.NewReader(sheetPNG))
+				if err != nil {
+					return nil, err
+				}
+				pr, _, _, _ := img.At(contactSheetGutterW+5, 5).RGBA()
+				return []VisionStripRow{tagRows[byte(pr>>8)]}, nil
+			},
 		},
 	})
 
@@ -1414,10 +1442,14 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		cfg := config.Defaults()
 		cfg.YouTubeAPIKey = apiKey
 		cfg.LinksMinPresenceSec = 4
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.Resolver.apiBaseURL = apiURL
-		ext.Resolver.oembedBaseURL = oembedURL
-		return ext
+		r := NewYouTubeResolver(apiKey, nil)
+		r.apiBaseURL = apiURL
+		r.oembedBaseURL = oembedURL
+		return NewExtractor(ExtractorDeps{
+			Config:   cfg,
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Resolver: r,
+		})
 	}
 
 	t.Run("persists removed video with cleaned TabTitleHint and captured VOD frame thumbnail", func(t *testing.T) {
@@ -1635,17 +1667,22 @@ func TestLiveSessionPersistsUnavailableYouTubeVideo(t *testing.T) {
 	defer bus.Close()
 	linkEvCh := bus.Subscribe(context.Background(), events.TopicLinks)
 
-	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ext.SetEventBus(bus)
-	ext.Resolver.apiBaseURL = ytSrv.URL
-	ext.SetVisionExtractor(&fakeVisionExtractor{
-		stripsFn: func(_ context.Context, _ []byte, _ int) ([]VisionStripRow, error) {
-			return []VisionStripRow{{
-				Idx:       0,
-				IsYouTube: true,
-				YouTubeID: "cUupEFjmHA0",
-				TabTitle:  "Creeping Out the Cheesecake Factory - You...",
-			}}, nil
+	ytResolver := NewYouTubeResolver(cfg.YouTubeAPIKey, ytSrv.Client())
+	ytResolver.apiBaseURL = ytSrv.URL
+	ext := NewExtractor(ExtractorDeps{
+		Config:   cfg,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		EventBus: bus,
+		Resolver: ytResolver,
+		Vision: &fakeVisionExtractor{
+			stripsFn: func(_ context.Context, _ []byte, _ int) ([]VisionStripRow, error) {
+				return []VisionStripRow{{
+					Idx:       0,
+					IsYouTube: true,
+					YouTubeID: "cUupEFjmHA0",
+					TabTitle:  "Creeping Out the Cheesecake Factory - You...",
+				}}, nil
+			},
 		},
 	})
 
@@ -1718,7 +1755,6 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 	sampleJPEG := []byte{0xff, 0xd8, 0xff, 0xd9}
 
 	t.Run("Vision succeeds with title_present=true", func(t *testing.T) {
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		vision := &fakeVisionExtractor{
 			meta: &VisionFrameMeta{
 				TitlePresent: true,
@@ -1726,7 +1762,7 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 				ChannelName:  "VisionChannel",
 			},
 		}
-		ext.SetVisionExtractor(vision)
+		ext := NewExtractor(ExtractorDeps{Config: cfg, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Vision: vision})
 
 		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
 			context.Background(), archiveID, 1680000, sampleJPEG, "Creeping Out the Cheeseca",
@@ -1740,9 +1776,12 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 	})
 
 	t.Run("Vision returns title_present=false -> returns ID only without legacy fallback", func(t *testing.T) {
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(&fakeVisionExtractor{
-			meta: &VisionFrameMeta{YouTubeID: "cUupEFjmHA0", TitlePresent: false},
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &fakeVisionExtractor{
+				meta: &VisionFrameMeta{YouTubeID: "cUupEFjmHA0", TitlePresent: false},
+			},
 		})
 
 		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
@@ -1754,9 +1793,12 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 	})
 
 	t.Run("Vision returns NotYouTubePage=true -> signals drop for unverified fallback", func(t *testing.T) {
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(&fakeVisionExtractor{
-			meta: &VisionFrameMeta{NotYouTubePage: true},
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &fakeVisionExtractor{
+				meta: &VisionFrameMeta{NotYouTubePage: true},
+			},
 		})
 
 		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
@@ -1768,9 +1810,12 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 	})
 
 	t.Run("Vision errors -> returns empty metadata cleanly", func(t *testing.T) {
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(&fakeVisionExtractor{
-			err: io.ErrUnexpectedEOF,
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &fakeVisionExtractor{
+				err: io.ErrUnexpectedEOF,
+			},
 		})
 
 		vid, title, ch, notYT := ext.recoverUnavailableMetaFromFrame(
@@ -1806,10 +1851,10 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.Resolver = NewYouTubeResolver("test-key", srv.Client())
-		ext.Resolver.apiBaseURL = srv.URL
-		ext.Resolver.oembedBaseURL = srv.URL
+		ytResolver := NewYouTubeResolver("test-key", srv.Client())
+		ytResolver.apiBaseURL = srv.URL
+		ytResolver.oembedBaseURL = srv.URL
+		ext := NewExtractor(ExtractorDeps{Config: cfg, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Resolver: ytResolver})
 
 		seg := RawSegment{
 			YouTubeID:    "tEGEIUN6YmQ",
@@ -1837,4 +1882,243 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 			t.Fatalf("expected latest tab title hint, got %+v", flushed)
 		}
 	})
+}
+
+func TestSecondaryOCRRecoversJToVerticalStroke(t *testing.T) {
+	variants := ExpandSecondaryOCRVariants("_J5bZeQ4m9o", 50)
+	seen := make(map[string]bool, len(variants))
+	for _, v := range variants {
+		seen[v] = true
+	}
+	for _, want := range []string{"_j5bZeQ4m9o", "_l5bZeQ4m9o", "_I5bZeQ4m9o", "_15bZeQ4m9o"} {
+		if !seen[want] {
+			t.Errorf("expected %q in secondary variants for _J5bZeQ4m9o, got %v", want, variants)
+		}
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var items []map[string]any
+		for _, id := range strings.Split(r.URL.Query().Get("id"), ",") {
+			if id == "_l5bZeQ4m9o" {
+				items = append(items, map[string]any{
+					"id": "_l5bZeQ4m9o",
+					"snippet": map[string]any{
+						"title":        "Tangerudbakken Bjørn Terje drar til Svergie !",
+						"channelId":    "UC_SIMEN",
+						"channelTitle": "Simenpn93",
+					},
+					"contentDetails": map[string]any{"duration": "PT3M4S"},
+				})
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	}))
+	defer srv.Close()
+
+	resolver := NewYouTubeResolver("test-key", srv.Client())
+	resolver.apiBaseURL = srv.URL
+
+	meta, err := resolver.ResolveCandidateGroup(context.Background(), "_J5bZeQ4m9o", "Tangerudbakken Bjørn Terje")
+	if err != nil || meta == nil || meta.ID != "_l5bZeQ4m9o" {
+		t.Fatalf("ResolveCandidateGroup(_J5bZeQ4m9o) = (%+v, %v), want _l5bZeQ4m9o", meta, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("API calls = %d, want 2 (stage 1 miss + stage 2 hit)", calls.Load())
+	}
+}
+
+func TestLevenshteinDistanceAndMergeAdjacentResolvedLinks(t *testing.T) {
+	distCases := []struct {
+		a, b string
+		want int
+	}{
+		{"_l5bZeQ4m9o", "_l5bZeQ4m9o", 0},
+		{"_l5bZeQ4m9o", "_J5bZeQ4m9o", 1},
+		{"_l5bZeQ4m9o", "_J5bZeQ4m90", 2},
+		{"_l5bZeQ4m9o", "_5bZeQ4m9oo", 2}, // single drop + insert shift
+		{"_l5bZeQ4m9o", "xJ5bZeQ4m90", 3},
+		{"", "abc", 3},
+		{"abc", "", 3},
+	}
+	for _, tc := range distCases {
+		if got := levenshteinDistance(tc.a, tc.b); got != tc.want {
+			t.Errorf("levenshteinDistance(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+
+	const hideMerge int64 = 300_000
+	verified := func(id string, start, end int64, ytStart int) db.ArchiveLink {
+		return db.ArchiveLink{
+			ID:           uuid.New(),
+			Kind:         db.LinkKindYouTube,
+			YouTubeID:    id,
+			URL:          "https://www.youtube.com/watch?v=" + id,
+			Title:        "Verified " + id,
+			ChannelName:  "Simenpn93",
+			ChannelURL:   "https://www.youtube.com/channel/UC_SIMEN",
+			ThumbnailKey: "assets/yt/" + id + ".jpg",
+			StartMS:      start,
+			EndMS:        end,
+			WatchedMS:    end - start,
+			YTDurationMS: 184_000,
+			YTStartSec:   ytStart,
+		}
+	}
+	unresolved := func(id string, start, end int64, title, thumb string) db.ArchiveLink {
+		return db.ArchiveLink{
+			ID:           uuid.New(),
+			Kind:         db.LinkKindYouTube,
+			YouTubeID:    id,
+			URL:          "https://www.youtube.com/watch?v=" + id,
+			Title:        title,
+			ChannelName:  unavailableYouTubeChannelName,
+			ThumbnailKey: thumb,
+			StartMS:      start,
+			EndMS:        end,
+			WatchedMS:    end - start,
+		}
+	}
+
+	t.Run("verified followed by unresolved OCR typo (dist 1) extends verified row", func(t *testing.T) {
+		in := []db.ArchiveLink{
+			verified("_l5bZeQ4m9o", 2750_000, 2782_000, 0),
+			unresolved("_f5bZeQ4m9o", 2782_000, 2934_000, "Tangerudbakken Bjørn Terje", ""),
+		}
+		got := MergeAdjacentResolvedLinks(in, hideMerge)
+		if len(got) != 1 || got[0].YouTubeID != "_l5bZeQ4m9o" || got[0].StartMS != 2750_000 || got[0].EndMS != 2934_000 || got[0].WatchedMS != 184_000 {
+			t.Fatalf("got %+v, want single merged _l5bZeQ4m9o [2750s..2934s]", got)
+		}
+	})
+
+	t.Run("unresolved OCR typo followed by verified upgrades ID and metadata", func(t *testing.T) {
+		u := unresolved("_f5bZeQ4m9o", 2750_000, 2782_000, "Tangerudbakken", "")
+		v := verified("_l5bZeQ4m9o", 2782_000, 2934_000, 42)
+		got := MergeAdjacentResolvedLinks([]db.ArchiveLink{u, v}, hideMerge)
+		if len(got) != 1 {
+			t.Fatalf("len = %d, want 1: %+v", len(got), got)
+		}
+		if got[0].ID != u.ID || got[0].YouTubeID != "_l5bZeQ4m9o" || got[0].ChannelName != "Simenpn93" || got[0].StartMS != 2750_000 || got[0].EndMS != 2934_000 || got[0].YTStartSec != 42 {
+			t.Fatalf("upgraded = %+v", got[0])
+		}
+	})
+
+	t.Run("two distinct verified videos within dist 1 do not merge", func(t *testing.T) {
+		in := []db.ArchiveLink{
+			verified("_l5bZeQ4m9o", 0, 10_000, 0),
+			verified("_x5bZeQ4m9o", 10_000, 20_000, 0),
+		}
+		got := MergeAdjacentResolvedLinks(in, hideMerge)
+		if len(got) != 2 {
+			t.Fatalf("len = %d, want 2 (never merge two distinct verified IDs)", len(got))
+		}
+	})
+
+	t.Run("dist >= 3 or gap > hideMergeWindowMS does not merge", func(t *testing.T) {
+		gotFar := MergeAdjacentResolvedLinks([]db.ArchiveLink{
+			verified("_l5bZeQ4m9o", 0, 10_000, 0),
+			unresolved("xxxZeQ4m9ox", 10_000, 20_000, "Other", ""),
+		}, hideMerge)
+		if len(gotFar) != 2 {
+			t.Fatalf("dist>=3 len = %d, want 2", len(gotFar))
+		}
+
+		gotLate := MergeAdjacentResolvedLinks([]db.ArchiveLink{
+			verified("_l5bZeQ4m9o", 0, 10_000, 0),
+			unresolved("_f5bZeQ4m9o", 10_000+hideMerge+1000, 400_000, "Same", ""),
+		}, hideMerge)
+		if len(gotLate) != 2 {
+			t.Fatalf("gap>window len = %d, want 2", len(gotLate))
+		}
+	})
+
+	t.Run("two unresolved spans within dist 1 merge and keep thumbnail", func(t *testing.T) {
+		got := MergeAdjacentResolvedLinks([]db.ArchiveLink{
+			unresolved("_f5bZeQ4m9o", 0, 10_000, "YouTube Video (_f5bZeQ4m9o)", ""),
+			unresolved("_t5bZeQ4m9o", 10_000, 30_000, "Real Tab Title", "archives/a/links/custom_1.jpg"),
+		}, hideMerge)
+		if len(got) != 1 || got[0].ThumbnailKey != "archives/a/links/custom_1.jpg" || got[0].Title != "Real Tab Title" || got[0].WatchedMS != 30_000 {
+			t.Fatalf("unresolved merge = %+v", got)
+		}
+	})
+}
+
+func TestLiveSessionMergesCloseUnresolvedOCRTypo(t *testing.T) {
+	realMeta := &VideoMeta{
+		ID:          "_l5bZeQ4m9o",
+		Title:       "Tangerudbakken Bjørn Terje drar til Svergie !",
+		ChannelName: "Simenpn93",
+		ChannelURL:  "https://www.youtube.com/channel/UC_SIMEN",
+		DurationMS:  184_000,
+		Verified:    true,
+	}
+
+	runSeq := func(t *testing.T, ids []struct {
+		id         string
+		start, end int64
+	}) []db.ArchiveLink {
+		t.Helper()
+		cfg := config.Defaults()
+		cfg.LinksMinPresenceSec = 4
+		cfg.LinksHideMergeWindowSec = 300
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &fakeVisionExtractor{},
+			Resolver: &fakeLinkResolver{
+			groupFn: func(_ context.Context, rawID, _ string) (*VideoMeta, error) {
+				if rawID == "_l5bZeQ4m9o" {
+					cp := *realMeta
+					return &cp, nil
+				}
+				return nil, nil
+			},
+		},
+		})
+		store := &fakeLiveLinkStore{}
+		archiveID := uuid.New()
+		sess, err := ext.startLiveSessionWithStore(archiveID, 1920, 1080, store, nil)
+		if err != nil {
+			t.Fatalf("startLiveSessionWithStore: %v", err)
+		}
+		defer sess.Close(false)
+		for _, item := range ids {
+			sess.persistFinalizedSegment(context.Background(), RawSegment{
+				YouTubeID:    item.id,
+				StartMS:      item.start,
+				EndMS:        item.end,
+				WatchedMS:    item.end - item.start,
+				TabTitleHint: "Tangerudbakken Bjørn Terje",
+				Observations: 5,
+			})
+		}
+		links, _ := store.ListArchiveLinks(context.Background(), archiveID)
+		return links
+	}
+
+	// Verified then unresolved typo -> extends verified row.
+	got1 := runSeq(t, []struct {
+		id         string
+		start, end int64
+	}{
+		{"_l5bZeQ4m9o", 2750_000, 2782_000},
+		{"_f5bZeQ4m9o", 2782_000, 2934_000},
+	})
+	if len(got1) != 1 || got1[0].YouTubeID != "_l5bZeQ4m9o" || got1[0].EndMS != 2934_000 || got1[0].WatchedMS != 184_000 {
+		t.Fatalf("verified->unresolved: got %+v", got1)
+	}
+
+	// Unresolved typo then verified -> upgrades existing row to verified metadata.
+	got2 := runSeq(t, []struct {
+		id         string
+		start, end int64
+	}{
+		{"_f5bZeQ4m9o", 2750_000, 2782_000},
+		{"_l5bZeQ4m9o", 2782_000, 2934_000},
+	})
+	if len(got2) != 1 || got2[0].YouTubeID != "_l5bZeQ4m9o" || got2[0].ChannelName != "Simenpn93" || got2[0].StartMS != 2750_000 || got2[0].EndMS != 2934_000 {
+		t.Fatalf("unresolved->verified: got %+v", got2)
+	}
 }

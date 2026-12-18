@@ -184,7 +184,13 @@ func runExtractLinks(args []string) error {
 		return fmt.Errorf("extract-links: init scratch quota guard: %w", err)
 	}
 
-	ext := links.NewExtractor(cfg, store, minioClient, quota, logger)
+	ext := links.NewExtractor(links.ExtractorDeps{
+		Config:  cfg,
+		Store:   store,
+		Storage: minioClient,
+		Quota:   quota,
+		Logger:  logger,
+	})
 	res, err := ext.ExtractArchiveLinks(ctx, archiveID, *fullVOD, func(cur, total int, msg string) {
 		logger.Info("extract-links progress", "archive_id", archiveID, "current", cur, "total", total, "message", msg)
 	})

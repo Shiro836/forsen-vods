@@ -39,7 +39,8 @@ def fetch_vod(entry: dict) -> None:
     out_dir = OUT_ROOT / aid
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    seg_idx_url = f"{BASE_URL}/archives/{aid}/av1/segments.json"
+    codec = entry.get("codec", "av1")
+    seg_idx_url = f"{BASE_URL}/archives/{aid}/{codec}/segments.json"
     idx = json.loads(urllib.request.urlopen(seg_idx_url, timeout=30).read())
     segs = [s for s in idx["segments"] if s["start_ms"] < jc_end_ms]
 

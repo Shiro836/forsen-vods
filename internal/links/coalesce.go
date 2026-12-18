@@ -207,9 +207,143 @@ func CoalesceObservations(obs []Observation, minPresenceMS, hideMergeWindowMS in
 	return out
 }
 
-// MergeAdjacentResolvedLinks deduplicates adjacent resolved YouTube links that map
-// to the same verified YouTubeID within hideMergeWindowMS (e.g., when OCR flipped
-// an I/l homoglyph upon returning from fullscreen/hide).
+// maxAdjacentIDEditDistance caps post-resolution Levenshtein merging of adjacent YouTube
+// spans when at least one side failed YouTube resolution. Two distinct 11-char Base64URL
+// YouTube IDs share edit distance <= 2 with probability ~10^-15.
+const maxAdjacentIDEditDistance = 2
+
+type adjacentMergeKind int
+
+const (
+	adjacentMergeNone adjacentMergeKind = iota
+	adjacentMergeExtend
+	adjacentMergeUpgrade
+)
+
+func isVerifiedYouTubeLink(l db.ArchiveLink) bool {
+	return strings.TrimSpace(l.ChannelURL) != "" || l.YTDurationMS > 0
+}
+
+func isPlaceholderYouTubeTitle(title string) bool {
+	return strings.HasPrefix(strings.TrimSpace(title), "YouTube Video (")
+}
+
+// levenshteinDistance returns the byte-level Levenshtein edit distance between ASCII strings a and b.
+func levenshteinDistance(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	if len(b) > len(a) {
+		a, b = b, a
+	}
+
+	var stackPrev, stackCur [32]int
+	var prev, cur []int
+	if len(b)+1 <= len(stackPrev) {
+		prev = stackPrev[:len(b)+1]
+		cur = stackCur[:len(b)+1]
+	} else {
+		prev = make([]int, len(b)+1)
+		cur = make([]int, len(b)+1)
+	}
+
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		ca := a[i-1]
+		for j := 1; j <= len(b); j++ {
+			cost := 0
+			if ca != b[j-1] {
+				cost = 1
+			}
+			del := prev[j] + 1
+			ins := cur[j-1] + 1
+			sub := prev[j-1] + cost
+			cur[j] = min(del, min(ins, sub))
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(b)]
+}
+
+func classifyAdjacentMerge(prev, cur db.ArchiveLink, hideMergeWindowMS int64) adjacentMergeKind {
+	if prev.Kind != db.LinkKindYouTube || cur.Kind != db.LinkKindYouTube {
+		return adjacentMergeNone
+	}
+	if prev.YouTubeID == "" || cur.YouTubeID == "" {
+		return adjacentMergeNone
+	}
+	if cur.StartMS-prev.EndMS > hideMergeWindowMS {
+		return adjacentMergeNone
+	}
+
+	prevVerified := isVerifiedYouTubeLink(prev)
+	curVerified := isVerifiedYouTubeLink(cur)
+
+	if prev.YouTubeID == cur.YouTubeID {
+		if !prevVerified && curVerified {
+			return adjacentMergeUpgrade
+		}
+		return adjacentMergeExtend
+	}
+
+	if levenshteinDistance(prev.YouTubeID, cur.YouTubeID) > maxAdjacentIDEditDistance {
+		return adjacentMergeNone
+	}
+	// Never merge two distinct verified YouTube videos.
+	if prevVerified && curVerified {
+		return adjacentMergeNone
+	}
+	if !prevVerified && curVerified {
+		return adjacentMergeUpgrade
+	}
+	if prevVerified && !curVerified {
+		return adjacentMergeExtend
+	}
+	// Both sides are unresolved (e.g. deleted video with OCR jitter): keep whichever carries
+	// a thumbnail or a real title instead of the generic placeholder.
+	if prev.ThumbnailKey == "" && cur.ThumbnailKey != "" {
+		return adjacentMergeUpgrade
+	}
+	if isPlaceholderYouTubeTitle(prev.Title) && !isPlaceholderYouTubeTitle(cur.Title) && strings.TrimSpace(cur.Title) != "" {
+		return adjacentMergeUpgrade
+	}
+	return adjacentMergeExtend
+}
+
+func mergeUpgradedLink(prev, cur db.ArchiveLink) db.ArchiveLink {
+	out := cur
+	out.ID = prev.ID
+	out.StartMS = min(prev.StartMS, cur.StartMS)
+	out.EndMS = max(prev.EndMS, cur.EndMS)
+	out.WatchedMS = max(int64(0), out.EndMS-out.StartMS)
+	if prev.YTStartSec > 0 {
+		out.YTStartSec = prev.YTStartSec
+	}
+	if out.ThumbnailKey == "" {
+		out.ThumbnailKey = prev.ThumbnailKey
+	}
+	if strings.TrimSpace(out.ChannelName) == "" {
+		out.ChannelName = prev.ChannelName
+	}
+	if strings.TrimSpace(out.Title) == "" {
+		out.Title = prev.Title
+	}
+	return out
+}
+
+// MergeAdjacentResolvedLinks deduplicates adjacent resolved YouTube links within
+// hideMergeWindowMS when they share the same verified YouTubeID or are within
+// maxAdjacentIDEditDistance with at least one unresolved side (always preferring
+// the verified link's ID and metadata).
 func MergeAdjacentResolvedLinks(links []db.ArchiveLink, hideMergeWindowMS int64) []db.ArchiveLink {
 	if len(links) <= 1 {
 		return links
@@ -222,18 +356,18 @@ func MergeAdjacentResolvedLinks(links []db.ArchiveLink, hideMergeWindowMS int64)
 	for _, l := range links {
 		if len(out) > 0 {
 			prev := &out[len(out)-1]
-			if prev.Kind == db.LinkKindYouTube &&
-				l.Kind == db.LinkKindYouTube &&
-				prev.YouTubeID != "" &&
-				prev.YouTubeID == l.YouTubeID &&
-				l.StartMS-prev.EndMS <= hideMergeWindowMS {
+			switch classifyAdjacentMerge(*prev, l, hideMergeWindowMS) {
+			case adjacentMergeExtend:
 				if l.EndMS > prev.EndMS {
 					prev.EndMS = l.EndMS
 				}
-				prev.WatchedMS = prev.EndMS - prev.StartMS
+				prev.WatchedMS = max(int64(0), prev.EndMS-prev.StartMS)
 				if prev.YTStartSec == 0 && l.YTStartSec > 0 {
 					prev.YTStartSec = l.YTStartSec
 				}
+				continue
+			case adjacentMergeUpgrade:
+				*prev = mergeUpgradedLink(*prev, l)
 				continue
 			}
 		}

@@ -384,6 +384,55 @@ func (s *Store) UpdateArchiveLinkSpan(ctx context.Context, id uuid.UUID, endMS, 
 	return out, nil
 }
 
+// UpgradeArchiveLink replaces an existing archive link's resolved YouTube identity,
+// metadata, and time bounds (e.g. when a later live observation verifies an earlier
+// misread/unresolved adjacent span).
+func (s *Store) UpgradeArchiveLink(ctx context.Context, link ArchiveLink) (*ArchiveLink, error) {
+	startMS := max(int64(0), link.StartMS)
+	endMS := max(startMS, link.EndMS)
+	watchedMS := max(int64(0), link.WatchedMS)
+	if watchedMS == 0 && endMS > startMS {
+		watchedMS = endMS - startMS
+	}
+	ytDurationMS := max(int64(0), link.YTDurationMS)
+	ytStartSec := max(0, link.YTStartSec)
+
+	query := `
+		UPDATE archive_links
+		SET youtube_id = $2,
+		    url = $3,
+		    title = $4,
+		    channel_name = $5,
+		    channel_url = $6,
+		    thumbnail_key = CASE WHEN $7 <> '' THEN $7 ELSE thumbnail_key END,
+		    start_ms = $8,
+		    end_ms = $9,
+		    watched_ms = $10,
+		    yt_duration_ms = $11,
+		    yt_start_sec = $12,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + archiveLinkSelectColumns
+	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query,
+		link.ID,
+		strings.TrimSpace(link.YouTubeID),
+		strings.TrimSpace(link.URL),
+		strings.TrimSpace(link.Title),
+		strings.TrimSpace(link.ChannelName),
+		strings.TrimSpace(link.ChannelURL),
+		strings.TrimSpace(link.ThumbnailKey),
+		startMS,
+		endMS,
+		watchedMS,
+		ytDurationMS,
+		ytStartSec,
+	))
+	if err != nil {
+		return nil, fmt.Errorf("db: upgrade archive link %s: %w", link.ID, err)
+	}
+	return out, nil
+}
+
 // UpdateArchiveLink edits an existing archive link's metadata and time bounds.
 func (s *Store) UpdateArchiveLink(ctx context.Context, id uuid.UUID, p UpdateArchiveLinkParams) (*ArchiveLink, error) {
 	if p.StartMS < 0 {

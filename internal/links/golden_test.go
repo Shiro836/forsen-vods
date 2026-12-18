@@ -120,14 +120,18 @@ func absInt(v int) int {
 //	VISION_LLM_URL=http://127.0.0.1:3334/v1 go test -v -timeout 20m -run TestGoldenLinks ./internal/links
 //
 // Optional filters/settings:
-//   - VISION_LLM_MODEL (default: qwen36-hauhau)
-//   - YOUTUBE_API_KEY  (optional; falls back to YouTube oEmbed when unset)
-//   - LINKS_GOLDEN_DIR (default: ../../testdata/links_golden)
-//   - GOLDEN_VODS      (optional comma-separated archive ID prefixes, e.g. "a20b2fbd,a7050bcb")
+//   - VISION_LLM_MODEL      (default: qwen36-hauhau)
+//   - YOUTUBE_API_KEY       (optional; falls back to YouTube oEmbed when unset)
+//   - LINKS_GOLDEN_DIR      (default: ../../testdata/links_golden)
+//   - LINKS_GOLDEN_CACHE_DIR (default: <LINKS_GOLDEN_DIR>/.cache; lazy disk cache auto-invalidated when core .go files change)
+//   - LINKS_GOLDEN_REFRESH  (optional: "1"/"all" or comma-separated subset of "scan,vision,youtube")
+//   - LINKS_GOLDEN_OFFLINE  (optional: "1" to run purely from warm cache without VISION_LLM_URL)
+//   - GOLDEN_VODS           (optional comma-separated archive ID prefixes, e.g. "a20b2fbd,a7050bcb")
 func TestGoldenLinks(t *testing.T) {
 	visionURL := strings.TrimSpace(os.Getenv("VISION_LLM_URL"))
-	if visionURL == "" {
-		t.Skip("skipping golden links suite: set VISION_LLM_URL (e.g. http://127.0.0.1:3334/v1) to run against live Vision LLM")
+	offline := strings.TrimSpace(os.Getenv("LINKS_GOLDEN_OFFLINE")) == "1"
+	if visionURL == "" && !offline {
+		t.Skip("skipping golden links suite: set VISION_LLM_URL (or LINKS_GOLDEN_OFFLINE=1 with a warm cache)")
 	}
 
 	goldenDir := strings.TrimSpace(os.Getenv("LINKS_GOLDEN_DIR"))
@@ -185,6 +189,25 @@ func TestGoldenLinks(t *testing.T) {
 	cfg.YouTubeAPIKey = strings.TrimSpace(os.Getenv("YOUTUBE_API_KEY"))
 	cfg.TmpDir = t.TempDir()
 
+	cacheDir := strings.TrimSpace(os.Getenv("LINKS_GOLDEN_CACHE_DIR"))
+	if cacheDir == "" {
+		cacheDir = filepath.Join(goldenDir, ".cache")
+	}
+	refresh := parseGoldenCacheRefresh(os.Getenv("LINKS_GOLDEN_REFRESH"))
+
+	scanCoreHash, err := hashPackageSourceFiles("scan_chunk.go", "contact_sheet.go")
+	if err != nil {
+		t.Fatalf("hash scan core files: %v", err)
+	}
+	visionCoreHash, err := hashPackageSourceFiles("vision.go", "contact_sheet.go")
+	if err != nil {
+		t.Fatalf("hash vision core files: %v", err)
+	}
+	resolverCoreHash, err := hashPackageSourceFiles("youtube_resolver.go", "homoglyphs.go", "youtube_url.go")
+	if err != nil {
+		t.Fatalf("hash resolver core files: %v", err)
+	}
+
 	for _, vod := range manifest.VODs {
 		if !matchesFilter(vod.ArchiveID) {
 			continue
@@ -225,8 +248,45 @@ func TestGoldenLinks(t *testing.T) {
 				}
 			}
 
-			ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			ext.downloader = localFixtureDownloader{dir: vodDir}
+			baseExt := NewExtractor(ExtractorDeps{
+				Config:     cfg,
+				Downloader: localFixtureDownloader{dir: vodDir},
+				Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+
+			cachedSampler := &cachingChunkSampler{
+				cacheDir: cacheDir,
+				coreHash: scanCoreHash,
+				refresh:  refresh.scan,
+				upstream: chunkSamplerFunc(baseExt.sampleChunk),
+			}
+			cachedVision := &cachingVisionExtractor{
+				cacheDir:        cacheDir,
+				coreHash:        visionCoreHash,
+				model:           visionModel,
+				disableThinking: cfg.VisionDisableThinking,
+				refresh:         refresh.vision,
+				upstream:        baseExt.Vision,
+			}
+			var upstreamResolver LinkResolver
+			if !offline {
+				upstreamResolver = baseExt.Resolver
+			}
+			cachedResolver := &cachingLinkResolver{
+				cacheDir:  cacheDir,
+				coreHash:  resolverCoreHash,
+				hasAPIKey: cfg.YouTubeAPIKey != "",
+				refresh:   refresh.youtube,
+				upstream:  upstreamResolver,
+			}
+			ext := NewExtractor(ExtractorDeps{
+				Config:     cfg,
+				Downloader: localFixtureDownloader{dir: vodDir},
+				Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Vision:     cachedVision,
+				Resolver:   cachedResolver,
+				sampler:    cachedSampler,
+			})
 
 			start := time.Now()
 			outcome, err := ext.extractLinksFromIndex(context.Background(), archiveID, durationMS, chapters, &segIdx, false, nil)
@@ -235,8 +295,10 @@ func TestGoldenLinks(t *testing.T) {
 			}
 			elapsed := time.Since(start)
 
-			t.Logf("scanned %d keyframes (%d transitions) in %s -> %d links (want %d)",
-				outcome.KeyframesScanned, outcome.ChangedFrames, elapsed.Round(time.Millisecond), len(outcome.Links), len(vod.Links))
+			t.Logf("scanned %d keyframes (%d transitions) in %s -> %d links (want %d) [cache: scan=%s, vision=%s, youtube=%s]",
+				outcome.KeyframesScanned, outcome.ChangedFrames, elapsed.Round(time.Millisecond),
+				len(outcome.Links), len(vod.Links),
+				cachedSampler.stats.Summary(), cachedVision.stats.Summary(), cachedResolver.stats.Summary())
 			for i, l := range outcome.Links {
 				t.Logf("  got[%02d] id=%s start=%ds end=%ds watched=%ds yt_start=%d title=%q",
 					i, l.YouTubeID, l.StartMS/1000, l.EndMS/1000, l.WatchedMS/1000, l.YTStartSec, l.Title)

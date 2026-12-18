@@ -213,8 +213,14 @@ func runServe(args []string) error {
 	jobSvc.AttachPool(jobPool)
 
 	// links.NewExtractor already initializes Vision with DisableThinking from cfg.
-	linkExtractor := links.NewExtractor(cfg, store, minioClient, quota, logger)
-	linkExtractor.SetEventBus(eventBus)
+	linkExtractor := links.NewExtractor(links.ExtractorDeps{
+		Config:   cfg,
+		Store:    store,
+		Storage:  minioClient,
+		Quota:    quota,
+		Logger:   logger,
+		EventBus: eventBus,
+	})
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)

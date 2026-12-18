@@ -43,8 +43,11 @@ func TestLiveSessionRaceOnSegmentAndClose(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()
-			ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			ext.SetVisionExtractor(&stubVision{})
+			ext := NewExtractor(ExtractorDeps{
+				Config: cfg,
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Vision: &stubVision{},
+			})
 
 			baseGoroutines := runtime.NumGoroutine()
 
@@ -121,8 +124,11 @@ func TestLiveSessionRaceOnSegmentAndClose(t *testing.T) {
 func TestLiveSessionCloseBoundedDrainTimeout(t *testing.T) {
 	t.Run("Close(false) cancels in-flight work immediately without waiting full liveOpTimeout", func(t *testing.T) {
 		cfg := config.Defaults()
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(&stubVision{})
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &stubVision{},
+		})
 
 		started := make(chan struct{})
 		session, err := ext.startLiveSessionWithStore(
@@ -156,8 +162,11 @@ func TestLiveSessionCloseBoundedDrainTimeout(t *testing.T) {
 
 	t.Run("Close(true) enforces bounded drain timeout and cancels stuck worker", func(t *testing.T) {
 		cfg := config.Defaults()
-		ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		ext.SetVisionExtractor(&stubVision{})
+		ext := NewExtractor(ExtractorDeps{
+			Config: cfg,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Vision: &stubVision{},
+		})
 
 		started := make(chan struct{})
 		var cancelled atomic.Bool
@@ -255,8 +264,13 @@ func TestResolveAndMirrorSegmentFallbackCachesCapturedID(t *testing.T) {
 
 	cfg := config.Defaults()
 	cfg.YouTubeAPIKey = "test-key"
-	ext := NewExtractor(cfg, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ext.Resolver.apiBaseURL = srv.URL
+	ytResolver := NewYouTubeResolver(cfg.YouTubeAPIKey, srv.Client())
+	ytResolver.apiBaseURL = srv.URL
+	ext := NewExtractor(ExtractorDeps{
+		Config:   cfg,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolver: ytResolver,
+	})
 
 	metaCache := make(map[string]*VideoMeta)
 	archiveID := uuid.New()
@@ -304,7 +318,10 @@ func TestResolveAndMirrorSegmentFallbackCachesCapturedID(t *testing.T) {
 }
 
 func TestExtractArchiveLinksTypedPermanentErrors(t *testing.T) {
-	ext := NewExtractor(config.Defaults(), nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ext := NewExtractor(ExtractorDeps{
+		Config: config.Defaults(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
 	_, err := ext.ExtractArchiveLinks(context.Background(), uuid.New(), false, nil)
 	if err == nil {
 		t.Fatal("expected error when store is nil")

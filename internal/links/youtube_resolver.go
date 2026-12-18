@@ -28,6 +28,15 @@ type VideoMeta struct {
 	Verified     bool   `json:"verified"`
 }
 
+// LinkResolver verifies and resolves YouTube video metadata from raw or candidate IDs.
+// Defined as a narrow consumer-side interface so tests can inject fakes or caching wrappers.
+type LinkResolver interface {
+	ResolveBatch(ctx context.Context, candidateIDs []string) (map[string]VideoMeta, error)
+	ResolveCandidateGroup(ctx context.Context, rawID string, tabTitleHint string) (*VideoMeta, error)
+}
+
+var _ LinkResolver = (*YouTubeResolver)(nil)
+
 // YouTubeResolver verifies and resolves YouTube video metadata via YouTube Data API v3
 // (batched up to 50 IDs per request) with a keyless YouTube oEmbed fallback.
 type YouTubeResolver struct {

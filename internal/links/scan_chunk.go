@@ -158,6 +158,18 @@ type visionSamplePoint struct {
 	stripBuf []byte
 }
 
+type chunkSampleResult struct {
+	points        []visionSamplePoint
+	totalFrames   int
+	changedFrames int
+}
+
+// chunkSampler decodes keyframe top-chrome strips for a scan window and selects the
+// transition/periodic frames to inspect. Tests can wrap or replace it to cache FFmpeg decoding.
+type chunkSampler interface {
+	SampleChunk(ctx context.Context, workDir string, chunkIdx int, segIdx *storage.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error)
+}
+
 type stripFrameResult struct {
 	youtubeID    string
 	ytStartSec   int
@@ -311,21 +323,52 @@ func (e *Extractor) scanChunk(
 	chunk scanWindow,
 	layout StripLayout,
 ) ([]Observation, int, int, error) {
+	var (
+		sampled chunkSampleResult
+		err     error
+	)
+	if e.sampler != nil {
+		sampled, err = e.sampler.SampleChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
+	} else {
+		sampled, err = e.sampleChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if sampled.totalFrames == 0 {
+		return nil, 0, 0, nil
+	}
+
+	obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, sampled.totalFrames, sampled.points, layout)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return obs, sampled.totalFrames, sampled.changedFrames, nil
+}
+
+func (e *Extractor) sampleChunk(
+	ctx context.Context,
+	workDir string,
+	chunkIdx int,
+	segIdx *storage.SegmentIndex,
+	chunk scanWindow,
+	layout StripLayout,
+) (chunkSampleResult, error) {
 	firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(chunk.StartMS, chunk.EndMS)
 	if !ok {
-		return nil, 0, 0, nil
+		return chunkSampleResult{}, nil
 	}
 
 	chunkDir := filepath.Join(workDir, fmt.Sprintf("chunk_%03d", chunkIdx))
 	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: mkdir chunk dir %q: %w", chunkDir, err)
+		return chunkSampleResult{}, fmt.Errorf("links: mkdir chunk dir %q: %w", chunkDir, err)
 	}
 	defer func() { _ = os.RemoveAll(chunkDir) }()
 
 	segs := segIdx.Segments[firstIdx : lastIdx+1]
 	playlistPath, err := e.prepareLocalPlaylist(ctx, chunkDir, segIdx, segs)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("links: prepare chunk %d playlist: %w", chunkIdx, err)
+		return chunkSampleResult{}, fmt.Errorf("links: prepare chunk %d playlist: %w", chunkIdx, err)
 	}
 
 	leadMS := chunk.StartMS - segs[0].StartMS
@@ -334,7 +377,7 @@ func (e *Extractor) scanChunk(
 	}
 	durMS := chunk.EndMS - chunk.StartMS
 	if durMS <= 0 {
-		return nil, 0, 0, nil
+		return chunkSampleResult{}, nil
 	}
 
 	leadSec := float64(leadMS) / 1000.0
@@ -363,13 +406,13 @@ func (e *Extractor) scanChunk(
 	cmd := exec.CommandContext(ctx, e.ffmpegBin(), args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
+		return chunkSampleResult{}, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
+		return chunkSampleResult{}, fmt.Errorf("links: start ffmpeg scan: %w", err)
 	}
 
 	frameSize := layout.FrameBytes()
@@ -390,7 +433,7 @@ func (e *Extractor) scanChunk(
 		}
 		if readErr != nil {
 			_ = cmd.Wait()
-			return nil, 0, 0, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
+			return chunkSampleResult{}, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
 		}
 
 		isChanged := totalFrames == 0 || meanAbsDiffRect(prevBuf, curBuf, stripRect.W, stripRect.H, relURLRect) > frameDiffThreshold
@@ -414,18 +457,14 @@ func (e *Extractor) scanChunk(
 	}
 
 	if err := cmd.Wait(); err != nil {
-		return nil, 0, 0, fmt.Errorf("links: ffmpeg keyframe scan failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+		return chunkSampleResult{}, fmt.Errorf("links: ffmpeg keyframe scan failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 	}
 
-	if totalFrames == 0 {
-		return nil, 0, 0, nil
-	}
-
-	obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, totalFrames, points, layout)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	return obs, totalFrames, changedFrames, nil
+	return chunkSampleResult{
+		points:        points,
+		totalFrames:   totalFrames,
+		changedFrames: changedFrames,
+	}, nil
 }
 
 // evaluateStripPoints batches sampled raw-1x RGB24 strips into vertical contact sheets of

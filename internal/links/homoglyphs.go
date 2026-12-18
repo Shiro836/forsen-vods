@@ -210,7 +210,8 @@ func secondaryOCRAlternatives(c byte) []byte {
 	case 'j':
 		return []byte{'J'}
 	case 'J':
-		return []byte{'j'}
+		// Adjacent underscore + vertical stroke (e.g. "_l", "_I") can read as "_J" at 1x resolution.
+		return []byte{'j', 'l', 'I', '1'}
 	case 'i':
 		return []byte{'l', 'I', '1'}
 	case 'l':

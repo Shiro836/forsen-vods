@@ -32,6 +32,7 @@ type LiveLinkStore interface {
 	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
 	CreateArchiveLink(ctx context.Context, link db.ArchiveLink) (*db.ArchiveLink, error)
 	UpdateArchiveLinkSpan(ctx context.Context, id uuid.UUID, endMS, watchedMS int64, ytStartSec int) (*db.ArchiveLink, error)
+	UpgradeArchiveLink(ctx context.Context, link db.ArchiveLink) (*db.ArchiveLink, error)
 }
 
 // LiveSession incrementally tracks YouTube reaction links during an active live broadcast
@@ -326,38 +327,61 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 	prev := s.lastPersisted
 	s.persistMu.Unlock()
 
-	// Homoglyph-safe merge: if the previously persisted link resolved to the exact same
-	// verified YouTubeID within hideMergeWindowMS (e.g. OCR flipped I/l across hide/return
-	// or a restart checkpoint), extend the existing row in place rather than duplicating.
-	if prev != nil &&
-		prev.Kind == db.LinkKindYouTube &&
-		prev.YouTubeID != "" &&
-		prev.YouTubeID == resolved.YouTubeID &&
-		resolved.StartMS-prev.EndMS <= s.hideMergeWindowMS {
-		newEndMS := max(resolved.EndMS, prev.EndMS)
-		newWatchedMS := max(int64(0), newEndMS-prev.StartMS)
-		updated, err := s.store.UpdateArchiveLinkSpan(ctx, prev.ID, newEndMS, newWatchedMS, resolved.YTStartSec)
-		if err != nil {
-			s.extractor.logger.Warn("live links failed to extend existing archive link",
+	// Homoglyph- and OCR-typo-safe merge: reuse the exact same adjacent-merge policy as
+	// offline MergeAdjacentResolvedLinks (exact ID or Levenshtein <= 2 when at least one
+	// side is unresolved, always preferring the verified ID and metadata).
+	if prev != nil {
+		switch classifyAdjacentMerge(*prev, resolved, s.hideMergeWindowMS) {
+		case adjacentMergeExtend:
+			newEndMS := max(resolved.EndMS, prev.EndMS)
+			newWatchedMS := max(int64(0), newEndMS-prev.StartMS)
+			updated, err := s.store.UpdateArchiveLinkSpan(ctx, prev.ID, newEndMS, newWatchedMS, resolved.YTStartSec)
+			if err != nil {
+				s.extractor.logger.Warn("live links failed to extend existing archive link",
+					"archive_id", s.archiveID,
+					"link_id", prev.ID,
+					"youtube_id", resolved.YouTubeID,
+					"error", err,
+				)
+				return
+			}
+			s.persistMu.Lock()
+			s.lastPersisted = updated
+			total := s.linksEmitted
+			s.persistMu.Unlock()
+			s.extractor.publishLinksUpdated(s.archiveID, db.LinksScanOK, total)
+			s.extractor.logger.Info("live link span extended",
 				"archive_id", s.archiveID,
-				"link_id", prev.ID,
-				"youtube_id", resolved.YouTubeID,
-				"error", err,
+				"youtube_id", updated.YouTubeID,
+				"title", updated.Title,
+				"watched_ms", updated.WatchedMS,
+			)
+			return
+		case adjacentMergeUpgrade:
+			upgraded := mergeUpgradedLink(*prev, resolved)
+			updated, err := s.store.UpgradeArchiveLink(ctx, upgraded)
+			if err != nil {
+				s.extractor.logger.Warn("live links failed to upgrade existing archive link",
+					"archive_id", s.archiveID,
+					"link_id", prev.ID,
+					"youtube_id", upgraded.YouTubeID,
+					"error", err,
+				)
+				return
+			}
+			s.persistMu.Lock()
+			s.lastPersisted = updated
+			total := s.linksEmitted
+			s.persistMu.Unlock()
+			s.extractor.publishLinksUpdated(s.archiveID, db.LinksScanOK, total)
+			s.extractor.logger.Info("live link upgraded with verified metadata",
+				"archive_id", s.archiveID,
+				"youtube_id", updated.YouTubeID,
+				"title", updated.Title,
+				"watched_ms", updated.WatchedMS,
 			)
 			return
 		}
-		s.persistMu.Lock()
-		s.lastPersisted = updated
-		total := s.linksEmitted
-		s.persistMu.Unlock()
-		s.extractor.publishLinksUpdated(s.archiveID, db.LinksScanOK, total)
-		s.extractor.logger.Info("live link span extended",
-			"archive_id", s.archiveID,
-			"youtube_id", updated.YouTubeID,
-			"title", updated.Title,
-			"watched_ms", updated.WatchedMS,
-		)
-		return
 	}
 
 	created, err := s.store.CreateArchiveLink(ctx, resolved)

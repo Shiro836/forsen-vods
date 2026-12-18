@@ -45,12 +45,13 @@ type Extractor struct {
 	store      *db.Store
 	storage    *storage.Client
 	downloader mediautil.FileDownloader
+	sampler    chunkSampler
 	quota      *storage.QuotaGuard
 	logger     *slog.Logger
 	httpClient *http.Client
 	eventBus   atomic.Pointer[events.Bus]
 
-	Resolver *YouTubeResolver
+	Resolver LinkResolver
 	Vision   VisionExtractor
 }
 
@@ -59,12 +60,6 @@ func (e *Extractor) fileDownloader() mediautil.FileDownloader {
 		return e.downloader
 	}
 	return storageFileDownloader{c: e.storage}
-}
-
-// SetVisionExtractor configures the Vision LLM extractor used for top-chrome strip
-// contact sheets and unavailable-video full-frame metadata recovery.
-func (e *Extractor) SetVisionExtractor(v VisionExtractor) {
-	e.Vision = v
 }
 
 // SetEventBus configures the optional in-process event bus for real-time SSE notifications.
@@ -96,34 +91,57 @@ func (e *Extractor) publishLinksUpdated(archiveID uuid.UUID, scanStatus string, 
 	})
 }
 
-// NewExtractor constructs an Extractor wired to the DB store, MinIO storage, and scratch quota guard.
-func NewExtractor(
-	cfg config.Config,
-	store *db.Store,
-	storageClient *storage.Client,
-	quota *storage.QuotaGuard,
-	logger *slog.Logger,
-) *Extractor {
+// ExtractorDeps holds dependencies for constructing an Extractor.
+// When Resolver or Vision are nil, NewExtractor builds the default concrete implementations
+// from Config (leaving Vision nil when VisionLLMURL/VisionLLMModel are unset).
+type ExtractorDeps struct {
+	Config     config.Config
+	Store      *db.Store
+	Storage    *storage.Client
+	Downloader mediautil.FileDownloader
+	Quota      *storage.QuotaGuard
+	Logger     *slog.Logger
+	EventBus   *events.Bus
+	Resolver   LinkResolver
+	Vision     VisionExtractor
+
+	sampler chunkSampler
+}
+
+// NewExtractor constructs an Extractor wired to the provided dependencies.
+func NewExtractor(deps ExtractorDeps) *Extractor {
+	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	httpClient := &http.Client{Timeout: 15 * time.Second}
+	resolver := deps.Resolver
+	if resolver == nil {
+		resolver = NewYouTubeResolver(deps.Config.YouTubeAPIKey, httpClient)
+	}
+	vision := deps.Vision
+	if vision == nil && strings.TrimSpace(deps.Config.VisionLLMURL) != "" && strings.TrimSpace(deps.Config.VisionLLMModel) != "" {
+		vision = NewVisionClient(VisionClientConfig{
+			BaseURL:         deps.Config.VisionLLMURL,
+			Model:           deps.Config.VisionLLMModel,
+			APIKey:          deps.Config.VisionLLMAPIKey,
+			DisableThinking: deps.Config.VisionDisableThinking,
+		})
+	}
 	e := &Extractor{
-		cfg:        cfg,
-		store:      store,
-		storage:    storageClient,
-		quota:      quota,
+		cfg:        deps.Config,
+		store:      deps.Store,
+		storage:    deps.Storage,
+		downloader: deps.Downloader,
+		sampler:    deps.sampler,
+		quota:      deps.Quota,
 		logger:     logger,
 		httpClient: httpClient,
-		Resolver:   NewYouTubeResolver(cfg.YouTubeAPIKey, httpClient),
+		Resolver:   resolver,
+		Vision:     vision,
 	}
-	if strings.TrimSpace(cfg.VisionLLMURL) != "" && strings.TrimSpace(cfg.VisionLLMModel) != "" {
-		e.Vision = NewVisionClient(VisionClientConfig{
-			BaseURL:         cfg.VisionLLMURL,
-			Model:           cfg.VisionLLMModel,
-			APIKey:          cfg.VisionLLMAPIKey,
-			DisableThinking: cfg.VisionDisableThinking,
-		})
+	if deps.EventBus != nil {
+		e.eventBus.Store(deps.EventBus)
 	}
 	return e
 }

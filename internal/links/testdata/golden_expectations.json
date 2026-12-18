@@ -155,6 +155,34 @@
         { "offset_ms": 0, "duration_ms": 1149000, "game_name": "Just Chatting" }
       ],
       "links": []
+    },
+    {
+      "archive_id": "570cb26c-b35d-42f2-8c19-031fcb0f603b",
+      "day": "2026-12-18",
+      "codec": "h264",
+      "notes": "Includes _l5bZeQ4m9o -> _J5bZeQ4m9o OCR flip regression at 2782s on the 30s periodic check after Chrome lost focus (must stay a single 2750s..2934s span).",
+      "chapters": [
+        { "offset_ms": 0, "duration_ms": 4058736, "game_name": "Just Chatting" }
+      ],
+      "links": [
+        { "youtube_id": "XYhdKyQ9L00", "start_ms": 1688000, "end_ms": 1788000, "title_contains": "drążku" },
+        { "youtube_id": "e56VWR0MBPc", "start_ms": 1798000, "end_ms": 1970000, "title_contains": "Grotesque Love Story" },
+        { "youtube_id": "1SeKKgea2a4", "start_ms": 1978000, "end_ms": 2078000 },
+        { "youtube_id": "QNti3oGSlrE", "start_ms": 2086000, "end_ms": 2216000, "title_contains": "Nanahira" },
+        { "youtube_id": "iRLGAc-1y50", "start_ms": 2222000, "end_ms": 2298000, "yt_start_sec": 50, "title_contains": "kinda cute" },
+        { "youtube_id": "hOHhKhIzPaQ", "start_ms": 2298000, "end_ms": 2300000 },
+        { "youtube_id": "72Abs2hXRFo", "start_ms": 2306000, "end_ms": 2442000 },
+        { "youtube_id": "ylo56QsIw8Q", "start_ms": 2442000, "end_ms": 2444000, "title_contains": "kipfel" },
+        { "youtube_id": "UR05rvqtsLI", "start_ms": 2448000, "end_ms": 2500000, "title_contains": "Cindy is back" },
+        { "youtube_id": "EmHzUSftUzA", "start_ms": 2508000, "end_ms": 2714000, "yt_start_sec": 1087, "title_contains": "White Girls" },
+        { "youtube_id": "BDyuvDXnC64", "start_ms": 2722000, "end_ms": 2744000, "title_contains": "thunder vs. lightning" },
+        { "youtube_id": "_l5bZeQ4m9o", "start_ms": 2750000, "end_ms": 2934000, "title_contains": "Tangerudbakken" },
+        { "youtube_id": "swux9RbLn0Q", "start_ms": 2944000, "end_ms": 3212000, "yt_start_sec": 1804, "title_contains": "Satisfying DSP" },
+        { "youtube_id": "IzpxkO3FjDA", "start_ms": 3222000, "end_ms": 3338000, "title_contains": "Hinata" },
+        { "youtube_id": "Z91EftF5gkU", "start_ms": 3342000, "end_ms": 3596000, "yt_start_sec": 340, "title_contains": "Legacy of Rage" },
+        { "youtube_id": "hVOWZFUPxrs", "start_ms": 3604000, "end_ms": 3810000, "yt_start_sec": 325, "title_contains": "Miami Girl" },
+        { "youtube_id": "Zv2iA_ZP2CE", "start_ms": 3834000, "end_ms": 3974000, "yt_start_sec": 2743 }
+      ]
     }
   ]
 }
