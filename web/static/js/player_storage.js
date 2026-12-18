@@ -1,10 +1,11 @@
-// Safe localStorage helpers for player audio, speed, resume position, theater, and autoplay.
+// Safe localStorage helpers for player audio, speed, resume position, viewer curve, and autoplay.
 
 const KEY_VOLUME = 'forsen_vods_volume';
 const KEY_MUTED = 'forsen_vods_muted';
 const KEY_SPEED = 'forsen_vods_speed';
-const KEY_THEATER = 'forsen_vods_theater';
 const KEY_SEG_AUTOPLAY = 'forsen_vods_seg_autoplay';
+const KEY_VIEWER_CURVE = 'forsen_vods_viewer_curve';
+const KEY_TIME_REMAINING = 'forsen_vods_time_remaining';
 const KEY_POS_PREFIX = 'forsen_vods_pos:';
 
 function safeGet(key) {
@@ -93,18 +94,27 @@ export function clearResumePosition(archiveId) {
   safeRemove(KEY_POS_PREFIX + archiveId);
 }
 
-export function loadTheaterMode() {
-  return safeGet(KEY_THEATER) === 'true';
-}
-
-export function saveTheaterMode(enabled) {
-  safeSet(KEY_THEATER, Boolean(enabled));
-}
-
 export function loadSegmentAutoplay() {
   return safeGet(KEY_SEG_AUTOPLAY) === 'true';
 }
 
 export function saveSegmentAutoplay(enabled) {
   safeSet(KEY_SEG_AUTOPLAY, Boolean(enabled));
+}
+
+export function loadViewerCurvePref() {
+  const raw = safeGet(KEY_VIEWER_CURVE);
+  return raw === null ? true : raw === 'true';
+}
+
+export function saveViewerCurvePref(enabled) {
+  safeSet(KEY_VIEWER_CURVE, Boolean(enabled));
+}
+
+export function loadShowRemainingTime() {
+  return safeGet(KEY_TIME_REMAINING) === 'true';
+}
+
+export function saveShowRemainingTime(enabled) {
+  safeSet(KEY_TIME_REMAINING, Boolean(enabled));
 }

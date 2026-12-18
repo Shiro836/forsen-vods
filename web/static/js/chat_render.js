@@ -8,12 +8,21 @@ export function createChatRenderer({
   listEl,
   viewport,
 }) {
+  function isLightTheme() {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    const content = meta ? meta.content : 'light dark';
+    if (content === 'light') return true;
+    if (content === 'dark') return false;
+    return Boolean(window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
   function createEmoteImg(url, code, provider, width, height, isZeroWidth) {
     const img = document.createElement('img');
     img.className = isZeroWidth ? 'chat-emote emote-zw' : 'chat-emote';
     img.src = url;
     img.alt = code;
-    img.title = provider ? `${code} (${provider})` : code;
+    img.dataset.emoteCode = code;
+    if (provider) img.dataset.emoteProvider = provider;
     img.loading = 'lazy';
     img.decoding = 'async';
     if (width > 0 && height > 0) {
@@ -138,9 +147,11 @@ export function createChatRenderer({
       }
     }
 
+    const light = isLightTheme();
+    const userColor = core.safeUserColor(msg.c, msg.u, light);
     const userSpan = document.createElement('span');
     userSpan.className = 'chat-user';
-    userSpan.style.color = core.safeUserColor(msg.c, msg.u);
+    userSpan.style.color = userColor;
     userSpan.textContent = msg.u || 'anonymous';
     row.appendChild(userSpan);
 
@@ -153,7 +164,7 @@ export function createChatRenderer({
     const textSpan = document.createElement('span');
     textSpan.className = isAction ? 'chat-text is-action' : 'chat-text';
     if (isAction) {
-      textSpan.style.color = core.safeUserColor(msg.c, msg.u);
+      textSpan.style.color = userColor;
     }
 
     const rawText = typeof msg.m === 'string' ? msg.m : '';

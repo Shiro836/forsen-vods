@@ -14,6 +14,14 @@ export const LATE_LIVE_WINDOW_MS = 10000;
 export const BACKWARD_SEEK_TOLERANCE_MS = 1500;
 export const CHAT_OFFSET_MIN_MS = -10000;
 export const CHAT_OFFSET_MAX_MS = 10000;
+export const CHAT_WIDTH_MIN_PX = 280;
+export const CHAT_WIDTH_MAX_PX = 520;
+
+export function clampChatWidthPx(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n)) return 352;
+  return Math.max(CHAT_WIDTH_MIN_PX, Math.min(CHAT_WIDTH_MAX_PX, Math.round(n)));
+}
 
 const URL_TOKEN_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
 const TRAILING_PUNCT_RE = /[.,!?;:'")\]}]+$/;
@@ -100,13 +108,22 @@ export function formatChatTime(ms) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-export function safeUserColor(hex, username) {
+export function safeUserColor(hex, username, isLightTheme = false) {
   if (typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex)) {
-    // Ensure dark colors remain legible against #18181b dark chat background.
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
     const b = parseInt(hex.slice(5, 7), 16);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const lum = 0.2126 * r + 0.7152 * g + 0.7152 * 0 + 0.0722 * b;
+    if (isLightTheme) {
+      if (lum <= 145) return hex;
+      const scale = 128 / Math.max(1, lum);
+      const dr = Math.round(r * scale);
+      const dg = Math.round(g * scale);
+      const db = Math.round(b * scale);
+      const toHex = (v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0');
+      return `#${toHex(dr)}${toHex(dg)}${toHex(db)}`;
+    }
+    // Ensure dark colors remain legible against dark chat background.
     if (lum >= 62) return hex;
   }
   let hash = 0;
@@ -114,7 +131,11 @@ export function safeUserColor(hex, username) {
   for (let i = 0; i < u.length; i += 1) {
     hash = (hash * 31 + u.charCodeAt(i)) | 0;
   }
-  return FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
+  const fallback = FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
+  if (isLightTheme) {
+    return safeUserColor(fallback, '', true);
+  }
+  return fallback;
 }
 
 export function messageOffsetMs(msg) {
@@ -582,9 +603,12 @@ export const VodChatCore = Object.freeze({
   BACKWARD_SEEK_TOLERANCE_MS,
   CHAT_OFFSET_MIN_MS,
   CHAT_OFFSET_MAX_MS,
+  CHAT_WIDTH_MIN_PX,
+  CHAT_WIDTH_MAX_PX,
   FALLBACK_COLORS,
   splitTextWithLinks,
   clampChatOffsetMs,
+  clampChatWidthPx,
   applyChatOffsetMs,
   formatChatTime,
   safeUserColor,

@@ -5,17 +5,8 @@
         hx-trigger="sse:archive.updated delay:300ms"
         hx-swap="outerHTML">
   <div class="vod-header-main">
-    <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
-    <div class="vod-meta-row tabular-nums">
-      <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .Archive.StartedAt}}</time>
-      <span aria-hidden="true">&middot;</span>
-      <span>{{formatDuration .Archive.DurationMS}}</span>
-      <span aria-hidden="true">&middot;</span>
-      <span class="vod-meta-tech">{{.Archive.Height}}p{{formatFPS .Archive.FPS}} {{if eq .Archive.ActiveCodec "av1"}}AV1{{else}}H.264{{end}}</span>
-      {{- if gt (len .Archive.MutedSegments) 0 -}}
-      <span aria-hidden="true">&middot;</span>
-      <span class="vod-muted-note">{{len .Archive.MutedSegments}} muted segment{{if ne (len .Archive.MutedSegments) 1}}s{{end}}</span>
-      {{- end -}}
+    <div class="vod-title-row">
+      <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
       {{- if eq .Archive.Status "recording" -}}
       <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span>
       {{- else if eq .Archive.Status "transcoding" -}}
@@ -27,31 +18,89 @@
       <span class="badge badge-warn">Ad Warning</span>
       {{- end -}}
     </div>
-  </div>
 
-  <div class="vod-header-aside">
-    <div class="vod-stats-row tabular-nums">
-      {{if gt .PeakViewers 0}}
-      <span class="vod-stat"><span class="stat-label">Peak</span> <strong>{{formatCount .PeakViewers}}</strong></span>
-      {{end}}
-      {{if gt .AvgViewers 0}}
-      <span class="vod-stat"><span class="stat-label">Avg</span> <strong>{{formatCount .AvgViewers}}</strong></span>
-      {{end}}
-      {{if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0)}}
-      <span class="vod-stat">
-        <span class="stat-label">Size</span> <strong>{{formatBytes .Archive.ArchivedSizeBytes}}</strong>
+    <div class="vod-meta-row tabular-nums">
+      <time datetime="{{.Archive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .Archive.StartedAt}}</time>
+      <span aria-hidden="true">&middot;</span>
+      <span>{{formatDuration .Archive.DurationMS}}</span>
+      <span aria-hidden="true">&middot;</span>
+      <span class="vod-meta-tech">{{.Archive.Height}}p{{formatFPS .Archive.FPS}} {{if eq .Archive.ActiveCodec "av1"}}AV1{{else}}H.264{{end}}</span>
+      {{- if gt .PeakViewers 0 -}}
+      <span aria-hidden="true">&middot;</span>
+      <span>Peak {{formatCount .PeakViewers}}</span>
+      {{- end -}}
+      {{- if gt .AvgViewers 0 -}}
+      <span aria-hidden="true">&middot;</span>
+      <span>Avg {{formatCount .AvgViewers}}</span>
+      {{- end -}}
+      {{- if and (eq .Archive.ActiveCodec "av1") (gt .Archive.ArchivedSizeBytes 0) -}}
+      <span aria-hidden="true">&middot;</span>
+      <span>{{formatBytes .Archive.ArchivedSizeBytes}}
         {{$saved := pctSaved .Archive.SourceSizeBytes .Archive.ArchivedSizeBytes}}
         {{if gt $saved 0}}<span class="savings-pill">-{{$saved}}%</span>{{end}}
       </span>
-      {{else if gt .Archive.SourceSizeBytes 0}}
-      <span class="vod-stat"><span class="stat-label">Size</span> <strong>{{formatBytes .Archive.SourceSizeBytes}}</strong></span>
+      {{- else if gt .Archive.SourceSizeBytes 0 -}}
+      <span aria-hidden="true">&middot;</span>
+      <span>{{formatBytes .Archive.SourceSizeBytes}}</span>
+      {{- end -}}
+      {{- if gt (len .Archive.MutedSegments) 0 -}}
+      <span aria-hidden="true">&middot;</span>
+      <span class="vod-muted-note">{{len .Archive.MutedSegments}} muted</span>
+      {{- end -}}
+    </div>
+  </div>
+
+  <div class="vod-header-aside">
+    <div class="vod-header-actions">
+      <div class="vod-share-wrap">
+        <button id="btn-share-vod"
+                type="button"
+                class="btn btn-sm"
+                commandfor="vod-share-menu"
+                command="toggle-popover"
+                aria-haspopup="menu"
+                aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+            <path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/>
+          </svg>
+          <span>Share</span>
+        </button>
+        <div id="vod-share-menu" class="vod-share-popover" popover="auto">
+          <button type="button" class="vod-share-item" data-share-mode="timestamp">Copy link at current time</button>
+          <button type="button" class="vod-share-item" data-share-mode="segment" id="btn-share-segment-item" hidden>Copy active link URL</button>
+          <button type="button" class="vod-share-item" data-share-mode="vod">Copy VOD link (start)</button>
+        </div>
+      </div>
+
+      <button type="button" class="btn btn-sm" data-open-clip-studio>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+          <path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>
+        </svg>
+        <span>Cut Clip</span>
+      </button>
+
+      {{if and (ne .Archive.Status "recording") (ne .Archive.SegmentIndexKey "")}}
+      <a class="btn btn-sm btn-download-vod" href="/vod/{{.Archive.ID}}/download" download title="Download Full VOD ({{if eq .Archive.ActiveCodec "av1"}}AV1 MP4{{else}}H.264 TS{{end}})">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+        </svg>
+        <span>Download</span>
+      </a>
+      {{end}}
+
+      {{if or .PrevArchive .NextArchive}}
+      <nav class="vod-adjacent-nav" aria-label="Adjacent VODs">
+        {{if .PrevArchive}}
+        <a class="btn btn-sm" href="/vod/{{.PrevArchive.ID}}" title="Previous VOD: {{if .PrevArchive.Title}}{{.PrevArchive.Title}}{{else}}Untitled{{end}} ({{formatDate .PrevArchive.StartedAt}})">&larr; Prev</a>
+        {{end}}
+        {{if .NextArchive}}
+        <a class="btn btn-sm" href="/vod/{{.NextArchive.ID}}" title="Next VOD: {{if .NextArchive.Title}}{{.NextArchive.Title}}{{else}}Untitled{{end}} ({{formatDate .NextArchive.StartedAt}})">Next &rarr;</a>
+        {{end}}
+      </nav>
       {{end}}
     </div>
-    {{if and (ne .Archive.Status "recording") (ne .Archive.SegmentIndexKey "")}}
-    <div class="vod-header-actions">
-      <a class="btn btn-sm btn-download-vod" href="/vod/{{.Archive.ID}}/download" download>Download Full VOD ({{if eq .Archive.ActiveCodec "av1"}}AV1 MP4{{else}}H.264 TS{{end}})</a>
-    </div>
-    {{end}}
   </div>
 </header>
 {{end}}

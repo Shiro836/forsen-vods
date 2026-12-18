@@ -1,6 +1,6 @@
 // Orchestrator for the BAJ VODS video player.
-// Wires VodPlayerCore, HLS playback, timeline/sprites/viewer chart, storage,
-// segment focus mode, controls/shortcuts/mobile tabs, and video lifecycle events.
+// Wires VodPlayerCore, HLS playback, timeline/sprites/viewer curve, storage,
+// segment focus mode, controls/shortcuts/mobile tabs, MediaSession API, and lifecycle events.
 
 import { VodPlayerCore, formatDeepLinkTime, formatTime } from './player_core.js';
 import { parseWebVTT } from './player_vtt.js';
@@ -45,6 +45,7 @@ function initPlayer(core) {
   const timeCurrentEl = document.getElementById('time-current');
   const timeTotalEl = document.getElementById('time-total');
   const liveEdgeBtn = document.getElementById('btn-live-edge');
+  const liveEdgeLabel = document.getElementById('btn-live-edge-label');
   const scrubContainer = document.getElementById('scrub-container');
 
   let chapters = Array.isArray(cfg.chapters) ? cfg.chapters : [];
@@ -76,6 +77,8 @@ function initPlayer(core) {
   let idleTimer = null;
   let statusTimer = null;
   let lastSavedPosAt = 0;
+  let lastMediaSessionMetaKey = '';
+  let lastMediaSessionPosAt = 0;
   let segments = null;
   let controls = null;
   let hlsCtrl = null;
@@ -112,6 +115,50 @@ function initPlayer(core) {
     container.classList.toggle('is-controls-idle', !core.isControlsVisible(controller.getState()));
   }
 
+  function syncMediaSessionMetadata() {
+    if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
+    const state = controller.getState();
+    const active = state.activeLink;
+    const title = active?.title || cfg.title || 'BAJ VODS';
+    const artist = active?.channel_name || 'Forsen';
+    const album = active ? cfg.title || 'BAJ VODS' : 'BAJ VODS';
+    const artworkSrc = active?.thumbnail_key
+      ? `${window.location.origin}/media/${active.thumbnail_key}`
+      : cfg.posterUrl
+        ? `${window.location.origin}${cfg.posterUrl}`
+        : `${window.location.origin}/static/img/logo.png`;
+    const key = `${title}|${artist}|${artworkSrc}`;
+    if (key === lastMediaSessionMetaKey) return;
+    lastMediaSessionMetaKey = key;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title,
+        artist,
+        album,
+        artwork: [{ src: artworkSrc }],
+      });
+    } catch {
+      // Ignore unsupported MediaMetadata environments
+    }
+  }
+
+  function syncMediaSessionPosition(curSec, durSec) {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const now = Date.now();
+    if (now - lastMediaSessionPosAt < 1000) return;
+    lastMediaSessionPosAt = now;
+    if (!Number.isFinite(durSec) || durSec <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: durSec,
+        playbackRate: video.playbackRate || 1,
+        position: Math.max(0, Math.min(durSec, curSec)),
+      });
+    } catch {
+      // Ignore invalid position states during live edge transitions
+    }
+  }
+
   const timeline = createTimelineController({
     core,
     controller,
@@ -128,9 +175,15 @@ function initPlayer(core) {
       scrubSprite: document.getElementById('scrub-sprite'),
       scrubTooltipTime: document.getElementById('scrub-tooltip-time'),
       scrubTooltipChapter: document.getElementById('scrub-tooltip-chapter'),
+      scrubTooltipLink: document.getElementById('scrub-tooltip-link'),
+      scrubTooltipMuted: document.getElementById('scrub-tooltip-muted'),
       scrubChaptersEl: document.getElementById('scrub-chapters'),
+      scrubLinksEl: document.getElementById('scrub-links'),
+      scrubSegmentBoundsEl: document.getElementById('scrub-segment-bounds'),
       scrubMutedEl: document.getElementById('scrub-muted'),
+      scrubViewerCurveEl: document.getElementById('scrub-viewer-curve'),
       chapterPill: document.getElementById('current-chapter-pill'),
+      quickJumpBtn: document.getElementById('btn-quick-jump'),
     },
   });
 
@@ -148,8 +201,13 @@ function initPlayer(core) {
     const total = zoomed ? Math.max(0.1, state.zoomEndSec - state.zoomStartSec) : dur;
     const relCur = zoomed ? Math.max(0, Math.min(total, cur - state.zoomStartSec)) : cur;
     const forceHours = total >= 3600;
+    const showRem = Boolean(controls?.isShowingRemainingTime());
 
-    if (timeCurrentEl) timeCurrentEl.textContent = formatTime(relCur, forceHours);
+    if (timeCurrentEl) {
+      timeCurrentEl.textContent = showRem
+        ? core.formatRemainingTime(relCur, total, forceHours)
+        : formatTime(relCur, forceHours);
+    }
     if (timeTotalEl && (zoomed || dur > 0)) timeTotalEl.textContent = formatTime(total, forceHours);
 
     if (scrubContainer && (zoomed || dur > 0)) {
@@ -177,11 +235,17 @@ function initPlayer(core) {
     }
 
     if (liveEdgeBtn && dur > 0) {
-      liveEdgeBtn.classList.toggle('is-at-live', state.atLiveEdge);
+      const atLive = !zoomed && state.atLiveEdge;
+      liveEdgeBtn.classList.toggle('is-at-live', atLive);
+      if (liveEdgeLabel) {
+        liveEdgeLabel.textContent = atLive ? 'LIVE' : 'Go Live';
+      }
     }
 
     segments?.syncNextReadyState(state);
+    segments?.updateNowWatchingLink(cur * 1000);
     timeline.updateChapterHighlight(cur * 1000);
+    syncMediaSessionPosition(cur, dur);
 
     if (emitTimeUpdate) {
       dispatch('vod:timeupdate', {
@@ -285,6 +349,7 @@ function initPlayer(core) {
     const nextLinkId = controller.getState().activeLink?.id || '';
     if (prevLinkId !== nextLinkId) {
       segments?.syncSegmentModeUI();
+      syncMediaSessionMetadata();
       syncProgressUI(false);
     }
     syncControlsVisibilityUI();
@@ -297,11 +362,13 @@ function initPlayer(core) {
     video,
     container,
     timeline,
+    getChapters: () => chapters,
     dispatchAction,
     syncProgressUI,
     showStatus,
     onChaptersUpdated: (parsedCh) => {
       chapters = parsedCh;
+      timeline.bindChaptersStrip();
       timeline.renderTimelineOverlays();
       timeline.updateChapterHighlight((video.currentTime || 0) * 1000, true);
     },
@@ -309,19 +376,35 @@ function initPlayer(core) {
     elements: {
       scrubContainer,
       segmentFocusBar: document.getElementById('segment-focus-bar'),
+      segmentFocusIndex: document.getElementById('segment-focus-index'),
+      segmentFocusThumb: document.getElementById('segment-focus-thumb'),
       segmentFocusTitle: document.getElementById('segment-focus-title'),
       segmentFocusMeta: document.getElementById('segment-focus-meta'),
       segmentPrevBtn: document.getElementById('btn-segment-prev'),
       segmentNextBtn: document.getElementById('btn-segment-next'),
+      segmentCutBtn: document.getElementById('btn-segment-cut'),
       segmentAutoplayInput: document.getElementById('segment-autoplay-next'),
+      settingsAutoplayInput: document.getElementById('settings-segment-autoplay'),
       segmentExternalBtn: document.getElementById('btn-segment-external'),
       exitSegmentFocusBtn: document.getElementById('btn-exit-segment-focus'),
+      upnextOverlay: document.getElementById('segment-upnext-overlay'),
+      upnextKicker: document.getElementById('segment-upnext-kicker'),
+      upnextThumb: document.getElementById('segment-upnext-thumb'),
+      upnextTitle: document.getElementById('segment-upnext-title'),
+      upnextSub: document.getElementById('segment-upnext-sub'),
+      upnextPlayBtn: document.getElementById('btn-upnext-play'),
+      upnextReplayBtn: document.getElementById('btn-upnext-replay'),
+      upnextFullVodBtn: document.getElementById('btn-upnext-fullvod'),
+      upnextDismissBtn: document.getElementById('btn-upnext-dismiss'),
+      quickJumpMenu: document.getElementById('quick-jump-menu'),
+      quickJumpList: document.getElementById('quick-jump-list'),
       vodLinksPanel: document.getElementById('vod-links-panel'),
       watchDetails: document.querySelector('.watch-details'),
       liveEdgeBtn,
       btnToggleClip: document.getElementById('btn-toggle-clip'),
       btnSetStart: document.getElementById('btn-set-start'),
       btnSetEnd: document.getElementById('btn-set-end'),
+      presetActiveLinkBtn: document.getElementById('btn-preset-active-link'),
     },
   });
 
@@ -359,23 +442,40 @@ function initPlayer(core) {
     dispatchAction,
     showStatus,
     exitSegmentFocusUI: () => segments.exitSegmentFocusUI(),
+    prevSegment: () => segments.prevSegment(),
+    nextSegment: () => segments.nextSegment(),
     toggleStats: () => statsCtrl.toggle(),
+    onViewerCurveChange: (enabled) => timeline.setViewerCurveEnabled(enabled),
+    onTimeModeChange: () => syncProgressUI(false),
     elements: {
       centerPlayBtn: document.getElementById('player-center-play'),
+      bufferingOverlay: document.getElementById('player-buffering-overlay'),
+      actionBezel: document.getElementById('player-action-bezel'),
+      bezelIcon: document.getElementById('player-bezel-icon'),
+      bezelLabel: document.getElementById('player-bezel-label'),
+      seekLeftRipple: document.getElementById('player-seek-left'),
+      seekLeftLabel: document.getElementById('player-seek-left-label'),
+      seekRightRipple: document.getElementById('player-seek-right'),
+      seekRightLabel: document.getElementById('player-seek-right-label'),
       playBtn,
       iconPlay: playBtn?.querySelector('.icon-play'),
       iconPause: playBtn?.querySelector('.icon-pause'),
-      back10Btn: document.getElementById('btn-back-10'),
-      fwd10Btn: document.getElementById('btn-fwd-10'),
       muteBtn,
       iconVolOn: muteBtn?.querySelector('.icon-vol-on'),
       iconVolOff: muteBtn?.querySelector('.icon-vol-off'),
+      volumeControl: container.querySelector('.volume-control'),
       volumeSlider: document.getElementById('volume-slider'),
-      speedBtn: document.getElementById('btn-speed'),
-      speedMenu: document.getElementById('speed-menu'),
+      volumePct: document.getElementById('volume-pct'),
+      timeToggleBtn: document.getElementById('btn-time-toggle'),
+      settingsBtn: document.getElementById('btn-settings'),
+      settingsMenu: document.getElementById('player-settings-menu'),
+      settingsSpeedBadge: document.getElementById('settings-speed-badge'),
+      settingsSpeedCurrent: document.getElementById('settings-speed-current'),
+      viewerCurveInput: document.getElementById('settings-viewer-curve'),
+      quickJumpBtn: document.getElementById('btn-quick-jump'),
+      quickJumpMenu: document.getElementById('quick-jump-menu'),
       statsBtn: document.getElementById('btn-stats'),
       pipBtn: document.getElementById('btn-pip'),
-      theaterBtn: document.getElementById('btn-theater'),
       fullscreenBtn: document.getElementById('btn-fullscreen'),
       shareBtn: document.getElementById('btn-share-ts'),
       liveEdgeBtn,
@@ -383,9 +483,36 @@ function initPlayer(core) {
     },
   });
 
+  // Wire hardware MediaSession controls (OS media keys / headphones / Now Playing).
+  if ('mediaSession' in navigator) {
+    const safeHandler = (action, fn) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, fn);
+      } catch {
+        // Unsupported action in this browser
+      }
+    };
+    safeHandler('play', () => controls.togglePlay(false));
+    safeHandler('pause', () => video.pause());
+    safeHandler('seekbackward', (d) =>
+      dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: -(d?.seekOffset || 10) }),
+    );
+    safeHandler('seekforward', (d) =>
+      dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: d?.seekOffset || 10 }),
+    );
+    safeHandler('seekto', (d) => {
+      if (Number.isFinite(d?.seekTime)) {
+        dispatchAction({ type: 'REQUEST_SEEK', seconds: d.seekTime });
+      }
+    });
+    safeHandler('previoustrack', () => segments.prevSegment());
+    safeHandler('nexttrack', () => segments.nextSegment());
+  }
+
   if (core.isZoomedState(controller.getState())) {
     segments.syncSegmentModeUI();
   }
+  syncMediaSessionMetadata();
 
   const initialTarget = core.computeInitialSeekTarget(controller.getState());
   hlsCtrl = createHlsController({
@@ -415,10 +542,12 @@ function initPlayer(core) {
   // Video lifecycle events.
   video.addEventListener('play', () => {
     controls.syncPlayState();
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
     dispatchAction({ type: 'VIDEO_PLAY', currentTimeSec: video.currentTime || 0 });
   });
   video.addEventListener('pause', () => {
     controls.syncPlayState();
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
     dispatchAction({ type: 'VIDEO_PAUSE' });
     if (!controller.getState().isLive) {
       saveResumePosition(cfg.archiveId, video.currentTime, getDurationSec());
@@ -426,6 +555,7 @@ function initPlayer(core) {
   });
   video.addEventListener('ended', () => {
     controls.syncPlayState();
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
     dispatchAction({ type: 'VIDEO_ENDED' });
     clearResumePosition(cfg.archiveId);
   });

@@ -24,10 +24,13 @@
   <header id="header" class="site-header">
     <div class="header-container">
       <div class="header-inner">
-        <a class="brand" href="/" aria-label="BAJ VODS home">
-          <img src="{{asset "/static/img/logo.png"}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
-          <div class="brand-text">BAJ VODS</div>
-        </a>
+        <div class="header-left">
+          <a class="brand" href="/" aria-label="BAJ VODS home">
+            <img src="{{asset "/static/img/logo.png"}}" width="32" height="32" alt="BAJ VODS" class="brand-logo">
+            <div class="brand-text">BAJ VODS</div>
+          </a>
+          {{block "header_nav" .}}{{end}}
+        </div>
 
         <div class="header-right">
           <a class="btn-1 header-site-link" target="_blank" rel="noopener noreferrer" href="https://forsen.fun" aria-label="BAJ AI">

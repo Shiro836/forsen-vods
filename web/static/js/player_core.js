@@ -66,6 +66,41 @@ export function formatTime(seconds, forceHours = false) {
   return `${pad(m)}:${pad(s)}`;
 }
 
+export function formatRemainingTime(currentSec, totalSec, forceHours = false) {
+  const cur = Number.isFinite(currentSec) ? Math.max(0, currentSec) : 0;
+  const total = Number.isFinite(totalSec) ? Math.max(0, totalSec) : 0;
+  const rem = Math.max(0, total - cur);
+  return `-${formatTime(rem, forceHours)}`;
+}
+
+export function findLinkAt(links, ms) {
+  if (!Array.isArray(links) || links.length === 0 || !Number.isFinite(ms)) return null;
+  for (let i = 0; i < links.length; i += 1) {
+    const l = links[i];
+    if (!l) continue;
+    const s = Number(l.start_ms);
+    const e = Number(l.end_ms);
+    if (Number.isFinite(s) && Number.isFinite(e) && ms >= s && ms <= e) {
+      return l;
+    }
+  }
+  return null;
+}
+
+export function isMutedAt(mutedSegments, ms) {
+  if (!Array.isArray(mutedSegments) || mutedSegments.length === 0 || !Number.isFinite(ms)) return false;
+  for (let i = 0; i < mutedSegments.length; i += 1) {
+    const m = mutedSegments[i];
+    if (!m) continue;
+    const s = Number(m.offset_ms);
+    const d = Number(m.duration_ms);
+    if (Number.isFinite(s) && Number.isFinite(d) && d > 0 && ms >= s && ms <= s + d) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function formatDeepLinkTime(seconds) {
   const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
   const h = Math.floor(total / 3600);
@@ -498,14 +533,30 @@ export function resolveKeyAction(state, keyEvent) {
     return { type: 'toggle_fullscreen', preventDefault: true, stopPropagation: false };
   }
 
-  if (key === 't' || key === 'T') {
-    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
-    return { type: 'toggle_theater', preventDefault: true, stopPropagation: false };
-  }
-
   if (key === 'c' || key === 'C') {
     if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
     return { type: 'toggle_chat', preventDefault: true, stopPropagation: false };
+  }
+
+  if (key === 's' || key === 'S') {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    return { type: 'share_timestamp', preventDefault: true, stopPropagation: false };
+  }
+
+  if (keyEvent.shiftKey && (key === 'P' || key === 'p')) {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    if (state && Array.isArray(state.links) && state.links.length > 0) {
+      return { type: 'prev_segment', preventDefault: true, stopPropagation: false };
+    }
+    return noop;
+  }
+
+  if (keyEvent.shiftKey && (key === 'N' || key === 'n')) {
+    if (repeat) return { type: 'noop', preventDefault: true, stopPropagation: false };
+    if (state && Array.isArray(state.links) && state.links.length > 0) {
+      return { type: 'next_segment', preventDefault: true, stopPropagation: false };
+    }
+    return noop;
   }
 
   if (key === 'i' || key === 'I') {
@@ -1399,9 +1450,12 @@ export const VodPlayerCore = Object.freeze({
   CONTROLS_HOLD,
   TEXT_INPUT_TYPES,
   formatTime,
+  formatRemainingTime,
   formatDeepLinkTime,
   formatBitrate,
   computeForwardBufferSec,
+  findLinkAt,
+  isMutedAt,
   parseDeepLinkSeconds,
   computeZoomBounds,
   isZoomedState,

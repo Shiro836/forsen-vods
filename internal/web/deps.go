@@ -90,6 +90,7 @@ type ArchiveDB interface {
 	ListDistinctGames(ctx context.Context, query string, limit int) ([]db.GameOption, error)
 	GetGameBoxArtURL(ctx context.Context, gameName string) (string, error)
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt time.Time) (prev *db.AdjacentArchive, next *db.AdjacentArchive, err error)
 	UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title string) error
 	DeleteArchive(ctx context.Context, id uuid.UUID) error
 	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)

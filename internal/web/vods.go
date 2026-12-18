@@ -258,6 +258,8 @@ type indexViewData struct {
 
 type vodPlayerConfig struct {
 	ArchiveID       string              `json:"archiveId"`
+	Title           string              `json:"title"`
+	PosterURL       string              `json:"posterUrl,omitempty"`
 	HLSURL          string              `json:"hlsUrl"`
 	ThumbsVTTURL    string              `json:"thumbsVttUrl"`
 	ChatManifestURL string              `json:"chatManifestUrl"`
@@ -279,11 +281,14 @@ type vodPlayerConfig struct {
 type vodViewData struct {
 	baseViewData
 	Archive          *db.Archive
+	PrevArchive      *db.AdjacentArchive
+	NextArchive      *db.AdjacentArchive
 	Meta             VODMeta
 	Chapters         []db.ArchiveChapter
 	Links            []db.ArchiveLink
 	LinksJSON        template.JS
 	ActiveLink       *db.ArchiveLink
+	ActiveLinkIndex  int
 	PrevLink         *db.ArchiveLink
 	NextLink         *db.ArchiveLink
 	ActiveLinkID     string
@@ -471,10 +476,11 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		activeLink   *db.ArchiveLink
-		prevLink     *db.ArchiveLink
-		nextLink     *db.ArchiveLink
-		activeLinkID string
+		activeLink      *db.ArchiveLink
+		activeLinkIndex = -1
+		prevLink        *db.ArchiveLink
+		nextLink        *db.ArchiveLink
+		activeLinkID    string
 	)
 	if rawLinkID := strings.TrimSpace(r.URL.Query().Get("link")); rawLinkID != "" {
 		if parsedLinkID, parseErr := uuid.Parse(rawLinkID); parseErr == nil {
@@ -482,6 +488,7 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 				if archiveLinks[i].ID == parsedLinkID {
 					l := archiveLinks[i]
 					activeLink = &l
+					activeLinkIndex = i
 					activeLinkID = l.ID.String()
 					if i > 0 {
 						p := archiveLinks[i-1]
@@ -495,6 +502,11 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+
+	prevArchive, nextArchive, adjErr := s.db.GetAdjacentArchives(ctx, archive.ID, archive.StartedAt)
+	if adjErr != nil {
+		s.logger.Warn("get adjacent archives failed", "archive_id", archiveID, "error", adjErr)
 	}
 
 	rawSamples, err := s.db.ListViewerSamples(ctx, archiveID)
@@ -539,6 +551,11 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 
 	meta := s.buildVODMeta(archive, chapters, activeLink, r.URL.Query().Get("t"))
 
+	posterURL := ""
+	if strings.TrimSpace(archive.ThumbsVTTKey) != "" {
+		posterURL = "/media/archives/" + archive.ID.String() + "/thumbs/poster.webp"
+	}
+
 	view := vodViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
@@ -548,11 +565,14 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 			User:         s.currentUser(r),
 		},
 		Archive:          archive,
+		PrevArchive:      prevArchive,
+		NextArchive:      nextArchive,
 		Meta:             meta,
 		Chapters:         chapters,
 		Links:            archiveLinks,
 		LinksJSON:        toJSON(archiveLinks),
 		ActiveLink:       activeLink,
+		ActiveLinkIndex:  activeLinkIndex,
 		PrevLink:         prevLink,
 		NextLink:         nextLink,
 		ActiveLinkID:     activeLinkID,
@@ -569,6 +589,8 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		MaxH264Sec:       maxH264Sec,
 		PlayerConfig: vodPlayerConfig{
 			ArchiveID:       archive.ID.String(),
+			Title:           archive.Title,
+			PosterURL:       posterURL,
 			HLSURL:          activeHLSURL,
 			ThumbsVTTURL:    thumbsVTTURL,
 			ChatManifestURL: chatManifestURL,
@@ -620,8 +642,14 @@ func (s *Server) handleVODHeaderPartial(w http.ResponseWriter, r *http.Request) 
 		}
 		peakViewers, avgViewers = computeViewerStats(rawSamples)
 	}
+	prevArchive, nextArchive, adjErr := s.db.GetAdjacentArchives(ctx, archive.ID, archive.StartedAt)
+	if adjErr != nil {
+		s.logger.Warn("vod header partial get adjacent archives failed", "archive_id", archiveID, "error", adjErr)
+	}
 	s.renderPartial(w, "vod_header", http.StatusOK, vodViewData{
 		Archive:     archive,
+		PrevArchive: prevArchive,
+		NextArchive: nextArchive,
 		PeakViewers: peakViewers,
 		AvgViewers:  avgViewers,
 	})

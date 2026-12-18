@@ -14,12 +14,15 @@ import {
   createPlayerController,
   createPlayerState,
   describeKeyEvent,
+  findLinkAt,
   formatBitrate,
   formatDeepLinkTime,
+  formatRemainingTime,
   formatTime,
   hasControlsFocus,
   hasControlsMenuOpen,
   isControlsVisible,
+  isMutedAt,
   isScrubbingState,
   parseDeepLinkSeconds,
   reducePlayerState,
@@ -530,7 +533,7 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     }
   });
 
-  it('routes all other player shortcuts accurately (K, J, L, M, F, T, C, 0-9, <, >, [, ], ?)', () => {
+  it('routes all other player shortcuts accurately (K, J, L, M, F, C, S, Shift+P/N, I, 0-9, <, >, [, ], ?)', () => {
     assert.equal(resolveKeyAction(baseState, makeKey('k')).type, 'toggle_play');
     assert.equal(resolveKeyAction(baseState, makeKey('K')).type, 'toggle_play');
     assert.deepEqual(resolveKeyAction(baseState, makeKey('j')), {
@@ -543,12 +546,17 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     assert.equal(resolveKeyAction(baseState, makeKey('M')).type, 'toggle_mute');
     assert.equal(resolveKeyAction(baseState, makeKey('f')).type, 'toggle_fullscreen');
     assert.equal(resolveKeyAction(baseState, makeKey('F')).type, 'toggle_fullscreen');
-    assert.equal(resolveKeyAction(baseState, makeKey('t')).type, 'toggle_theater');
-    assert.equal(resolveKeyAction(baseState, makeKey('T')).type, 'toggle_theater');
-    assert.equal(resolveKeyAction(baseState, makeKey('t', { repeat: true })).type, 'noop');
+    assert.equal(resolveKeyAction(baseState, makeKey('t')).type, 'noop');
     assert.equal(resolveKeyAction(baseState, makeKey('c')).type, 'toggle_chat');
     assert.equal(resolveKeyAction(baseState, makeKey('C')).type, 'toggle_chat');
     assert.equal(resolveKeyAction(baseState, makeKey('c', { repeat: true })).type, 'noop');
+    assert.equal(resolveKeyAction(baseState, makeKey('s')).type, 'share_timestamp');
+    assert.equal(resolveKeyAction(baseState, makeKey('S')).type, 'share_timestamp');
+    assert.equal(resolveKeyAction(baseState, makeKey('s', { repeat: true })).type, 'noop');
+    const linksState = createPlayerState({ durationSec: 3600, links: SAMPLE_LINKS });
+    assert.equal(resolveKeyAction(linksState, makeKey('P', { shiftKey: true })).type, 'prev_segment');
+    assert.equal(resolveKeyAction(linksState, makeKey('N', { shiftKey: true })).type, 'next_segment');
+    assert.equal(resolveKeyAction(baseState, makeKey('N', { shiftKey: true })).type, 'noop');
     assert.equal(resolveKeyAction(baseState, makeKey('i')).type, 'toggle_stats');
     assert.equal(resolveKeyAction(baseState, makeKey('I')).type, 'toggle_stats');
     assert.equal(resolveKeyAction(baseState, makeKey('i', { repeat: true })).type, 'noop');
@@ -579,6 +587,14 @@ describe('Keyboard & Focus Routing Contract (Space, Arrows, Scrolling, Exclusion
     const zeroDurState = createPlayerState({ durationSec: 0 });
     assert.equal(resolveKeyAction(zeroDurState, makeKey('3')).type, 'noop');
     assert.equal(resolveKeyAction(zeroDurState, makeKey('3')).preventDefault, false);
+
+    // Remaining time, link lookup, and muted lookup helpers.
+    assert.equal(formatRemainingTime(65, 3725, true), '-01:01:00');
+    assert.equal(formatRemainingTime(4000, 3600, false), '-00:00');
+    assert.equal(findLinkAt(SAMPLE_LINKS, 125000)?.id, 'link-1');
+    assert.equal(findLinkAt(SAMPLE_LINKS, 250000), null);
+    assert.equal(isMutedAt([{ offset_ms: 10000, duration_ms: 5000 }], 12000), true);
+    assert.equal(isMutedAt([{ offset_ms: 10000, duration_ms: 5000 }], 20000), false);
   });
 
   it('decides pointer blur and scroll-into-view policy accurately', () => {

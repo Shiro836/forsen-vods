@@ -3,49 +3,107 @@
      hx-get="/vod/{{.Archive.ID}}/partials/links"
      hx-trigger="sse:links.updated delay:250ms"
      hx-swap="outerHTML">
-  <div class="panel-head-row">
-    <h2 id="vod-links-heading" class="panel-title">Links &amp; Segments ({{len .Links}})</h2>
+  <div class="vod-links-toolbar">
+    <h2 id="vod-links-heading" class="sr-only">Links &amp; Segments ({{len .Links}})</h2>
+    {{if gt (len .Links) 6}}
+    <div class="vod-links-search-wrap">
+      <input id="vod-links-filter"
+             class="input vod-links-filter"
+             type="search"
+             placeholder="Filter {{len .Links}} links by title or channel..."
+             aria-label="Filter links in this VOD">
+    </div>
+    {{end}}
   </div>
 
   {{if gt (len .Links) 0}}
   <ul id="vod-links-list" class="vod-links-list">
-    {{range .Links}}
-    <li class="vod-link-row{{if eq $.ActiveLinkID .ID.String}} is-active{{end}}" id="vod-link-row-{{.ID}}" data-link-id="{{.ID}}">
+    {{range $idx, $link := .Links}}
+    <li class="vod-link-row{{if eq $.ActiveLinkID $link.ID.String}} is-active{{end}}"
+        id="vod-link-row-{{$link.ID}}"
+        data-link-id="{{$link.ID}}"
+        data-start-ms="{{$link.StartMS}}"
+        data-end-ms="{{$link.EndMS}}"
+        data-search="{{$link.Title}} {{$link.ChannelName}} {{$link.Tag}}">
       <div class="vod-link-row-main">
-        <button type="button" class="vod-link-trigger" data-link-id="{{.ID}}">
-          <span class="vod-link-time tabular-nums">{{formatTimeHMS .StartMS}}</span>
-          <span class="vod-link-body">
-            <span class="vod-link-title">{{if .Title}}{{.Title}}{{else}}Untitled Segment{{end}}</span>
-            <span class="vod-link-sub">
-              {{- if not .ChannelURL -}}
-                {{- if .ChannelName}}{{.ChannelName}}{{else if .Tag}}{{.Tag}}{{else if eq .Kind "custom"}}Custom{{else}}YouTube{{end -}}
-                &nbsp;&middot;&nbsp;
+        <button type="button" class="vod-link-trigger" data-link-id="{{$link.ID}}">
+          <span class="vod-link-thumb-wrap">
+            {{- if $link.ThumbnailKey -}}
+            <img class="vod-link-thumb"
+                 src="/media/{{$link.ThumbnailKey}}"
+                 alt=""
+                 width="128"
+                 height="72"
+                 loading="lazy"
+                 decoding="async">
+            {{- else -}}
+            <span class="vod-link-thumb vod-link-thumb-empty" aria-hidden="true">{{if eq $link.Kind "youtube"}}YT{{else}}SEG{{end}}</span>
+            {{- end -}}
+            <span class="vod-link-thumb-badge tabular-nums">
+              {{- if gt $link.YTDurationMS 0 -}}
+                {{formatClockMS $link.WatchedMS}} / {{formatClockMS $link.YTDurationMS}}
+              {{- else -}}
+                {{formatClockMS $link.WatchedMS}}
               {{- end -}}
-              <span class="tabular-nums">
-                {{- if gt .YTDurationMS 0 -}}
-                  Watched {{formatClockMS .WatchedMS}} / {{formatClockMS .YTDurationMS}}
-                {{- else -}}
-                  Watched {{formatClockMS .WatchedMS}}
+            </span>
+          </span>
+
+          <span class="vod-link-body">
+            <span class="vod-link-title-line">
+              <span class="vod-link-time tabular-nums">{{formatTimeHMS $link.StartMS}}</span>
+              <span class="vod-link-title">{{if $link.Title}}{{$link.Title}}{{else}}Untitled Segment{{end}}</span>
+            </span>
+            <span class="vod-link-sub">
+              {{- if $link.ChannelName -}}
+                {{- if $link.ChannelAvatarKey -}}
+                <img class="vod-link-avatar" src="/media/{{$link.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">
                 {{- end -}}
-              </span>
+                <span class="vod-link-channel-text">{{$link.ChannelName}}</span>
+              {{- else if $link.Tag -}}
+                <span class="vod-link-tag">{{$link.Tag}}</span>
+              {{- else if eq $link.Kind "custom" -}}
+                <span class="vod-link-tag">Custom</span>
+              {{- end -}}
+              {{- if $link.YTViewCount -}}
+                {{- if or $link.ChannelName $link.Tag (eq $link.Kind "custom") -}}
+                <span aria-hidden="true">&middot;</span>
+                {{- end -}}
+                <span class="tabular-nums">{{formatViews (derefInt64 $link.YTViewCount)}} views</span>
+              {{- end -}}
             </span>
           </span>
         </button>
 
         <div class="vod-link-row-actions">
-          {{if and .ChannelName .ChannelURL}}
-          <a class="vod-link-channel-link" href="{{.ChannelURL}}" target="_blank" rel="noopener noreferrer" title="Open channel">{{.ChannelName}}</a>
+          <button type="button"
+                  class="btn btn-sm vod-link-cut-btn"
+                  data-cut-link-id="{{$link.ID}}"
+                  title="Cut clip for this link">Cut</button>
+          {{if $link.ChannelName}}
+          <a class="btn btn-sm vod-link-channel-filter"
+             href="/links?channel={{$link.ChannelName}}"
+             title="All {{$link.ChannelName}} links">Channel</a>
           {{end}}
-          {{if .URL}}
-          <a class="btn btn-sm" href="{{linkExternalURL .}}" target="_blank" rel="noopener noreferrer" title="{{if eq .Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq .Kind "youtube"}}YouTube &#8599;{{else}}Open Link &#8599;{{end}}</a>
+          {{if $link.URL}}
+          <a class="btn btn-sm"
+             href="{{linkExternalURL $link}}"
+             target="_blank"
+             rel="noopener noreferrer"
+             title="{{if eq $link.Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq $link.Kind "youtube"}}YT &#8599;{{else}}Link &#8599;{{end}}</a>
           {{end}}
           {{if and $.User $.User.IsMod}}
           <button type="button"
+                  class="btn btn-sm vod-link-edit-toggle"
+                  data-toggle-edit="edit-panel-{{$link.ID}}"
+                  aria-expanded="false"
+                  title="Edit segment"
+                  aria-label="Edit {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">&#9998;</button>
+          <button type="button"
                   class="btn btn-danger btn-sm"
                   title="Delete segment"
-                  aria-label="Delete {{if .Title}}{{.Title}}{{else}}segment{{end}}"
-                  hx-post="/mod/segments/{{.ID}}/delete"
-                  hx-target="#vod-link-row-{{.ID}}"
+                  aria-label="Delete {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}"
+                  hx-post="/mod/segments/{{$link.ID}}/delete"
+                  hx-target="#vod-link-row-{{$link.ID}}"
                   hx-swap="outerHTML"
                   hx-confirm="Delete this link/segment?">&times;</button>
           {{end}}
@@ -53,42 +111,41 @@
       </div>
 
       {{if and $.User $.User.IsMod}}
-      <details class="vod-link-edit-details">
-        <summary>Edit Segment</summary>
+      <div id="edit-panel-{{$link.ID}}" class="vod-link-edit-panel" hidden>
         <form class="segment-edit-form"
-              action="/mod/segments/{{.ID}}/edit"
+              action="/mod/segments/{{$link.ID}}/edit"
               method="POST"
-              hx-post="/mod/segments/{{.ID}}/edit"
+              hx-post="/mod/segments/{{$link.ID}}/edit"
               hx-target="#vod-links-dynamic"
               hx-swap="outerHTML">
           <input type="hidden" name="active_link_id" value="{{$.ActiveLinkID}}">
           <div class="segment-form-grid">
             <div class="form-group">
-              <label class="label" for="edit-seg-title-{{.ID}}">Title</label>
-              <input id="edit-seg-title-{{.ID}}" class="input" type="text" name="title" value="{{.Title}}" required>
+              <label class="label" for="edit-seg-title-{{$link.ID}}">Title</label>
+              <input id="edit-seg-title-{{$link.ID}}" class="input" type="text" name="title" value="{{$link.Title}}" required>
             </div>
             <div class="form-group">
-              <label class="label" for="edit-seg-url-{{.ID}}">URL</label>
-              <input id="edit-seg-url-{{.ID}}" class="input" type="url" name="url" value="{{.URL}}" placeholder="https://...">
+              <label class="label" for="edit-seg-url-{{$link.ID}}">URL</label>
+              <input id="edit-seg-url-{{$link.ID}}" class="input" type="url" name="url" value="{{$link.URL}}" placeholder="https://...">
             </div>
             <div class="form-group form-group-tag">
-              <label class="label" for="edit-seg-tag-{{.ID}}">Tag</label>
-              <input id="edit-seg-tag-{{.ID}}" class="input" type="text" name="tag" value="{{.Tag}}" placeholder="Tag">
+              <label class="label" for="edit-seg-tag-{{$link.ID}}">Tag</label>
+              <input id="edit-seg-tag-{{$link.ID}}" class="input" type="text" name="tag" value="{{$link.Tag}}" placeholder="Tag">
             </div>
           </div>
           <div class="segment-time-row">
             <div class="bound-group">
-              <label class="label" for="edit-seg-start-{{.ID}}">Start</label>
+              <label class="label" for="edit-seg-start-{{$link.ID}}">Start</label>
               <div class="bound-input-row">
-                <input id="edit-seg-start-{{.ID}}" class="input tabular-nums" type="text" name="start_time" value="{{formatTimeHMS .StartMS}}" required>
-                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-start-{{.ID}}">Use current</button>
+                <input id="edit-seg-start-{{$link.ID}}" class="input tabular-nums" type="text" name="start_time" value="{{formatTimeHMS $link.StartMS}}" required>
+                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-start-{{$link.ID}}">Use current</button>
               </div>
             </div>
             <div class="bound-group">
-              <label class="label" for="edit-seg-end-{{.ID}}">End</label>
+              <label class="label" for="edit-seg-end-{{$link.ID}}">End</label>
               <div class="bound-input-row">
-                <input id="edit-seg-end-{{.ID}}" class="input tabular-nums" type="text" name="end_time" value="{{formatTimeHMS .EndMS}}" required>
-                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-end-{{.ID}}">Use current</button>
+                <input id="edit-seg-end-{{$link.ID}}" class="input tabular-nums" type="text" name="end_time" value="{{formatTimeHMS $link.EndMS}}" required>
+                <button type="button" class="btn btn-sm" data-fill-current-time="edit-seg-end-{{$link.ID}}">Use current</button>
               </div>
             </div>
             <div class="form-group-btn">
@@ -96,11 +153,12 @@
             </div>
           </div>
         </form>
-      </details>
+      </div>
       {{end}}
     </li>
     {{end}}
   </ul>
+  <p id="vod-links-no-matches" class="panel-copy" hidden>No links match your filter.</p>
   {{else}}
   <p class="panel-copy">No links or segments added to this VOD yet.</p>
   {{end}}

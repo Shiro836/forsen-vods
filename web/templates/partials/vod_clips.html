@@ -2,24 +2,34 @@
 <div id="vod-clips-dynamic"
      hx-get="/vod/{{.Archive.ID}}/partials/clips"
      hx-trigger="sse:clip.status_changed delay:250ms"
-     hx-swap="outerHTML">
+     hx-swap="outerHTML"
+     data-clips-count="{{len .RecentClips}}">
   {{if gt (len .RecentClips) 0}}
-  <details class="recent-vod-clips">
-    <summary>Recent clips from this VOD ({{len .RecentClips}})</summary>
-    <ul class="mini-clips-list">
-      {{range .RecentClips}}
-      <li class="mini-clip-item">
-        <span class="tabular-nums">{{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}</span>
-        <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{if eq .Mode "h264"}}Universal H.264{{else}}Instant Copy{{end}}</span>
+  <ul class="mini-clips-list">
+    {{range .RecentClips}}
+    <li class="mini-clip-item">
+      <div class="mini-clip-main">
+        <button type="button"
+                class="mini-clip-seek tabular-nums"
+                data-seek-ms="{{.StartMS}}"
+                title="Jump to {{formatTimeHMS .StartMS}}">
+          {{formatTimeHMS .StartMS}} &ndash; {{formatTimeHMS .EndMS}}
+        </button>
+        <span class="text-muted tabular-nums">{{formatDuration (sub64 .EndMS .StartMS)}}</span>
+        <span class="badge {{if eq .Mode "h264"}}badge-h264{{else}}badge-av1{{end}}">{{if eq .Mode "h264"}}H.264{{else}}Instant Copy{{end}}</span>
+      </div>
+      <div class="mini-clip-actions">
         {{if eq .Status "ready"}}
-        <a class="btn btn-secondary btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
+        <a class="btn btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
         {{else}}
         <span class="badge badge-neutral">{{.Status}}</span>
         {{end}}
-      </li>
-      {{end}}
-    </ul>
-  </details>
+      </div>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="panel-copy">No clips exported from this VOD yet.</p>
   {{end}}
 </div>
 {{end}}

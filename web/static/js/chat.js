@@ -9,7 +9,29 @@ const LIVE_TICK_MS = 100;
 const CHUNK_RETRY_BACKOFF_MS = 5000;
 const MANIFEST_RETRY_MS = 5000;
 const LIVE_MANIFEST_REFRESH_MS = 60000;
+
 const STORAGE_KEY_OFFSET = 'forsen_vods_chat_offset_ms';
+const STORAGE_KEY_COLLAPSED = 'forsen_vods_chat_collapsed';
+const STORAGE_KEY_WIDTH = 'forsen_vods_chat_width';
+const STORAGE_KEY_TIMESTAMPS = 'forsen_vods_chat_timestamps';
+const STORAGE_KEY_BADGES = 'forsen_vods_chat_badges';
+const STORAGE_KEY_SIZE = 'forsen_vods_chat_size';
+
+function safeGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSet(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function readConfig() {
   const el = document.getElementById('vod-config');
@@ -21,24 +43,6 @@ function readConfig() {
   }
 }
 
-function loadSavedOffsetMs(core) {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_OFFSET);
-    if (raw === null) return 0;
-    return core.clampChatOffsetMs(Number(raw));
-  } catch {
-    return 0;
-  }
-}
-
-function saveOffsetMs(ms) {
-  try {
-    localStorage.setItem(STORAGE_KEY_OFFSET, String(ms));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 function formatOffsetLabel(ms) {
   const sec = ms / 1000;
   if (sec === 0) return '0s';
@@ -46,25 +50,53 @@ function formatOffsetLabel(ms) {
   return `${sign}${sec.toFixed(1)}s`;
 }
 
+const PROVIDER_LABELS = Object.freeze({
+  '7tv': '7TV',
+  bttv: 'BTTV',
+  ffz: 'FFZ',
+  twitch: 'Twitch',
+});
+
 function initChat(core) {
   const cfg = readConfig();
   const shell = document.getElementById('vod-app');
+  const sidebar = document.getElementById('chat-sidebar');
   const viewport = document.getElementById('chat-viewport');
   const listEl = document.getElementById('chat-messages');
   const resumeBtn = document.getElementById('btn-chat-resume');
+  const loadingPill = document.getElementById('chat-loading-pill');
   const expandChatBtn = document.getElementById('btn-expand-chat');
   const closeChatBtn = document.getElementById('btn-close-chat');
+  const resizeHandle = document.getElementById('chat-resize-handle');
   const offsetSlider = document.getElementById('chat-offset-slider');
   const offsetValueEl = document.getElementById('chat-offset-value');
+  const offsetBadgeEl = document.getElementById('chat-offset-badge');
+  const settingsBtn = document.getElementById('btn-chat-settings');
+  const settingsMenu = document.getElementById('chat-settings-menu');
+  const prefTimestamps = document.getElementById('chat-pref-timestamps');
+  const prefBadges = document.getElementById('chat-pref-badges');
+  const sizeBtns = Array.from(document.querySelectorAll('.chat-size-btn[data-chat-size]'));
+  const emotePreview = document.getElementById('chat-emote-preview');
+  const emotePreviewImg = document.getElementById('chat-emote-preview-img');
+  const emotePreviewCode = document.getElementById('chat-emote-preview-code');
+  const emotePreviewProvider = document.getElementById('chat-emote-preview-provider');
   const video = document.getElementById('vod-video');
 
   if (!cfg || !viewport || !listEl || !core) return;
 
-  const setChatCollapsed = (collapsed) => {
-    shell?.classList.toggle('is-chat-collapsed', collapsed);
-    expandChatBtn?.setAttribute('aria-expanded', String(!collapsed));
-    closeChatBtn?.setAttribute('aria-expanded', String(!collapsed));
+  // --- Collapse / expand with persistence ---
+  const setChatCollapsed = (collapsed, persist = true) => {
+    const next = Boolean(collapsed);
+    shell?.classList.toggle('is-chat-collapsed', next);
+    expandChatBtn?.setAttribute('aria-expanded', String(!next));
+    closeChatBtn?.setAttribute('aria-expanded', String(!next));
+    if (persist) safeSet(STORAGE_KEY_COLLAPSED, next);
   };
+
+  if (safeGet(STORAGE_KEY_COLLAPSED) === 'true') {
+    setChatCollapsed(true, false);
+  }
+
   expandChatBtn?.addEventListener('click', (evt) => {
     setChatCollapsed(false);
     if (evt.detail > 0) expandChatBtn.blur();
@@ -76,6 +108,125 @@ function initChat(core) {
   window.addEventListener('vod:togglechat', () => {
     setChatCollapsed(!shell?.classList.contains('is-chat-collapsed'));
   });
+
+  // --- Drag-to-resize chat width on desktop ---
+  const applyChatWidth = (px, persist = false) => {
+    if (!shell) return;
+    const clamped = core.clampChatWidthPx(px);
+    shell.style.setProperty('--chat-width', `${clamped}px`);
+    if (persist) safeSet(STORAGE_KEY_WIDTH, clamped);
+  };
+
+  const savedWidth = safeGet(STORAGE_KEY_WIDTH);
+  if (savedWidth !== null) {
+    applyChatWidth(Number(savedWidth), false);
+  }
+
+  if (resizeHandle && shell) {
+    let dragging = false;
+    resizeHandle.addEventListener('pointerdown', (evt) => {
+      evt.preventDefault();
+      dragging = true;
+      resizeHandle.classList.add('is-dragging');
+      resizeHandle.setPointerCapture(evt.pointerId);
+    });
+    resizeHandle.addEventListener('pointermove', (evt) => {
+      if (!dragging) return;
+      const desired = window.innerWidth - evt.clientX;
+      applyChatWidth(desired, false);
+    });
+    const finishResize = (evt) => {
+      if (!dragging) return;
+      dragging = false;
+      resizeHandle.classList.remove('is-dragging');
+      if (resizeHandle.hasPointerCapture(evt.pointerId)) {
+        resizeHandle.releasePointerCapture(evt.pointerId);
+      }
+      const desired = window.innerWidth - evt.clientX;
+      applyChatWidth(desired, true);
+    };
+    resizeHandle.addEventListener('pointerup', finishResize);
+    resizeHandle.addEventListener('pointercancel', finishResize);
+    resizeHandle.addEventListener('dblclick', () => {
+      applyChatWidth(352, true);
+    });
+  }
+
+  // --- Chat display preferences (timestamps, badges, text size) ---
+  const applyTimestampsPref = (show, persist = false) => {
+    sidebar?.classList.toggle('chat-hide-timestamps', !show);
+    if (prefTimestamps) prefTimestamps.checked = show;
+    if (persist) safeSet(STORAGE_KEY_TIMESTAMPS, show);
+  };
+  const applyBadgesPref = (show, persist = false) => {
+    sidebar?.classList.toggle('chat-hide-badges', !show);
+    if (prefBadges) prefBadges.checked = show;
+    if (persist) safeSet(STORAGE_KEY_BADGES, show);
+  };
+  const applySizePref = (size, persist = false) => {
+    const valid = ['sm', 'md', 'lg'].includes(size) ? size : 'md';
+    if (sidebar) sidebar.setAttribute('data-chat-size', valid);
+    sizeBtns.forEach((btn) => {
+      const active = btn.getAttribute('data-chat-size') === valid;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    if (persist) safeSet(STORAGE_KEY_SIZE, valid);
+  };
+
+  applyTimestampsPref(safeGet(STORAGE_KEY_TIMESTAMPS) !== 'false', false);
+  applyBadgesPref(safeGet(STORAGE_KEY_BADGES) !== 'false', false);
+  applySizePref(safeGet(STORAGE_KEY_SIZE) || 'md', false);
+
+  prefTimestamps?.addEventListener('change', () => applyTimestampsPref(prefTimestamps.checked, true));
+  prefBadges?.addEventListener('change', () => applyBadgesPref(prefBadges.checked, true));
+  sizeBtns.forEach((btn) => {
+    btn.addEventListener('click', (evt) => {
+      applySizePref(btn.getAttribute('data-chat-size') || 'md', true);
+      if (evt.detail > 0) btn.blur();
+    });
+  });
+
+  settingsMenu?.addEventListener('toggle', (evt) => {
+    settingsBtn?.setAttribute('aria-expanded', String(evt.newState === 'open'));
+  });
+
+  // --- Crisp Emote Hover Preview ---
+  if (emotePreview && emotePreviewImg && emotePreviewCode && emotePreviewProvider && sidebar) {
+    let activeEmoteEl = null;
+    const hidePreview = () => {
+      activeEmoteEl = null;
+      emotePreview.hidden = true;
+    };
+
+    listEl.addEventListener('pointerover', (evt) => {
+      const img = evt.target instanceof HTMLImageElement && evt.target.classList.contains('chat-emote') ? evt.target : null;
+      if (!img || img === activeEmoteEl) return;
+      const code = img.dataset.emoteCode || img.alt || '';
+      if (!code) return;
+      activeEmoteEl = img;
+      emotePreviewImg.src = img.src;
+      emotePreviewImg.alt = code;
+      emotePreviewCode.textContent = code;
+      const rawProv = img.dataset.emoteProvider || '';
+      emotePreviewProvider.textContent = PROVIDER_LABELS[rawProv] || rawProv;
+
+      const sideRect = sidebar.getBoundingClientRect();
+      const imgRect = img.getBoundingClientRect();
+      const top = Math.max(48, imgRect.top - sideRect.top - 74);
+      const centerX = Math.max(84, Math.min(sideRect.width - 84, imgRect.left - sideRect.left + imgRect.width / 2));
+      emotePreview.style.insetBlockStart = `${top}px`;
+      emotePreview.style.insetInlineStart = `${centerX}px`;
+      emotePreview.hidden = false;
+    });
+
+    listEl.addEventListener('pointerout', (evt) => {
+      if (activeEmoteEl && evt.target === activeEmoteEl) {
+        hidePreview();
+      }
+    });
+    viewport.addEventListener('scroll', hidePreview, { passive: true });
+  }
 
   let isLive = Boolean(cfg.isLive);
   const manifestUrl = core.resolveManifestUrl(cfg);
@@ -95,14 +246,21 @@ function initChat(core) {
     ? { version: 1, bucket_ms: bucketMs, chunk_count: chunkCount, badges: {}, emotes: {} }
     : null;
 
-  let syncOffsetMs = loadSavedOffsetMs(core);
+  let syncOffsetMs = (() => {
+    const raw = safeGet(STORAGE_KEY_OFFSET);
+    return raw === null ? 0 : core.clampChatOffsetMs(Number(raw));
+  })();
 
-  if (offsetSlider) {
-    offsetSlider.value = String(syncOffsetMs / 1000);
+  function syncOffsetUI() {
+    const label = formatOffsetLabel(syncOffsetMs);
+    if (offsetSlider) offsetSlider.value = String(syncOffsetMs / 1000);
+    if (offsetValueEl) offsetValueEl.textContent = label;
+    if (offsetBadgeEl) {
+      offsetBadgeEl.textContent = label;
+      offsetBadgeEl.hidden = syncOffsetMs === 0;
+    }
   }
-  if (offsetValueEl) {
-    offsetValueEl.textContent = formatOffsetLabel(syncOffsetMs);
-  }
+  syncOffsetUI();
 
   const twitchEmoteById = new Map();
   const timeline = core.createChatTimeline({
@@ -127,11 +285,28 @@ function initChat(core) {
 
   let currentTimeMs = 0;
   let isUserScrolledUp = false;
+  let missedWhilePaused = 0;
   let rafId = 0;
   let dirty = true;
 
   function effectiveTimeMs() {
     return core.applyChatOffsetMs(currentTimeMs, syncOffsetMs);
+  }
+
+  function syncLoadingIndicator(isWaiting) {
+    if (!loadingPill) return;
+    loadingPill.hidden = !(isWaiting && inFlight.size > 0);
+  }
+
+  function syncResumeButton() {
+    if (!resumeBtn) return;
+    resumeBtn.hidden = !isUserScrolledUp;
+    if (isUserScrolledUp) {
+      resumeBtn.textContent =
+        missedWhilePaused > 0
+          ? `Chat paused · ${missedWhilePaused} new`
+          : 'Chat paused · Resume';
+    }
   }
 
   function indexManifest(incoming) {
@@ -174,9 +349,7 @@ function initChat(core) {
       const res = await fetch(manifestUrl, {
         cache: isLive || forceNoStore ? 'no-store' : 'default',
       });
-      if (!res.ok) {
-        return;
-      }
+      if (!res.ok) return;
       const data = await res.json();
       indexManifest(data);
       scheduleRender();
@@ -247,6 +420,7 @@ function initChat(core) {
         return null;
       } finally {
         inFlight.delete(idx);
+        if (inFlight.size === 0) syncLoadingIndicator(false);
       }
     })();
 
@@ -300,10 +474,21 @@ function initChat(core) {
     ensureChunksForTime(targetMs);
 
     const step = timeline.advance(targetMs);
+    if (step.mode === 'waiting') {
+      syncLoadingIndicator(true);
+      return;
+    }
+    syncLoadingIndicator(false);
     if (step.mode === 'reset') {
+      missedWhilePaused = 0;
       listEl.textContent = '';
       renderer.appendMessages(step.messages, isUserScrolledUp);
+      syncResumeButton();
     } else if (step.mode === 'append') {
+      if (isUserScrolledUp && step.messages.length > 0) {
+        missedWhilePaused += step.messages.length;
+        syncResumeButton();
+      }
       renderer.appendMessages(step.messages, isUserScrolledUp);
     }
   }
@@ -393,14 +578,31 @@ function initChat(core) {
 
   onSharedSseOpen(bindSharedSseSource);
 
-  // Sync offset slider.
-  offsetSlider?.addEventListener('input', () => {
-    const sec = Number(offsetSlider.value);
-    syncOffsetMs = core.clampChatOffsetMs(Math.round((Number.isFinite(sec) ? sec : 0) * 1000));
-    if (offsetValueEl) offsetValueEl.textContent = formatOffsetLabel(syncOffsetMs);
-    saveOffsetMs(syncOffsetMs);
+  // Sync offset slider & nudge buttons.
+  function applySyncOffset(nextMs) {
+    syncOffsetMs = core.clampChatOffsetMs(nextMs);
+    syncOffsetUI();
+    safeSet(STORAGE_KEY_OFFSET, syncOffsetMs);
     timeline.markSeekReset();
     scheduleRender();
+  }
+
+  offsetSlider?.addEventListener('input', () => {
+    const sec = Number(offsetSlider.value);
+    applySyncOffset(Math.round((Number.isFinite(sec) ? sec : 0) * 1000));
+  });
+
+  settingsMenu?.addEventListener('click', (evt) => {
+    const deltaBtn = evt.target instanceof Element ? evt.target.closest('[data-chat-offset-delta]') : null;
+    if (deltaBtn) {
+      const delta = Number(deltaBtn.getAttribute('data-chat-offset-delta')) || 0;
+      applySyncOffset(syncOffsetMs + delta);
+      return;
+    }
+    const resetBtn = evt.target instanceof Element ? evt.target.closest('[data-chat-offset-reset]') : null;
+    if (resetBtn) {
+      applySyncOffset(0);
+    }
   });
 
   function cleanup() {
@@ -439,28 +641,26 @@ function initChat(core) {
     return true;
   };
 
-  let resizeObserver = null;
   if (typeof ResizeObserver === 'function') {
-    resizeObserver = new ResizeObserver(() => {
+    const ro = new ResizeObserver(() => {
       keepPinnedOnResize();
     });
-    resizeObserver.observe(viewport);
+    ro.observe(viewport);
   }
 
   viewport.addEventListener(
     'scroll',
     () => {
-      // Shrinking the chat container (e.g. exiting theater mode) can fire scroll before
-      // ResizeObserver with an old scrollTop; re-pin instead of falsely pausing auto-scroll.
       if (keepPinnedOnResize()) return;
       const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
       const scrolledUp = distanceFromBottom > 48;
       if (scrolledUp !== isUserScrolledUp) {
         isUserScrolledUp = scrolledUp;
-        if (resumeBtn) resumeBtn.hidden = !scrolledUp;
         if (!scrolledUp) {
+          missedWhilePaused = 0;
           renderer.trimToNormalCapAndPin();
         }
+        syncResumeButton();
       }
     },
     { passive: true },
@@ -468,7 +668,8 @@ function initChat(core) {
 
   resumeBtn?.addEventListener('click', () => {
     isUserScrolledUp = false;
-    resumeBtn.hidden = true;
+    missedWhilePaused = 0;
+    syncResumeButton();
     renderer.trimToNormalCapAndPin();
   });
 

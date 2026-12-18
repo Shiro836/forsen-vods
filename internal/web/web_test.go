@@ -138,6 +138,28 @@ func (f *fakeDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, e
 	return &cp, nil
 }
 
+func (f *fakeDB) GetAdjacentArchives(_ context.Context, id uuid.UUID, startedAt time.Time) (*db.AdjacentArchive, *db.AdjacentArchive, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var prev, next *db.AdjacentArchive
+	for _, a := range f.archives {
+		if a.ID == id || a.Status == db.StatusFailed {
+			continue
+		}
+		isBefore := a.StartedAt.Before(startedAt) || (a.StartedAt.Equal(startedAt) && a.ID.String() < id.String())
+		if isBefore {
+			if prev == nil || a.StartedAt.After(prev.StartedAt) || (a.StartedAt.Equal(prev.StartedAt) && a.ID.String() > prev.ID.String()) {
+				prev = &db.AdjacentArchive{ID: a.ID, Title: a.Title, StartedAt: a.StartedAt}
+			}
+		} else {
+			if next == nil || a.StartedAt.Before(next.StartedAt) || (a.StartedAt.Equal(next.StartedAt) && a.ID.String() < next.ID.String()) {
+				next = &db.AdjacentArchive{ID: a.ID, Title: a.Title, StartedAt: a.StartedAt}
+			}
+		}
+	}
+	return prev, next, nil
+}
+
 func (f *fakeDB) UpdateArchiveTitle(_ context.Context, id uuid.UUID, title string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1300,10 +1322,11 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 	vodBody := rec.Body.String()
 	if !strings.Contains(vodBody, `data-layout="full"`) ||
-		!strings.Contains(vodBody, "Back to VODs") ||
+		!strings.Contains(vodBody, `class="header-watch-nav"`) ||
+		!strings.Contains(vodBody, `href="/vods"`) ||
 		strings.Contains(vodBody, `id="tabs"`) ||
 		strings.Contains(vodBody, "<footer") {
-		t.Errorf("vod page should render full theater layout without sidebar or footer")
+		t.Errorf("vod page should render full watch layout with header nav and without sidebar or footer")
 	}
 	if strings.Contains(vodBody, "<script>alert(1)</script>") {
 		t.Errorf("XSS payload was not escaped in vod page!")
@@ -1332,9 +1355,13 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Errorf("unexpected vod-config payload: %+v", parsedCfg)
 	}
 	for _, want := range []string{
-		`commandfor="speed-menu"`,
+		`commandfor="player-settings-menu"`,
 		`command="toggle-popover"`,
-		`id="speed-menu" class="ctrl-menu" popover="auto"`,
+		`id="player-settings-menu" class="ctrl-menu ctrl-settings-menu" popover="auto"`,
+		`id="quick-jump-menu" class="ctrl-menu ctrl-jump-menu" popover="auto"`,
+		`id="vod-share-menu" class="vod-share-popover" popover="auto"`,
+		`id="chat-settings-menu" class="chat-settings-popover" popover="auto"`,
+		`id="clip-studio-drawer"`,
 		`focusgroup="menu nomemory"`,
 		`commandfor="shortcuts-dialog"`,
 		`command="show-modal"`,
@@ -3435,6 +3462,22 @@ func TestPaginationDisinheritAndScrollPolicy(t *testing.T) {
 
 func TestVODWatchGridLayoutOrder(t *testing.T) {
 	archID, _, fdb := sampleFixtures()
+	prevID := uuid.New()
+	nextID := uuid.New()
+	baseArch := fdb.archives[archID]
+	fdb.archives[prevID] = &db.Archive{
+		ID:        prevID,
+		Status:    db.StatusReady,
+		Title:     "Older Stream",
+		StartedAt: baseArch.StartedAt.Add(-24 * time.Hour),
+	}
+	fdb.archives[nextID] = &db.Archive{
+		ID:        nextID,
+		Status:    db.StatusReady,
+		Title:     "Newer Stream",
+		StartedAt: baseArch.StartedAt.Add(24 * time.Hour),
+	}
+
 	cfg := config.Defaults()
 	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{}, &fakeTranscode{})
@@ -3445,15 +3488,20 @@ func TestVODWatchGridLayoutOrder(t *testing.T) {
 		t.Fatalf("GET /vod/{id} status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
+	navIdx := strings.Index(body, `<nav class="header-watch-nav"`)
 	shellIdx := strings.Index(body, `id="vod-app"`)
-	topbarIdx := strings.Index(body, `<div class="watch-topbar">`)
+	mainIdx := strings.Index(body, `<div class="watch-main">`)
 	playerIdx := strings.Index(body, `<section class="player-stage"`)
+	drawerIdx := strings.Index(body, `<section id="clip-studio-drawer"`)
 	detailsIdx := strings.Index(body, `<div class="watch-details">`)
 	chatIdx := strings.Index(body, `<aside id="chat-sidebar"`)
-	if shellIdx < 0 || topbarIdx < 0 || playerIdx < 0 || detailsIdx < 0 || chatIdx < 0 {
-		t.Fatalf("missing expected watch layout containers: shell=%d topbar=%d player=%d details=%d chat=%d", shellIdx, topbarIdx, playerIdx, detailsIdx, chatIdx)
+	if navIdx < 0 || shellIdx < 0 || mainIdx < 0 || playerIdx < 0 || drawerIdx < 0 || detailsIdx < 0 || chatIdx < 0 {
+		t.Fatalf("missing expected watch layout containers: nav=%d shell=%d main=%d player=%d drawer=%d details=%d chat=%d", navIdx, shellIdx, mainIdx, playerIdx, drawerIdx, detailsIdx, chatIdx)
 	}
-	if !(shellIdx < topbarIdx && topbarIdx < playerIdx && playerIdx < detailsIdx && detailsIdx < chatIdx) {
-		t.Errorf("watch layout areas must appear in grid order inside #vod-app (shell=%d topbar=%d player=%d details=%d chat=%d)", shellIdx, topbarIdx, playerIdx, detailsIdx, chatIdx)
+	if !(navIdx < shellIdx && shellIdx < mainIdx && mainIdx < playerIdx && playerIdx < drawerIdx && drawerIdx < detailsIdx && detailsIdx < chatIdx) {
+		t.Errorf("watch layout areas must appear in order (nav=%d shell=%d main=%d player=%d drawer=%d details=%d chat=%d)", navIdx, shellIdx, mainIdx, playerIdx, drawerIdx, detailsIdx, chatIdx)
+	}
+	if !strings.Contains(body, `/vod/`+prevID.String()) || !strings.Contains(body, `/vod/`+nextID.String()) {
+		t.Errorf("vod page missing adjacent prev/next VOD navigation links")
 	}
 }

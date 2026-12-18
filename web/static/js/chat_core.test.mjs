@@ -9,6 +9,7 @@ import {
   VodChatCore,
   applyChatOffsetMs,
   clampChatOffsetMs,
+  clampChatWidthPx,
   computeAdjustedScrollTop,
   computeScrollTrimPlan,
   createChatTimeline,
@@ -17,6 +18,7 @@ import {
   mergeSortedMessages,
   messageKey,
   resolveManifestUrl,
+  safeUserColor,
   splitTextWithLinks,
 } from './chat_core.js';
 
@@ -36,6 +38,21 @@ describe('chat_core helpers', () => {
       messageKey({ offset_ms: 2500, login: 'viewer', text: 'hello' }),
       'fb:2500|viewer|hello',
     );
+  });
+
+  it('clamps chat sidebar width and adapts username colors for light and dark themes', () => {
+    assert.equal(clampChatWidthPx(120), 280);
+    assert.equal(clampChatWidthPx(400), 400);
+    assert.equal(clampChatWidthPx(900), 520);
+    assert.equal(clampChatWidthPx('bad'), 352);
+
+    // Bright yellow stays bright on dark mode, darkens cleanly on light mode.
+    assert.equal(safeUserColor('#ffff00', 'baj', false), '#ffff00');
+    const lightYellow = safeUserColor('#ffff00', 'baj', true);
+    assert.match(lightYellow, /^#[0-9a-f]{6}$/);
+    assert.notEqual(lightYellow, '#ffff00');
+    // Dark purple remains readable as-is in light mode.
+    assert.equal(safeUserColor('#4c1d95', 'baj', true), '#4c1d95');
   });
 
   it('merges sorted chunk and live messages while deduplicating by id and fallback key', () => {

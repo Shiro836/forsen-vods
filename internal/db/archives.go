@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -174,6 +175,37 @@ func (s *Store) GetArchiveByID(ctx context.Context, id uuid.UUID) (*Archive, err
 		return nil, fmt.Errorf("db: get archive %s: %w", id, err)
 	}
 	return a, nil
+}
+
+// GetAdjacentArchives fetches the immediately older (prev) and newer (next) non-failed archives.
+func (s *Store) GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt time.Time) (prev *AdjacentArchive, next *AdjacentArchive, err error) {
+	prevQ := psql.Select("id", "title", "started_at").
+		From("archives").
+		Where(sq.NotEq{"status": StatusFailed}).
+		Where(sq.Expr("(started_at, id) < (?, ?)", startedAt, id)).
+		OrderBy("started_at DESC", "id DESC").
+		Limit(1)
+	var p AdjacentArchive
+	if scanErr := queryRowSQL(ctx, s.pool, prevQ).Scan(&p.ID, &p.Title, &p.StartedAt); scanErr == nil {
+		prev = &p
+	} else if !errors.Is(scanErr, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("db: get prev archive %s: %w", id, scanErr)
+	}
+
+	nextQ := psql.Select("id", "title", "started_at").
+		From("archives").
+		Where(sq.NotEq{"status": StatusFailed}).
+		Where(sq.Expr("(started_at, id) > (?, ?)", startedAt, id)).
+		OrderBy("started_at ASC", "id ASC").
+		Limit(1)
+	var n AdjacentArchive
+	if scanErr := queryRowSQL(ctx, s.pool, nextQ).Scan(&n.ID, &n.Title, &n.StartedAt); scanErr == nil {
+		next = &n
+	} else if !errors.Is(scanErr, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("db: get next archive %s: %w", id, scanErr)
+	}
+
+	return prev, next, nil
 }
 
 // GetArchiveByStreamID fetches an archive by Twitch Helix stream ID.

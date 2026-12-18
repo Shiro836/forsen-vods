@@ -129,6 +129,13 @@ type MutedSegment struct {
 	DurationMS int64 `json:"duration_ms"`
 }
 
+// AdjacentArchive is a lightweight summary for Prev/Next VOD navigation on the watch page.
+type AdjacentArchive struct {
+	ID        uuid.UUID `json:"id"`
+	Title     string    `json:"title"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 // Archive represents a row in the archives table.
 type Archive struct {
 	ID                uuid.UUID      `json:"id"`
