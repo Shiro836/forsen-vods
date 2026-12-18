@@ -348,10 +348,6 @@ func toJSON(v any) template.JS {
 	return template.JS(b)
 }
 
-func buildVODPageURL(filter vodsFilterState, page int) string {
-	return filter.PageURL(page)
-}
-
 func formatViews(n int64) string {
 	if n < 0 {
 		return "0"
@@ -380,19 +376,6 @@ func avatarInitial(name string) string {
 		return strings.ToUpper(string(r))
 	}
 	return "?"
-}
-
-func gameBoxArt(chapters []db.ArchiveChapter, gameName string, w, h int) string {
-	for _, ch := range chapters {
-		if strings.EqualFold(strings.TrimSpace(ch.GameName), strings.TrimSpace(gameName)) && strings.TrimSpace(ch.BoxArtURL) != "" {
-			return boxArtURL(ch.BoxArtURL, w, h)
-		}
-	}
-	return ""
-}
-
-func buildLinksPageURL(filter linksFilterState, page int) string {
-	return filter.PageURL(page)
 }
 
 func truncateRunes(s string, maxLen int) string {

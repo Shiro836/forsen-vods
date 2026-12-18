@@ -198,7 +198,7 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 		"2026-12-01",
 		"Under 2m",
 		"1m&#43;",
-		`data-fb-role="sort-label">Views<`,
+		`class="lfb-sort-label">Views<`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("GET /links body missing %q", needle)
@@ -263,7 +263,7 @@ func TestHandleVODsFiltersAndGamesPicker(t *testing.T) {
 		`data-chip="duration"`,
 		"18122-40x53.jpg",
 		"5–7h",
-		`data-fb-role="sort-label">Duration<`,
+		`class="lfb-sort-label">Duration<`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("GET /vods body missing %q", needle)
@@ -305,7 +305,7 @@ func TestBuildPagination(t *testing.T) {
 		return strings.Join(parts, " ")
 	}
 
-	if got := buildPagination("Links pages", "#g", 1, 1, urlFn); got.TotalPages != 0 || len(got.Items) != 0 {
+	if got := buildPagination("Links pages", "#g", "/links", 1, 1, nil, urlFn); got.TotalPages != 0 || len(got.Items) != 0 {
 		t.Fatalf("totalPages=1 expected empty pagination, got %+v", got)
 	}
 
@@ -327,22 +327,15 @@ func TestBuildPagination(t *testing.T) {
 		{29, 29, "1 ... 26 27 28 [29]"},
 	}
 	for _, tc := range cases {
-		got := buildPagination("Links pages", "#g", tc.page, tc.total, urlFn)
+		got := buildPagination("Links pages", "#g", "/links", tc.page, tc.total, nil, urlFn)
 		if tok := renderTokens(got); tok != tc.want {
 			t.Errorf("buildPagination(%d, %d) = %q, want %q", tc.page, tc.total, tok, tc.want)
 		}
-		for _, it := range got.Items {
-			if it.Ellipsis {
-				continue
-			}
-			if wantScroll := it.Page > tc.page; it.ScrollTop != wantScroll {
-				t.Errorf("page=%d item=%d ScrollTop=%v, want %v", tc.page, it.Page, it.ScrollTop, wantScroll)
-			}
-		}
 	}
 
-	mid := buildPagination("Links pages", "#g", 2, 5, urlFn)
-	if !mid.HasPrev || mid.PrevURL != "/links" || !mid.HasNext || mid.NextURL != "/links?page=3" {
+	hidden := []hiddenParam{{Name: "channel", Value: "Forsen"}}
+	mid := buildPagination("Links pages", "#g", "/links", 2, 5, hidden, urlFn)
+	if !mid.HasPrev || mid.PrevURL != "/links" || !mid.HasNext || mid.NextURL != "/links?page=3" || mid.Action != "/links" || len(mid.HiddenFields) != 1 {
 		t.Errorf("unexpected prev/next: %+v", mid)
 	}
 }

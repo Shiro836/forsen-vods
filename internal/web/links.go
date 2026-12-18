@@ -44,42 +44,6 @@ type linksFilterState struct {
 	Dir              string
 }
 
-func (f linksFilterState) ActiveFilterCount() int {
-	n := 0
-	if f.Channel != "" {
-		n++
-	}
-	if f.DateFrom != "" || f.DateTo != "" {
-		n++
-	}
-	if f.Kind != "" && f.Kind != "all" {
-		n++
-	}
-	if f.Duration != "" {
-		n++
-	}
-	if f.MinWatched > 0 {
-		n++
-	}
-	return n
-}
-
-func (f linksFilterState) DateRangeLabel() string {
-	if f.DateFrom != "" && f.DateTo != "" {
-		if f.DateFrom == f.DateTo {
-			return f.DateFrom
-		}
-		return f.DateFrom + " – " + f.DateTo
-	}
-	if f.DateFrom != "" {
-		return "From " + f.DateFrom
-	}
-	if f.DateTo != "" {
-		return "Until " + f.DateTo
-	}
-	return ""
-}
-
 func (f linksFilterState) SortLabel() string {
 	switch f.Sort {
 	case db.LinkSortViews:
@@ -142,14 +106,7 @@ func (f linksFilterState) PageURL(page int) string {
 	if f.Dir != "" && f.Dir != db.SortDirDesc {
 		vals.Set("dir", f.Dir)
 	}
-	if page > 1 {
-		vals.Set("page", strconv.Itoa(page))
-	}
-	enc := vals.Encode()
-	if enc == "" {
-		return "/links"
-	}
-	return "/links?" + enc
+	return buildFilterURL("/links", vals, page)
 }
 
 func (f linksFilterState) DurationLabel() string {
@@ -226,95 +183,139 @@ func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
 	return state, dbFilter
 }
 
-func (f linksFilterState) ToFilterBar() filterBarData {
-	chAvatar := ""
-	if f.ChannelAvatarKey != "" {
-		chAvatar = "/media/" + f.ChannelAvatarKey
-	}
+func (f linksFilterState) hiddenParams(exclude ...string) []hiddenParam {
 	mwVal := ""
 	if f.MinWatched > 0 {
 		mwVal = strconv.Itoa(f.MinWatched)
+	}
+	all := []hiddenParam{
+		{Name: "q", Value: f.Query},
+		{Name: "channel", Value: f.Channel},
+		{Name: "from", Value: f.DateFrom},
+		{Name: "to", Value: f.DateTo},
+		{Name: "duration", Value: f.Duration},
+		{Name: "min_watched", Value: mwVal},
+	}
+	if f.Kind != "" && f.Kind != "all" {
+		all = append(all, hiddenParam{Name: "kind", Value: f.Kind})
+	}
+	if f.Sort != "" && f.Sort != db.LinkSortDate {
+		all = append(all, hiddenParam{Name: "sort", Value: f.Sort})
+	}
+	if f.Dir != "" && f.Dir != db.SortDirDesc {
+		all = append(all, hiddenParam{Name: "dir", Value: f.Dir})
+	}
+	return filterHiddenParams(all, exclude...)
+}
+
+func (f linksFilterState) ToFilterBar() filterBarData {
+	// Omit q from link URLs; HTMX includes the live #filter-links-q value on every request.
+	base := f
+	base.Query = ""
+	urlWith := func(fn func(*linksFilterState)) string {
+		c := base
+		fn(&c)
+		return c.PageURL(1)
+	}
+
+	chAvatar := ""
+	if f.ChannelAvatarKey != "" {
+		chAvatar = mediaURLForKey(f.ChannelAvatarKey)
 	}
 	dr := formatDateRangeLabel(f.DateFrom, f.DateTo)
 
 	var chips []filterChip
 	if f.Channel != "" {
-		chips = append(chips, filterChip{Group: "channel", Value: f.Channel, SubID: "lfb-sub-channel", Avatar: chAvatar, Title: "Change channel filter"})
+		chips = append(chips, filterChip{
+			Group: "channel", Value: f.Channel, SubID: "lfb-sub-channel",
+			RemoveURL: urlWith(func(c *linksFilterState) { c.Channel = "" }),
+			Avatar:    chAvatar, Title: "Change channel filter",
+		})
 	}
 	if dr != "" {
-		chips = append(chips, filterChip{Group: "date", Label: "Date", Value: dr, SubID: "lfb-sub-date", Title: "Change date range"})
+		chips = append(chips, filterChip{
+			Group: "date", Label: "Date", Value: dr, SubID: "lfb-sub-date",
+			RemoveURL: urlWith(func(c *linksFilterState) { c.DateFrom, c.DateTo = "", "" }),
+			Title:     "Change date range",
+		})
 	}
 	if f.DurationLabel() != "" {
-		chips = append(chips, filterChip{Group: "duration", Label: "Length", Value: f.DurationLabel(), SubID: "lfb-sub-duration", Title: "Change video length filter"})
+		chips = append(chips, filterChip{
+			Group: "duration", Label: "Length", Value: f.DurationLabel(), SubID: "lfb-sub-duration",
+			RemoveURL: urlWith(func(c *linksFilterState) { c.Duration = "" }),
+			Title:     "Change video length filter",
+		})
 	}
 	if f.MinWatchedLabel() != "" {
-		chips = append(chips, filterChip{Group: "min_watched", Label: "Watched", Value: f.MinWatchedLabel(), SubID: "lfb-sub-watched", Title: "Change minimum watched filter"})
+		chips = append(chips, filterChip{
+			Group: "min_watched", Label: "Watched", Value: f.MinWatchedLabel(), SubID: "lfb-sub-watched",
+			RemoveURL: urlWith(func(c *linksFilterState) { c.MinWatched = 0 }),
+			Title:     "Change minimum watched filter",
+		})
 	}
 
 	return filterBarData{
 		Prefix:            "lfb",
 		FormID:            "links-filter-form",
 		Action:            "/links",
-		Target:            "#links-grid-partial",
+		CatalogTarget:     "#links-catalog",
+		GridTarget:        "#links-grid-partial",
 		SearchID:          "filter-links-q",
 		SearchLabel:       "Search links, channels, tags, or URLs",
 		SearchPlaceholder: "Search videos, tags, or paste a YouTube URL...",
 		SearchValue:       f.Query,
-		Sort:              f.Sort,
 		SortLabel:         f.SortLabel(),
 		Dir:               f.Dir,
-		DefaultSort:       db.LinkSortDate,
-		DefaultDir:        db.SortDirDesc,
+		DirToggleURL:      urlWith(func(c *linksFilterState) { c.Dir = toggleSortDir(f.Dir) }),
 		HasFilters:        f.HasFilters(),
 		ActiveCount:       len(chips),
-		Fields: []filterHiddenField{
-			{Name: "channel", Value: f.Channel, Display: f.Channel, Avatar: chAvatar, ChipGroup: "channel", ChipSub: "lfb-sub-channel"},
-			{Name: "from", Value: f.DateFrom, ChipGroup: "date", ChipLabel: "Date", ChipSub: "lfb-sub-date"},
-			{Name: "to", Value: f.DateTo, ChipGroup: "date", ChipLabel: "Date", ChipSub: "lfb-sub-date"},
-			{Name: "duration", Value: f.Duration, Display: f.DurationLabel(), ChipGroup: "duration", ChipLabel: "Length", ChipSub: "lfb-sub-duration"},
-			{Name: "min_watched", Value: mwVal, Display: f.MinWatchedLabel(), ChipGroup: "min_watched", ChipLabel: "Watched", ChipSub: "lfb-sub-watched"},
-		},
-		Chips: chips,
+		HiddenFields:      f.hiddenParams("q"),
+		Chips:             chips,
 		Categories: []filterCategory{
 			{
 				ID: "lfb-cat-channel", SubID: "lfb-sub-channel", Group: "channel", Label: "Channel", Icon: "user",
 				Active: f.Channel != "", Kind: "picker",
-				PickerURL: "/links/partials/channels", PickerParam: "channel_q", PickerField: "channel",
-				PickerPlaceholder: "Search channels...", PickerLoading: "Loading channels…",
+				PickerURL: "/links/partials/channels",
+				PickerParam: "channel_q", PickerPlaceholder: "Search channels...", PickerLoading: "Loading channels…",
 			},
 			{
 				ID: "lfb-cat-date", SubID: "lfb-sub-date", Group: "date", Label: "Date range", Icon: "calendar",
 				Active: dr != "", Kind: "date", DateFrom: f.DateFrom, DateTo: f.DateTo,
+				DateClearURL: urlWith(func(c *linksFilterState) { c.DateFrom, c.DateTo = "", "" }),
+				DatePresets: buildDatePresets(func(from, to string) string {
+					return urlWith(func(c *linksFilterState) { c.DateFrom, c.DateTo = from, to })
+				}),
+				DateHiddenFields: f.hiddenParams("q", "from", "to"),
 			},
 			{
 				ID: "lfb-cat-duration", SubID: "lfb-sub-duration", Group: "duration", Label: "Video length", Icon: "clock",
 				Active: f.Duration != "", Kind: "radio",
 				Options: []filterOption{
-					{Value: "", Label: "Any length", Checked: f.Duration == ""},
-					{Value: db.LinkDurationShort, Label: "Under 2m", ChipLabel: "Under 2m", Checked: f.Duration == db.LinkDurationShort},
-					{Value: db.LinkDurationMedium, Label: "2–5m", ChipLabel: "2–5m", Checked: f.Duration == db.LinkDurationMedium},
-					{Value: db.LinkDurationLong, Label: "5–15m", ChipLabel: "5–15m", Checked: f.Duration == db.LinkDurationLong},
-					{Value: db.LinkDurationXLong, Label: "15m+", ChipLabel: "15m+", Checked: f.Duration == db.LinkDurationXLong},
+					{Label: "Any length", URL: urlWith(func(c *linksFilterState) { c.Duration = "" }), Checked: f.Duration == ""},
+					{Label: "Under 2m", URL: urlWith(func(c *linksFilterState) { c.Duration = db.LinkDurationShort }), Checked: f.Duration == db.LinkDurationShort},
+					{Label: "2–5m", URL: urlWith(func(c *linksFilterState) { c.Duration = db.LinkDurationMedium }), Checked: f.Duration == db.LinkDurationMedium},
+					{Label: "5–15m", URL: urlWith(func(c *linksFilterState) { c.Duration = db.LinkDurationLong }), Checked: f.Duration == db.LinkDurationLong},
+					{Label: "15m+", URL: urlWith(func(c *linksFilterState) { c.Duration = db.LinkDurationXLong }), Checked: f.Duration == db.LinkDurationXLong},
 				},
 			},
 			{
 				ID: "lfb-cat-watched", SubID: "lfb-sub-watched", Group: "min_watched", Label: "Watched time", Icon: "eye",
 				Active: f.MinWatched > 0, Kind: "radio",
 				Options: []filterOption{
-					{Value: "", Label: "Any", Checked: f.MinWatched == 0},
-					{Value: "60", Label: "1m+", ChipLabel: "1m+", Checked: f.MinWatched == 60},
-					{Value: "180", Label: "3m+", ChipLabel: "3m+", Checked: f.MinWatched == 180},
-					{Value: "300", Label: "5m+", ChipLabel: "5m+", Checked: f.MinWatched == 300},
+					{Label: "Any", URL: urlWith(func(c *linksFilterState) { c.MinWatched = 0 }), Checked: f.MinWatched == 0},
+					{Label: "1m+", URL: urlWith(func(c *linksFilterState) { c.MinWatched = 60 }), Checked: f.MinWatched == 60},
+					{Label: "3m+", URL: urlWith(func(c *linksFilterState) { c.MinWatched = 180 }), Checked: f.MinWatched == 180},
+					{Label: "5m+", URL: urlWith(func(c *linksFilterState) { c.MinWatched = 300 }), Checked: f.MinWatched == 300},
 				},
 			},
 		},
 		SortOptions: []filterOption{
-			{Value: db.LinkSortDate, Label: "Date watched", ShortLabel: "Date", Checked: f.Sort == db.LinkSortDate},
-			{Value: db.LinkSortViews, Label: "Views", ShortLabel: "Views", Checked: f.Sort == db.LinkSortViews},
-			{Value: db.LinkSortWatched, Label: "Time watched", ShortLabel: "Watched", Checked: f.Sort == db.LinkSortWatched},
-			{Value: db.LinkSortDuration, Label: "Video length", ShortLabel: "Length", Checked: f.Sort == db.LinkSortDuration},
-			{Value: db.LinkSortTitle, Label: "Title", ShortLabel: "Title", Checked: f.Sort == db.LinkSortTitle},
-			{Value: db.LinkSortChannel, Label: "Channel", ShortLabel: "Channel", Checked: f.Sort == db.LinkSortChannel},
+			{Label: "Date watched", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortDate }), Checked: f.Sort == db.LinkSortDate},
+			{Label: "Views", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortViews }), Checked: f.Sort == db.LinkSortViews},
+			{Label: "Time watched", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortWatched }), Checked: f.Sort == db.LinkSortWatched},
+			{Label: "Video length", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortDuration }), Checked: f.Sort == db.LinkSortDuration},
+			{Label: "Title", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortTitle }), Checked: f.Sort == db.LinkSortTitle},
+			{Label: "Channel", URL: urlWith(func(c *linksFilterState) { c.Sort = db.LinkSortChannel }), Checked: f.Sort == db.LinkSortChannel},
 		},
 	}
 }
@@ -349,11 +350,14 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	hxTarget := r.Header.Get("HX-Target")
 	isPartial := r.Header.Get("HX-Request") == "true" &&
-		r.Header.Get("HX-Target") != "main-content" &&
+		hxTarget != "main-content" &&
 		r.Header.Get("HX-History-Restore-Request") != "true"
+	isCatalog := isPartial && hxTarget == "links-catalog"
+	isSSERefresh := isPartial && r.Header.Get("HX-Trigger") == "links-grid-partial"
 
-	if !isPartial && filterState.Channel != "" {
+	if (!isPartial || isCatalog) && filterState.Channel != "" {
 		if avKey, avErr := s.db.GetChannelAvatarKey(r.Context(), filterState.Channel); avErr != nil {
 			s.logger.Warn("get channel avatar key failed", "channel", filterState.Channel, "error", avErr)
 		} else {
@@ -372,10 +376,17 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 		Result:     res,
 		Filter:     filterState,
 		FilterBar:  filterState.ToFilterBar(),
-		Pagination: buildPagination("Links pages", "#links-grid-partial", res.Page, res.TotalPages, filterState.PageURL),
+		Pagination: buildPagination("Links pages", "#links-grid-partial", "/links", res.Page, res.TotalPages, filterState.hiddenParams("page"), filterState.PageURL),
 	}
 
 	if isPartial {
+		if !isSSERefresh {
+			w.Header().Set("HX-Push-Url", filterState.PageURL(res.Page))
+		}
+		if isCatalog {
+			s.renderPartial(w, "links_catalog", http.StatusOK, view)
+			return
+		}
 		s.renderPartial(w, "links_grid", http.StatusOK, view)
 		return
 	}
@@ -389,37 +400,44 @@ func (s *Server) handleLinksChannelsPartial(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("channel_q"))
-	selected := strings.TrimSpace(r.URL.Query().Get("channel"))
-	if selected == "" {
-		selected = strings.TrimSpace(r.URL.Query().Get("selected"))
-	}
+	filterState, _ := parseLinksFilter(r.URL.Query())
 	channels, err := s.db.ListDistinctLinkChannels(r.Context(), q, defaultLinkChannelLimit)
 	if err != nil {
 		s.logger.Error("list distinct link channels failed", "query", q, "error", err)
 		http.Error(w, "Failed to load channels", http.StatusInternalServerError)
 		return
 	}
+	base := filterState
+	base.Query = ""
 	items := make([]filterPickerItem, 0, len(channels))
 	for _, ch := range channels {
 		av := ""
 		if ch.AvatarKey != "" {
-			av = "/media/" + ch.AvatarKey
+			av = mediaURLForKey(ch.AvatarKey)
+		}
+		sel := filterState.Channel != "" && strings.EqualFold(ch.ChannelName, filterState.Channel)
+		c := base
+		if sel {
+			c.Channel = ""
+		} else {
+			c.Channel = ch.ChannelName
 		}
 		items = append(items, filterPickerItem{
-			Value:     ch.ChannelName,
 			Label:     ch.ChannelName,
+			URL:       c.PageURL(1),
 			AvatarURL: av,
 			Count:     ch.LinkCount,
-			Selected:  selected != "" && strings.EqualFold(ch.ChannelName, selected),
+			Selected:  sel,
 		})
 	}
 	w.Header().Set("Cache-Control", "no-cache")
 	s.renderPartial(w, "filter_picker_items", http.StatusOK, filterPickerData{
-		Field:      "channel",
-		Query:      q,
-		EmptyNoun:  "channels",
-		GroupLabel: "Channels",
-		Items:      items,
+		CatalogTarget: "#links-catalog",
+		SearchID:      "filter-links-q",
+		Query:         q,
+		EmptyNoun:     "channels",
+		GroupLabel:    "Channels",
+		Items:         items,
 	})
 }
 

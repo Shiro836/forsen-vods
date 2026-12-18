@@ -1,0 +1,9 @@
+{{define "links_catalog"}}
+<div id="links-catalog">
+  {{template "filter_bar" .FilterBar}}
+
+  <div id="links-sse-wrap">
+    {{template "links_grid" .}}
+  </div>
+</div>
+{{end}}

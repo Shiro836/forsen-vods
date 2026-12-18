@@ -5,15 +5,14 @@
 <div class="lfb-channel-list" role="group" aria-label="{{.GroupLabel}}">
   {{- $rect := eq .AvatarShape "rect" -}}
   {{- range .Items -}}
-  <button type="button"
-          class="lfb-channel-item{{if .Selected}} is-selected{{end}}"
-          role="menuitemradio"
-          aria-checked="{{if .Selected}}true{{else}}false{{end}}"
-          data-filter-set="{{$.Field}}"
-          data-value="{{.Value}}"
-          data-label="{{.Label}}"
-          data-avatar="{{.AvatarURL}}"
-          data-avatar-shape="{{$.AvatarShape}}">
+  <a class="lfb-channel-item{{if .Selected}} is-selected{{end}}"
+     role="menuitemradio"
+     aria-checked="{{if .Selected}}true{{else}}false{{end}}"
+     href="{{.URL}}"
+     hx-get="{{.URL}}"
+     hx-include="#{{$.SearchID}}"
+     hx-target="{{$.CatalogTarget}}"
+     hx-swap="outerHTML">
     {{- if .AvatarURL -}}
     <img class="lfb-avatar{{if $rect}} lfb-avatar-rect{{end}}" src="{{.AvatarURL}}" width="{{if $rect}}20{{else}}24{{end}}" height="{{if $rect}}26{{else}}24{{end}}" alt="" loading="lazy" decoding="async">
     {{- else -}}
@@ -26,7 +25,7 @@
       <path d="M3.5 8.5L6.5 11.5L12.5 4.5"/>
     </svg>
     {{- end -}}
-  </button>
+  </a>
   {{- end -}}
 </div>
 {{- end -}}

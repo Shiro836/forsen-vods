@@ -1,0 +1,9 @@
+{{define "vods_catalog"}}
+<div id="vods-catalog">
+  {{template "filter_bar" .FilterBar}}
+
+  <div id="vods-sse-wrap">
+    {{template "vod_grid" .}}
+  </div>
+</div>
+{{end}}

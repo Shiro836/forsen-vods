@@ -18,7 +18,7 @@
       </p>
     </div>
     {{if gt .Result.TotalPages 1}}
-    <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
+    {{template "pagination" .Pagination}}
     {{end}}
   </div>
 
@@ -97,11 +97,9 @@
           <li>
             <a class="game-pill"
                href="/vods?game={{urlQuery $g}}"
-               data-filter-pick="game"
-               data-value="{{$g}}"
-               data-label="{{$g}}"
-               data-avatar="{{gameBoxArt $item.Chapters $g 40 53}}"
-               data-avatar-shape="rect">{{$g}}</a>
+               hx-get="/vods?game={{urlQuery $g}}"
+               hx-target="#vods-catalog"
+               hx-swap="outerHTML">{{$g}}</a>
           </li>
           {{end}}
         </ul>

@@ -78,6 +78,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/filter_bar.html",
 			"templates/partials/pagination.html",
 			"templates/partials/vod_grid.html",
+			"templates/partials/vods_catalog.html",
 			"templates/index.html",
 		},
 		"links": {
@@ -87,6 +88,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/filter_bar.html",
 			"templates/partials/pagination.html",
 			"templates/partials/links_grid.html",
+			"templates/partials/links_catalog.html",
 			"templates/links.html",
 		},
 		"vod": {
@@ -140,7 +142,9 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 
 	partialSpecs := map[string]string{
 		"vod_grid":              "templates/partials/vod_grid.html",
+		"vods_catalog":          "templates/partials/vods_catalog.html",
 		"links_grid":            "templates/partials/links_grid.html",
+		"links_catalog":         "templates/partials/links_catalog.html",
 		"filter_picker_items":   "templates/partials/filter_picker_items.html",
 		"live_banner":           "templates/partials/live_banner.html",
 		"clip_status":           "templates/partials/clip_status.html",
@@ -163,6 +167,20 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			files = append(files, "templates/partials/admin_notice.html")
 		} else if name == "vod_grid" || name == "links_grid" {
 			files = append(files, "templates/partials/pagination.html")
+		} else if name == "vods_catalog" {
+			files = append(files,
+				"templates/partials/filter_picker_items.html",
+				"templates/partials/filter_bar.html",
+				"templates/partials/pagination.html",
+				"templates/partials/vod_grid.html",
+			)
+		} else if name == "links_catalog" {
+			files = append(files,
+				"templates/partials/filter_picker_items.html",
+				"templates/partials/filter_bar.html",
+				"templates/partials/pagination.html",
+				"templates/partials/links_grid.html",
+			)
 		}
 		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
 		if parseErr != nil {
@@ -229,13 +247,10 @@ func templateFuncs() template.FuncMap {
 			return a / b
 		},
 		"upper":        strings.ToUpper,
-		"urlQuery":     url.QueryEscape,
-		"pageURL":      buildVODPageURL,
-		"linksPageURL":  buildLinksPageURL,
+		"urlQuery":      url.QueryEscape,
 		"formatViews":   formatViews,
 		"avatarInitial": avatarInitial,
-		"gameBoxArt":    gameBoxArt,
-		"truncate":     truncateRunes,
+		"truncate":      truncateRunes,
 		"derefInt64": func(p *int64) int64 {
 			if p == nil {
 				return 0

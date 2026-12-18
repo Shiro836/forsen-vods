@@ -3,9 +3,5 @@
 {{define "sse_url"}}/sse?topic=live,links{{end}}
 
 {{define "content"}}
-{{template "filter_bar" .FilterBar}}
-
-<div id="links-sse-wrap">
-  {{template "links_grid" .}}
-</div>
+{{template "links_catalog" .}}
 {{end}}

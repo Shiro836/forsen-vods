@@ -3,9 +3,5 @@
 {{define "sse_url"}}/sse?topic=live,archives{{end}}
 
 {{define "content"}}
-{{template "filter_bar" .FilterBar}}
-
-<div id="vods-sse-wrap">
-  {{template "vod_grid" .}}
-</div>
+{{template "vods_catalog" .}}
 {{end}}

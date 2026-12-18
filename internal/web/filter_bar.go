@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -9,35 +10,29 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
-// Shared view models for web/templates/partials/filter_bar.html and filter_picker_items.html.
+// Shared view models for web/templates/partials/filter_bar.html,
+// filter_picker_items.html, and pagination.html (zero custom JS).
 
-type filterHiddenField struct {
-	Name        string
-	Value       string
-	Display     string
-	Avatar      string
-	AvatarShape string // "" (circle) or "rect" (3:4 box art)
-	ChipGroup   string
-	ChipLabel   string // empty for avatar chips (e.g. Channel, Game)
-	ChipSub     string
+type hiddenParam struct {
+	Name  string
+	Value string
 }
 
 type filterChip struct {
 	Group       string
-	Label       string
+	Label       string // empty for avatar chips (e.g. Channel, Game)
 	Value       string
 	SubID       string
+	RemoveURL   string
 	Avatar      string
-	AvatarShape string
+	AvatarShape string // "" (circle) or "rect" (3:4 box art)
 	Title       string
 }
 
 type filterOption struct {
-	Value      string
-	Label      string
-	ChipLabel  string
-	ShortLabel string
-	Checked    bool
+	Label   string
+	URL     string
+	Checked bool
 }
 
 type filterCategory struct {
@@ -45,17 +40,19 @@ type filterCategory struct {
 	SubID             string
 	Group             string
 	Label             string
-	Icon              string // user | gamepad | calendar | video | sparkle | clock | eye | link | volume
+	Icon              string // user | gamepad | calendar | clock | eye
 	Active            bool
 	Kind              string // picker | date | radio
 	PickerURL         string
 	PickerParam       string
-	PickerField       string
 	PickerPlaceholder string
 	PickerLoading     string
 	PickerData        *filterPickerData
 	DateFrom          string
 	DateTo            string
+	DateClearURL      string
+	DatePresets       []filterOption
+	DateHiddenFields  []hiddenParam
 	Options           []filterOption
 }
 
@@ -63,39 +60,60 @@ type filterBarData struct {
 	Prefix            string
 	FormID            string
 	Action            string
-	Target            string
+	CatalogTarget     string
+	GridTarget        string
 	SearchID          string
 	SearchLabel       string
 	SearchPlaceholder string
 	SearchValue       string
-	Sort              string
 	SortLabel         string
 	Dir               string
-	DefaultSort       string
-	DefaultDir        string
+	DirToggleURL      string
 	HasFilters        bool
 	ActiveCount       int
-	Fields            []filterHiddenField
+	HiddenFields      []hiddenParam
 	Chips             []filterChip
 	Categories        []filterCategory
 	SortOptions       []filterOption
 }
 
 type filterPickerItem struct {
-	Value     string
 	Label     string
+	URL       string
 	AvatarURL string
 	Count     int
 	Selected  bool
 }
 
 type filterPickerData struct {
-	Field       string
-	Query       string
-	EmptyNoun   string
-	GroupLabel  string
-	AvatarShape string // "" (circle) or "rect"
-	Items       []filterPickerItem
+	CatalogTarget string
+	SearchID      string
+	Query         string
+	EmptyNoun     string
+	GroupLabel    string
+	AvatarShape   string // "" (circle) or "rect"
+	Items         []filterPickerItem
+}
+
+type paginationItem struct {
+	Page     int
+	URL      string
+	Current  bool
+	Ellipsis bool
+}
+
+type paginationData struct {
+	Label        string
+	Target       string
+	Action       string
+	Page         int
+	TotalPages   int
+	HasPrev      bool
+	PrevURL      string
+	HasNext      bool
+	NextURL      string
+	HiddenFields []hiddenParam
+	Items        []paginationItem
 }
 
 func parseDateRange(q url.Values) (fromStr, toStr string, fromPtr, toPtr *time.Time) {
@@ -133,11 +151,52 @@ func formatDateRangeLabel(from, to string) string {
 	return ""
 }
 
+func buildDatePresets(urlForRange func(from, to string) string) []filterOption {
+	now := time.Now().UTC()
+	today := now.Format("2006-01-02")
+	presets := []struct {
+		label string
+		days  int
+	}{
+		{"Today", 0},
+		{"Last 7d", 7},
+		{"Last 30d", 30},
+		{"Last 90d", 90},
+	}
+	out := make([]filterOption, 0, len(presets))
+	for _, p := range presets {
+		from := now.AddDate(0, 0, -p.days).Format("2006-01-02")
+		out = append(out, filterOption{
+			Label: p.label,
+			URL:   urlForRange(from, today),
+		})
+	}
+	return out
+}
+
+func filterHiddenParams(all []hiddenParam, exclude ...string) []hiddenParam {
+	var out []hiddenParam
+	for _, p := range all {
+		if p.Value == "" || slices.Contains(exclude, p.Name) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func parseSortDir(q url.Values) string {
 	if strings.EqualFold(strings.TrimSpace(q.Get("dir")), db.SortDirAsc) {
 		return db.SortDirAsc
 	}
 	return db.SortDirDesc
+}
+
+func toggleSortDir(dir string) string {
+	if dir == db.SortDirAsc {
+		return db.SortDirDesc
+	}
+	return db.SortDirAsc
 }
 
 func parsePage(q url.Values) int {
@@ -160,27 +219,7 @@ func buildFilterURL(basePath string, vals url.Values, page int) string {
 	return basePath + "?" + enc
 }
 
-type paginationItem struct {
-	Page      int
-	URL       string
-	Current   bool
-	Ellipsis  bool
-	ScrollTop bool
-}
-
-type paginationData struct {
-	Label      string
-	Target     string
-	Page       int
-	TotalPages int
-	HasPrev    bool
-	PrevURL    string
-	HasNext    bool
-	NextURL    string
-	Items      []paginationItem
-}
-
-func buildPagination(label, target string, page, totalPages int, urlFn func(int) string) paginationData {
+func buildPagination(label, target, action string, page, totalPages int, hidden []hiddenParam, urlFn func(int) string) paginationData {
 	if totalPages <= 1 {
 		return paginationData{}
 	}
@@ -190,12 +229,14 @@ func buildPagination(label, target string, page, totalPages int, urlFn func(int)
 		page = totalPages
 	}
 	data := paginationData{
-		Label:      label,
-		Target:     target,
-		Page:       page,
-		TotalPages: totalPages,
-		HasPrev:    page > 1,
-		HasNext:    page < totalPages,
+		Label:        label,
+		Target:       target,
+		Action:       action,
+		Page:         page,
+		TotalPages:   totalPages,
+		HasPrev:      page > 1,
+		HasNext:      page < totalPages,
+		HiddenFields: hidden,
 	}
 	if data.HasPrev {
 		data.PrevURL = urlFn(page - 1)
@@ -206,10 +247,9 @@ func buildPagination(label, target string, page, totalPages int, urlFn func(int)
 
 	addPage := func(n int) {
 		data.Items = append(data.Items, paginationItem{
-			Page:      n,
-			URL:       urlFn(n),
-			Current:   n == page,
-			ScrollTop: n > page,
+			Page:    n,
+			URL:     urlFn(n),
+			Current: n == page,
 		})
 	}
 	addEllipsis := func() {

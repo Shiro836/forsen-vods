@@ -13,54 +13,40 @@
 {{end}}
 
 {{define "filter_bar"}}
-<search class="lfb-wrap" data-filter-bar data-prefix="{{.Prefix}}">
+<search class="lfb-wrap">
   <form id="{{.FormID}}"
         class="lfb-bar"
         action="{{.Action}}"
         method="GET"
-        data-default-sort="{{.DefaultSort}}"
-        data-default-dir="{{.DefaultDir}}"
         hx-get="{{.Action}}"
-        hx-target="{{.Target}}"
-        hx-swap="outerHTML"
-        hx-push-url="true"
-        hx-trigger="submit, lfb:apply">
-    {{- range .Fields -}}
-    <input type="hidden"
-           name="{{.Name}}"
-           value="{{.Value}}"
-           data-display="{{.Display}}"
-           data-avatar="{{.Avatar}}"
-           data-avatar-shape="{{.AvatarShape}}"
-           data-chip-group="{{.ChipGroup}}"
-           data-chip-label="{{.ChipLabel}}"
-           data-chip-sub="{{.ChipSub}}">
+        hx-target="{{.GridTarget}}"
+        hx-swap="outerHTML">
+    {{- range .HiddenFields -}}
+    <input type="hidden" name="{{.Name}}" value="{{.Value}}">
     {{- end -}}
-    <input type="hidden" name="sort" value="{{.Sort}}">
-    <input type="hidden" name="dir" value="{{.Dir}}">
 
     <button id="{{.Prefix}}-filters-trigger"
             type="button"
             class="lfb-filters-btn{{if gt .ActiveCount 0}} has-active{{end}}"
-            data-fb-role="filters-trigger"
             aria-haspopup="menu"
-            aria-expanded="false"
             commandfor="{{.Prefix}}-filters-menu"
-            command="toggle-popover"
-            data-popover-target="{{.Prefix}}-filters-menu">
+            command="toggle-popover">
       <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
         <path d="M2 4h12M4.5 8h7M7 12h2"/>
       </svg>
       <span>Filters</span>
-      <span class="lfb-count tabular-nums" data-fb-role="count"{{if eq .ActiveCount 0}} hidden{{end}}>{{.ActiveCount}}</span>
+      {{- if gt .ActiveCount 0 -}}
+      <span class="lfb-count tabular-nums">{{.ActiveCount}}</span>
+      {{- end -}}
     </button>
 
     <div class="lfb-input-area">
-      <div class="lfb-chips" data-fb-role="chips" aria-label="Active filters">
+      {{- if .Chips -}}
+      <div class="lfb-chips" aria-label="Active filters">
         {{- range .Chips -}}
         {{- $rect := eq .AvatarShape "rect" -}}
         <span class="lfb-chip" data-chip="{{.Group}}">
-          <button type="button" class="lfb-chip-edit" data-open-sub="{{.SubID}}" title="{{.Title}}">
+          <button type="button" class="lfb-chip-edit" commandfor="{{.SubID}}" command="toggle-popover" title="{{.Title}}">
             {{- if eq .Label "" -}}
               {{- if .Avatar -}}
               <img class="lfb-chip-avatar{{if $rect}} lfb-chip-avatar-rect{{end}}" src="{{.Avatar}}" width="{{if $rect}}13{{else}}16{{end}}" height="{{if $rect}}17{{else}}16{{end}}" alt="">
@@ -72,15 +58,21 @@
             {{- end -}}
             <span class="lfb-chip-val">{{.Value}}</span>
           </button>
-          <button type="button" class="lfb-chip-remove" data-filter-clear="{{.Group}}" aria-label="Remove {{.Group}} filter">&times;</button>
+          <a class="lfb-chip-remove"
+             href="{{.RemoveURL}}"
+             hx-get="{{.RemoveURL}}"
+             hx-include="#{{$.SearchID}}"
+             hx-target="{{$.CatalogTarget}}"
+             hx-swap="outerHTML"
+             aria-label="Remove {{.Group}} filter">&times;</a>
         </span>
         {{- end -}}
       </div>
+      {{- end -}}
 
       <label class="sr-only" for="{{.SearchID}}">{{.SearchLabel}}</label>
       <input id="{{.SearchID}}"
              class="lfb-search"
-             data-fb-role="search"
              type="search"
              name="q"
              value="{{.SearchValue}}"
@@ -93,85 +85,94 @@
              hx-get="{{.Action}}"
              hx-trigger="input changed delay:200ms, search"
              hx-include="#{{.FormID}}"
-             hx-target="{{.Target}}"
-             hx-swap="outerHTML"
-             hx-push-url="true">
+             hx-target="{{.GridTarget}}"
+             hx-swap="outerHTML">
     </div>
 
     <div class="lfb-actions">
-      <button type="button"
-              class="lfb-icon-btn lfb-clear-btn"
-              data-fb-role="clear-all"
-              title="Clear search and filters"
-              aria-label="Clear search and filters"{{if not .HasFilters}} hidden{{end}}>
+      <a class="lfb-icon-btn lfb-clear-btn{{if not .HasFilters}} is-empty{{end}}"
+         href="{{.Action}}"
+         hx-get="{{.Action}}"
+         hx-target="{{.CatalogTarget}}"
+         hx-swap="outerHTML"
+         title="Clear search and filters"
+         aria-label="Clear search and filters">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
           <path d="M4 4l8 8M12 4l-8 8"/>
         </svg>
-      </button>
+      </a>
 
       <span class="lfb-divider" aria-hidden="true"></span>
 
       <button id="{{.Prefix}}-sort-trigger"
               type="button"
               class="lfb-sort-btn"
-              data-fb-role="sort-trigger"
               aria-haspopup="menu"
-              aria-expanded="false"
               commandfor="{{.Prefix}}-sort-menu"
               command="toggle-popover"
-              data-popover-target="{{.Prefix}}-sort-menu"
               title="Sort order">
-        <span data-fb-role="sort-label">{{.SortLabel}}</span>
+        <span class="lfb-sort-label">{{.SortLabel}}</span>
         <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 4.5l3 3 3-3"/>
         </svg>
       </button>
 
-      <button type="button"
-              class="lfb-icon-btn lfb-dir-btn"
-              data-fb-role="dir-toggle"
-              data-dir="{{.Dir}}"
-              title="{{if eq .Dir "asc"}}Ascending (click to reverse){{else}}Descending (click to reverse){{end}}"
-              aria-label="{{if eq .Dir "asc"}}Sort ascending{{else}}Sort descending{{end}}">
-        <svg class="lfb-dir-icon-desc" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"{{if eq .Dir "asc"}} hidden{{end}}>
-          <path d="M8 3v10M4.5 9.5L8 13l3.5-3.5"/>
-        </svg>
-        <svg class="lfb-dir-icon-asc" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"{{if ne .Dir "asc"}} hidden{{end}}>
+      <a class="lfb-icon-btn lfb-dir-btn"
+         href="{{.DirToggleURL}}"
+         hx-get="{{.DirToggleURL}}"
+         hx-include="#{{.SearchID}}"
+         hx-target="{{.CatalogTarget}}"
+         hx-swap="outerHTML"
+         title="{{if eq .Dir "asc"}}Ascending (click to reverse){{else}}Descending (click to reverse){{end}}"
+         aria-label="{{if eq .Dir "asc"}}Sort ascending{{else}}Sort descending{{end}}">
+        {{- if eq .Dir "asc" -}}
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 13V3M4.5 6.5L8 3l3.5 3.5"/>
         </svg>
-      </button>
+        {{- else -}}
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 3v10M4.5 9.5L8 13l3.5-3.5"/>
+        </svg>
+        {{- end -}}
+      </a>
     </div>
 
     <button type="submit" class="sr-only">Apply filters</button>
   </form>
 
   <!-- Root Filters Popover -->
-  <div id="{{.Prefix}}-filters-menu" class="lfb-popover lfb-menu-popover" data-fb-role="filters-menu" popover="auto" data-anchor="{{.Prefix}}-filters-trigger">
+  <div id="{{.Prefix}}-filters-menu" class="lfb-popover lfb-menu-popover" popover="auto">
     <div class="lfb-menu" focusgroup="menu nomemory" aria-labelledby="{{.Prefix}}-filters-trigger">
       {{- range .Categories -}}
-      <button id="{{.ID}}" type="button" class="lfb-menu-item{{if .Active}} is-active{{end}}" aria-haspopup="menu" aria-expanded="false" commandfor="{{.SubID}}" command="toggle-popover" data-sub-target="{{.SubID}}" data-cat="{{.Group}}">
+      <button id="{{.ID}}"
+              type="button"
+              class="lfb-menu-item{{if .Active}} is-active{{end}}"
+              aria-haspopup="menu"
+              commandfor="{{.SubID}}"
+              command="toggle-popover">
         {{template "filter_bar_icon" .Icon}}
         <span>{{.Label}}</span>
-        <span class="lfb-item-dot" aria-hidden="true"{{if not .Active}} hidden{{end}}></span>
+        {{- if .Active -}}
+        <span class="lfb-item-dot" aria-hidden="true"></span>
+        {{- end -}}
         <svg class="lfb-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3l3 3-3 3"/></svg>
       </button>
 
       {{- if eq .Kind "picker" -}}
       <div id="{{.SubID}}"
            class="lfb-popover lfb-sub-popover lfb-channel-popover"
-           popover="auto"
-           data-anchor="{{.ID}}"
-           data-placement="side"
-           data-list-url="{{.PickerURL}}"
-           data-list-param="{{.PickerParam}}"
-           data-list-field="{{.PickerField}}"{{if .PickerData}} data-loaded="1"{{end}}>
+           popover="auto"{{if not .PickerData}}
+           hx-get="{{.PickerURL}}"
+           hx-trigger="toggle once"
+           hx-include="#{{$.FormID}}"
+           hx-target="#{{.SubID}}-results"
+           hx-swap="innerHTML"{{end}}>
         <div class="lfb-channel-search-wrap">
           <svg class="lfb-channel-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5"/>
             <path d="M10.5 10.5L14 14"/>
           </svg>
           <input class="lfb-channel-search"
-                 data-fb-role="picker-search"
                  type="search"
                  name="{{.PickerParam}}"
                  placeholder="{{.PickerPlaceholder}}"
@@ -179,13 +180,14 @@
                  autocorrect="off"
                  autocapitalize="none"
                  spellcheck="false"
+                 autofocus
                  hx-get="{{.PickerURL}}"
                  hx-trigger="input changed delay:150ms, search"
-                 hx-include="#{{$.FormID}} [name='{{.PickerField}}']"
+                 hx-include="#{{$.FormID}}"
                  hx-target="#{{.SubID}}-results"
                  hx-swap="innerHTML">
         </div>
-        <div id="{{.SubID}}-results" class="lfb-channel-results" data-fb-role="picker-results">
+        <div id="{{.SubID}}-results" class="lfb-channel-results">
           {{- if .PickerData -}}
           {{template "filter_picker_items" .PickerData}}
           {{- else -}}
@@ -194,35 +196,60 @@
         </div>
       </div>
       {{- else if eq .Kind "date" -}}
-      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover lfb-date-popover" popover="auto" data-anchor="{{.ID}}" data-placement="side">
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover lfb-date-popover" popover="auto">
         <div class="lfb-date-presets">
-          <button type="button" class="lfb-preset-btn" data-date-preset="0">Today</button>
-          <button type="button" class="lfb-preset-btn" data-date-preset="7">Last 7d</button>
-          <button type="button" class="lfb-preset-btn" data-date-preset="30">Last 30d</button>
-          <button type="button" class="lfb-preset-btn" data-date-preset="90">Last 90d</button>
+          {{- range .DatePresets -}}
+          <a class="lfb-preset-btn"
+             href="{{.URL}}"
+             hx-get="{{.URL}}"
+             hx-include="#{{$.SearchID}}"
+             hx-target="{{$.CatalogTarget}}"
+             hx-swap="outerHTML">{{.Label}}</a>
+          {{- end -}}
         </div>
         <hr class="lfb-sep" aria-hidden="true">
-        <div class="lfb-date-fields">
-          <label class="lfb-date-label">
-            <span>From</span>
-            <input class="lfb-date-input" data-fb-role="date-from" type="date" value="{{.DateFrom}}">
-          </label>
-          <label class="lfb-date-label">
-            <span>To</span>
-            <input class="lfb-date-input" data-fb-role="date-to" type="date" value="{{.DateTo}}">
-          </label>
-        </div>
-        <div class="lfb-date-footer">
-          <button type="button" class="lfb-date-clear" data-filter-clear="date">Clear</button>
-          <button type="button" class="lfb-date-apply" data-fb-role="date-apply">Apply</button>
-        </div>
+        <form action="{{$.Action}}"
+              method="GET"
+              hx-get="{{$.Action}}"
+              hx-include="#{{$.SearchID}}"
+              hx-target="{{$.CatalogTarget}}"
+              hx-swap="outerHTML">
+          {{- range .DateHiddenFields -}}
+          <input type="hidden" name="{{.Name}}" value="{{.Value}}">
+          {{- end -}}
+          <div class="lfb-date-fields">
+            <label class="lfb-date-label">
+              <span>From</span>
+              <input class="lfb-date-input" type="date" name="from" value="{{.DateFrom}}">
+            </label>
+            <label class="lfb-date-label">
+              <span>To</span>
+              <input class="lfb-date-input" type="date" name="to" value="{{.DateTo}}">
+            </label>
+          </div>
+          <div class="lfb-date-footer">
+            <a class="lfb-date-clear"
+               href="{{.DateClearURL}}"
+               hx-get="{{.DateClearURL}}"
+               hx-include="#{{$.SearchID}}"
+               hx-target="{{$.CatalogTarget}}"
+               hx-swap="outerHTML">Clear</a>
+            <button type="submit" class="lfb-date-apply">Apply</button>
+          </div>
+        </form>
       </div>
       {{- else -}}
-      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover" popover="auto" data-anchor="{{.ID}}" data-placement="side">
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover" popover="auto">
         <div class="lfb-menu lfb-radio-menu" focusgroup="menu nomemory" aria-labelledby="{{.ID}}">
-          {{- $group := .Group -}}
           {{- range .Options -}}
-          <button type="button" class="lfb-radio-item" role="menuitemradio" aria-checked="{{if .Checked}}true{{else}}false{{end}}" data-filter-set="{{$group}}" data-value="{{.Value}}" data-label="{{.ChipLabel}}">{{.Label}}</button>
+          <a class="lfb-radio-item"
+             role="menuitemradio"
+             aria-checked="{{if .Checked}}true{{else}}false{{end}}"
+             href="{{.URL}}"
+             hx-get="{{.URL}}"
+             hx-include="#{{$.SearchID}}"
+             hx-target="{{$.CatalogTarget}}"
+             hx-swap="outerHTML">{{.Label}}</a>
           {{- end -}}
         </div>
       </div>
@@ -232,10 +259,17 @@
   </div>
 
   <!-- Sort Popover -->
-  <div id="{{.Prefix}}-sort-menu" class="lfb-popover lfb-menu-popover lfb-sort-popover" data-fb-role="sort-menu" popover="auto" data-anchor="{{.Prefix}}-sort-trigger" data-align="end">
+  <div id="{{.Prefix}}-sort-menu" class="lfb-popover lfb-menu-popover lfb-sort-popover" popover="auto">
     <div class="lfb-menu lfb-radio-menu" focusgroup="menu nomemory" aria-labelledby="{{.Prefix}}-sort-trigger">
       {{- range .SortOptions -}}
-      <button type="button" class="lfb-radio-item" role="menuitemradio" aria-checked="{{if .Checked}}true{{else}}false{{end}}" data-sort-set="{{.Value}}" data-label="{{.ShortLabel}}">{{.Label}}</button>
+      <a class="lfb-radio-item"
+         role="menuitemradio"
+         aria-checked="{{if .Checked}}true{{else}}false{{end}}"
+         href="{{.URL}}"
+         hx-get="{{.URL}}"
+         hx-include="#{{$.SearchID}}"
+         hx-target="{{$.CatalogTarget}}"
+         hx-swap="outerHTML">{{.Label}}</a>
       {{- end -}}
     </div>
   </div>

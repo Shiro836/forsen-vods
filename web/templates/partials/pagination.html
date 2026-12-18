@@ -10,7 +10,6 @@
          hx-get="{{.PrevURL}}"
          hx-target="{{.Target}}"
          hx-swap="outerHTML"
-         hx-push-url="true"
          aria-label="Previous page"><span aria-hidden="true">&larr;</span><span class="pagination-nav-label">Previous</span></a>
       {{- else -}}
       <span class="btn btn-sm pagination-nav is-disabled" aria-disabled="true"><span aria-hidden="true">&larr;</span><span class="pagination-nav-label">Previous</span></span>
@@ -28,8 +27,7 @@
          href="{{.URL}}"
          hx-get="{{.URL}}"
          hx-target="{{$.Target}}"
-         hx-swap="{{if .ScrollTop}}outerHTML show:window:top{{else}}outerHTML{{end}}"
-         hx-push-url="true"
+         hx-swap="outerHTML"
          aria-label="Page {{.Page}}">{{.Page}}</a>
       {{- end -}}
     </li>
@@ -42,14 +40,39 @@
          href="{{.NextURL}}"
          hx-get="{{.NextURL}}"
          hx-target="{{.Target}}"
-         hx-swap="outerHTML show:window:top"
-         hx-push-url="true"
+         hx-swap="outerHTML"
          aria-label="Next page"><span class="pagination-nav-label">Next</span><span aria-hidden="true">&rarr;</span></a>
       {{- else -}}
       <span class="btn btn-sm pagination-nav is-disabled" aria-disabled="true"><span class="pagination-nav-label">Next</span><span aria-hidden="true">&rarr;</span></span>
       {{- end -}}
     </li>
   </ol>
+
+  {{- if gt .TotalPages 7 -}}
+  <form class="pagination-jump"
+        action="{{.Action}}"
+        method="GET"
+        hx-get="{{.Action}}"
+        hx-target="{{.Target}}"
+        hx-swap="outerHTML">
+    {{- range .HiddenFields -}}
+    <input type="hidden" name="{{.Name}}" value="{{.Value}}">
+    {{- end -}}
+    <label class="pagination-jump-label">
+      <span class="sr-only">Go to page</span>
+      <input class="pagination-jump-input tabular-nums"
+             type="number"
+             name="page"
+             min="1"
+             max="{{.TotalPages}}"
+             inputmode="numeric"
+             placeholder="{{.Page}}"
+             aria-label="Go to page (1 to {{.TotalPages}})"
+             required>
+    </label>
+    <button type="submit" class="btn btn-sm pagination-jump-btn">Go</button>
+  </form>
+  {{- end -}}
 </nav>
 {{- end -}}
 {{end}}

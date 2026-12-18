@@ -18,7 +18,7 @@
       </p>
     </div>
     {{if gt .Result.TotalPages 1}}
-    <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
+    {{template "pagination" .Pagination}}
     {{end}}
   </div>
 

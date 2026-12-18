@@ -3366,7 +3366,7 @@ func TestPaginationDisinheritAndScrollPolicy(t *testing.T) {
 		{name: "vods", page1Path: "/vods", page2Path: "/vods?page=2", gridID: "vod-grid-partial"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Page 1: grid disinherits hx-include and Next scrolls to window top.
+			// Page 1: grid disinherits hx-include, renders top + bottom pagination, and never scrolls to top.
 			req1 := httptest.NewRequest(http.MethodGet, tc.page1Path, nil)
 			req1.AddCookie(userCookie)
 			rec1 := httptest.NewRecorder()
@@ -3378,8 +3378,11 @@ func TestPaginationDisinheritAndScrollPolicy(t *testing.T) {
 			if !strings.Contains(body1, `hx-disinherit="hx-include"`) {
 				t.Errorf("%s page 1 missing hx-disinherit=\"hx-include\" on #%s", tc.name, tc.gridID)
 			}
-			if !strings.Contains(body1, `hx-swap="outerHTML show:window:top"`) {
-				t.Errorf("%s page 1 Next link missing hx-swap=\"outerHTML show:window:top\"", tc.name)
+			if strings.Contains(body1, `show:window:top`) {
+				t.Errorf("%s page 1 should NOT use show:window:top on pagination", tc.name)
+			}
+			if count := strings.Count(body1, `<nav class="pagination"`); count != 2 {
+				t.Errorf("%s page 1 pagination count = %d, want 2 (top and bottom)", tc.name, count)
 			}
 
 			// Page 2: Previous targets page 1 without scrolling to top.
