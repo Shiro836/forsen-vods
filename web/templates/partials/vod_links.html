@@ -85,23 +85,30 @@
                  href="{{linkExternalURL $link}}"
                  target="_blank"
                  rel="noopener noreferrer"
-                 title="{{if eq $link.Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq $link.Kind "youtube"}}YT &#8599;{{else}}Link &#8599;{{end}}</a>
+                 title="{{if eq $link.Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">
+                <span>{{if eq $link.Kind "youtube"}}YT{{else}}Link{{end}}</span>
+                <svg class="icon-ext" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+              </a>
               {{end}}
               {{if and $.User $.User.IsMod}}
               <button type="button"
-                      class="vod-link-action-btn vod-link-edit-toggle"
+                      class="vod-link-action-btn vod-link-icon-btn vod-link-edit-toggle"
                       data-toggle-edit="edit-panel-{{$link.ID}}"
                       aria-expanded="false"
                       title="Edit segment"
-                      aria-label="Edit {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">&#9998;</button>
+                      aria-label="Edit {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+              </button>
               <button type="button"
-                      class="vod-link-action-btn vod-link-delete-btn"
+                      class="vod-link-action-btn vod-link-icon-btn vod-link-delete-btn"
                       title="Delete segment"
                       aria-label="Delete {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}"
                       hx-post="/mod/segments/{{$link.ID}}/delete"
                       hx-target="#vod-link-row-{{$link.ID}}"
                       hx-swap="outerHTML"
-                      hx-confirm="Delete this link/segment?">&times;</button>
+                      hx-confirm="Delete this link/segment?">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+              </button>
               {{end}}
             </div>
           </div>

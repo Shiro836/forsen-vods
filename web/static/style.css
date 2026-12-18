@@ -3964,6 +3964,9 @@
   }
 
   .bound-jump-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
     border: 0;
     background: transparent;
     padding: 0;
@@ -3971,6 +3974,16 @@
     font-weight: 600;
     color: var(--color-accent);
     cursor: pointer;
+  }
+
+  .icon-ext {
+    opacity: 0.65;
+    flex-shrink: 0;
+  }
+
+  .btn-icon-sm {
+    padding-inline: 0.4rem;
+    min-inline-size: 1.9rem;
   }
 
   .bound-jump-link:hover {
@@ -5931,6 +5944,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 0.2rem;
+    min-block-size: 1.45rem;
     padding: 0.16rem 0.42rem;
     border: 1px solid var(--border-btn);
     border-radius: var(--radius-btn);
@@ -5942,6 +5957,10 @@
     text-decoration: none;
     cursor: pointer;
     white-space: nowrap;
+  }
+
+  .vod-link-icon-btn {
+    padding-inline: 0.3rem;
   }
 
   .vod-link-action-btn:hover {

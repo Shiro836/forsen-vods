@@ -251,7 +251,13 @@ export function createSegmentsController({
       const extUrl = buildLinkExternalURL(activeLink);
       if (extUrl) {
         segmentExternalBtn.href = extUrl;
-        segmentExternalBtn.textContent = activeLink.kind === 'youtube' ? 'YouTube \u2197' : 'Open \u2197';
+        const labelEl = document.getElementById('btn-segment-external-label');
+        const text = activeLink.kind === 'youtube' ? 'YouTube' : 'Open';
+        if (labelEl) {
+          labelEl.textContent = text;
+        } else {
+          segmentExternalBtn.textContent = text;
+        }
         segmentExternalBtn.hidden = false;
       } else {
         segmentExternalBtn.hidden = true;

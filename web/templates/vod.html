@@ -343,9 +343,13 @@
 
     <div id="segment-focus-bar" class="segment-focus-bar"{{if not .ActiveLink}} hidden{{end}} role="region" aria-label="Segment focus mode">
       <div class="segment-focus-nav">
-        <button id="btn-segment-prev" type="button" class="btn btn-sm"{{if not .PrevLink}} disabled{{end}} title="Previous link (Shift+P)">&#9664;</button>
+        <button id="btn-segment-prev" type="button" class="btn btn-sm btn-icon-sm"{{if not .PrevLink}} disabled{{end}} aria-label="Previous link" title="Previous link (Shift+P)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
         <span id="segment-focus-index" class="segment-focus-index tabular-nums">{{if and .ActiveLink (ge .ActiveLinkIndex 0)}}{{add .ActiveLinkIndex 1}} / {{len .Links}}{{else}}Watching{{end}}</span>
-        <button id="btn-segment-next" type="button" class="btn btn-sm"{{if not .NextLink}} disabled{{end}} title="Next link (Shift+N)">&#9654;</button>
+        <button id="btn-segment-next" type="button" class="btn btn-sm btn-icon-sm"{{if not .NextLink}} disabled{{end}} aria-label="Next link" title="Next link (Shift+N)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
       </div>
 
       <div class="segment-focus-info">
@@ -382,7 +386,10 @@
            href="{{if and .ActiveLink .ActiveLink.URL}}{{linkExternalURL .ActiveLink}}{{else}}#{{end}}"
            target="_blank"
            rel="noopener noreferrer"
-           {{if or (not .ActiveLink) (eq .ActiveLink.URL "")}}hidden{{end}}>{{if and .ActiveLink (eq .ActiveLink.Kind "youtube")}}YouTube &#8599;{{else}}Open &#8599;{{end}}</a>
+           {{if or (not .ActiveLink) (eq .ActiveLink.URL "")}}hidden{{end}}>
+          <span id="btn-segment-external-label">{{if and .ActiveLink (eq .ActiveLink.Kind "youtube")}}YouTube{{else}}Open{{end}}</span>
+          <svg class="icon-ext" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+        </a>
         <button id="btn-exit-segment-focus" type="button" class="btn btn-sm btn-full-vod">Full VOD</button>
       </div>
     </div>
@@ -401,7 +408,9 @@
           <button id="btn-preset-chapter" type="button" class="btn btn-sm" data-clip-preset="chapter">Chapter</button>
           <button id="btn-full-vod-range" type="button" class="btn btn-sm">Full VOD</button>
           <button id="btn-preview-range" type="button" class="btn btn-sm" aria-pressed="false">Preview Loop</button>
-          <button id="btn-close-clip-studio" type="button" class="btn btn-sm clip-studio-close" aria-label="Close Clip Studio">&times;</button>
+          <button id="btn-close-clip-studio" type="button" class="btn btn-sm clip-studio-close" aria-label="Close Clip Studio">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
         </div>
       </div>
 
@@ -439,7 +448,10 @@
           <div class="bound-group">
             <div class="bound-label-row">
               <label class="label" for="clip-start-input">Start</label>
-              <button id="btn-jump-start" type="button" class="bound-jump-link" title="Seek video to clip start">Jump &#8599;</button>
+              <button id="btn-jump-start" type="button" class="bound-jump-link" title="Seek video to clip start">
+                <span>Jump</span>
+                <svg class="icon-ext" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+              </button>
             </div>
             <div class="bound-input-row">
               <button type="button" class="btn btn-sm bound-nudge" data-nudge="start:-5000" title="-5s">-5</button>
@@ -461,7 +473,10 @@
           <div class="bound-group">
             <div class="bound-label-row">
               <label class="label" for="clip-end-input">End</label>
-              <button id="btn-jump-end" type="button" class="bound-jump-link" title="Seek video 3s before clip end">Verify end &#8599;</button>
+              <button id="btn-jump-end" type="button" class="bound-jump-link" title="Seek video 3s before clip end">
+                <span>Verify end</span>
+                <svg class="icon-ext" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+              </button>
             </div>
             <div class="bound-input-row">
               <button type="button" class="btn btn-sm bound-nudge" data-nudge="end:-5000" title="-5s">-5</button>
