@@ -342,8 +342,13 @@
     </section>
 
     <div id="segment-focus-bar" class="segment-focus-bar"{{if not .ActiveLink}} hidden{{end}} role="region" aria-label="Segment focus mode">
+      <div class="segment-focus-nav">
+        <button id="btn-segment-prev" type="button" class="btn btn-sm"{{if not .PrevLink}} disabled{{end}} title="Previous link (Shift+P)">&#9664;</button>
+        <span id="segment-focus-index" class="segment-focus-index tabular-nums">{{if and .ActiveLink (ge .ActiveLinkIndex 0)}}{{add .ActiveLinkIndex 1}} / {{len .Links}}{{else}}Watching{{end}}</span>
+        <button id="btn-segment-next" type="button" class="btn btn-sm"{{if not .NextLink}} disabled{{end}} title="Next link (Shift+N)">&#9654;</button>
+      </div>
+
       <div class="segment-focus-info">
-        <span id="segment-focus-index" class="badge badge-accent segment-focus-badge tabular-nums">{{if and .ActiveLink (ge .ActiveLinkIndex 0)}}{{add .ActiveLinkIndex 1}} / {{len .Links}}{{else}}Watching{{end}}</span>
         <img id="segment-focus-thumb"
              class="segment-focus-thumb"
              src="{{if and .ActiveLink .ActiveLink.ThumbnailKey}}/media/{{.ActiveLink.ThumbnailKey}}{{end}}"
@@ -365,13 +370,12 @@
           </span>
         </div>
       </div>
+
       <div class="segment-focus-actions">
         <label class="segment-autoplay-toggle">
           <input id="segment-autoplay-next" type="checkbox">
           <span>Autoplay</span>
         </label>
-        <button id="btn-segment-prev" type="button" class="btn btn-sm"{{if not .PrevLink}} disabled{{end}} title="Previous link (Shift+P)">&#9664; Prev</button>
-        <button id="btn-segment-next" type="button" class="btn btn-sm"{{if not .NextLink}} disabled{{end}} title="Next link (Shift+N)">Next &#9654;</button>
         <button id="btn-segment-cut" type="button" class="btn btn-sm" title="Cut clip for this segment">Cut</button>
         <a id="btn-segment-external"
            class="btn btn-sm"

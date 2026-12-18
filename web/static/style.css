@@ -3816,7 +3816,7 @@
   .clip-studio-drawer {
     padding: 0.85rem 1.5rem 1rem;
     background: var(--bg-page);
-    border-block-end: 2px solid var(--accent);
+    border-block-end: 1px solid var(--border-ui);
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
@@ -4143,9 +4143,9 @@
   }
 
   .mini-clips-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr));
+    gap: 0.5rem;
   }
 
   .mini-clip-item {
@@ -5627,11 +5627,26 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.55rem 1rem;
-    padding: 0.55rem 1.5rem;
+    justify-content: flex-start;
+    gap: 0.55rem 1.15rem;
+    padding: 0.5rem 1.5rem;
     background: var(--bg-page);
-    border-block-end: 2px solid var(--accent);
+    border-block-end: 1px solid var(--border-ui);
+  }
+
+  .segment-focus-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-shrink: 0;
+  }
+
+  .segment-focus-index {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    min-inline-size: 2.75rem;
+    text-align: center;
   }
 
   .segment-focus-info {
@@ -5639,12 +5654,12 @@
     align-items: center;
     gap: 0.6rem;
     min-inline-size: 0;
-    flex: 1 1 20rem;
+    flex: 0 1 34rem;
   }
 
   .segment-focus-thumb {
-    inline-size: 3.6rem;
-    block-size: 2.05rem;
+    inline-size: 3.4rem;
+    block-size: 1.92rem;
     border-radius: 2px;
     object-fit: cover;
     flex-shrink: 0;
@@ -5655,11 +5670,11 @@
     display: flex;
     flex-direction: column;
     min-inline-size: 0;
-    gap: 0.08rem;
+    gap: 0.06rem;
   }
 
   .segment-focus-title {
-    font-size: 0.9rem;
+    font-size: 0.88rem;
     font-weight: 700;
     color: var(--text-primary);
     overflow: hidden;
@@ -5668,7 +5683,7 @@
   }
 
   .segment-focus-meta {
-    font-size: 0.78rem;
+    font-size: 0.76rem;
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -5679,7 +5694,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.38rem;
     flex-shrink: 0;
   }
 
@@ -5691,16 +5706,12 @@
     color: var(--text-secondary);
     cursor: pointer;
     user-select: none;
-    padding-inline-end: 0.2rem;
+    padding-inline-end: 0.25rem;
   }
 
   .segment-autoplay-toggle input {
     accent-color: var(--color-accent);
     cursor: pointer;
-  }
-
-  .btn-full-vod {
-    border-color: var(--accent);
   }
 
   #btn-segment-next.is-next-ready {
@@ -5709,10 +5720,10 @@
   }
 
   .scrub-container.is-segment-zoomed .scrub-track {
-    background: rgb(169 112 255 / 0.25);
+    background: rgb(255 255 255 / 0.28);
   }
 
-  /* Watch Page Rich Links & Segments List */
+  /* Watch Page Rich Links & Segments Responsive Grid */
   .vod-links-toolbar {
     margin-block-end: 0.65rem;
   }
@@ -5726,29 +5737,33 @@
   }
 
   .vod-links-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 29rem), 1fr));
+    gap: 0.55rem;
+    align-items: start;
   }
 
   .vod-link-row {
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
-    border: 2px solid var(--border-ui);
+    gap: 0.45rem;
+    border: 1px solid var(--border-ui);
     border-radius: var(--radius-btn);
     background: transparent;
-    padding: 0.4rem 0.55rem 0.4rem 0.4rem;
-    transition: border-color 140ms ease;
+    padding: 0.42rem 0.55rem 0.42rem 0.45rem;
+    transition: border-color 140ms ease, background-color 140ms ease;
+    min-inline-size: 0;
   }
 
   .vod-link-row:hover {
-    border-color: var(--accent);
+    border-color: var(--border-btn);
   }
 
   .vod-link-row.is-active,
   .vod-link-row.is-now-playing {
-    border-color: var(--color-accent);
+    border-color: var(--border-btn);
+    border-inline-start: 3px solid var(--color-accent);
+    background: var(--row-hover);
   }
 
   .vod-link-row.is-now-playing .vod-link-time::after {
@@ -5756,36 +5771,28 @@
     font-weight: 700;
   }
 
+  .vod-link-row:has(.vod-link-edit-panel:not([hidden])) {
+    grid-column: 1 / -1;
+  }
+
   .vod-link-row-main {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
+    gap: 0.65rem;
     min-inline-size: 0;
   }
 
-  .vod-link-trigger {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .vod-link-thumb-wrap {
+  .vod-link-thumb-btn {
     position: relative;
     flex-shrink: 0;
-    inline-size: 6.75rem;
-    block-size: 3.8rem;
+    inline-size: 6.5rem;
+    block-size: 3.65rem;
+    padding: 0;
+    border: 0;
     border-radius: 2px;
     overflow: hidden;
     background: var(--bg-elevated);
+    cursor: pointer;
   }
 
   .vod-link-thumb {
@@ -5804,56 +5811,105 @@
 
   .vod-link-thumb-badge {
     position: absolute;
-    inset-inline-end: 0.2rem;
-    inset-block-end: 0.2rem;
-    padding: 0.05rem 0.28rem;
+    inset-inline-end: 0.18rem;
+    inset-block-end: 0.18rem;
+    padding: 0.04rem 0.26rem;
     border-radius: 2px;
     background: rgb(2 6 23 / 0.86);
     color: #f8fafc;
-    font-size: 0.66rem;
+    font-size: 0.64rem;
     font-weight: 700;
   }
 
   .vod-link-body {
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
+    justify-content: space-between;
     min-inline-size: 0;
-    gap: 0.22rem;
+    gap: 0.3rem;
   }
 
-  .vod-link-title-line {
+  .vod-link-title-btn {
     display: flex;
     align-items: baseline;
-    gap: 0.45rem;
+    gap: 0.4rem;
     min-inline-size: 0;
+    inline-size: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .vod-link-title-btn:hover .vod-link-title {
+    color: var(--color-accent);
   }
 
   .vod-link-time {
     flex-shrink: 0;
     font-family: var(--font-mono);
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     font-weight: 700;
+    color: var(--text-muted);
+  }
+
+  .vod-link-row.is-active .vod-link-time,
+  .vod-link-row.is-now-playing .vod-link-time {
     color: var(--color-accent);
   }
 
   .vod-link-title {
-    font-size: 0.9rem;
+    font-size: 0.86rem;
     font-weight: 600;
     color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    transition: color 120ms ease;
+  }
+
+  .vod-link-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    min-inline-size: 0;
   }
 
   .vod-link-sub {
     display: flex;
     align-items: center;
-    gap: 0.35rem;
-    font-size: 0.78rem;
+    gap: 0.32rem;
+    font-size: 0.76rem;
     color: var(--text-muted);
+    min-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .vod-link-channel-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    color: var(--text-secondary);
+    font-weight: 500;
+    text-decoration: none;
+    min-inline-size: 0;
+    overflow: hidden;
+  }
+
+  .vod-link-channel-inline > span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .vod-link-channel-inline:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
   }
 
   .vod-link-avatar {
@@ -5864,16 +5920,39 @@
     flex-shrink: 0;
   }
 
-  .vod-link-channel-text {
-    color: var(--text-secondary);
-    font-weight: 500;
-  }
-
   .vod-link-row-actions {
     display: flex;
     align-items: center;
-    gap: 0.32rem;
+    gap: 0.25rem;
     flex-shrink: 0;
+  }
+
+  .vod-link-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.16rem 0.42rem;
+    border: 1px solid var(--border-btn);
+    border-radius: var(--radius-btn);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.25;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .vod-link-action-btn:hover {
+    border-color: var(--accent);
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .vod-link-delete-btn:hover {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
   }
 
   .vod-link-edit-panel {
@@ -5892,12 +5971,11 @@
       padding: 0.5rem 0.75rem;
     }
 
-    .vod-link-thumb-wrap {
+    .vod-link-thumb-btn {
       inline-size: 5.2rem;
       block-size: 2.95rem;
     }
 
-    .vod-link-channel-filter,
     .vod-link-cut-btn {
       display: none;
     }

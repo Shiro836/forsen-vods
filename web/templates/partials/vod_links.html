@@ -26,87 +26,85 @@
         data-end-ms="{{$link.EndMS}}"
         data-search="{{$link.Title}} {{$link.ChannelName}} {{$link.Tag}}">
       <div class="vod-link-row-main">
-        <button type="button" class="vod-link-trigger" data-link-id="{{$link.ID}}">
-          <span class="vod-link-thumb-wrap">
-            {{- if $link.ThumbnailKey -}}
-            <img class="vod-link-thumb"
-                 src="/media/{{$link.ThumbnailKey}}"
-                 alt=""
-                 width="128"
-                 height="72"
-                 loading="lazy"
-                 decoding="async">
+        <button type="button" class="vod-link-thumb-btn vod-link-trigger" data-link-id="{{$link.ID}}" aria-label="Watch {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">
+          {{- if $link.ThumbnailKey -}}
+          <img class="vod-link-thumb"
+               src="/media/{{$link.ThumbnailKey}}"
+               alt=""
+               width="112"
+               height="63"
+               loading="lazy"
+               decoding="async">
+          {{- else -}}
+          <span class="vod-link-thumb vod-link-thumb-empty" aria-hidden="true">{{if eq $link.Kind "youtube"}}YT{{else}}SEG{{end}}</span>
+          {{- end -}}
+          <span class="vod-link-thumb-badge tabular-nums">
+            {{- if gt $link.YTDurationMS 0 -}}
+              {{formatClockMS $link.WatchedMS}} / {{formatClockMS $link.YTDurationMS}}
             {{- else -}}
-            <span class="vod-link-thumb vod-link-thumb-empty" aria-hidden="true">{{if eq $link.Kind "youtube"}}YT{{else}}SEG{{end}}</span>
+              {{formatClockMS $link.WatchedMS}}
             {{- end -}}
-            <span class="vod-link-thumb-badge tabular-nums">
-              {{- if gt $link.YTDurationMS 0 -}}
-                {{formatClockMS $link.WatchedMS}} / {{formatClockMS $link.YTDurationMS}}
-              {{- else -}}
-                {{formatClockMS $link.WatchedMS}}
-              {{- end -}}
-            </span>
           </span>
+        </button>
 
-          <span class="vod-link-body">
-            <span class="vod-link-title-line">
-              <span class="vod-link-time tabular-nums">{{formatTimeHMS $link.StartMS}}</span>
-              <span class="vod-link-title">{{if $link.Title}}{{$link.Title}}{{else}}Untitled Segment{{end}}</span>
-            </span>
-            <span class="vod-link-sub">
+        <div class="vod-link-body">
+          <button type="button" class="vod-link-title-btn vod-link-trigger" data-link-id="{{$link.ID}}">
+            <span class="vod-link-time tabular-nums">{{formatTimeHMS $link.StartMS}}</span>
+            <span class="vod-link-title">{{if $link.Title}}{{$link.Title}}{{else}}Untitled Segment{{end}}</span>
+          </button>
+
+          <div class="vod-link-bottom">
+            <div class="vod-link-sub">
               {{- if $link.ChannelName -}}
+              <a class="vod-link-channel-inline" href="/links?channel={{$link.ChannelName}}" title="All {{$link.ChannelName}} links">
                 {{- if $link.ChannelAvatarKey -}}
                 <img class="vod-link-avatar" src="/media/{{$link.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">
                 {{- end -}}
-                <span class="vod-link-channel-text">{{$link.ChannelName}}</span>
+                <span>{{$link.ChannelName}}</span>
+              </a>
               {{- else if $link.Tag -}}
-                <span class="vod-link-tag">{{$link.Tag}}</span>
+              <span class="vod-link-tag">{{$link.Tag}}</span>
               {{- else if eq $link.Kind "custom" -}}
-                <span class="vod-link-tag">Custom</span>
+              <span class="vod-link-tag">Custom</span>
               {{- end -}}
               {{- if $link.YTViewCount -}}
                 {{- if or $link.ChannelName $link.Tag (eq $link.Kind "custom") -}}
                 <span aria-hidden="true">&middot;</span>
                 {{- end -}}
-                <span class="tabular-nums">{{formatViews (derefInt64 $link.YTViewCount)}} views</span>
+                <span class="tabular-nums">{{formatViews (derefInt64 $link.YTViewCount)}}</span>
               {{- end -}}
-            </span>
-          </span>
-        </button>
+            </div>
 
-        <div class="vod-link-row-actions">
-          <button type="button"
-                  class="btn btn-sm vod-link-cut-btn"
-                  data-cut-link-id="{{$link.ID}}"
-                  title="Cut clip for this link">Cut</button>
-          {{if $link.ChannelName}}
-          <a class="btn btn-sm vod-link-channel-filter"
-             href="/links?channel={{$link.ChannelName}}"
-             title="All {{$link.ChannelName}} links">Channel</a>
-          {{end}}
-          {{if $link.URL}}
-          <a class="btn btn-sm"
-             href="{{linkExternalURL $link}}"
-             target="_blank"
-             rel="noopener noreferrer"
-             title="{{if eq $link.Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq $link.Kind "youtube"}}YT &#8599;{{else}}Link &#8599;{{end}}</a>
-          {{end}}
-          {{if and $.User $.User.IsMod}}
-          <button type="button"
-                  class="btn btn-sm vod-link-edit-toggle"
-                  data-toggle-edit="edit-panel-{{$link.ID}}"
-                  aria-expanded="false"
-                  title="Edit segment"
-                  aria-label="Edit {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">&#9998;</button>
-          <button type="button"
-                  class="btn btn-danger btn-sm"
-                  title="Delete segment"
-                  aria-label="Delete {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}"
-                  hx-post="/mod/segments/{{$link.ID}}/delete"
-                  hx-target="#vod-link-row-{{$link.ID}}"
-                  hx-swap="outerHTML"
-                  hx-confirm="Delete this link/segment?">&times;</button>
-          {{end}}
+            <div class="vod-link-row-actions">
+              <button type="button"
+                      class="vod-link-action-btn vod-link-cut-btn"
+                      data-cut-link-id="{{$link.ID}}"
+                      title="Cut clip for this link">Cut</button>
+              {{if $link.URL}}
+              <a class="vod-link-action-btn"
+                 href="{{linkExternalURL $link}}"
+                 target="_blank"
+                 rel="noopener noreferrer"
+                 title="{{if eq $link.Kind "youtube"}}Open on YouTube{{else}}Open link{{end}}">{{if eq $link.Kind "youtube"}}YT &#8599;{{else}}Link &#8599;{{end}}</a>
+              {{end}}
+              {{if and $.User $.User.IsMod}}
+              <button type="button"
+                      class="vod-link-action-btn vod-link-edit-toggle"
+                      data-toggle-edit="edit-panel-{{$link.ID}}"
+                      aria-expanded="false"
+                      title="Edit segment"
+                      aria-label="Edit {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}">&#9998;</button>
+              <button type="button"
+                      class="vod-link-action-btn vod-link-delete-btn"
+                      title="Delete segment"
+                      aria-label="Delete {{if $link.Title}}{{$link.Title}}{{else}}segment{{end}}"
+                      hx-post="/mod/segments/{{$link.ID}}/delete"
+                      hx-target="#vod-link-row-{{$link.ID}}"
+                      hx-swap="outerHTML"
+                      hx-confirm="Delete this link/segment?">&times;</button>
+              {{end}}
+            </div>
+          </div>
         </div>
       </div>
 
