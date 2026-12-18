@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -567,6 +568,17 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		currentUserID = user.TwitchID
 	}
+
+	viewState := "other"
+	switch {
+	case archive.Status == db.StatusRecording:
+		viewState = "live"
+	case archive.ActiveCodec == db.CodecAV1:
+		viewState = "av1"
+	case archive.ActiveCodec == db.CodecH264:
+		viewState = "h264"
+	}
+	metrics.VODPageViewsTotal.WithLabelValues(viewState).Inc()
 
 	view := vodViewData{
 		baseViewData: baseViewData{

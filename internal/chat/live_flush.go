@@ -7,11 +7,13 @@ import (
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 // recordMessage appends msg into its 5-minute bucket, triggers rollover sealing when
 // advancing to a new bucket, and enqueues any unseen native Twitch emotes for mirroring.
 func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
+	metrics.ChatLiveMessagesTotal.Inc()
 	chunkIdx := ChunkIndexForOffset(msg.OffsetMS, r.bucketMS)
 
 	var (
@@ -161,6 +163,8 @@ func (r *LiveRecorder) flushRolledOverChunks(ctx context.Context, chunks []rollo
 					"err", err,
 				)
 			}
+		} else {
+			metrics.ChatChunksFlushedTotal.WithLabelValues("live_sealed").Inc()
 		}
 	}
 
@@ -235,6 +239,7 @@ func (r *LiveRecorder) flushActiveTail(ctx context.Context) error {
 			r.mu.Unlock()
 			return err
 		}
+		metrics.ChatChunksFlushedTotal.WithLabelValues("live_tail").Inc()
 	}
 
 	if needManifest {

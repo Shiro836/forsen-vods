@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -490,5 +493,92 @@ func TestVODPageRendersDownloadButtonAndFullVODRangeButton(t *testing.T) {
 	}
 	if strings.Contains(recLive.Body.String(), "/download") {
 		t.Errorf("live recording VOD header should not render download link")
+	}
+}
+
+func promMetricVal(t *testing.T, m prometheus.Metric) float64 {
+	t.Helper()
+	var pb dto.Metric
+	if err := m.Write(&pb); err != nil {
+		t.Fatalf("write metric: %v", err)
+	}
+	if pb.Counter != nil {
+		return pb.Counter.GetValue()
+	}
+	if pb.Gauge != nil {
+		return pb.Gauge.GetValue()
+	}
+	t.Fatalf("unexpected metric type: %s", pb.String())
+	return 0
+}
+
+func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
+	srv, fdb, _, av1ID, _, _ := setupVODDownloadFixtures(t)
+	clipID := uuid.MustParse("550e8400-e29b-41d4-a716-446655440099")
+	if fdb.clips == nil {
+		fdb.clips = make(map[uuid.UUID]*db.Clip)
+	}
+	fdb.clips[clipID] = &db.Clip{
+		ID:            clipID,
+		ArchiveID:     av1ID,
+		StartMS:       0,
+		EndMS:         8000,
+		Format:        db.ClipModeH264,
+		Status:        db.ClipReady,
+		FilePath:      "archives/" + av1ID.String() + "/clips/" + clipID.String() + ".mp4",
+		FileSizeBytes: 123456,
+	}
+
+	beforeSeg := promMetricVal(t, metrics.MediaRequestsTotal.WithLabelValues("segment", "av1", "cached"))
+	beforeDLCount := promMetricVal(t, metrics.VODDownloadsTotal.WithLabelValues("av1", "full", "completed"))
+	beforeDLBytes := promMetricVal(t, metrics.VODDownloadBytesTotal.WithLabelValues("av1"))
+	beforeClipDL := promMetricVal(t, metrics.ClipDownloadsTotal.WithLabelValues("h264"))
+	beforeClipBytes := promMetricVal(t, metrics.ClipDownloadBytesTotal.WithLabelValues("h264"))
+	beforeViews := promMetricVal(t, metrics.VODPageViewsTotal.WithLabelValues("av1"))
+
+	// 1. Watch page view
+	recView := httptest.NewRecorder()
+	srv.ServeHTTP(recView, httptest.NewRequest(http.MethodGet, "/vod/"+av1ID.String(), nil))
+	if recView.Code != http.StatusOK {
+		t.Fatalf("GET /vod status = %d, want 200", recView.Code)
+	}
+	if got := promMetricVal(t, metrics.VODPageViewsTotal.WithLabelValues("av1")); got != beforeViews+1 {
+		t.Errorf("VODPageViewsTotal(av1) = %v, want %v", got, beforeViews+1)
+	}
+
+	// 2. Watched AV1 segment via /media/*
+	recSeg := httptest.NewRecorder()
+	srv.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet, "/media/archives/"+av1ID.String()+"/av1/seg_000000.m4s", nil))
+	if recSeg.Code != http.StatusOK {
+		t.Fatalf("GET /media segment status = %d, want 200", recSeg.Code)
+	}
+	if got := promMetricVal(t, metrics.MediaRequestsTotal.WithLabelValues("segment", "av1", "cached")); got != beforeSeg+1 {
+		t.Errorf("MediaRequestsTotal(segment,av1,cached) = %v, want %v", got, beforeSeg+1)
+	}
+
+	// 3. Full VOD download streams 50 bytes
+	recDL := httptest.NewRecorder()
+	srv.ServeHTTP(recDL, httptest.NewRequest(http.MethodGet, "/vod/"+av1ID.String()+"/download", nil))
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("GET /vod/{id}/download status = %d, want 200", recDL.Code)
+	}
+	if got := promMetricVal(t, metrics.VODDownloadsTotal.WithLabelValues("av1", "full", "completed")); got != beforeDLCount+1 {
+		t.Errorf("VODDownloadsTotal(av1,full,completed) = %v, want %v", got, beforeDLCount+1)
+	}
+	if got := promMetricVal(t, metrics.VODDownloadBytesTotal.WithLabelValues("av1")); got != beforeDLBytes+50 {
+		t.Errorf("VODDownloadBytesTotal(av1) = %v, want %v", got, beforeDLBytes+50)
+	}
+
+	// 4. Clip download redirect records count and stored byte size
+	recClip := httptest.NewRecorder()
+	srv.ServeHTTP(recClip, httptest.NewRequest(http.MethodGet, "/clips/"+clipID.String()+"/download", nil))
+	if recClip.Code != http.StatusOK {
+		t.Fatalf("GET /clips/{id}/download status = %d, want 200", recClip.Code)
+	}
+	if got := promMetricVal(t, metrics.ClipDownloadsTotal.WithLabelValues("h264")); got != beforeClipDL+1 {
+		t.Errorf("ClipDownloadsTotal(h264) = %v, want %v", got, beforeClipDL+1)
+	}
+	if got := promMetricVal(t, metrics.ClipDownloadBytesTotal.WithLabelValues("h264")); got != beforeClipBytes+123456 {
+		t.Errorf("ClipDownloadBytesTotal(h264) = %v, want %v", got, beforeClipBytes+123456)
 	}
 }

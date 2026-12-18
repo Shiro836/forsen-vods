@@ -21,6 +21,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -407,6 +408,13 @@ func (b *BundleImporter) ImportAV1Bundle(ctx context.Context, archiveID uuid.UUI
 	var srcBytes int64
 	if meta != nil {
 		srcBytes = meta.SourceSizeBytes
+	}
+	metrics.TranscodeDurationSeconds.WithLabelValues("remote_import").Observe(time.Since(start).Seconds())
+	if srcBytes > 0 {
+		metrics.TranscodeBytesTotal.WithLabelValues("input_h264").Add(float64(srcBytes))
+	}
+	if archivedBytes > 0 {
+		metrics.TranscodeBytesTotal.WithLabelValues("output_av1").Add(float64(archivedBytes))
 	}
 	b.logger.Info("imported and promoted remote AV1 bundle",
 		"archive_id", archiveID,

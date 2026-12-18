@@ -14,6 +14,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -451,9 +452,12 @@ func (m *Manager) downloadVODSegmentsToMinIO(
 				}
 
 				segCtx, cancelSeg := context.WithTimeout(workCtx, backfillSegmentTimeout)
+				dlStart := time.Now()
 				data, err := downloadSegmentWithRetry(segCtx, m.httpClient, job.url, maxSegmentBytes, segmentDownloadAttempts)
+				metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("backfill").Observe(time.Since(dlStart).Seconds())
 				if err != nil {
 					cancelSeg()
+					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "download_error").Inc()
 					recordErr(fmt.Errorf("segment %d (%s): %w", job.index, job.url, err))
 					return
 				}
@@ -461,10 +465,13 @@ func (m *Manager) downloadVODSegmentsToMinIO(
 				key := h264SegmentKey(archiveID, job.index)
 				if err := putBytesWithRetry(segCtx, m.store, key, data, "video/mp2t"); err != nil {
 					cancelSeg()
+					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "upload_error").Inc()
 					recordErr(fmt.Errorf("upload segment %d (%s): %w", job.index, key, err))
 					return
 				}
 				cancelSeg()
+				metrics.IngestSegmentsTotal.WithLabelValues("backfill", "ok").Inc()
+				metrics.IngestBytesTotal.WithLabelValues("backfill").Add(float64(len(data)))
 
 				segBytes[job.index] = int64(len(data))
 				done := int(doneCnt.Add(1))

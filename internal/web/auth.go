@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -303,6 +305,7 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 
 	accessToken, err := s.exchangeTwitchAuthCode(r.Context(), code)
 	if err != nil {
+		metrics.AuthEventsTotal.WithLabelValues("login_failed").Inc()
 		s.logger.Error("twitch oauth token exchange failed", "error", err)
 		http.Error(w, "Failed to complete Twitch sign-in", http.StatusBadGateway)
 		return
@@ -310,6 +313,7 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 
 	user, err := s.fetchTwitchIdentity(r.Context(), accessToken)
 	if err != nil {
+		metrics.AuthEventsTotal.WithLabelValues("login_failed").Inc()
 		s.logger.Error("twitch oauth user fetch failed", "error", err)
 		http.Error(w, "Failed to fetch Twitch user profile", http.StatusBadGateway)
 		return
@@ -352,6 +356,7 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 
+	metrics.AuthEventsTotal.WithLabelValues("login_success").Inc()
 	s.logger.Info("twitch user signed in",
 		"twitch_id", user.TwitchID,
 		"login", user.Login,
@@ -374,6 +379,7 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	metrics.AuthEventsTotal.WithLabelValues("logout").Inc()
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",

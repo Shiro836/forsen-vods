@@ -227,6 +227,7 @@ func normalizePattern(pattern string) string {
 type responseWriter struct {
 	http.ResponseWriter
 	status      int
+	bytes       int64
 	wroteHeader bool
 }
 
@@ -243,7 +244,9 @@ func (rw *responseWriter) Write(p []byte) (int, error) {
 		rw.status = http.StatusOK
 		rw.wroteHeader = true
 	}
-	return rw.ResponseWriter.Write(p)
+	n, err := rw.ResponseWriter.Write(p)
+	rw.bytes += int64(n)
+	return n, err
 }
 
 func (rw *responseWriter) Flush() {
@@ -276,7 +279,10 @@ func Middleware(next http.Handler) http.Handler {
 			route = NormalizeRoute(r.URL.Path)
 		}
 		HTTPRequestsTotal.WithLabelValues(r.Method, route, strconv.Itoa(rw.status)).Inc()
-		if route != "/sse" {
+		if rw.bytes > 0 {
+			HTTPResponseBytesTotal.WithLabelValues(route).Add(float64(rw.bytes))
+		}
+		if route != "/sse" && route != "/vod/{id}/download" && route != "/api/internal/archives/{id}/av1-bundle" {
 			HTTPRequestDuration.WithLabelValues(r.Method, route).Observe(time.Since(start).Seconds())
 		}
 	})
@@ -289,6 +295,17 @@ func UpdateSnapshot(stats *db.PublicStats, freeGiB float64, freeOK bool, liveRec
 		ArchivesTotal.WithLabelValues("ready").Set(float64(stats.ReadyArchives))
 		ArchivesTotal.WithLabelValues("av1").Set(float64(stats.AV1Archives))
 
+		ArchivesByStatus.WithLabelValues("recording").Set(float64(stats.RecordingArchives))
+		ArchivesByStatus.WithLabelValues("recorded").Set(float64(stats.RecordedArchives))
+		ArchivesByStatus.WithLabelValues("transcoding").Set(float64(stats.TranscodingArchives))
+		ArchivesByStatus.WithLabelValues("ready").Set(float64(stats.ReadyArchives))
+		ArchivesByStatus.WithLabelValues("failed").Set(float64(stats.FailedArchives))
+
+		ArchivesFeatureCount.WithLabelValues("h264_retained").Set(float64(stats.H264RetainedArchives))
+		ArchivesFeatureCount.WithLabelValues("links_warning").Set(float64(stats.LinksWarningArchives))
+		ArchivesFeatureCount.WithLabelValues("chat_archived").Set(float64(stats.ChatArchivedCount))
+		ArchivesFeatureCount.WithLabelValues("sprites_ready").Set(float64(stats.SpritesReadyCount))
+
 		ArchiveDurationSecondsTotal.Set(float64(stats.TotalDurationMS) / 1000.0)
 
 		ArchiveBytesTotal.WithLabelValues("h264_source").Set(float64(stats.TotalSourceBytes))
@@ -296,15 +313,30 @@ func UpdateSnapshot(stats *db.PublicStats, freeGiB float64, freeOK bool, liveRec
 
 		LinksTotal.WithLabelValues("youtube").Set(float64(stats.YouTubeLinks))
 		LinksTotal.WithLabelValues("custom").Set(float64(stats.CustomSegments))
+		LinksBySource.WithLabelValues("auto").Set(float64(stats.AutoLinks))
+		LinksBySource.WithLabelValues("manual").Set(float64(stats.ManualLinks))
+		LinksWatchedSecondsTotal.Set(float64(stats.TotalLinksWatchedMS) / 1000.0)
 
 		ClipsTotal.WithLabelValues("total").Set(float64(stats.TotalClips))
 		ClipsTotal.WithLabelValues("ready").Set(float64(stats.ReadyClips))
+		ClipsTotal.WithLabelValues("queued").Set(float64(stats.QueuedClips))
+		ClipsTotal.WithLabelValues("running").Set(float64(stats.RunningClips))
+		ClipsTotal.WithLabelValues("failed").Set(float64(stats.FailedClips))
+
+		ClipsByFormat.WithLabelValues("copy").Set(float64(stats.ClipsCopyCount))
+		ClipsByFormat.WithLabelValues("h264").Set(float64(stats.ClipsH264Count))
+		ClipsReadyBytes.Set(float64(stats.ReadyClipsBytes))
+		ClipsReadyDurationSeconds.Set(float64(stats.ReadyClipsDurationMS) / 1000.0)
 
 		JobsByStatus.WithLabelValues("running").Set(float64(stats.JobsRunning))
 		JobsByStatus.WithLabelValues("pending").Set(float64(stats.JobsPending))
 		JobsByStatus.WithLabelValues("blocked").Set(float64(stats.JobsBlocked))
 		JobsByStatus.WithLabelValues("failed").Set(float64(stats.JobsFailed))
 		JobsByStatus.WithLabelValues("completed").Set(float64(stats.JobsCompleted))
+		JobsByStatus.WithLabelValues("cancelled").Set(float64(stats.JobsCancelled))
+
+		UsersTotal.Set(float64(stats.TotalUsers))
+		EmoteAssetsTotal.Set(float64(stats.EmoteAssetsTotal))
 	}
 
 	if freeOK {

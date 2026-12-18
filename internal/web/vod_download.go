@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -48,6 +49,9 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		case s.fullVODSem <- struct{}{}:
 			defer func() { <-s.fullVODSem }()
 		default:
+			if r.Method == http.MethodGet {
+				metrics.VODDownloadsTotal.WithLabelValues("unknown", "full", "rejected_concurrency").Inc()
+			}
 			w.Header().Set("Retry-After", "10")
 			http.Error(w, "Too many concurrent VOD downloads; please try again shortly.", http.StatusTooManyRequests)
 			return
@@ -218,16 +222,41 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(statusCode)
 
+	codecLabel := strings.ToLower(strings.TrimSpace(codec))
+	if codecLabel != db.CodecAV1 && codecLabel != db.CodecH264 {
+		codecLabel = "unknown"
+	}
+	rangeLabel := "full"
+	if statusCode == http.StatusPartialContent {
+		rangeLabel = "partial"
+	}
+
+	dlStart := time.Now()
+	metrics.VODDownloadsActive.Inc()
+	dlResult := "completed"
+	defer func() {
+		metrics.VODDownloadsActive.Dec()
+		metrics.VODDownloadsTotal.WithLabelValues(codecLabel, rangeLabel, dlResult).Inc()
+		metrics.VODDownloadDurationSeconds.WithLabelValues(codecLabel, rangeLabel).Observe(time.Since(dlStart).Seconds())
+	}()
+
 	buf := make([]byte, fullVODCopyBufSize)
 	if !knownTotalSize {
 		for _, part := range parts {
 			if ctx.Err() != nil {
+				dlResult = "aborted"
 				return
 			}
-			if err := s.streamVODDownloadPart(ctx, w, part.Key, 0, -1, buf); err != nil {
+			written, err := s.streamVODDownloadPart(ctx, w, part.Key, 0, -1, buf)
+			if written > 0 {
+				metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
+			}
+			if err != nil {
 				if ctx.Err() != nil {
+					dlResult = "aborted"
 					return
 				}
+				dlResult = "error"
 				s.logger.Warn("full VOD download stream aborted", "archive_id", archiveID, "key", part.Key, "error", err)
 				return
 			}
@@ -240,6 +269,7 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 	})
 	for i := startIdx; i < len(parts); i++ {
 		if ctx.Err() != nil {
+			dlResult = "aborted"
 			return
 		}
 		part := parts[i]
@@ -252,10 +282,16 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		if toWrite <= 0 {
 			continue
 		}
-		if err := s.streamVODDownloadPart(ctx, w, part.Key, partStartOffset, toWrite, buf); err != nil {
+		written, err := s.streamVODDownloadPart(ctx, w, part.Key, partStartOffset, toWrite, buf)
+		if written > 0 {
+			metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
+		}
+		if err != nil {
 			if ctx.Err() != nil {
+				dlResult = "aborted"
 				return
 			}
+			dlResult = "error"
 			s.logger.Warn("full VOD download stream aborted", "archive_id", archiveID, "key", part.Key, "error", err)
 			return
 		}
@@ -269,32 +305,31 @@ func (s *Server) streamVODDownloadPart(
 	skipBytes int64,
 	limitBytes int64,
 	buf []byte,
-) error {
+) (int64, error) {
 	rc, _, err := s.store.GetStream(ctx, key)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rc.Close()
 
 	if skipBytes > 0 {
 		if _, err := io.CopyN(io.Discard, rc, skipBytes); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	if limitBytes >= 0 {
 		n, err := io.CopyBuffer(w, io.LimitReader(rc, limitBytes), buf)
 		if err != nil {
-			return err
+			return n, err
 		}
 		if n < limitBytes {
-			return fmt.Errorf("short read on %q: wrote %d of %d bytes: %w", key, n, limitBytes, io.ErrUnexpectedEOF)
+			return n, fmt.Errorf("short read on %q: wrote %d of %d bytes: %w", key, n, limitBytes, io.ErrUnexpectedEOF)
 		}
-		return nil
+		return n, nil
 	}
 
-	_, err = io.CopyBuffer(w, rc, buf)
-	return err
+	return io.CopyBuffer(w, rc, buf)
 }
 
 // parseSingleByteRange parses an RFC 9110 single byte-range header value

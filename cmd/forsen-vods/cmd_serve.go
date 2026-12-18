@@ -340,10 +340,19 @@ func runServe(args []string) error {
 	})
 	startWorker("reaper", reaper.Run)
 	startWorker("metrics", func(ctx context.Context) error {
+		metrics.RegisterDBPoolCollector(store.Pool())
+		freeGiB := func() (float64, error) {
+			freeBytes, totalBytes, err := quota.SpaceBytes()
+			if err != nil {
+				return 0, err
+			}
+			metrics.TmpfsTotalBytes.Set(float64(totalBytes))
+			return float64(freeBytes) / float64(1<<30), nil
+		}
 		metrics.StartSnapshotCollector(
 			ctx,
 			store.GetPublicStats,
-			quota.FreeGiB,
+			freeGiB,
 			func() (bool, int, int64) {
 				snap := ingestMgr.LiveSnapshot()
 				recording := snap.State == ingest.StateRecording || snap.State == ingest.StateGracePeriod

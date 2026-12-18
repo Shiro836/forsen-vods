@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -44,6 +45,7 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 		inGrace = true
 		graceStartedAt = time.Now()
 		r.setState(StateGracePeriod)
+		metrics.LiveEventsTotal.WithLabelValues("grace_entered").Inc()
 		r.logger.Warn("entering streamer disconnect grace period",
 			"archive_id", r.archive.ID,
 			"reason", reason,
@@ -89,6 +91,7 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 				inGrace = false
 				lastNewSegmentAt = time.Now()
 				r.setState(StateRecording)
+				metrics.LiveEventsTotal.WithLabelValues("grace_resumed").Inc()
 				r.logger.Info("stream resumed within disconnect grace period",
 					"archive_id", r.archive.ID,
 					"downtime", time.Since(graceStartedAt).Round(time.Second),
@@ -116,6 +119,7 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 					break
 				}
 				if errors.Is(err, twitch.ErrAdFreeAssertionFailed) {
+					metrics.LiveEventsTotal.WithLabelValues("ad_warning").Inc()
 					r.flagAdWarning(ctx)
 					r.mediaPlaylistURL = ""
 					r.logger.Error("REFUSING CAPTURE: proactive Turbo token refresh failed ad-free assertion",
@@ -131,6 +135,7 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 					}
 					continue
 				}
+				metrics.LiveEventsTotal.WithLabelValues("token_refresh_error").Inc()
 				var statusErr *httpStatusError
 				if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusGone) {
 					enterGrace(fmt.Sprintf("usher returned HTTP %d during token refresh", statusErr.StatusCode))
@@ -150,6 +155,8 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 					}
 					continue
 				}
+			} else {
+				metrics.LiveEventsTotal.WithLabelValues("token_refresh_ok").Inc()
 			}
 		}
 
@@ -211,6 +218,7 @@ func (r *LiveRecorder) Run(ctx context.Context) (LiveRunResult, error) {
 		}
 
 		if fetchErr != nil {
+			metrics.LiveEventsTotal.WithLabelValues("playlist_poll_error").Inc()
 			r.logger.Warn("media playlist poll failed",
 				"archive_id", r.archive.ID,
 				"status", statusCode,
@@ -359,6 +367,8 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 			break
 		}
 		if seg.IsAd {
+			metrics.IngestSegmentsTotal.WithLabelValues("live", "ad_refused").Inc()
+			metrics.LiveEventsTotal.WithLabelValues("ad_warning").Inc()
 			r.flagAdWarning(ctx)
 			r.logger.Error("REFUSING AD SEGMENT in live HLS playlist",
 				"archive_id", r.archive.ID,
@@ -376,9 +386,12 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 
 		// Allow this single in-flight segment up to 10s to finish if daemon SIGTERM arrives mid-transfer.
 		segCtx, cancelSeg := inFlightSegmentContext(ctx, segmentTransferTimeout, gracefulShutdownTimeout)
+		dlStart := time.Now()
 		data, err := downloadSegmentWithRetry(segCtx, r.httpClient, seg.URL, maxSegmentBytes, segmentDownloadAttempts)
+		metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("live").Observe(time.Since(dlStart).Seconds())
 		if err != nil {
 			cancelSeg()
+			metrics.IngestSegmentsTotal.WithLabelValues("live", "download_error").Inc()
 			r.logger.Warn("failed to download live segment",
 				"archive_id", r.archive.ID,
 				"source_seq", seg.Seq,
@@ -401,6 +414,7 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 		segKey := h264SegmentKey(r.archive.ID, seq)
 		if err := r.uploadSegmentWithRetry(segCtx, segKey, data); err != nil {
 			cancelSeg()
+			metrics.IngestSegmentsTotal.WithLabelValues("live", "upload_error").Inc()
 			r.logger.Error("failed to upload live segment to MinIO",
 				"archive_id", r.archive.ID,
 				"seq", seq,
@@ -413,6 +427,8 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 			continue
 		}
 		cancelSeg()
+		metrics.IngestSegmentsTotal.WithLabelValues("live", "ok").Inc()
+		metrics.IngestBytesTotal.WithLabelValues("live").Add(float64(len(data)))
 
 		// Commit segment metadata and advance authoritative OffsetClock ONLY after MinIO commit succeeds.
 		r.deduper.MarkSeen(seg)
@@ -423,6 +439,9 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 		}
 		startMS := r.segIdx.TotalDurationMS
 		discontinuity := seg.Discontinuity || r.forceNextDiscontinuity
+		if discontinuity {
+			metrics.LiveEventsTotal.WithLabelValues("discontinuity").Inc()
+		}
 		r.forceNextDiscontinuity = false
 
 		pdtStr := ""

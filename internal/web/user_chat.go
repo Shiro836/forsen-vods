@@ -18,6 +18,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -82,11 +83,13 @@ func (c *userChatIndexCache) Get(ctx context.Context, archiveID uuid.UUID, versi
 			c.ll.MoveToFront(elem)
 			idx := entry.index
 			c.mu.Unlock()
+			metrics.UserChatCacheTotal.WithLabelValues("hit").Inc()
 			return idx, true, nil
 		}
 		if time.Since(entry.notFoundAt) < userIndexNotFoundTTL {
 			c.ll.MoveToFront(elem)
 			c.mu.Unlock()
+			metrics.UserChatCacheTotal.WithLabelValues("negative_hit").Inc()
 			return nil, false, nil
 		}
 		c.ll.Remove(elem)
@@ -95,6 +98,7 @@ func (c *userChatIndexCache) Get(ctx context.Context, archiveID uuid.UUID, versi
 
 	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
+		metrics.UserChatCacheTotal.WithLabelValues("singleflight").Inc()
 		select {
 		case <-call.done:
 			return call.index, call.found, call.err
@@ -108,6 +112,11 @@ func (c *userChatIndexCache) Get(ctx context.Context, archiveID uuid.UUID, versi
 	c.mu.Unlock()
 
 	idx, found, err := c.fetch(ctx, archiveID)
+	if err != nil {
+		metrics.UserChatCacheTotal.WithLabelValues("error").Inc()
+	} else {
+		metrics.UserChatCacheTotal.WithLabelValues("miss").Inc()
+	}
 
 	c.mu.Lock()
 	delete(c.inflight, key)
@@ -134,6 +143,7 @@ func (c *userChatIndexCache) Get(ctx context.Context, archiveID uuid.UUID, versi
 				c.ll.Remove(back)
 			}
 		}
+		metrics.UserChatCacheEntries.Set(float64(c.ll.Len()))
 	}
 	call.index = idx
 	call.found = found

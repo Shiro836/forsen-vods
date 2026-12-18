@@ -14,6 +14,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 var (
@@ -143,18 +144,23 @@ func (s *Server) isMutableMediaKey(ctx context.Context, key string) (mutable boo
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	if hasRawTraversal(r) {
+		metrics.MediaRejectedTotal.WithLabelValues("traversal").Inc()
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
 
 	key, err := ValidateMediaKey(r.PathValue("key"))
 	if err != nil {
+		metrics.MediaRejectedTotal.WithLabelValues("invalid_key").Inc()
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
 
 	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
-	s.serveMinIOObject(w, r, key, mutable, cacheControl, "")
+	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, ""); ok {
+		kind, codec := metrics.ClassifyMediaKey(key)
+		metrics.MediaRequestsTotal.WithLabelValues(kind, codec, cacheMode).Inc()
+	}
 }
 
 func (s *Server) handleVODChatChunk(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +178,9 @@ func (s *Server) handleVODChatChunk(w http.ResponseWriter, r *http.Request) {
 
 	key := fmt.Sprintf("archives/%s/chat/chunk_%04d.json.gz", archiveID.String(), chunkIdx)
 	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
-	s.serveMinIOObject(w, r, key, mutable, cacheControl, "")
+	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, ""); ok {
+		metrics.MediaRequestsTotal.WithLabelValues("chat_chunk", "none", cacheMode).Inc()
+	}
 }
 
 func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +230,16 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Bypass /_minio_cache/ so large clip downloads do not evict hot HLS segments from Nginx tmpfs RAM cache.
-	s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename)
+	if _, ok := s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename); ok {
+		format := clip.Format
+		if format == "" {
+			format = "unknown"
+		}
+		metrics.ClipDownloadsTotal.WithLabelValues(format).Inc()
+		if clip.FileSizeBytes > 0 {
+			metrics.ClipDownloadBytesTotal.WithLabelValues(format).Add(float64(clip.FileSizeBytes))
+		}
+	}
 }
 
 func (s *Server) serveMinIOObject(
@@ -232,10 +249,10 @@ func (s *Server) serveMinIOObject(
 	mutable bool,
 	cacheControl string,
 	downloadFilename string,
-) {
+) (cacheMode string, served bool) {
 	if s.store == nil {
 		http.Error(w, "Object storage unavailable", http.StatusServiceUnavailable)
-		return
+		return "", false
 	}
 
 	cachePrefix := strings.TrimRight(strings.TrimSpace(s.cfg.NginxAccelCachePrefix), "/")
@@ -243,15 +260,18 @@ func (s *Server) serveMinIOObject(
 
 	if cachePrefix != "" {
 		prefix := cachePrefix
+		cacheMode = "cached"
 		if mutable && noCachePrefix != "" {
 			prefix = noCachePrefix
+			cacheMode = "nocache"
 		}
 
 		presignedURI, err := s.store.PresignGetURI(r.Context(), key, s.cfg.MediaPresignTTL(), downloadFilename)
 		if err != nil {
+			metrics.MediaRejectedTotal.WithLabelValues("presign_error").Inc()
 			s.logger.Error("presign media object failed", "key", key, "error", err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
+			return "", false
 		}
 		if !strings.HasPrefix(presignedURI, "/") {
 			presignedURI = "/" + presignedURI
@@ -265,21 +285,21 @@ func (s *Server) serveMinIOObject(
 		}
 		w.Header().Set("X-Accel-Redirect", prefix+presignedURI)
 		w.WriteHeader(http.StatusOK)
-		return
+		return cacheMode, true
 	}
 
 	// Explicit development direct proxy mode only (never silent fallback in production).
 	if !strings.EqualFold(s.cfg.AppEnv, "development") {
 		s.logger.Error("NGINX_ACCEL_CACHE_PREFIX is empty outside development mode", "app_env", s.cfg.AppEnv)
 		http.Error(w, "Media proxy misconfigured", http.StatusInternalServerError)
-		return
+		return "", false
 	}
 
 	rc, info, err := s.store.GetStream(r.Context(), key)
 	if err != nil {
 		s.logger.Debug("dev media proxy object fetch failed", "key", key, "error", err)
 		http.Error(w, "Not Found", http.StatusNotFound)
-		return
+		return "", false
 	}
 	defer rc.Close()
 
@@ -303,6 +323,7 @@ func (s *Server) serveMinIOObject(
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
+	return "direct", true
 }
 
 func sanitizeHeaderFilename(name string) string {

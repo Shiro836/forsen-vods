@@ -21,6 +21,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -239,6 +240,9 @@ func (e *Extractor) ExtractArchiveLinks(
 	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, outcome.Links); err != nil {
 		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
 		return nil, fmt.Errorf("links: persist auto links for archive %s: %w", archiveID, err)
+	}
+	if len(outcome.Links) > 0 {
+		metrics.LinksExtractedTotal.WithLabelValues("offline").Add(float64(len(outcome.Links)))
 	}
 
 	scanStatus := db.LinksScanOK

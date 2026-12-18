@@ -11,6 +11,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
 
@@ -41,10 +42,12 @@ func (s *Server) handleUploadAV1Bundle(w http.ResponseWriter, r *http.Request) {
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	scheme, token, ok := strings.Cut(authHeader, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(token) == "" {
+		metrics.RemoteBundleUploadsTotal.WithLabelValues("rejected_auth").Inc()
 		http.Error(w, "missing bearer token", http.StatusUnauthorized)
 		return
 	}
 	if err := transcode.VerifyBundleToken(s.cfg.SessionSecret, token, archiveID, time.Now()); err != nil {
+		metrics.RemoteBundleUploadsTotal.WithLabelValues("rejected_auth").Inc()
 		http.Error(w, "invalid or expired token", http.StatusUnauthorized)
 		return
 	}
@@ -55,6 +58,7 @@ func (s *Server) handleUploadAV1Bundle(w http.ResponseWriter, r *http.Request) {
 	case s.bundleUploadSem <- struct{}{}:
 		defer func() { <-s.bundleUploadSem }()
 	default:
+		metrics.RemoteBundleUploadsTotal.WithLabelValues("rejected_concurrency").Inc()
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, "too many concurrent bundle uploads; retry shortly", http.StatusServiceUnavailable)
 		return
@@ -65,18 +69,27 @@ func (s *Server) handleUploadAV1Bundle(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(remoteBundleReadWindow))
 	r.Body = http.MaxBytesReader(w, r.Body, maxRemoteBundleBytes)
 
+	uploadStart := time.Now()
 	res, err := s.bundleImporter.ImportAV1Bundle(r.Context(), archiveID, r.Body)
 	if err != nil {
 		s.logger.Error("remote AV1 bundle import failed", "archive_id", archiveID, "err", err)
 		switch {
 		case errors.Is(err, db.ErrNotFound):
+			metrics.RemoteBundleUploadsTotal.WithLabelValues("invalid").Inc()
 			http.Error(w, "archive not found", http.StatusNotFound)
 		case errors.Is(err, transcode.ErrInvalidPack):
+			metrics.RemoteBundleUploadsTotal.WithLabelValues("invalid").Inc()
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		default:
+			metrics.RemoteBundleUploadsTotal.WithLabelValues("error").Inc()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return
+	}
+	metrics.RemoteBundleUploadsTotal.WithLabelValues("ok").Inc()
+	metrics.RemoteBundleUploadDurationSeconds.Observe(time.Since(uploadStart).Seconds())
+	if res != nil && res.ArchivedBytes > 0 {
+		metrics.RemoteBundleBytesTotal.Add(float64(res.ArchivedBytes))
 	}
 
 	if s.eventBus != nil {

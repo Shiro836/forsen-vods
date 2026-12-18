@@ -15,6 +15,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -150,6 +151,7 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 	w.running.Add(1)
 	defer w.running.Add(-1)
 
+	spritesStart := time.Now()
 	var lastTotal atomic.Int64
 	vttKey, err := w.GenerateSpritesWithProgress(ctx, archive, segIdx, func(done, total int, msg string) {
 		if total > 0 {
@@ -167,6 +169,7 @@ func (w *Worker) RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error {
 		}
 		return classifyTranscodeError(err)
 	}
+	metrics.TranscodeDurationSeconds.WithLabelValues("sprites").Observe(time.Since(spritesStart).Seconds())
 
 	totalSheets := max(1, int(lastTotal.Load()))
 	reportHB(totalSheets, totalSheets, 100, "Hover sprites ready")

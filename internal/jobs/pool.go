@@ -342,6 +342,7 @@ func (p *Pool) runReaper(ctx context.Context) {
 				continue
 			}
 			if reaped > 0 {
+				metrics.JobsReapedStaleTotal.Add(float64(reaped))
 				p.logger.Info("jobs: reaped stale running jobs", "count", reaped)
 				p.Notify()
 			}
@@ -403,6 +404,11 @@ func (p *Pool) waitForSignal(ctx context.Context, wake <-chan struct{}, timer *t
 
 func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 	start := time.Now()
+	if !job.ScheduledAt.IsZero() {
+		if waitSec := start.Sub(job.ScheduledAt).Seconds(); waitSec >= 0 {
+			metrics.JobQueueWaitSeconds.WithLabelValues(job.JobType).Observe(waitSec)
+		}
+	}
 	recordFinished := func(result string) {
 		metrics.JobDurationSeconds.WithLabelValues(job.JobType).Observe(time.Since(start).Seconds())
 		metrics.JobsCompletedTotal.WithLabelValues(job.JobType, result).Inc()
@@ -631,6 +637,7 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 			}
 			return
 		}
+		metrics.JobsRetriedTotal.WithLabelValues(job.JobType).Inc()
 		errClass := ErrClassTransient
 		job.Status = StatusPending
 		job.ScheduledAt = retryAt

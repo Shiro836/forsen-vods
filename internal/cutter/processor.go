@@ -18,6 +18,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -117,7 +118,16 @@ func (s *Service) processClipJob(ctx context.Context, job *jobs.Job) error {
 	s.publishClipStatus(clip, db.ClipRunning, "")
 
 	s.running.Add(1)
-	defer s.running.Add(-1)
+	metrics.ClipsRunning.Inc()
+	defer func() {
+		s.running.Add(-1)
+		metrics.ClipsRunning.Dec()
+	}()
+
+	formatLabel := clip.Format
+	if formatLabel != db.ClipModeCopy && formatLabel != db.ClipModeH264 {
+		formatLabel = "unknown"
+	}
 
 	start := time.Now()
 	s.logger.Info("processing clip job",
@@ -133,6 +143,7 @@ func (s *Service) processClipJob(ctx context.Context, job *jobs.Job) error {
 		// On clean context cancellation (daemon shutdown / unclaim), avoid permanently failing
 		// the clip row so it can resume cleanly after restart.
 		if errors.Is(ctx.Err(), context.Canceled) {
+			metrics.ClipsCutTotal.WithLabelValues(formatLabel, "cancelled").Inc()
 			s.logger.Warn("clip job interrupted by cancellation",
 				"job_id", job.ID,
 				"clip_id", clip.ID,
@@ -159,6 +170,8 @@ func (s *Service) processClipJob(ctx context.Context, job *jobs.Job) error {
 		)
 
 		if !willRetry {
+			metrics.ClipsCutTotal.WithLabelValues(formatLabel, "failed").Inc()
+			metrics.ClipCutDurationSeconds.WithLabelValues(formatLabel).Observe(time.Since(start).Seconds())
 			errMsg := mediautil.TruncateError(err.Error(), maxErrorMessageLen)
 			failCtx, failCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer failCancel()
@@ -170,13 +183,16 @@ func (s *Service) processClipJob(ctx context.Context, job *jobs.Job) error {
 		return err
 	}
 
+	elapsed := time.Since(start)
+	metrics.ClipsCutTotal.WithLabelValues(formatLabel, "completed").Inc()
+	metrics.ClipCutDurationSeconds.WithLabelValues(formatLabel).Observe(elapsed.Seconds())
 	s.publishClipStatus(clip, db.ClipReady, "")
 	s.logger.Info("clip job completed",
 		"job_id", job.ID,
 		"clip_id", clip.ID,
 		"archive_id", clip.ArchiveID,
 		"format", clip.Format,
-		"elapsed", time.Since(start).Round(time.Millisecond),
+		"elapsed", elapsed.Round(time.Millisecond),
 	)
 	return nil
 }
@@ -299,6 +315,7 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 					s.compensatingDeleteClip(clip.ID, clipKey, "CompleteClip")
 					return fmt.Errorf("cutter: mark clip %s complete: %w", clip.ID, err)
 				}
+				recordClipOutputMetrics(clip.Format, durSec, uploadedSize)
 				return nil
 			}
 		}
@@ -387,8 +404,21 @@ func (s *Service) processClip(ctx context.Context, clip *db.Clip) error {
 		s.compensatingDeleteClip(clip.ID, clipKey, "CompleteClip")
 		return fmt.Errorf("cutter: mark clip %s complete: %w", clip.ID, err)
 	}
+	recordClipOutputMetrics(clip.Format, durSec, uploadedSize)
 
 	return nil
+}
+
+func recordClipOutputMetrics(format string, durSec float64, sizeBytes int64) {
+	if format != db.ClipModeCopy && format != db.ClipModeH264 {
+		format = "unknown"
+	}
+	if durSec > 0 {
+		metrics.ClipOutputDurationSeconds.WithLabelValues(format).Observe(durSec)
+	}
+	if sizeBytes > 0 {
+		metrics.ClipOutputBytesTotal.WithLabelValues(format).Add(float64(sizeBytes))
+	}
 }
 
 // processH264Parallel encodes video chunks across all configured NVENC slots

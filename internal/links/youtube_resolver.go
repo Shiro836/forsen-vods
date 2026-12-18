@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -276,19 +278,25 @@ func (r *YouTubeResolver) fetchDataAPIBatch(ctx context.Context, ids []string) (
 		return nil, fmt.Errorf("links: build youtube api request: %w", err)
 	}
 
+	reqStart := time.Now()
 	resp, err := r.httpClient.Do(req)
+	metrics.YouTubeAPIDurationSeconds.WithLabelValues("videos").Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("videos", "error").Inc()
 		return nil, fmt.Errorf("links: youtube api request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("videos", "error").Inc()
 		return nil, fmt.Errorf("links: read youtube api response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("videos", "error").Inc()
 		return nil, fmt.Errorf("links: youtube api returned status %d", resp.StatusCode)
 	}
+	metrics.YouTubeAPIRequestsTotal.WithLabelValues("videos", "ok").Inc()
 
 	var decoded ytVideosResponse
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -416,18 +424,24 @@ func (r *YouTubeResolver) FetchChannelAvatars(ctx context.Context, channelIDs []
 		if err != nil {
 			return nil, fmt.Errorf("links: build youtube channels request: %w", err)
 		}
+		reqStart := time.Now()
 		resp, err := r.httpClient.Do(req)
+		metrics.YouTubeAPIDurationSeconds.WithLabelValues("channels").Observe(time.Since(reqStart).Seconds())
 		if err != nil {
+			metrics.YouTubeAPIRequestsTotal.WithLabelValues("channels", "error").Inc()
 			return nil, fmt.Errorf("links: youtube channels request failed: %w", err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if readErr != nil {
+			metrics.YouTubeAPIRequestsTotal.WithLabelValues("channels", "error").Inc()
 			return nil, fmt.Errorf("links: read youtube channels response: %w", readErr)
 		}
 		if resp.StatusCode != http.StatusOK {
+			metrics.YouTubeAPIRequestsTotal.WithLabelValues("channels", "error").Inc()
 			return nil, fmt.Errorf("links: youtube channels returned status %d", resp.StatusCode)
 		}
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("channels", "ok").Inc()
 		var decoded ytChannelsResponse
 		if err := json.Unmarshal(body, &decoded); err != nil {
 			return nil, fmt.Errorf("links: decode youtube channels response: %w", err)
@@ -465,8 +479,11 @@ func (r *YouTubeResolver) fetchOEmbed(ctx context.Context, videoID string) (*Vid
 		return nil, fmt.Errorf("links: build youtube oembed request: %w", err)
 	}
 
+	reqStart := time.Now()
 	resp, err := r.httpClient.Do(req)
+	metrics.YouTubeAPIDurationSeconds.WithLabelValues("oembed").Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
 		return nil, fmt.Errorf("links: youtube oembed request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -476,17 +493,21 @@ func (r *YouTubeResolver) fetchOEmbed(ctx context.Context, videoID string) (*Vid
 		resp.StatusCode == http.StatusUnauthorized ||
 		resp.StatusCode == http.StatusForbidden ||
 		resp.StatusCode == http.StatusNotFound {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "not_found").Inc()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
 		return nil, fmt.Errorf("links: read youtube oembed response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
 		return nil, fmt.Errorf("links: youtube oembed returned status %d", resp.StatusCode)
 	}
+	metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "ok").Inc()
 
 	var decoded ytOEmbedResponse
 	if err := json.Unmarshal(body, &decoded); err != nil {

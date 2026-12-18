@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -526,6 +527,7 @@ func (m *EmoteMirror) ensureMirrored(ctx context.Context, candidates map[assetCa
 					if ctx.Err() != nil {
 						return
 					}
+					metrics.EmotesMirroredTotal.WithLabelValues(cand.provider, "error").Inc()
 					m.logger.Warn("chat: mirror emote/badge asset failed",
 						"provider", cand.provider,
 						"external_id", cand.externalID,
@@ -534,6 +536,7 @@ func (m *EmoteMirror) ensureMirrored(ctx context.Context, candidates map[assetCa
 					)
 					continue
 				}
+				metrics.EmotesMirroredTotal.WithLabelValues(cand.provider, "ok").Inc()
 				k := assetCacheKey{provider: cand.provider, externalID: cand.externalID, scale: defaultEmoteScale}
 				m.putCached(k, asset)
 				resMu.Lock()

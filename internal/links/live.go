@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -400,6 +401,7 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 	total := s.linksEmitted
 	s.persistMu.Unlock()
 
+	metrics.LinksExtractedTotal.WithLabelValues("live").Inc()
 	s.extractor.publishLinksUpdated(s.archiveID, db.LinksScanOK, total)
 	s.extractor.logger.Info("live link extracted",
 		"archive_id", s.archiveID,

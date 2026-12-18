@@ -13,6 +13,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -305,13 +306,25 @@ func (w *Worker) TranscodeArchiveAV1(
 		"reason":              "promoted_av1",
 	})
 
+	elapsed := time.Since(startTime)
+	metrics.TranscodeDurationSeconds.WithLabelValues("av1").Observe(elapsed.Seconds())
+	if elapsed > 0 && archive.DurationMS > 0 {
+		metrics.TranscodeRealtimeFactor.Set((float64(archive.DurationMS) / 1000.0) / elapsed.Seconds())
+	}
+	if archive.SourceSizeBytes > 0 {
+		metrics.TranscodeBytesTotal.WithLabelValues("input_h264").Add(float64(archive.SourceSizeBytes))
+	}
+	if archivedSizeBytes > 0 {
+		metrics.TranscodeBytesTotal.WithLabelValues("output_av1").Add(float64(archivedSizeBytes))
+	}
+
 	w.logger.Info("promoted archive to AV1",
 		"archive_id", archive.ID,
 		"segments", len(av1Index.Segments),
 		"archived_bytes", archivedSizeBytes,
 		"source_bytes", archive.SourceSizeBytes,
 		"avg_vmaf", avgVMAF,
-		"elapsed", time.Since(startTime).Round(time.Second),
+		"elapsed", elapsed.Round(time.Second),
 	)
 	return nil
 }

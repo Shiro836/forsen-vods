@@ -329,3 +329,153 @@ func TestStartSnapshotCollectorRunsImmediatelyAndStopsOnCancel(t *testing.T) {
 		t.Errorf("ArchivesTotal(total) = %v, want 7", got)
 	}
 }
+
+func TestClassifyMediaKey(t *testing.T) {
+	id := "550e8400-e29b-41d4-a716-446655440000"
+	cases := []struct {
+		key       string
+		wantKind  string
+		wantCodec string
+	}{
+		{"archives/" + id + "/av1/seg_000001.m4s", "segment", "av1"},
+		{"archives/" + id + "/h264/seg_000001.ts", "segment", "h264"},
+		{"archives/" + id + "/h264/stitch_000002.ts", "segment", "h264"},
+		{"archives/" + id + "/av1/playlist.m3u8", "playlist", "av1"},
+		{"archives/" + id + "/h264/playlist.m3u8", "playlist", "h264"},
+		{"archives/" + id + "/av1/init.mp4", "init", "av1"},
+		{"archives/" + id + "/av1/segments.json", "segment_index", "av1"},
+		{"archives/" + id + "/thumbs/poster.webp", "poster", "none"},
+		{"archives/" + id + "/thumbs/thumbs.vtt", "vtt", "none"},
+		{"archives/" + id + "/thumbs/sprite_001.webp", "sprite", "none"},
+		{"archives/" + id + "/chat/manifest.json", "chat_manifest", "none"},
+		{"archives/" + id + "/chat/chunk_0004.json.gz", "chat_chunk", "none"},
+		{"archives/" + id + "/links/custom_" + id + ".jpg", "custom_thumb", "none"},
+		{"assets/emotes/7tv/abc.webp", "emote", "none"},
+		{"assets/badges/sub/0.png", "badge", "none"},
+		{"assets/yt/ch/UC123.jpg", "yt_asset", "none"},
+		{"unknown/key.bin", "other", "none"},
+	}
+
+	for _, tc := range cases {
+		gotKind, gotCodec := ClassifyMediaKey(tc.key)
+		if gotKind != tc.wantKind || gotCodec != tc.wantCodec {
+			t.Errorf("ClassifyMediaKey(%q) = (%q, %q), want (%q, %q)", tc.key, gotKind, gotCodec, tc.wantKind, tc.wantCodec)
+		}
+	}
+}
+
+func TestMiddlewareResponseBytesAndStreamingLatencyExclusion(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /vod/{id}/download", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("0123456789"))
+	})
+	mux.HandleFunc("GET /vods", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello"))
+	})
+
+	handler := Middleware(mux)
+
+	beforeDLBytes := metricValue(t, HTTPResponseBytesTotal.WithLabelValues("/vod/{id}/download"))
+	beforeVODsBytes := metricValue(t, HTTPResponseBytesTotal.WithLabelValues("/vods"))
+
+	var pbBefore dto.Metric
+	if err := HTTPRequestDuration.WithLabelValues(http.MethodGet, "/vod/{id}/download").(prometheus.Metric).Write(&pbBefore); err != nil {
+		t.Fatalf("write histogram before: %v", err)
+	}
+	beforeDLCnt := pbBefore.GetHistogram().GetSampleCount()
+
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/vod/550e8400-e29b-41d4-a716-446655440000/download", nil))
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/vods", nil))
+
+	if got := metricValue(t, HTTPResponseBytesTotal.WithLabelValues("/vod/{id}/download")); got != beforeDLBytes+10 {
+		t.Errorf("HTTPResponseBytesTotal(/vod/{id}/download) = %v, want %v", got, beforeDLBytes+10)
+	}
+	if got := metricValue(t, HTTPResponseBytesTotal.WithLabelValues("/vods")); got != beforeVODsBytes+5 {
+		t.Errorf("HTTPResponseBytesTotal(/vods) = %v, want %v", got, beforeVODsBytes+5)
+	}
+
+	var pbAfter dto.Metric
+	if err := HTTPRequestDuration.WithLabelValues(http.MethodGet, "/vod/{id}/download").(prometheus.Metric).Write(&pbAfter); err != nil {
+		t.Fatalf("write histogram after: %v", err)
+	}
+	if got := pbAfter.GetHistogram().GetSampleCount(); got != beforeDLCnt {
+		t.Errorf("HTTPRequestDuration sample count for /vod/{id}/download = %d, want %d (should be excluded)", got, beforeDLCnt)
+	}
+}
+
+func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
+	stats := &db.PublicStats{
+		TotalArchives:        10,
+		ReadyArchives:        8,
+		AV1Archives:          7,
+		RecordingArchives:    1,
+		RecordedArchives:     0,
+		TranscodingArchives:  0,
+		FailedArchives:       1,
+		H264RetainedArchives: 2,
+		LinksWarningArchives: 3,
+		ChatArchivedCount:    9,
+		SpritesReadyCount:    8,
+		TotalLinks:           50,
+		YouTubeLinks:         45,
+		CustomSegments:       5,
+		AutoLinks:            42,
+		ManualLinks:          8,
+		TotalLinksWatchedMS:  120_000,
+		TotalClips:           12,
+		ReadyClips:           9,
+		QueuedClips:          1,
+		RunningClips:         1,
+		FailedClips:          1,
+		ClipsCopyCount:       7,
+		ClipsH264Count:       5,
+		ReadyClipsBytes:      1_048_576,
+		ReadyClipsDurationMS: 90_000,
+		JobsCancelled:        4,
+		TotalUsers:           25,
+		EmoteAssetsTotal:     1234,
+	}
+
+	UpdateSnapshot(stats, 32.0, true, false, 0, 0)
+
+	checks := []struct {
+		name string
+		m    prometheus.Metric
+		want float64
+	}{
+		{"ArchivesByStatus(failed)", ArchivesByStatus.WithLabelValues("failed"), 1},
+		{"ArchivesFeatureCount(links_warning)", ArchivesFeatureCount.WithLabelValues("links_warning"), 3},
+		{"LinksBySource(auto)", LinksBySource.WithLabelValues("auto"), 42},
+		{"LinksWatchedSecondsTotal", LinksWatchedSecondsTotal, 120},
+		{"ClipsByFormat(h264)", ClipsByFormat.WithLabelValues("h264"), 5},
+		{"ClipsReadyBytes", ClipsReadyBytes, 1_048_576},
+		{"ClipsReadyDurationSeconds", ClipsReadyDurationSeconds, 90},
+		{"JobsByStatus(cancelled)", JobsByStatus.WithLabelValues("cancelled"), 4},
+		{"UsersTotal", UsersTotal, 25},
+		{"EmoteAssetsTotal", EmoteAssetsTotal, 1234},
+	}
+	for _, c := range checks {
+		if got := metricValue(t, c.m); got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	// Nil pool collector should describe metrics without panicking on Collect.
+	col := NewDBPoolCollector(nil)
+	descCh := make(chan *prometheus.Desc, 16)
+	col.Describe(descCh)
+	close(descCh)
+	if len(descCh) == 0 {
+		t.Fatal("expected NewDBPoolCollector.Describe to emit descriptors")
+	}
+	metricCh := make(chan prometheus.Metric, 16)
+	col.Collect(metricCh)
+	close(metricCh)
+	if len(metricCh) != 0 {
+		t.Fatalf("expected nil pool Collect to emit 0 metrics, got %d", len(metricCh))
+	}
+}

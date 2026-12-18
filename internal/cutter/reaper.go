@@ -13,6 +13,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -170,7 +171,28 @@ func (r *Reaper) ReapOnce(ctx context.Context) (ReapStats, error) {
 		}
 	}
 
-	return stats, errors.Join(errs...)
+	reapErr := errors.Join(errs...)
+	if reapErr != nil {
+		metrics.ReaperRunsTotal.WithLabelValues("error").Inc()
+	} else {
+		metrics.ReaperRunsTotal.WithLabelValues("ok").Inc()
+	}
+	if stats.ExpiredClipsDeleted > 0 {
+		metrics.ReaperDeletedTotal.WithLabelValues("expired_clip").Add(float64(stats.ExpiredClipsDeleted))
+	}
+	if stats.FailedClipsCleaned > 0 {
+		metrics.ReaperDeletedTotal.WithLabelValues("failed_clip").Add(float64(stats.FailedClipsCleaned))
+	}
+	if stats.ScratchDirsRemoved > 0 {
+		metrics.ReaperDeletedTotal.WithLabelValues("scratch_dir").Add(float64(stats.ScratchDirsRemoved))
+	}
+	if stats.H264ArchivesCleaned > 0 {
+		metrics.ReaperDeletedTotal.WithLabelValues("h264_archive").Add(float64(stats.H264ArchivesCleaned))
+	}
+	if stats.H264ObjectsDeleted > 0 {
+		metrics.ReaperDeletedTotal.WithLabelValues("h264_object").Add(float64(stats.H264ObjectsDeleted))
+	}
+	return stats, reapErr
 }
 
 func (r *Reaper) reapExpiredClips(ctx context.Context) (int, error) {

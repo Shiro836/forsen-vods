@@ -57,15 +57,23 @@ func (q *QuotaGuard) MinFreeGiB() int {
 	return q.minFreeGiB
 }
 
+// SpaceBytes queries syscall.Statfs on baseDir and returns (freeBytes, totalBytes).
+func (q *QuotaGuard) SpaceBytes() (freeBytes, totalBytes uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(q.baseDir, &st); err != nil {
+		return 0, 0, fmt.Errorf("storage: statfs %q: %w", q.baseDir, err)
+	}
+	bsize := uint64(st.Bsize)
+	return uint64(st.Bavail) * bsize, uint64(st.Blocks) * bsize, nil
+}
+
 // FreeGiB queries syscall.Statfs on baseDir and returns the free space
 // available to unprivileged users in GiB.
 func (q *QuotaGuard) FreeGiB() (float64, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(q.baseDir, &st); err != nil {
-		return 0, fmt.Errorf("storage: statfs %q: %w", q.baseDir, err)
+	freeBytes, _, err := q.SpaceBytes()
+	if err != nil {
+		return 0, err
 	}
-	// Bavail is blocks available to unprivileged processes; Bsize is block size.
-	freeBytes := uint64(st.Bavail) * uint64(st.Bsize)
 	return float64(freeBytes) / float64(1<<30), nil
 }
 

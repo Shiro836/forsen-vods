@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const maxRequestBodyBytes int64 = 1 << 20 // 1 MiB
@@ -107,6 +109,7 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 			secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 			if secFetchSite != "" && secFetchSite != "same-origin" && secFetchSite != "none" {
+				metrics.HTTPCSRFRejectedTotal.Inc()
 				http.Error(w, "Forbidden: cross-site request rejected", http.StatusForbidden)
 				return
 			}
@@ -119,12 +122,14 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					break
 				}
 				if !originAllowed(origin, r.Host) {
+					metrics.HTTPCSRFRejectedTotal.Inc()
 					http.Error(w, "Forbidden: origin mismatch", http.StatusForbidden)
 					return
 				}
 			} else if secFetchSite == "" {
 				if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
 					if !originAllowed(referer, r.Host) {
+						metrics.HTTPCSRFRejectedTotal.Inc()
 						http.Error(w, "Forbidden: referer mismatch", http.StatusForbidden)
 						return
 					}
@@ -197,6 +202,7 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				metrics.HTTPPanicsTotal.Inc()
 				s.logger.Error("http handler panic recovered",
 					"method", r.Method,
 					"path", r.URL.Path,

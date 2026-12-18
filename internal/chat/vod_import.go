@@ -14,6 +14,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -239,6 +240,9 @@ func (v *VODImporter) ImportVODChat(
 		}
 	}
 
+	if chunkCount > 0 {
+		metrics.ChatChunksFlushedTotal.WithLabelValues("vod_import").Add(float64(chunkCount))
+	}
 	v.logger.Info("chat: completed VOD chat import",
 		"archive_id", archiveID,
 		"twitch_vod_id", twitchVODID,

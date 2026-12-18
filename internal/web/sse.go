@@ -153,6 +153,7 @@ func clientIPFromRequest(r *http.Request) string {
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	topics, ok := parseSSETopics(r.URL.Query().Get("topic"))
 	if !ok {
+		metrics.SSEConnectionsTotal.WithLabelValues("rejected_bad_request").Inc()
 		http.Error(w, "Invalid or missing SSE topic", http.StatusBadRequest)
 		return
 	}
@@ -173,10 +174,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		// Admin topics hydrate live roles from PostgreSQL.
 		user = s.currentUser(r)
 		if user == nil {
+			metrics.SSEConnectionsTotal.WithLabelValues("rejected_auth").Inc()
 			http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
 			return
 		}
 		if !user.HasAdmin() {
+			metrics.SSEConnectionsTotal.WithLabelValues("rejected_auth").Inc()
 			http.Error(w, "Forbidden: admin access required for requested stream", http.StatusForbidden)
 			return
 		}
@@ -203,6 +206,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	for _, t := range topics {
 		if t == events.TopicChat && scope["archive_id"] == "" {
+			metrics.SSEConnectionsTotal.WithLabelValues("rejected_bad_request").Inc()
 			http.Error(w, "archive_id is required for chat stream", http.StatusBadRequest)
 			return
 		}
@@ -216,11 +220,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	releaseConn, allowed := s.sseLimiter.Acquire(limitUserID, limitIP)
 	if !allowed {
+		metrics.SSEConnectionsTotal.WithLabelValues("rejected_limit").Inc()
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "Too many concurrent event streams", http.StatusTooManyRequests)
 		return
 	}
 	defer releaseConn()
+
+	metrics.SSEConnectionsTotal.WithLabelValues("accepted").Inc()
 
 	ctx := r.Context()
 	for _, t := range topics {
@@ -293,6 +300,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if err := writeSSEFrame(w, evt.Type, dataBytes); err != nil {
 				return
 			}
+			metrics.SSEEventsSentTotal.WithLabelValues(msg.topic).Inc()
 			flushSSE(w, rc)
 		}
 	}

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -188,8 +190,11 @@ func (c *HelixClient) doGetJSON(ctx context.Context, path string, query url.Valu
 		req.Header.Set("Client-Id", c.clientID)
 		req.Header.Set("Authorization", "Bearer "+token)
 
+		reqStart := time.Now()
 		resp, err := c.httpClient.Do(req)
+		metrics.TwitchAPIDurationSeconds.WithLabelValues("helix", path).Observe(time.Since(reqStart).Seconds())
 		if err != nil {
+			metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "error").Inc()
 			return fmt.Errorf("twitch: execute helix request %s: %w", path, err)
 		}
 
@@ -201,6 +206,7 @@ func (c *HelixClient) doGetJSON(ctx context.Context, path string, query url.Valu
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests && rateLimitAttempts < helixMaxRateLimitRetry {
+			metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "rate_limited").Inc()
 			waitDur := c.rateLimitDelay(resp.Header.Get("Ratelimit-Reset"), rateLimitAttempts)
 			drainAndClose(resp.Body)
 			rateLimitAttempts++
@@ -212,6 +218,11 @@ func (c *HelixClient) doGetJSON(ctx context.Context, path string, query url.Valu
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "rate_limited").Inc()
+			} else {
+				metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "error").Inc()
+			}
 			apiErr := parseAPIError(resp)
 			drainAndClose(resp.Body)
 			return apiErr
@@ -220,8 +231,10 @@ func (c *HelixClient) doGetJSON(ctx context.Context, path string, query url.Valu
 		decErr := json.NewDecoder(resp.Body).Decode(out)
 		drainAndClose(resp.Body)
 		if decErr != nil {
+			metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "error").Inc()
 			return fmt.Errorf("twitch: decode helix response for %s: %w", path, decErr)
 		}
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("helix", path, "ok").Inc()
 		return nil
 	}
 }

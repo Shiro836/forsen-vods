@@ -3,6 +3,8 @@ package events
 import (
 	"context"
 	"sync"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 // DefaultBufferSize is the per-subscriber channel buffer capacity used by NewBus.
@@ -57,6 +59,8 @@ func (b *Bus) Publish(topic string, evt Event) {
 		return
 	}
 
+	metrics.EventBusPublishedTotal.WithLabelValues(topic).Inc()
+
 	topicSubs := b.subs[topic]
 	if len(topicSubs) == 0 {
 		return
@@ -69,11 +73,13 @@ func (b *Bus) Publish(topic string, evt Event) {
 			// Evict the oldest buffered event so Publish never blocks a worker.
 			select {
 			case <-sub.ch:
+				metrics.EventBusDroppedTotal.WithLabelValues(topic).Inc()
 			default:
 			}
 			select {
 			case sub.ch <- evt:
 			default:
+				metrics.EventBusDroppedTotal.WithLabelValues(topic).Inc()
 			}
 		}
 	}

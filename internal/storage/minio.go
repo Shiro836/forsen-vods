@@ -18,6 +18,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const defaultMultipartPartSize uint64 = 16 * 1024 * 1024 // 16 MiB
@@ -151,6 +152,7 @@ func (c *Client) PutStream(ctx context.Context, key string, r io.Reader, size in
 // PutStreamWithSize uploads an object directly from an io.Reader and returns the
 // total bytes uploaded. Pass size = -1 if the total stream size is unknown.
 func (c *Client) PutStreamWithSize(ctx context.Context, key string, r io.Reader, size int64, contentType, contentEncoding string) (int64, error) {
+	start := time.Now()
 	opts := minio.PutObjectOptions{
 		ContentType:     contentType,
 		ContentEncoding: contentEncoding,
@@ -159,8 +161,14 @@ func (c *Client) PutStreamWithSize(ctx context.Context, key string, r io.Reader,
 		opts.PartSize = defaultMultipartPartSize
 	}
 	info, err := c.mc.PutObject(ctx, c.bucket, key, r, size, opts)
+	metrics.StorageOpDurationSeconds.WithLabelValues("put").Observe(time.Since(start).Seconds())
 	if err != nil {
+		metrics.StorageOpsTotal.WithLabelValues("put", "error").Inc()
 		return 0, fmt.Errorf("storage: put stream %q: %w", key, err)
+	}
+	metrics.StorageOpsTotal.WithLabelValues("put", "ok").Inc()
+	if info.Size > 0 {
+		metrics.StorageBytesTotal.WithLabelValues("upload").Add(float64(info.Size))
 	}
 	return info.Size, nil
 }
@@ -172,11 +180,18 @@ func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentT
 
 // PutFile uploads a local file to MinIO and returns the uploaded byte size.
 func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string) (int64, error) {
+	start := time.Now()
 	info, err := c.mc.FPutObject(ctx, c.bucket, key, filePath, minio.PutObjectOptions{
 		ContentType: contentType,
 	})
+	metrics.StorageOpDurationSeconds.WithLabelValues("put").Observe(time.Since(start).Seconds())
 	if err != nil {
+		metrics.StorageOpsTotal.WithLabelValues("put", "error").Inc()
 		return 0, fmt.Errorf("storage: put file %q -> %q: %w", filePath, key, err)
+	}
+	metrics.StorageOpsTotal.WithLabelValues("put", "ok").Inc()
+	if info.Size > 0 {
+		metrics.StorageBytesTotal.WithLabelValues("upload").Add(float64(info.Size))
 	}
 	return info.Size, nil
 }
@@ -184,14 +199,23 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 // GetStream opens a streaming reader for an object and immediately validates its
 // metadata via Stat() so missing-object errors surface before Read.
 func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	start := time.Now()
 	obj, err := c.mc.GetObject(ctx, c.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
+		metrics.StorageOpDurationSeconds.WithLabelValues("get").Observe(time.Since(start).Seconds())
+		metrics.StorageOpsTotal.WithLabelValues("get", storageErrLabel(err)).Inc()
 		return nil, ObjectInfo{}, mapMinIOError("get object", key, err)
 	}
 	info, err := obj.Stat()
+	metrics.StorageOpDurationSeconds.WithLabelValues("get").Observe(time.Since(start).Seconds())
 	if err != nil {
 		_ = obj.Close()
+		metrics.StorageOpsTotal.WithLabelValues("get", storageErrLabel(err)).Inc()
 		return nil, ObjectInfo{}, mapMinIOError("stat object", key, err)
+	}
+	metrics.StorageOpsTotal.WithLabelValues("get", "ok").Inc()
+	if info.Size > 0 {
+		metrics.StorageBytesTotal.WithLabelValues("download").Add(float64(info.Size))
 	}
 	return obj, objectInfoFromMinIO(info), nil
 }
@@ -200,18 +224,27 @@ func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, Obje
 // S3 Range semantics (minio.GetObjectOptions.SetRange) and immediately validates
 // metadata via Stat().
 func (c *Client) GetStreamRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, ObjectInfo, error) {
+	t0 := time.Now()
 	var opts minio.GetObjectOptions
 	if err := opts.SetRange(start, end); err != nil {
 		return nil, ObjectInfo{}, fmt.Errorf("storage: invalid range [%d, %d] for %q: %w", start, end, key, err)
 	}
 	obj, err := c.mc.GetObject(ctx, c.bucket, key, opts)
 	if err != nil {
+		metrics.StorageOpDurationSeconds.WithLabelValues("get").Observe(time.Since(t0).Seconds())
+		metrics.StorageOpsTotal.WithLabelValues("get", storageErrLabel(err)).Inc()
 		return nil, ObjectInfo{}, mapMinIOError("get object range", key, err)
 	}
 	info, err := obj.Stat()
+	metrics.StorageOpDurationSeconds.WithLabelValues("get").Observe(time.Since(t0).Seconds())
 	if err != nil {
 		_ = obj.Close()
+		metrics.StorageOpsTotal.WithLabelValues("get", storageErrLabel(err)).Inc()
 		return nil, ObjectInfo{}, mapMinIOError("stat object range", key, err)
+	}
+	metrics.StorageOpsTotal.WithLabelValues("get", "ok").Inc()
+	if end >= start {
+		metrics.StorageBytesTotal.WithLabelValues("download").Add(float64(end - start + 1))
 	}
 	return obj, objectInfoFromMinIO(info), nil
 }
@@ -276,31 +309,52 @@ func (c *Client) DownloadToFile(ctx context.Context, key, dstPath string) (int64
 
 // Head returns object metadata without transferring the body.
 func (c *Client) Head(ctx context.Context, key string) (ObjectInfo, error) {
+	start := time.Now()
 	info, err := c.mc.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
+	metrics.StorageOpDurationSeconds.WithLabelValues("head").Observe(time.Since(start).Seconds())
 	if err != nil {
+		metrics.StorageOpsTotal.WithLabelValues("head", storageErrLabel(err)).Inc()
 		return ObjectInfo{}, mapMinIOError("head", key, err)
 	}
+	metrics.StorageOpsTotal.WithLabelValues("head", "ok").Inc()
 	return objectInfoFromMinIO(info), nil
 }
 
 // Exists checks whether an object exists in the bucket.
 func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
+	start := time.Now()
 	_, err := c.mc.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
+	metrics.StorageOpDurationSeconds.WithLabelValues("head").Observe(time.Since(start).Seconds())
 	if err == nil {
+		metrics.StorageOpsTotal.WithLabelValues("head", "ok").Inc()
 		return true, nil
 	}
 	if isMinIONotFound(err) {
+		metrics.StorageOpsTotal.WithLabelValues("head", "not_found").Inc()
 		return false, nil
 	}
+	metrics.StorageOpsTotal.WithLabelValues("head", "error").Inc()
 	return false, fmt.Errorf("storage: exists %q: %w", key, err)
 }
 
 // DeleteObject removes a single object from MinIO.
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
-	if err := c.mc.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+	start := time.Now()
+	err := c.mc.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{})
+	metrics.StorageOpDurationSeconds.WithLabelValues("delete").Observe(time.Since(start).Seconds())
+	if err != nil {
+		metrics.StorageOpsTotal.WithLabelValues("delete", storageErrLabel(err)).Inc()
 		return mapMinIOError("delete", key, err)
 	}
+	metrics.StorageOpsTotal.WithLabelValues("delete", "ok").Inc()
 	return nil
+}
+
+func storageErrLabel(err error) string {
+	if isMinIONotFound(err) {
+		return "not_found"
+	}
+	return "error"
 }
 
 // DeletePrefix recursively deletes all objects matching prefix and returns the count deleted.
@@ -386,10 +440,14 @@ func (c *Client) PresignGetURI(ctx context.Context, key string, ttl time.Duratio
 		}
 	}
 
+	start := time.Now()
 	u, err := c.mc.PresignedGetObject(ctx, c.bucket, key, ttl, reqParams)
+	metrics.StorageOpDurationSeconds.WithLabelValues("presign").Observe(time.Since(start).Seconds())
 	if err != nil {
+		metrics.StorageOpsTotal.WithLabelValues("presign", "error").Inc()
 		return "", fmt.Errorf("storage: presign get %q: %w", key, err)
 	}
+	metrics.StorageOpsTotal.WithLabelValues("presign", "ok").Inc()
 	return u.RequestURI(), nil
 }
 

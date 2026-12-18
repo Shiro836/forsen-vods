@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 // VisionStripRow holds structured YouTube address-bar and tab-title data extracted
@@ -235,10 +237,14 @@ func (c *VisionClient) ExtractYouTubeStrips(ctx context.Context, contactSheetPNG
 		prompt = fmt.Sprintf(`This image stacks %d browser top-chrome rows labeled 0..%d in yellow on the left. For EVERY row 0..%d, read its browser address bar and active tab title. If a row shows a YouTube video page (youtube.com/watch?v=<id>, youtu.be/<id>, or youtube.com/shorts/<id>), set is_youtube=true, obstructed=false, youtube_id_chars to the exact 11 case-sensitive characters of the video ID (one character per array element), start_sec to the integer seconds from the t= or start= query parameter (or 0 if absent), and tab_title to the visible browser tab title. If a browser window is visible on YouTube but the address bar is partially covered, cut off, or too blurry to read reliably, set is_youtube=false, obstructed=true, youtube_id_chars=[], start_sec=0, and tab_title="". Otherwise (desktop, game, non-YouTube page, or no browser visible), set is_youtube=false, obstructed=false, youtube_id_chars=[], start_sec=0, and tab_title="".`, rowCount, rowCount-1, rowCount-1)
 	}
 
+	reqStart := time.Now()
 	content, err := c.postChatCompletion(ctx, prompt, "image/png", contactSheetPNG, buildBatchYouTubeStripsResponseFormat(rowCount))
+	metrics.VisionRequestDurationSeconds.WithLabelValues("strips").Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.VisionRequestsTotal.WithLabelValues("strips", "error").Inc()
 		return nil, err
 	}
+	metrics.VisionRequestsTotal.WithLabelValues("strips", "ok").Inc()
 
 	var decoded visionStripsResponse
 	if err := json.Unmarshal([]byte(content), &decoded); err != nil {
@@ -278,10 +284,14 @@ func (c *VisionClient) ExtractYouTubeFrameMeta(ctx context.Context, frameJPEG []
 		prompt += fmt.Sprintf(" The browser tab shows %q (note: on playlist transitions this may lag by 1-2s).", cleanHint)
 	}
 
+	reqStart := time.Now()
 	content, err := c.postChatCompletion(ctx, prompt, "image/jpeg", frameJPEG, youtubeFrameMetadataResponseFormat)
+	metrics.VisionRequestDurationSeconds.WithLabelValues("frame_meta").Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.VisionRequestsTotal.WithLabelValues("frame_meta", "error").Inc()
 		return nil, err
 	}
+	metrics.VisionRequestsTotal.WithLabelValues("frame_meta", "ok").Inc()
 
 	var wire visionFrameMetaWire
 	if err := json.Unmarshal([]byte(content), &wire); err != nil {

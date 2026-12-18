@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -190,22 +192,36 @@ func (c *GQLClient) doGQLWithOptions(ctx context.Context, payload gqlRequest, ou
 		req.Header.Set("Authorization", "OAuth "+c.turboOAuthToken)
 	}
 
+	op := payload.OperationName
+	if op == "" {
+		op = "query"
+	}
+	reqStart := time.Now()
 	resp, err := c.httpClient.Do(req)
+	metrics.TwitchAPIDurationSeconds.WithLabelValues("gql", op).Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
 		return fmt.Errorf("twitch: execute gql request %s: %w", payload.OperationName, err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "rate_limited").Inc()
+		} else {
+			metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
+		}
 		return parseAPIError(resp)
 	}
 
 	var env gqlEnvelope
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
 		return fmt.Errorf("twitch: decode gql envelope for %s: %w", payload.OperationName, err)
 	}
 
 	if len(env.Errors) > 0 {
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
 		msgs := make([]string, len(env.Errors))
 		for i, e := range env.Errors {
 			msgs[i] = e.Message
@@ -214,12 +230,15 @@ func (c *GQLClient) doGQLWithOptions(ctx context.Context, payload gqlRequest, ou
 	}
 
 	if len(env.Data) == 0 || string(env.Data) == "null" {
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
 		return fmt.Errorf("twitch: gql %s returned empty data", payload.OperationName)
 	}
 
 	if err := json.Unmarshal(env.Data, out); err != nil {
+		metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "error").Inc()
 		return fmt.Errorf("twitch: decode gql %s data: %w", payload.OperationName, err)
 	}
+	metrics.TwitchAPIRequestsTotal.WithLabelValues("gql", op, "ok").Inc()
 	return nil
 }
 

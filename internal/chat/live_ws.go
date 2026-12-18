@@ -11,6 +11,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 var errIRCReconnectRequested = errors.New("chat: twitch IRC RECONNECT requested")
@@ -33,6 +35,7 @@ func (r *LiveRecorder) ircReconnectLoop(ctx context.Context) {
 		}
 
 		if errors.Is(err, errIRCReconnectRequested) {
+			metrics.ChatLiveReconnectsTotal.WithLabelValues("server_requested").Inc()
 			r.logger.Info("chat: twitch IRC requested RECONNECT, reconnecting immediately",
 				"channel", r.channelLogin,
 			)
@@ -40,6 +43,7 @@ func (r *LiveRecorder) ircReconnectLoop(ctx context.Context) {
 			continue
 		}
 
+		metrics.ChatLiveReconnectsTotal.WithLabelValues("disconnect").Inc()
 		wait := jitterDuration(backoff)
 		r.logger.Warn("chat: IRC connection closed, scheduling reconnect",
 			"channel", r.channelLogin,

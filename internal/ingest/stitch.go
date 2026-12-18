@@ -17,6 +17,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -250,11 +251,16 @@ func stitchArchiveGaps(
 		report(i, len(plans), fmt.Sprintf("Fetching VOD gap segment %d/%d", i+1, len(plans)))
 
 		segCtx, cancelSeg := context.WithTimeout(ctx, backfillSegmentTimeout)
+		dlStart := time.Now()
 		rawBytes, err := downloadSegmentWithRetry(segCtx, d.httpClient, plan.vodSpan.seg.URL, maxSegmentBytes, segmentDownloadAttempts)
+		metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("stitch").Observe(time.Since(dlStart).Seconds())
 		cancelSeg()
 		if err != nil {
+			metrics.IngestSegmentsTotal.WithLabelValues("stitch", "download_error").Inc()
 			return nil, fmt.Errorf("ingest: download VOD segment %d for stitch: %w", plan.vodSpan.index, err)
 		}
+		metrics.IngestSegmentsTotal.WithLabelValues("stitch", "ok").Inc()
+		metrics.IngestBytesTotal.WithLabelValues("stitch").Add(float64(len(rawBytes)))
 
 		var uploadBytes []byte
 		var actualDurMS int64
@@ -550,6 +556,10 @@ func stitchArchiveGaps(
 		NewDurationMS:     newSegIdx.TotalDurationMS,
 		ChatChunks:        chatRes.ChunkCount,
 		ChatMessagesAdded: chatRes.GapMessagesAdded,
+	}
+	metrics.StitchGapsTotal.WithLabelValues("spliced").Inc()
+	if addedMS := newSegIdx.TotalDurationMS - segIdx.TotalDurationMS; addedMS > 0 {
+		metrics.StitchRecoveredSecondsTotal.Add(float64(addedMS) / 1000.0)
 	}
 
 	logger.Info("stitch: completed lossless VOD gap stitch",
