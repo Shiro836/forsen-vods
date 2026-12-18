@@ -150,8 +150,8 @@ func TestHomePageLatestLinksVariantsAndNavigation(t *testing.T) {
 		if strings.Contains(body, "Reaction Video #2<") || strings.Contains(body, "Reaction Video #1<") {
 			t.Errorf("older links beyond cap 10 should not be rendered on home")
 		}
-		if !strings.Contains(body, fmt.Sprintf(`href="/vod/%s#links"`, latestID)) || !strings.Contains(body, "View all 12 links from this stream") {
-			t.Errorf("expected overflow footer link to all 12 links on VOD")
+		if !strings.Contains(body, `class="home-list-footer-link" href="/links"`) || !strings.Contains(body, "View all 12 links") {
+			t.Errorf("expected overflow footer link to /links with count")
 		}
 	})
 

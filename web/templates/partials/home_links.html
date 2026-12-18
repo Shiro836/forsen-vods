@@ -82,9 +82,9 @@
     {{end}}
   </div>
 
-  {{if and .LatestArchive (gt .LatestLinksTotal (len .LatestLinks))}}
-  <a class="home-list-footer-link" href="/vod/{{.LatestArchive.ID}}#links">
-    <span>View all {{.LatestLinksTotal}} links from this stream</span>
+  {{if gt .LatestLinksTotal (len .LatestLinks)}}
+  <a class="home-list-footer-link" href="/links">
+    <span>View all {{.LatestLinksTotal}} links</span>
     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
   </a>
   {{end}}
