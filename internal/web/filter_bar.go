@@ -256,39 +256,36 @@ func buildPagination(label, target, action string, page, totalPages int, hidden 
 		data.Items = append(data.Items, paginationItem{Ellipsis: true})
 	}
 
-	if totalPages <= 7 {
+	if totalPages <= 9 {
 		for n := 1; n <= totalPages; n++ {
 			addPage(n)
 		}
 		return data
 	}
 
-	start := max(2, page-1)
-	end := min(totalPages-1, page+1)
-	if page <= 3 {
-		end = max(end, 4)
-	}
-	if page >= totalPages-2 {
-		start = min(start, totalPages-3)
-	}
-	// Never emit a single-page gap like "1 … 3".
-	if start <= 3 {
-		start = 2
-	}
-	if end >= totalPages-2 {
-		end = totalPages - 1
-	}
-
-	addPage(1)
-	if start > 2 {
+	// Keep a strictly constant 9 slots (2 adjacent pages in the middle) so
+	// Previous/Next buttons never shift horizontally while paging.
+	switch {
+	case page <= 5:
+		for n := 1; n <= 7; n++ {
+			addPage(n)
+		}
 		addEllipsis()
-	}
-	for n := start; n <= end; n++ {
-		addPage(n)
-	}
-	if end < totalPages-1 {
+		addPage(totalPages)
+	case page >= totalPages-4:
+		addPage(1)
 		addEllipsis()
+		for n := totalPages - 6; n <= totalPages; n++ {
+			addPage(n)
+		}
+	default:
+		addPage(1)
+		addEllipsis()
+		for n := page - 2; n <= page+2; n++ {
+			addPage(n)
+		}
+		addEllipsis()
+		addPage(totalPages)
 	}
-	addPage(totalPages)
 	return data
 }
