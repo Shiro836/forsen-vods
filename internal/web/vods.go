@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
-	"strconv"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -15,6 +15,7 @@ import (
 
 const (
 	defaultArchivesPerPage = 24
+	defaultVODGameLimit    = 1000
 	maxViewerChartPoints   = 120
 	vodRecentClipsLimit    = 10
 )
@@ -27,13 +28,281 @@ type baseViewData struct {
 	User         *SessionUser
 }
 
+type vodsFilterState struct {
+	Query      string
+	Game       string
+	GameBoxArt string
+	DateFrom   string
+	DateTo     string
+	Duration   string
+	Muted      string
+	HasLinks   string
+	Source     string
+	Codec      string
+	Sort       string
+	Dir        string
+}
+
+func (f vodsFilterState) HasFilters() bool {
+	return f.Query != "" || f.Game != "" || f.DateFrom != "" || f.DateTo != "" ||
+		f.Duration != "" || f.Muted != "" || f.HasLinks != "" || f.Source != "" ||
+		(f.Codec != "" && f.Codec != "all")
+}
+
+func (f vodsFilterState) HasAnyCustom() bool {
+	return f.HasFilters() ||
+		(f.Sort != "" && f.Sort != db.ArchiveSortDate) ||
+		(f.Dir != "" && f.Dir != db.SortDirDesc)
+}
+
+func (f vodsFilterState) DurationLabel() string {
+	switch f.Duration {
+	case db.ArchiveDurationShort:
+		return "Short (< 2h)"
+	case db.ArchiveDurationMedium:
+		return "Medium (2–5h)"
+	case db.ArchiveDurationLong:
+		return "Long (5h+)"
+	default:
+		return ""
+	}
+}
+
+func (f vodsFilterState) SortLabel() string {
+	switch f.Sort {
+	case db.ArchiveSortDuration:
+		return "Duration"
+	case db.ArchiveSortLinks:
+		return "Links"
+	case db.ArchiveSortTitle:
+		return "Title"
+	default:
+		return "Date"
+	}
+}
+
+func (f vodsFilterState) PageURL(page int) string {
+	vals := url.Values{}
+	if f.Query != "" {
+		vals.Set("q", f.Query)
+	}
+	if f.Game != "" {
+		vals.Set("game", f.Game)
+	}
+	if f.DateFrom != "" {
+		vals.Set("from", f.DateFrom)
+	}
+	if f.DateTo != "" {
+		vals.Set("to", f.DateTo)
+	}
+	if f.Duration != "" {
+		vals.Set("duration", f.Duration)
+	}
+	if f.Muted != "" {
+		vals.Set("muted", f.Muted)
+	}
+	if f.HasLinks != "" {
+		vals.Set("has_links", f.HasLinks)
+	}
+	if f.Source != "" {
+		vals.Set("source", f.Source)
+	}
+	if f.Codec != "" && f.Codec != "all" {
+		vals.Set("codec", f.Codec)
+	}
+	if f.Sort != "" && f.Sort != db.ArchiveSortDate {
+		vals.Set("sort", f.Sort)
+	}
+	if f.Dir != "" && f.Dir != db.SortDirDesc {
+		vals.Set("dir", f.Dir)
+	}
+	return buildFilterURL("/vods", vals, page)
+}
+
+func parseVODsFilter(q url.Values) (vodsFilterState, db.ArchiveFilter) {
+	state := vodsFilterState{
+		Query: strings.TrimSpace(q.Get("q")),
+		Game:  strings.TrimSpace(q.Get("game")),
+		Codec: "all",
+		Sort:  db.ArchiveSortDate,
+		Dir:   db.SortDirDesc,
+	}
+	dbFilter := db.ArchiveFilter{
+		Query: state.Query,
+		Game:  state.Game,
+	}
+	switch codec := strings.ToLower(strings.TrimSpace(q.Get("codec"))); codec {
+	case db.CodecAV1, db.CodecH264:
+		state.Codec = codec
+		dbFilter.Codec = codec
+	}
+	switch src := strings.ToLower(strings.TrimSpace(q.Get("source"))); src {
+	case db.SourceLive, db.SourceVODBackfill:
+		state.Source = src
+		dbFilter.Source = src
+	}
+	switch dur := strings.ToLower(strings.TrimSpace(q.Get("duration"))); dur {
+	case db.ArchiveDurationShort, db.ArchiveDurationMedium, db.ArchiveDurationLong:
+		state.Duration = dur
+		dbFilter.Duration = dur
+	}
+	switch muted := strings.ToLower(strings.TrimSpace(q.Get("muted"))); muted {
+	case db.ArchiveMutedClean, db.ArchiveMutedHas:
+		state.Muted = muted
+		dbFilter.Muted = muted
+	}
+	switch hl := strings.ToLower(strings.TrimSpace(q.Get("has_links"))); hl {
+	case db.ArchiveHasLinksYes, db.ArchiveHasLinksNo:
+		state.HasLinks = hl
+		dbFilter.HasLinks = hl
+	}
+	state.DateFrom, state.DateTo, dbFilter.DateFrom, dbFilter.DateTo = parseDateRange(q)
+	switch sortBy := strings.ToLower(strings.TrimSpace(q.Get("sort"))); sortBy {
+	case db.ArchiveSortDate, db.ArchiveSortDuration, db.ArchiveSortLinks, db.ArchiveSortTitle:
+		state.Sort = sortBy
+	}
+	dbFilter.Sort = state.Sort
+	state.Dir = parseSortDir(q)
+	dbFilter.Dir = state.Dir
+	dbFilter.Page = parsePage(q)
+	dbFilter.PerPage = defaultArchivesPerPage
+	return state, dbFilter
+}
+
+func (f vodsFilterState) ToFilterBar() filterBarData {
+	gameArt := ""
+	if f.GameBoxArt != "" {
+		gameArt = boxArtURL(f.GameBoxArt, 40, 53)
+	}
+	dr := formatDateRangeLabel(f.DateFrom, f.DateTo)
+	mutedDisp := ""
+	if f.Muted == db.ArchiveMutedClean {
+		mutedDisp = "Unmuted"
+	} else if f.Muted == db.ArchiveMutedHas {
+		mutedDisp = "Has muted"
+	}
+	hlDisp := ""
+	if f.HasLinks == db.ArchiveHasLinksYes {
+		hlDisp = "Has links"
+	} else if f.HasLinks == db.ArchiveHasLinksNo {
+		hlDisp = "No links"
+	}
+	srcDisp := ""
+	if f.Source == db.SourceLive {
+		srcDisp = "Live"
+	} else if f.Source == db.SourceVODBackfill {
+		srcDisp = "Backfill"
+	}
+
+	var chips []filterChip
+	if f.Game != "" {
+		chips = append(chips, filterChip{Group: "game", Value: f.Game, SubID: "vfb-sub-game", Avatar: gameArt, AvatarShape: "rect", Title: "Change game filter"})
+	}
+	if dr != "" {
+		chips = append(chips, filterChip{Group: "date", Label: "Date", Value: dr, SubID: "vfb-sub-date", Title: "Change date range"})
+	}
+	if f.DurationLabel() != "" {
+		chips = append(chips, filterChip{Group: "duration", Label: "Duration", Value: f.DurationLabel(), SubID: "vfb-sub-duration", Title: "Change duration filter"})
+	}
+	if hlDisp != "" {
+		chips = append(chips, filterChip{Group: "has_links", Label: "Links", Value: hlDisp, SubID: "vfb-sub-links", Title: "Change links filter"})
+	}
+	if mutedDisp != "" {
+		chips = append(chips, filterChip{Group: "muted", Label: "Audio", Value: mutedDisp, SubID: "vfb-sub-muted", Title: "Change audio filter"})
+	}
+	if srcDisp != "" {
+		chips = append(chips, filterChip{Group: "source", Label: "Source", Value: srcDisp, SubID: "vfb-sub-source", Title: "Change source filter"})
+	}
+
+	return filterBarData{
+		Prefix:            "vfb",
+		FormID:            "vods-filter-form",
+		Action:            "/vods",
+		Target:            "#vod-grid-partial",
+		SearchID:          "filter-q",
+		SearchLabel:       "Search streams or games",
+		SearchPlaceholder: "Search streams, titles, or games...",
+		SearchValue:       f.Query,
+		Sort:              f.Sort,
+		SortLabel:         f.SortLabel(),
+		Dir:               f.Dir,
+		DefaultSort:       db.ArchiveSortDate,
+		DefaultDir:        db.SortDirDesc,
+		HasFilters:        f.HasFilters(),
+		ActiveCount:       len(chips),
+		Fields: []filterHiddenField{
+			{Name: "game", Value: f.Game, Display: f.Game, Avatar: gameArt, AvatarShape: "rect", ChipGroup: "game", ChipSub: "vfb-sub-game"},
+			{Name: "from", Value: f.DateFrom, ChipGroup: "date", ChipLabel: "Date", ChipSub: "vfb-sub-date"},
+			{Name: "to", Value: f.DateTo, ChipGroup: "date", ChipLabel: "Date", ChipSub: "vfb-sub-date"},
+			{Name: "duration", Value: f.Duration, Display: f.DurationLabel(), ChipGroup: "duration", ChipLabel: "Duration", ChipSub: "vfb-sub-duration"},
+			{Name: "has_links", Value: f.HasLinks, Display: hlDisp, ChipGroup: "has_links", ChipLabel: "Links", ChipSub: "vfb-sub-links"},
+			{Name: "muted", Value: f.Muted, Display: mutedDisp, ChipGroup: "muted", ChipLabel: "Audio", ChipSub: "vfb-sub-muted"},
+			{Name: "source", Value: f.Source, Display: srcDisp, ChipGroup: "source", ChipLabel: "Source", ChipSub: "vfb-sub-source"},
+		},
+		Chips: chips,
+		Categories: []filterCategory{
+			{
+				ID: "vfb-cat-game", SubID: "vfb-sub-game", Group: "game", Label: "Game", Icon: "gamepad",
+				Active: f.Game != "", Kind: "picker",
+				PickerURL: "/vods/partials/games", PickerParam: "game_q", PickerField: "game",
+				PickerPlaceholder: "Search games...", PickerLoading: "Loading games…",
+			},
+			{
+				ID: "vfb-cat-date", SubID: "vfb-sub-date", Group: "date", Label: "Date range", Icon: "calendar",
+				Active: dr != "", Kind: "date", DateFrom: f.DateFrom, DateTo: f.DateTo,
+			},
+			{
+				ID: "vfb-cat-duration", SubID: "vfb-sub-duration", Group: "duration", Label: "Duration", Icon: "clock",
+				Active: f.Duration != "", Kind: "radio",
+				Options: []filterOption{
+					{Value: "", Label: "Any duration", Checked: f.Duration == ""},
+					{Value: db.ArchiveDurationShort, Label: "Short (< 2h)", ChipLabel: "Short (< 2h)", Checked: f.Duration == db.ArchiveDurationShort},
+					{Value: db.ArchiveDurationMedium, Label: "Medium (2–5h)", ChipLabel: "Medium (2–5h)", Checked: f.Duration == db.ArchiveDurationMedium},
+					{Value: db.ArchiveDurationLong, Label: "Long (5h+)", ChipLabel: "Long (5h+)", Checked: f.Duration == db.ArchiveDurationLong},
+				},
+			},
+			{
+				ID: "vfb-cat-links", SubID: "vfb-sub-links", Group: "has_links", Label: "Links", Icon: "link",
+				Active: f.HasLinks != "", Kind: "radio",
+				Options: []filterOption{
+					{Value: "", Label: "Any", Checked: f.HasLinks == ""},
+					{Value: db.ArchiveHasLinksYes, Label: "Has links", ChipLabel: "Has links", Checked: f.HasLinks == db.ArchiveHasLinksYes},
+					{Value: db.ArchiveHasLinksNo, Label: "No links", ChipLabel: "No links", Checked: f.HasLinks == db.ArchiveHasLinksNo},
+				},
+			},
+			{
+				ID: "vfb-cat-muted", SubID: "vfb-sub-muted", Group: "muted", Label: "Audio", Icon: "volume",
+				Active: f.Muted != "", Kind: "radio",
+				Options: []filterOption{
+					{Value: "", Label: "Any audio", Checked: f.Muted == ""},
+					{Value: db.ArchiveMutedClean, Label: "Unmuted only", ChipLabel: "Unmuted", Checked: f.Muted == db.ArchiveMutedClean},
+					{Value: db.ArchiveMutedHas, Label: "Has muted parts", ChipLabel: "Has muted", Checked: f.Muted == db.ArchiveMutedHas},
+				},
+			},
+			{
+				ID: "vfb-cat-source", SubID: "vfb-sub-source", Group: "source", Label: "Source", Icon: "sparkle",
+				Active: f.Source != "", Kind: "radio",
+				Options: []filterOption{
+					{Value: "", Label: "All sources", Checked: f.Source == ""},
+					{Value: db.SourceLive, Label: "Live recording", ChipLabel: "Live", Checked: f.Source == db.SourceLive},
+					{Value: db.SourceVODBackfill, Label: "VOD backfill", ChipLabel: "Backfill", Checked: f.Source == db.SourceVODBackfill},
+				},
+			},
+		},
+		SortOptions: []filterOption{
+			{Value: db.ArchiveSortDate, Label: "Date streamed", ShortLabel: "Date", Checked: f.Sort == db.ArchiveSortDate},
+			{Value: db.ArchiveSortDuration, Label: "Duration", ShortLabel: "Duration", Checked: f.Sort == db.ArchiveSortDuration},
+			{Value: db.ArchiveSortLinks, Label: "Most links", ShortLabel: "Links", Checked: f.Sort == db.ArchiveSortLinks},
+			{Value: db.ArchiveSortTitle, Label: "Title", ShortLabel: "Title", Checked: f.Sort == db.ArchiveSortTitle},
+		},
+	}
+}
+
 type indexViewData struct {
 	baseViewData
-	Result      *db.ArchiveListResult
-	Games       []db.GameOption
-	FilterQuery string
-	FilterGame  string
-	FilterCodec string
+	Result    *db.ArchiveListResult
+	Filter    vodsFilterState
+	FilterBar filterBarData
 }
 
 type vodPlayerConfig struct {
@@ -87,35 +356,25 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	game := strings.TrimSpace(r.URL.Query().Get("game"))
-	codec := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("codec")))
-	codecFilter := ""
-	switch codec {
-	case db.CodecAV1, db.CodecH264:
-		codecFilter = codec
-	default:
-		codec = "all"
-	}
+	filterState, dbFilter := parseVODsFilter(r.URL.Query())
 
-	page := 1
-	if pStr := r.URL.Query().Get("page"); pStr != "" {
-		if parsed, err := strconv.Atoi(pStr); err == nil && parsed > 0 {
-			page = parsed
-		}
-	}
-
-	res, err := s.db.ListArchives(r.Context(), db.ArchiveFilter{
-		Query:   q,
-		Game:    game,
-		Codec:   codecFilter,
-		Page:    page,
-		PerPage: defaultArchivesPerPage,
-	})
+	res, err := s.db.ListArchives(r.Context(), dbFilter)
 	if err != nil {
 		s.logger.Error("list archives failed", "error", err)
 		s.renderError(w, r, http.StatusInternalServerError, "Internal Server Error", "Failed to load VOD catalog.")
 		return
+	}
+
+	isPartial := r.Header.Get("HX-Request") == "true" &&
+		r.Header.Get("HX-Target") != "main-content" &&
+		r.Header.Get("HX-History-Restore-Request") != "true"
+
+	if !isPartial && filterState.Game != "" {
+		if art, artErr := s.db.GetGameBoxArtURL(r.Context(), filterState.Game); artErr != nil {
+			s.logger.Warn("get game box art failed", "game", filterState.Game, "error", artErr)
+		} else {
+			filterState.GameBoxArt = art
+		}
 	}
 
 	view := indexViewData{
@@ -126,26 +385,55 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		Result:      res,
-		FilterQuery: q,
-		FilterGame:  game,
-		FilterCodec: codec,
+		Result:    res,
+		Filter:    filterState,
+		FilterBar: filterState.ToFilterBar(),
 	}
 
-	if r.Header.Get("HX-Request") == "true" &&
-		r.Header.Get("HX-Target") != "main-content" &&
-		r.Header.Get("HX-History-Restore-Request") != "true" {
+	if isPartial {
 		s.renderPartial(w, "vod_grid", http.StatusOK, view)
 		return
 	}
 
-	games, err := s.db.ListDistinctGames(r.Context())
-	if err != nil {
-		s.logger.Warn("list distinct games failed", "error", err)
-	}
-	view.Games = games
-
 	s.renderPage(w, "index", http.StatusOK, view)
+}
+
+func (s *Server) handleVODsGamesPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("game_q"))
+	selected := strings.TrimSpace(r.URL.Query().Get("game"))
+	games, err := s.db.ListDistinctGames(r.Context(), q, defaultVODGameLimit)
+	if err != nil {
+		s.logger.Error("list distinct games failed", "query", q, "error", err)
+		http.Error(w, "Failed to load games", http.StatusInternalServerError)
+		return
+	}
+	items := make([]filterPickerItem, 0, len(games))
+	for _, g := range games {
+		art := ""
+		if g.BoxArtURL != "" {
+			art = boxArtURL(g.BoxArtURL, 40, 53)
+		}
+		items = append(items, filterPickerItem{
+			Value:     g.GameName,
+			Label:     g.GameName,
+			AvatarURL: art,
+			Count:     g.ArchiveCount,
+			Selected:  selected != "" && strings.EqualFold(g.GameName, selected),
+		})
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	s.renderPartial(w, "filter_picker_items", http.StatusOK, filterPickerData{
+		Field:       "game",
+		Query:       q,
+		EmptyNoun:   "games",
+		GroupLabel:  "Games",
+		AvatarShape: "rect",
+		Items:       items,
+	})
 }
 
 func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {

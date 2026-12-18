@@ -1486,6 +1486,12 @@
     font-size: 0.62rem;
   }
 
+  .lfb-chip-avatar-rect {
+    inline-size: 0.8rem;
+    block-size: 1.05rem;
+    border-radius: 2px;
+  }
+
   .lfb-chip-remove {
     display: inline-grid;
     place-items: center;
@@ -1867,6 +1873,12 @@
     object-fit: cover;
     flex: none;
     background: var(--bg-panel);
+  }
+
+  .lfb-avatar-rect {
+    inline-size: 1.25rem;
+    block-size: 1.65rem;
+    border-radius: 2px;
   }
 
   .lfb-avatar-fallback {

@@ -197,8 +197,8 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 		`data-chip="min_watched"`,
 		"2026-12-01",
 		"Short (&lt; 5m)",
-		"30s+",
-		`id="lfb-sort-label">Views<`,
+		"30s&#43;",
+		`data-fb-role="sort-label">Views<`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("GET /links body missing %q", needle)
@@ -217,5 +217,70 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 	chBody := chRec.Body.String()
 	if !strings.Contains(chBody, "/media/assets/yt/ch/UCjuno.jpg") || !strings.Contains(chBody, `aria-checked="true"`) || strings.Contains(chBody, "NoAvatarChan") {
 		t.Errorf("unexpected channels partial body: %s", chBody)
+	}
+}
+
+func TestHandleVODsFiltersAndGamesPicker(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-secret-key-for-vods-tests-1234"
+	cfg.PublicBaseURL = "https://vods.forsen.fun"
+
+	archID := uuid.New()
+	fdb := &fakeDB{
+		archives: map[uuid.UUID]*db.Archive{
+			archID: {
+				ID:         archID,
+				Title:      "WoW Raids",
+				Status:     db.StatusReady,
+				DurationMS: 4 * 3600 * 1000,
+				StartedAt:  time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC),
+			},
+		},
+		chapters: map[uuid.UUID][]db.ArchiveChapter{
+			archID: {
+				{GameName: "World of Warcraft", BoxArtURL: "https://static-cdn.jtvnw.net/ttv-boxart/18122-{width}x{height}.jpg"},
+			},
+		},
+		games: []db.GameOption{
+			{GameName: "World of Warcraft", BoxArtURL: "https://static-cdn.jtvnw.net/ttv-boxart/18122-{width}x{height}.jpg", ArchiveCount: 22},
+			{GameName: "Just Chatting", BoxArtURL: "https://static-cdn.jtvnw.net/ttv-boxart/509658-{width}x{height}.jpg", ArchiveCount: 48},
+		},
+	}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vods?game=World+of+Warcraft&duration=medium&muted=clean&has_links=yes&sort=duration&dir=asc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vods status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		`id="vfb-filters-menu"`,
+		`id="vfb-sort-menu"`,
+		`id="vfb-sub-game"`,
+		`data-chip="game"`,
+		`data-chip="duration"`,
+		`data-chip="muted"`,
+		`data-chip="has_links"`,
+		"18122-40x53.jpg",
+		`data-fb-role="sort-label">Duration<`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("GET /vods body missing %q", needle)
+		}
+	}
+	if fdb.lastArchiveFilter.Game != "World of Warcraft" || fdb.lastArchiveFilter.Duration != db.ArchiveDurationMedium || fdb.lastArchiveFilter.Muted != db.ArchiveMutedClean || fdb.lastArchiveFilter.HasLinks != db.ArchiveHasLinksYes || fdb.lastArchiveFilter.Sort != db.ArchiveSortDuration || fdb.lastArchiveFilter.Dir != db.SortDirAsc {
+		t.Errorf("lastArchiveFilter = %+v", fdb.lastArchiveFilter)
+	}
+
+	gRec := httptest.NewRecorder()
+	srv.ServeHTTP(gRec, httptest.NewRequest(http.MethodGet, "/vods/partials/games?game_q=war&game=World+of+Warcraft", nil))
+	if gRec.Code != http.StatusOK {
+		t.Fatalf("GET /vods/partials/games status = %d, want 200", gRec.Code)
+	}
+	gBody := gRec.Body.String()
+	if !strings.Contains(gBody, "18122-40x53.jpg") || !strings.Contains(gBody, "lfb-avatar-rect") || !strings.Contains(gBody, `aria-checked="true"`) || strings.Contains(gBody, "Just Chatting") {
+		t.Errorf("unexpected games partial body: %s", gBody)
 	}
 }

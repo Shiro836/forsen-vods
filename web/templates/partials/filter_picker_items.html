@@ -1,0 +1,33 @@
+{{define "filter_picker_items"}}
+{{- if eq (len .Items) 0 -}}
+<p class="lfb-channel-empty">{{if .Query}}No {{.EmptyNoun}} match &ldquo;{{.Query}}&rdquo;{{else}}No {{.EmptyNoun}} yet{{end}}</p>
+{{- else -}}
+<div class="lfb-channel-list" role="group" aria-label="{{.GroupLabel}}">
+  {{- $rect := eq .AvatarShape "rect" -}}
+  {{- range .Items -}}
+  <button type="button"
+          class="lfb-channel-item{{if .Selected}} is-selected{{end}}"
+          role="menuitemradio"
+          aria-checked="{{if .Selected}}true{{else}}false{{end}}"
+          data-filter-set="{{$.Field}}"
+          data-value="{{.Value}}"
+          data-label="{{.Label}}"
+          data-avatar="{{.AvatarURL}}"
+          data-avatar-shape="{{$.AvatarShape}}">
+    {{- if .AvatarURL -}}
+    <img class="lfb-avatar{{if $rect}} lfb-avatar-rect{{end}}" src="{{.AvatarURL}}" width="{{if $rect}}20{{else}}24{{end}}" height="{{if $rect}}26{{else}}24{{end}}" alt="" loading="lazy" decoding="async">
+    {{- else -}}
+    <span class="lfb-avatar{{if $rect}} lfb-avatar-rect{{end}} lfb-avatar-fallback" aria-hidden="true">{{avatarInitial .Label}}</span>
+    {{- end -}}
+    <span class="lfb-channel-name">{{.Label}}</span>
+    <span class="lfb-channel-count tabular-nums">{{.Count}}</span>
+    {{- if .Selected -}}
+    <svg class="lfb-channel-check" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3.5 8.5L6.5 11.5L12.5 4.5"/>
+    </svg>
+    {{- end -}}
+  </button>
+  {{- end -}}
+</div>
+{{- end -}}
+{{end}}

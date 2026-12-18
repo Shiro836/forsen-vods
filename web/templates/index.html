@@ -3,45 +3,7 @@
 {{define "sse_url"}}/sse?topic=live,archives{{end}}
 
 {{define "content"}}
-<search class="filter-bar">
-  <form id="vods-filter-form"
-        class="filter-form"
-        action="/vods"
-        method="GET"
-        hx-get="/vods"
-        hx-target="#vod-grid-partial"
-        hx-swap="outerHTML"
-        hx-push-url="true"
-        hx-trigger="submit, change from:select">
-    <div class="filter-field filter-search">
-      <label class="sr-only" for="filter-q">Search streams or games</label>
-      <input id="filter-q"
-             class="input"
-             type="search"
-             name="q"
-             value="{{.FilterQuery}}"
-             placeholder="Search streams or games..."
-             hx-get="/vods"
-             hx-trigger="input changed delay:250ms, search"
-             hx-include="closest form"
-             hx-target="#vod-grid-partial"
-             hx-swap="outerHTML"
-             hx-push-url="true">
-    </div>
-
-    <div class="filter-field filter-game">
-      <label class="sr-only" for="filter-game">Filter by game</label>
-      <select id="filter-game" class="select" name="game">
-        <option value="">All Games</option>
-        {{range .Games}}
-        <option value="{{.GameName}}"{{if eq $.FilterGame .GameName}} selected{{end}}>
-          {{.GameName}} ({{.ArchiveCount}})
-        </option>
-        {{end}}
-      </select>
-    </div>
-  </form>
-</search>
+{{template "filter_bar" .FilterBar}}
 
 <div id="vods-sse-wrap">
   {{template "vod_grid" .}}

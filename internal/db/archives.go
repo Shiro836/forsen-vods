@@ -589,7 +589,53 @@ func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuild
 	if status := strings.TrimSpace(filter.Status); status != "" {
 		b = b.Where(sq.Eq{"a.status": status})
 	}
+	if src := strings.TrimSpace(filter.Source); src != "" {
+		b = b.Where(sq.Eq{"a.source": src})
+	}
+	if filter.DateFrom != nil && !filter.DateFrom.IsZero() {
+		b = b.Where(sq.GtOrEq{"a.started_at": filter.DateFrom.UTC()})
+	}
+	if filter.DateTo != nil && !filter.DateTo.IsZero() {
+		b = b.Where(sq.Lt{"a.started_at": filter.DateTo.UTC()})
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.Duration)) {
+	case ArchiveDurationShort:
+		b = b.Where(sq.Gt{"a.duration_ms": 0}).Where(sq.Lt{"a.duration_ms": 2 * 60 * 60 * 1000})
+	case ArchiveDurationMedium:
+		b = b.Where(sq.GtOrEq{"a.duration_ms": 2 * 60 * 60 * 1000}).Where(sq.LtOrEq{"a.duration_ms": 5 * 60 * 60 * 1000})
+	case ArchiveDurationLong:
+		b = b.Where(sq.Gt{"a.duration_ms": 5 * 60 * 60 * 1000})
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.Muted)) {
+	case ArchiveMutedClean:
+		b = b.Where("jsonb_array_length(a.muted_segments) = 0")
+	case ArchiveMutedHas:
+		b = b.Where("jsonb_array_length(a.muted_segments) > 0")
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.HasLinks)) {
+	case ArchiveHasLinksYes:
+		b = b.Where("EXISTS (SELECT 1 FROM archive_links l WHERE l.archive_id = a.id)")
+	case ArchiveHasLinksNo:
+		b = b.Where("NOT EXISTS (SELECT 1 FROM archive_links l WHERE l.archive_id = a.id)")
+	}
 	return b
+}
+
+func buildArchivesOrderBy(sortBy, dir string) []string {
+	d := "DESC"
+	if strings.EqualFold(strings.TrimSpace(dir), SortDirAsc) {
+		d = "ASC"
+	}
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case ArchiveSortDuration:
+		return []string{"a.duration_ms " + d, "a.started_at DESC", "a.id DESC"}
+	case ArchiveSortLinks:
+		return []string{"(SELECT COUNT(*) FROM archive_links l WHERE l.archive_id = a.id) " + d, "a.started_at DESC", "a.id DESC"}
+	case ArchiveSortTitle:
+		return []string{"lower(a.title) " + d, "a.started_at DESC", "a.id DESC"}
+	default:
+		return []string{"a.started_at " + d, "a.id " + d}
+	}
 }
 
 // ListArchives returns paginated archives matching filter, batch-loading chapters
@@ -622,7 +668,7 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 	listQ := applyArchiveFilter(
 		psql.Select(prefixColumns("a", archiveSelectColumns)).From("archives a"),
 		filter,
-	).OrderBy("a.started_at DESC").Limit(uint64(perPage)).Offset(uint64(offset))
+	).OrderBy(buildArchivesOrderBy(filter.Sort, filter.Dir)...).Limit(uint64(perPage)).Offset(uint64(offset))
 
 	rows, err := querySQL(ctx, s.pool, listQ)
 	if err != nil {
@@ -693,17 +739,24 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 	}, nil
 }
 
-// ListDistinctGames returns all distinct games present in archive chapters,
-// ordered by number of archives descending, then alphabetically.
-func (s *Store) ListDistinctGames(ctx context.Context) ([]GameOption, error) {
+// ListDistinctGames returns distinct games present in archive chapters matching optional
+// case-insensitive substring query, ordered by number of archives descending, then alphabetically.
+func (s *Store) ListDistinctGames(ctx context.Context, query string, limit int) ([]GameOption, error) {
 	q := psql.Select(
 		"COALESCE(MAX(NULLIF(game_id, '')), '') AS game_id",
 		"game_name",
+		"COALESCE(MAX(NULLIF(box_art_url, '')), '') AS box_art_url",
 		"COUNT(DISTINCT archive_id)::int AS archive_count",
 	).From("archive_chapters").
-		Where(sq.NotEq{"game_name": ""}).
-		GroupBy("game_name").
-		OrderBy("archive_count DESC", "game_name ASC")
+		Where(sq.NotEq{"game_name": ""})
+	if trimmed := strings.TrimSpace(query); trimmed != "" {
+		q = q.Where(sq.ILike{"game_name": "%" + trimmed + "%"})
+	}
+	q = q.GroupBy("game_name").
+		OrderBy("archive_count DESC", "lower(game_name) ASC")
+	if limit > 0 {
+		q = q.Limit(uint64(limit))
+	}
 	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list distinct games: %w", err)
@@ -713,7 +766,7 @@ func (s *Store) ListDistinctGames(ctx context.Context) ([]GameOption, error) {
 	var out []GameOption
 	for rows.Next() {
 		var opt GameOption
-		if err := rows.Scan(&opt.GameID, &opt.GameName, &opt.ArchiveCount); err != nil {
+		if err := rows.Scan(&opt.GameID, &opt.GameName, &opt.BoxArtURL, &opt.ArchiveCount); err != nil {
 			return nil, fmt.Errorf("db: scan distinct game: %w", err)
 		}
 		out = append(out, opt)
@@ -722,6 +775,22 @@ func (s *Store) ListDistinctGames(ctx context.Context) ([]GameOption, error) {
 		return nil, fmt.Errorf("db: iterate distinct games: %w", err)
 	}
 	return out, nil
+}
+
+// GetGameBoxArtURL returns the box art URL for an exact game name (case-insensitive), or "".
+func (s *Store) GetGameBoxArtURL(ctx context.Context, gameName string) (string, error) {
+	name := strings.TrimSpace(gameName)
+	if name == "" {
+		return "", nil
+	}
+	q := psql.Select("COALESCE(MAX(NULLIF(box_art_url, '')), '')").
+		From("archive_chapters").
+		Where(sq.Expr("lower(game_name) = lower(?)", name))
+	var art string
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&art); err != nil {
+		return "", fmt.Errorf("db: get game box art url for %q: %w", name, err)
+	}
+	return art, nil
 }
 
 func distinctGameNames(chapters []ArchiveChapter) []string {

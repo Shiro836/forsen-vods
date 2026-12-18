@@ -1,0 +1,247 @@
+{{define "filter_bar_icon"}}
+{{- if eq . "user" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="5.5" r="2.75"/><path d="M2.75 13.5c.6-2.5 2.7-4 5.25-4s4.65 1.5 5.25 4" stroke-linecap="round"/></svg>
+{{- else if eq . "gamepad" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="4.5" width="12.5" height="7" rx="3"/><path d="M5.25 6.75v2.5M4 8h2.5"/><circle cx="10.5" cy="7.25" r=".6" fill="currentColor" stroke="none"/><circle cx="12" cy="8.75" r=".6" fill="currentColor" stroke="none"/></svg>
+{{- else if eq . "calendar" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="11" rx="1.5"/><path d="M5 1.5v3M11 1.5v3M2 6.5h12"/></svg>
+{{- else if eq . "video" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="3.5" width="12.5" height="9" rx="1.8"/><polygon points="6.75,6 10.75,8 6.75,10" fill="currentColor" stroke="none"/></svg>
+{{- else if eq . "sparkle" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l1.8 4.2L14 8l-4.2 1.8L8 14l-1.8-4.2L2 8l4.2-1.8L8 2z"/></svg>
+{{- else if eq . "clock" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/></svg>
+{{- else if eq . "eye" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8s2.5-4.25 6.5-4.25S14.5 8 14.5 8s-2.5 4.25-6.5 4.25S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.75"/></svg>
+{{- else if eq . "link" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.5 9.5l3-3M5 11l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1m9.5 1l1-1a2.5 2.5 0 0 0-3.5-3.5l-1 1"/></svg>
+{{- else if eq . "volume" -}}
+<svg class="lfb-item-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6h2.75L8.5 3.25v9.5L5.25 10H2.5V6z"/><path d="M11 5.75a3.25 3.25 0 0 1 0 4.5M12.9 3.9a5.75 5.75 0 0 1 0 8.2"/></svg>
+{{- end -}}
+{{end}}
+
+{{define "filter_bar"}}
+<search class="lfb-wrap" data-filter-bar data-prefix="{{.Prefix}}">
+  <form id="{{.FormID}}"
+        class="lfb-bar"
+        action="{{.Action}}"
+        method="GET"
+        data-default-sort="{{.DefaultSort}}"
+        data-default-dir="{{.DefaultDir}}"
+        hx-get="{{.Action}}"
+        hx-target="{{.Target}}"
+        hx-swap="outerHTML"
+        hx-push-url="true"
+        hx-trigger="submit, lfb:apply">
+    {{- range .Fields -}}
+    <input type="hidden"
+           name="{{.Name}}"
+           value="{{.Value}}"
+           data-display="{{.Display}}"
+           data-avatar="{{.Avatar}}"
+           data-avatar-shape="{{.AvatarShape}}"
+           data-chip-group="{{.ChipGroup}}"
+           data-chip-label="{{.ChipLabel}}"
+           data-chip-sub="{{.ChipSub}}">
+    {{- end -}}
+    <input type="hidden" name="sort" value="{{.Sort}}">
+    <input type="hidden" name="dir" value="{{.Dir}}">
+
+    <button id="{{.Prefix}}-filters-trigger"
+            type="button"
+            class="lfb-filters-btn{{if gt .ActiveCount 0}} has-active{{end}}"
+            data-fb-role="filters-trigger"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            commandfor="{{.Prefix}}-filters-menu"
+            command="toggle-popover"
+            data-popover-target="{{.Prefix}}-filters-menu">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M4.5 8h7M7 12h2"/>
+      </svg>
+      <span>Filters</span>
+      <span class="lfb-count tabular-nums" data-fb-role="count"{{if eq .ActiveCount 0}} hidden{{end}}>{{.ActiveCount}}</span>
+    </button>
+
+    <div class="lfb-input-area">
+      <div class="lfb-chips" data-fb-role="chips" aria-label="Active filters">
+        {{- range .Chips -}}
+        {{- $rect := eq .AvatarShape "rect" -}}
+        <span class="lfb-chip" data-chip="{{.Group}}">
+          <button type="button" class="lfb-chip-edit" data-open-sub="{{.SubID}}" title="{{.Title}}">
+            {{- if eq .Label "" -}}
+              {{- if .Avatar -}}
+              <img class="lfb-chip-avatar{{if $rect}} lfb-chip-avatar-rect{{end}}" src="{{.Avatar}}" width="{{if $rect}}13{{else}}16{{end}}" height="{{if $rect}}17{{else}}16{{end}}" alt="">
+              {{- else -}}
+              <span class="lfb-chip-avatar{{if $rect}} lfb-chip-avatar-rect{{end}} lfb-avatar-fallback" aria-hidden="true">{{avatarInitial .Value}}</span>
+              {{- end -}}
+            {{- else -}}
+              <span class="lfb-chip-key">{{.Label}}</span>
+            {{- end -}}
+            <span class="lfb-chip-val">{{.Value}}</span>
+          </button>
+          <button type="button" class="lfb-chip-remove" data-filter-clear="{{.Group}}" aria-label="Remove {{.Group}} filter">&times;</button>
+        </span>
+        {{- end -}}
+      </div>
+
+      <label class="sr-only" for="{{.SearchID}}">{{.SearchLabel}}</label>
+      <input id="{{.SearchID}}"
+             class="lfb-search"
+             data-fb-role="search"
+             type="search"
+             name="q"
+             value="{{.SearchValue}}"
+             placeholder="{{.SearchPlaceholder}}"
+             autocomplete="off"
+             autocorrect="off"
+             autocapitalize="none"
+             spellcheck="false"
+             enterkeyhint="search"
+             hx-get="{{.Action}}"
+             hx-trigger="input changed delay:200ms, search"
+             hx-include="#{{.FormID}}"
+             hx-target="{{.Target}}"
+             hx-swap="outerHTML"
+             hx-push-url="true">
+    </div>
+
+    <div class="lfb-actions">
+      <button type="button"
+              class="lfb-icon-btn lfb-clear-btn"
+              data-fb-role="clear-all"
+              title="Clear search and filters"
+              aria-label="Clear search and filters"{{if not .HasFilters}} hidden{{end}}>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8"/>
+        </svg>
+      </button>
+
+      <span class="lfb-divider" aria-hidden="true"></span>
+
+      <button id="{{.Prefix}}-sort-trigger"
+              type="button"
+              class="lfb-sort-btn"
+              data-fb-role="sort-trigger"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              commandfor="{{.Prefix}}-sort-menu"
+              command="toggle-popover"
+              data-popover-target="{{.Prefix}}-sort-menu"
+              title="Sort order">
+        <span data-fb-role="sort-label">{{.SortLabel}}</span>
+        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 4.5l3 3 3-3"/>
+        </svg>
+      </button>
+
+      <button type="button"
+              class="lfb-icon-btn lfb-dir-btn"
+              data-fb-role="dir-toggle"
+              data-dir="{{.Dir}}"
+              title="{{if eq .Dir "asc"}}Ascending (click to reverse){{else}}Descending (click to reverse){{end}}"
+              aria-label="{{if eq .Dir "asc"}}Sort ascending{{else}}Sort descending{{end}}">
+        <svg class="lfb-dir-icon-desc" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"{{if eq .Dir "asc"}} hidden{{end}}>
+          <path d="M8 3v10M4.5 9.5L8 13l3.5-3.5"/>
+        </svg>
+        <svg class="lfb-dir-icon-asc" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"{{if ne .Dir "asc"}} hidden{{end}}>
+          <path d="M8 13V3M4.5 6.5L8 3l3.5 3.5"/>
+        </svg>
+      </button>
+    </div>
+
+    <button type="submit" class="sr-only">Apply filters</button>
+  </form>
+
+  <!-- Root Filters Popover -->
+  <div id="{{.Prefix}}-filters-menu" class="lfb-popover lfb-menu-popover" data-fb-role="filters-menu" popover="auto" data-anchor="{{.Prefix}}-filters-trigger">
+    <div class="lfb-menu" focusgroup="menu nomemory" aria-labelledby="{{.Prefix}}-filters-trigger">
+      {{- range .Categories -}}
+      <button id="{{.ID}}" type="button" class="lfb-menu-item{{if .Active}} is-active{{end}}" aria-haspopup="menu" aria-expanded="false" commandfor="{{.SubID}}" command="toggle-popover" data-sub-target="{{.SubID}}" data-cat="{{.Group}}">
+        {{template "filter_bar_icon" .Icon}}
+        <span>{{.Label}}</span>
+        <span class="lfb-item-dot" aria-hidden="true"{{if not .Active}} hidden{{end}}></span>
+        <svg class="lfb-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3l3 3-3 3"/></svg>
+      </button>
+
+      {{- if eq .Kind "picker" -}}
+      <div id="{{.SubID}}"
+           class="lfb-popover lfb-sub-popover lfb-channel-popover"
+           popover="auto"
+           data-anchor="{{.ID}}"
+           data-placement="side"
+           data-list-url="{{.PickerURL}}"
+           data-list-param="{{.PickerParam}}"
+           data-list-field="{{.PickerField}}">
+        <div class="lfb-channel-search-wrap">
+          <svg class="lfb-channel-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5"/>
+            <path d="M10.5 10.5L14 14"/>
+          </svg>
+          <input class="lfb-channel-search"
+                 data-fb-role="picker-search"
+                 type="search"
+                 name="{{.PickerParam}}"
+                 placeholder="{{.PickerPlaceholder}}"
+                 autocomplete="off"
+                 autocorrect="off"
+                 autocapitalize="none"
+                 spellcheck="false"
+                 hx-get="{{.PickerURL}}"
+                 hx-trigger="input changed delay:150ms, search"
+                 hx-include="#{{$.FormID}} [name='{{.PickerField}}']"
+                 hx-target="#{{.SubID}}-results"
+                 hx-swap="innerHTML">
+        </div>
+        <div id="{{.SubID}}-results" class="lfb-channel-results" data-fb-role="picker-results">
+          <p class="lfb-channel-empty">{{.PickerLoading}}</p>
+        </div>
+      </div>
+      {{- else if eq .Kind "date" -}}
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover lfb-date-popover" popover="auto" data-anchor="{{.ID}}" data-placement="side">
+        <div class="lfb-date-presets">
+          <button type="button" class="lfb-preset-btn" data-date-preset="0">Today</button>
+          <button type="button" class="lfb-preset-btn" data-date-preset="7">Last 7d</button>
+          <button type="button" class="lfb-preset-btn" data-date-preset="30">Last 30d</button>
+          <button type="button" class="lfb-preset-btn" data-date-preset="90">Last 90d</button>
+        </div>
+        <hr class="lfb-sep" aria-hidden="true">
+        <div class="lfb-date-fields">
+          <label class="lfb-date-label">
+            <span>From</span>
+            <input class="lfb-date-input" data-fb-role="date-from" type="date" value="{{.DateFrom}}">
+          </label>
+          <label class="lfb-date-label">
+            <span>To</span>
+            <input class="lfb-date-input" data-fb-role="date-to" type="date" value="{{.DateTo}}">
+          </label>
+        </div>
+        <div class="lfb-date-footer">
+          <button type="button" class="lfb-date-clear" data-filter-clear="date">Clear</button>
+          <button type="button" class="lfb-date-apply" data-fb-role="date-apply">Apply</button>
+        </div>
+      </div>
+      {{- else -}}
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover" popover="auto" data-anchor="{{.ID}}" data-placement="side">
+        <div class="lfb-menu lfb-radio-menu" focusgroup="menu nomemory" aria-labelledby="{{.ID}}">
+          {{- $group := .Group -}}
+          {{- range .Options -}}
+          <button type="button" class="lfb-radio-item" role="menuitemradio" aria-checked="{{if .Checked}}true{{else}}false{{end}}" data-filter-set="{{$group}}" data-value="{{.Value}}" data-label="{{.ChipLabel}}">{{.Label}}</button>
+          {{- end -}}
+        </div>
+      </div>
+      {{- end -}}
+      {{- end -}}
+    </div>
+  </div>
+
+  <!-- Sort Popover -->
+  <div id="{{.Prefix}}-sort-menu" class="lfb-popover lfb-menu-popover lfb-sort-popover" data-fb-role="sort-menu" popover="auto" data-anchor="{{.Prefix}}-sort-trigger" data-align="end">
+    <div class="lfb-menu lfb-radio-menu" focusgroup="menu nomemory" aria-labelledby="{{.Prefix}}-sort-trigger">
+      {{- range .SortOptions -}}
+      <button type="button" class="lfb-radio-item" role="menuitemradio" aria-checked="{{if .Checked}}true{{else}}false{{end}}" data-sort-set="{{.Value}}" data-label="{{.ShortLabel}}">{{.Label}}</button>
+      {{- end -}}
+    </div>
+  </div>
+</search>
+{{end}}

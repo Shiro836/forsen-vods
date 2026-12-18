@@ -348,25 +348,8 @@ func toJSON(v any) template.JS {
 	return template.JS(b)
 }
 
-func buildVODPageURL(q, game, codec string, page int) string {
-	vals := url.Values{}
-	if q != "" {
-		vals.Set("q", q)
-	}
-	if game != "" {
-		vals.Set("game", game)
-	}
-	if codec != "" && codec != "all" {
-		vals.Set("codec", codec)
-	}
-	if page > 1 {
-		vals.Set("page", strconv.Itoa(page))
-	}
-	enc := vals.Encode()
-	if enc == "" {
-		return "/vods"
-	}
-	return "/vods?" + enc
+func buildVODPageURL(filter vodsFilterState, page int) string {
+	return filter.PageURL(page)
 }
 
 func formatViews(n int64) string {
@@ -397,6 +380,15 @@ func avatarInitial(name string) string {
 		return strings.ToUpper(string(r))
 	}
 	return "?"
+}
+
+func gameBoxArt(chapters []db.ArchiveChapter, gameName string, w, h int) string {
+	for _, ch := range chapters {
+		if strings.EqualFold(strings.TrimSpace(ch.GameName), strings.TrimSpace(gameName)) && strings.TrimSpace(ch.BoxArtURL) != "" {
+			return boxArtURL(ch.BoxArtURL, w, h)
+		}
+	}
+	return ""
 }
 
 func buildLinksPageURL(filter linksFilterState, page int) string {

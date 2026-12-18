@@ -9,19 +9,13 @@
   <input id="vods-current-page" type="hidden" name="page" value="{{.Result.Page}}">
   <div class="results-bar">
     <div class="results-summary">
-      <p class="results-count tabular-nums">
+      <p class="results-count tabular-nums" role="status">
         {{if eq .Result.TotalCount 0}}
           No VODs
         {{else}}
           <strong>{{.Result.TotalCount}}</strong> VOD{{if ne .Result.TotalCount 1}}s{{end}}
         {{end}}
-        {{if .FilterQuery}} &middot; &ldquo;{{.FilterQuery}}&rdquo;{{end}}
-        {{if .FilterGame}} &middot; {{.FilterGame}}{{end}}
-        {{if and .FilterCodec (ne .FilterCodec "all")}} &middot; {{upper .FilterCodec}}{{end}}
       </p>
-      {{if or .FilterQuery .FilterGame (and .FilterCodec (ne .FilterCodec "all"))}}
-      <a class="results-reset" href="/vods">Reset</a>
-      {{end}}
     </div>
     {{if gt .Result.TotalPages 1}}
     <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
@@ -103,10 +97,11 @@
           <li>
             <a class="game-pill"
                href="/vods?game={{urlQuery $g}}"
-               hx-get="/vods?game={{urlQuery $g}}"
-               hx-target="#vod-grid-partial"
-               hx-swap="outerHTML"
-               hx-push-url="true">{{$g}}</a>
+               data-filter-pick="game"
+               data-value="{{$g}}"
+               data-label="{{$g}}"
+               data-avatar="{{gameBoxArt $item.Chapters $g 40 53}}"
+               data-avatar-shape="rect">{{$g}}</a>
           </li>
           {{end}}
         </ul>
@@ -120,8 +115,8 @@
   <nav class="pagination" aria-label="VOD pages">
     {{if gt .Result.Page 1}}
     <a class="btn btn-secondary btn-sm"
-       href="{{pageURL .FilterQuery .FilterGame .FilterCodec (sub .Result.Page 1)}}"
-       hx-get="{{pageURL .FilterQuery .FilterGame .FilterCodec (sub .Result.Page 1)}}"
+       href="{{pageURL .Filter (sub .Result.Page 1)}}"
+       hx-get="{{pageURL .Filter (sub .Result.Page 1)}}"
        hx-target="#vod-grid-partial"
        hx-swap="outerHTML"
        hx-push-url="true">&larr; Previous</a>
@@ -133,8 +128,8 @@
 
     {{if lt .Result.Page .Result.TotalPages}}
     <a class="btn btn-secondary btn-sm"
-       href="{{pageURL .FilterQuery .FilterGame .FilterCodec (add .Result.Page 1)}}"
-       hx-get="{{pageURL .FilterQuery .FilterGame .FilterCodec (add .Result.Page 1)}}"
+       href="{{pageURL .Filter (add .Result.Page 1)}}"
+       hx-get="{{pageURL .Filter (add .Result.Page 1)}}"
        hx-target="#vod-grid-partial"
        hx-swap="outerHTML show:window:top"
        hx-push-url="true">Next &rarr;</a>

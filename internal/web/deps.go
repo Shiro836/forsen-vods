@@ -87,7 +87,8 @@ type TwitchUserResolver interface {
 type ArchiveDB interface {
 	Ping(ctx context.Context) error
 	ListArchives(ctx context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error)
-	ListDistinctGames(ctx context.Context) ([]db.GameOption, error)
+	ListDistinctGames(ctx context.Context, query string, limit int) ([]db.GameOption, error)
+	GetGameBoxArtURL(ctx context.Context, gameName string) (string, error)
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 	UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title string) error
 	DeleteArchive(ctx context.Context, id uuid.UUID) error

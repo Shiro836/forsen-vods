@@ -68,6 +68,21 @@ const (
 	LinkDurationShort  = "short"
 	LinkDurationMedium = "medium"
 	LinkDurationLong   = "long"
+
+	ArchiveSortDate     = "date"
+	ArchiveSortDuration = "duration"
+	ArchiveSortLinks    = "links"
+	ArchiveSortTitle    = "title"
+
+	ArchiveDurationShort  = "short"
+	ArchiveDurationMedium = "medium"
+	ArchiveDurationLong   = "long"
+
+	ArchiveMutedClean = "clean"
+	ArchiveMutedHas   = "muted"
+
+	ArchiveHasLinksYes = "yes"
+	ArchiveHasLinksNo  = "no"
 )
 
 // Archive links scan statuses.
@@ -240,14 +255,22 @@ type OffsetShift struct {
 	DeltaMS           int64
 }
 
-// ArchiveFilter controls search, filtering, and pagination in ListArchives.
+// ArchiveFilter controls search, filtering, sorting, and pagination in ListArchives.
 type ArchiveFilter struct {
-	Query   string
-	Game    string
-	Codec   string
-	Status  string
-	Page    int
-	PerPage int
+	Query    string
+	Game     string
+	Codec    string
+	Status   string
+	Source   string
+	DateFrom *time.Time
+	DateTo   *time.Time
+	Duration string
+	Muted    string
+	HasLinks string
+	Sort     string
+	Dir      string
+	Page     int
+	PerPage  int
 }
 
 // ArchiveSummary combines an Archive with its batch-loaded chapters and distinct game tags.
@@ -266,10 +289,11 @@ type ArchiveListResult struct {
 	TotalPages int              `json:"total_pages"`
 }
 
-// GameOption represents a game entry for the UI filter dropdown.
+// GameOption represents a game entry for the UI filter picker.
 type GameOption struct {
 	GameID       string `json:"game_id"`
 	GameName     string `json:"game_name"`
+	BoxArtURL    string `json:"box_art_url,omitempty"`
 	ArchiveCount int    `json:"archive_count"`
 }
 

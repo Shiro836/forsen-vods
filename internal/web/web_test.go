@@ -41,7 +41,8 @@ type fakeDB struct {
 	archives      map[uuid.UUID]*db.Archive
 	chapters      map[uuid.UUID][]db.ArchiveChapter
 	viewerSamples map[uuid.UUID][]db.ViewerSample
-	games         []db.GameOption
+	games             []db.GameOption
+	lastArchiveFilter db.ArchiveFilter
 	clips         map[uuid.UUID]*db.Clip
 	links          map[uuid.UUID]*db.ArchiveLink
 	linkOrder      []uuid.UUID
@@ -62,6 +63,7 @@ func (f *fakeDB) Ping(_ context.Context) error {
 func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastArchiveFilter = filter
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
 	items := make([]db.ArchiveSummary, 0, len(f.archives))
 	for _, a := range f.archives {
@@ -101,8 +103,28 @@ func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.A
 	}, nil
 }
 
-func (f *fakeDB) ListDistinctGames(_ context.Context) ([]db.GameOption, error) {
-	return f.games, nil
+func (f *fakeDB) ListDistinctGames(_ context.Context, query string, limit int) ([]db.GameOption, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]db.GameOption, 0, len(f.games))
+	for _, g := range f.games {
+		if q != "" && !strings.Contains(strings.ToLower(g.GameName), q) {
+			continue
+		}
+		out = append(out, g)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeDB) GetGameBoxArtURL(_ context.Context, gameName string) (string, error) {
+	for _, g := range f.games {
+		if strings.EqualFold(g.GameName, strings.TrimSpace(gameName)) {
+			return g.BoxArtURL, nil
+		}
+	}
+	return "", nil
 }
 
 func (f *fakeDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {

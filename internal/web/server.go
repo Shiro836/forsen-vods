@@ -169,6 +169,7 @@ func (s *Server) buildHandler() http.Handler {
 	// Public viewing pages (optionalUser hydrates .User if logged in; zero login wall)
 	mux.Handle("GET /{$}", s.optionalUser(http.HandlerFunc(s.handleIndex)))
 	mux.Handle("GET /vods", s.optionalUser(http.HandlerFunc(s.handleIndex)))
+	mux.HandleFunc("GET /vods/partials/games", s.handleVODsGamesPartial)
 	mux.Handle("GET /links", s.optionalUser(http.HandlerFunc(s.handleLinks)))
 	mux.HandleFunc("GET /links/partials/channels", s.handleLinksChannelsPartial)
 	mux.Handle("GET /vod/{id}", s.optionalUser(http.HandlerFunc(s.handleVODWatch)))
