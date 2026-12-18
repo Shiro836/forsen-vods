@@ -20,7 +20,7 @@ import (
 
 const (
 	defaultLinksPerPage     = 24
-	defaultLinkChannelLimit = 60
+	defaultLinkChannelLimit = 2000
 	thumbCaptureTimeout     = 30 * time.Second
 )
 
