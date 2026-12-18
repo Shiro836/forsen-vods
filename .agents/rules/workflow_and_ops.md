@@ -14,7 +14,9 @@ description: "Decision-making, verification, live serv2 operations, port hygiene
 - **Verify live state first:** Notes can go stale fast. Before stating which service owns a port, what is running on GPUs, or what state an archive/job is in, inspect live ground truth (`systemctl`, `ss -tlnp`, `nvidia-smi`, `psql SELECT`, `journalctl`). Append a dated entry to `STATE.md` when recording a new live snapshot or correction.
 - **Never kill processes on busy ports:** If a port is occupied on `serv2` (e.g. `:8181` and `:8182` belong to other services), pick a free port for our service (`:8188`) instead of touching other services.
 - **Live DB writes:** Use `SELECT` freely when investigating. Never `INSERT`/`UPDATE`/`DELETE` on live Postgres unless explicitly asked or performing a requested repair/retry/deploy.
-- **Preserve live recordings & storage:**
+- **Preserve live recordings, active jobs & public repo safety:**
+  - Use the local gitignored `./deploy.sh` to push, pull, build, safely restart `forsen-vods.service`, and verify `/api/health` in one step. **Be careful with `./deploy.sh`**: it runs `git push origin main` to the **public** GitHub repository, so always audit diffs/commits for secrets or unintended files before invoking it.
+  - Never restart `forsen-vods.service` while `transcode_running > 0` or `clips_running > 0` (`./deploy.sh` checks `/api/health` and blocks automatically unless `--force` is passed — wait for active transcodes to finish first).
   - Always `git pull --ff-only && make build` **before** `systemctl restart forsen-vods.service` so restarts take ~2s and live recordings checkpoint and resume seamlessly without dropping segments.
   - Never touch raw files inside MinIO `/data1..3`.
   - When updating `serv2` monitoring (`~/repos/forsen_ai_api/cfg/prometheus.yml` + `cfg/grafana/dashboards/`), reload Prometheus with zero-downtime `docker kill -s HUP forsen_ai_api-prometheus-1` and match `uid: "Prometheus"` in Grafana dashboards.

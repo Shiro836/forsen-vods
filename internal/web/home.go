@@ -9,7 +9,7 @@ import (
 
 const (
 	homeRecentStreamsLimit = 5
-	homeRecentGamesLimit   = 8
+	homeRecentGamesLimit   = 6
 	homeLatestLinksLimit   = 10
 )
 

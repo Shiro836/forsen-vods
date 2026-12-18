@@ -27,10 +27,12 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`
   - `reap` — one-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
 - Deploy on `serv2`:
-  ```bash
-  cd ~/repos/forsen-vods && git pull --ff-only && make build
-  sudo systemctl restart forsen-vods.service
-  ```
+  - Preferred single-command local script (gitignored): `./deploy.sh` (pushes `main` to `origin`, pulls & builds on `serv2`, checks for active transcode/clip jobs before restarting `forsen-vods.service`, and verifies `/api/health`). **CAUTION:** `./deploy.sh` pushes commits to the **public** GitHub repository (`github.com/Shiro836/forsen-vods`) before deploying — always review `git log origin/main..HEAD` / diffs for secrets, local paths, or unreviewed changes before running it, and never pass `--force` while a transcode or clip job is running unless explicitly approved.
+  - Manual equivalent on `serv2`:
+    ```bash
+    cd ~/repos/forsen-vods && git pull --ff-only && make build
+    sudo systemctl restart forsen-vods.service
+    ```
   Always rebuild (`make build`) before restarting — templates and static assets are embedded via `go:embed`.
 
 ## Architecture invariants

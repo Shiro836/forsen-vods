@@ -12,7 +12,8 @@
 *.pem
 *.key
 
-# Local scratch / media / caches
+# Local scratch / media / caches / ops scripts
+/deploy.sh
 /tmp/
 /data/
 /testdata/links_golden/
