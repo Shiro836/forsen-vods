@@ -38,8 +38,11 @@ const (
 	remoteSegmentTimeout      = 45 * time.Second
 	remoteSegmentMaxBytes     = 128 << 20 // 128 MiB safety cap per .ts segment
 	remoteSegmentMaxAttempts  = 5
-	remoteUploadMaxAttempts   = 4
-	remoteUploadTimeout       = 2 * time.Hour
+	remoteUploadMaxAttempts     = 4
+	remoteUploadMaxBusyAttempts = 40 // ~20m at 30s Retry-After so finished transcodes wait for a serv2 upload slot
+	remoteUploadDefaultBusyWait = 30 * time.Second
+	remoteUploadMaxRetryAfter   = 120 * time.Second
+	remoteUploadTimeout         = 2 * time.Hour
 	remoteSpriteWorkers       = 8
 )
 
@@ -815,8 +818,39 @@ func uploadBundleWithRetry(
 	meta RemoteBundleManifest,
 	logger *slog.Logger,
 ) error {
+	return uploadBundleWithRetrySleep(ctx, client, uploadURL, token, outDir, meta, logger, sleepCtx)
+}
+
+func parseRetryAfterHeader(raw string, maxWait time.Duration) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(s)
+	if err != nil || secs <= 0 {
+		return 0, false
+	}
+	d := time.Duration(secs) * time.Second
+	if d > maxWait {
+		d = maxWait
+	}
+	return d, true
+}
+
+func uploadBundleWithRetrySleep(
+	ctx context.Context,
+	client *http.Client,
+	uploadURL string,
+	token string,
+	outDir string,
+	meta RemoteBundleManifest,
+	logger *slog.Logger,
+	sleep func(context.Context, time.Duration) bool,
+) error {
 	var lastErr error
-	for attempt := range remoteUploadMaxAttempts {
+	errAttempts := 0
+	busyAttempts := 0
+	for {
 		pr, pw := io.Pipe()
 		go func() {
 			pw.CloseWithError(WriteBundleTar(pw, outDir, meta))
@@ -830,6 +864,8 @@ func uploadBundleWithRetry(
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/x-tar")
 
+		busy := false
+		var retryAfter time.Duration
 		resp, err := client.Do(req)
 		if err == nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -840,7 +876,14 @@ func uploadBundleWithRetry(
 			err = fmt.Errorf("upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bytes.TrimSpace(body))))
 			// Do not retry permanent 4xx errors (except 429).
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+				_ = pr.Close()
 				return err
+			}
+			if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+				busy = true
+				if ra, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After"), remoteUploadMaxRetryAfter); ok {
+					retryAfter = ra
+				}
 			}
 		}
 		_ = pr.Close()
@@ -848,19 +891,40 @@ func uploadBundleWithRetry(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if attempt+1 < remoteUploadMaxAttempts {
-			wait := time.Duration(10*(attempt+1)) * time.Second
-			logger.Warn("remote: upload attempt failed, retrying",
-				"attempt", attempt+1,
+
+		var wait time.Duration
+		if busy {
+			busyAttempts++
+			if busyAttempts >= remoteUploadMaxBusyAttempts {
+				return lastErr
+			}
+			wait = retryAfter
+			if wait <= 0 {
+				wait = remoteUploadDefaultBusyWait
+			}
+			wait += time.Duration(rand.IntN(2000)) * time.Millisecond
+			logger.Warn("remote: upload server busy, retrying",
+				"busy_attempt", busyAttempts,
+				"max_busy_attempts", remoteUploadMaxBusyAttempts,
 				"wait_s", int(wait.Seconds()),
 				"err", err,
 			)
-			if !sleepCtx(ctx, wait) {
-				return ctx.Err()
+		} else {
+			errAttempts++
+			if errAttempts >= remoteUploadMaxAttempts {
+				return lastErr
 			}
+			wait = time.Duration(10*errAttempts) * time.Second
+			logger.Warn("remote: upload attempt failed, retrying",
+				"attempt", errAttempts,
+				"wait_s", int(wait.Seconds()),
+				"err", err,
+			)
+		}
+		if !sleep(ctx, wait) {
+			return ctx.Err()
 		}
 	}
-	return lastErr
 }
 
 func downloadRemoteSegments(

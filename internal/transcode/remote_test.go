@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -274,5 +276,57 @@ func TestImportAV1BundleRejectsUnsafeEntries(t *testing.T) {
 				t.Fatalf("expected ErrInvalidPack, got %v", err)
 			}
 		})
+	}
+}
+
+func TestUploadBundleRetriesBusyLonger(t *testing.T) {
+	outDir := t.TempDir()
+	av1Dir := filepath.Join(outDir, "av1")
+	if err := os.MkdirAll(av1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(av1Dir, "init.mp4"), []byte("INIT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		calls++
+		if calls <= 6 {
+			w.Header().Set("Retry-After", "45")
+			http.Error(w, "too many concurrent bundle uploads", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var waits []time.Duration
+	fakeSleep := func(_ context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return true
+	}
+
+	err := uploadBundleWithRetrySleep(
+		context.Background(),
+		srv.Client(),
+		srv.URL,
+		"tok",
+		outDir,
+		RemoteBundleManifest{Version: RemoteJobVersion, ArchiveID: uuid.NewString()},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		fakeSleep,
+	)
+	if err != nil {
+		t.Fatalf("expected upload to succeed after 6 503s, got %v", err)
+	}
+	if calls != 7 || len(waits) != 6 {
+		t.Fatalf("expected 7 calls and 6 sleeps, got calls=%d waits=%d", calls, len(waits))
+	}
+	for i, w := range waits {
+		if w < 45*time.Second || w >= 47*time.Second {
+			t.Fatalf("wait[%d] = %v, expected 45s..47s", i, w)
+		}
 	}
 }

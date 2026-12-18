@@ -619,8 +619,20 @@ timeout --signal=TERM {args.timeout} /workspace/bin/forsen-vods remote-transcode
             reason = str(exc)
             log(f"VOD {vod_id}: FAILED on instance {inst_id} (machine={mid}): {reason}")
             low = reason.lower()
-            is_transient_local = "ssh_unreachable" in low or "exit 255" in low
-            is_offer_race = inst_id is None and any(k in low for k in ("no_such_ask", "not available", "already rented", "invalid_args"))
+            is_transient_local = any(k in low for k in (
+                "ssh_unreachable",
+                "exit 255",
+                "upload http 503",
+                "upload http 429",
+                "too many concurrent bundle uploads",
+            ))
+            is_offer_race = inst_id is None and any(k in low for k in (
+                "no_such_ask",
+                "not available",
+                "already rented",
+                "invalid_args",
+                "expecting value",
+            ))
             if not is_transient_local and not is_offer_race:
                 bad_hosts.record_failure(offer, reason, vod_id)
         finally:
