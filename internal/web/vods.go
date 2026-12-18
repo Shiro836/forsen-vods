@@ -141,7 +141,7 @@ func parseVODsFilter(q url.Values) (vodsFilterState, db.ArchiveFilter) {
 	return state, dbFilter
 }
 
-func (f vodsFilterState) ToFilterBar() filterBarData {
+func (f vodsFilterState) ToFilterBar(gamesPicker *filterPickerData) filterBarData {
 	gameArt := ""
 	if f.GameBoxArt != "" {
 		gameArt = boxArtURL(f.GameBoxArt, 40, 53)
@@ -188,6 +188,7 @@ func (f vodsFilterState) ToFilterBar() filterBarData {
 				Active: f.Game != "", Kind: "picker",
 				PickerURL: "/vods/partials/games", PickerParam: "game_q", PickerField: "game",
 				PickerPlaceholder: "Search games...", PickerLoading: "Loading games…",
+				PickerData: gamesPicker,
 			},
 			{
 				ID: "vfb-cat-date", SubID: "vfb-sub-date", Group: "date", Label: "Date range", Icon: "calendar",
@@ -284,11 +285,29 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("HX-Target") != "main-content" &&
 		r.Header.Get("HX-History-Restore-Request") != "true"
 
-	if !isPartial && filterState.Game != "" {
-		if art, artErr := s.db.GetGameBoxArtURL(r.Context(), filterState.Game); artErr != nil {
-			s.logger.Warn("get game box art failed", "game", filterState.Game, "error", artErr)
+	var gamesPicker *filterPickerData
+	if !isPartial {
+		games, gErr := s.db.ListDistinctGames(r.Context(), "", defaultVODGameLimit)
+		if gErr != nil {
+			s.logger.Warn("list distinct games failed", "error", gErr)
 		} else {
-			filterState.GameBoxArt = art
+			p := buildGamesPickerData(games, "", filterState.Game)
+			gamesPicker = &p
+			if filterState.Game != "" {
+				for _, g := range games {
+					if strings.EqualFold(g.GameName, filterState.Game) {
+						filterState.GameBoxArt = g.BoxArtURL
+						break
+					}
+				}
+			}
+		}
+		if filterState.Game != "" && filterState.GameBoxArt == "" {
+			if art, artErr := s.db.GetGameBoxArtURL(r.Context(), filterState.Game); artErr != nil {
+				s.logger.Warn("get game box art failed", "game", filterState.Game, "error", artErr)
+			} else {
+				filterState.GameBoxArt = art
+			}
 		}
 	}
 
@@ -302,7 +321,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		},
 		Result:    res,
 		Filter:    filterState,
-		FilterBar: filterState.ToFilterBar(),
+		FilterBar: filterState.ToFilterBar(gamesPicker),
 	}
 
 	if isPartial {
@@ -311,6 +330,31 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPage(w, "index", http.StatusOK, view)
+}
+
+func buildGamesPickerData(games []db.GameOption, query, selected string) filterPickerData {
+	items := make([]filterPickerItem, 0, len(games))
+	for _, g := range games {
+		art := ""
+		if g.BoxArtURL != "" {
+			art = boxArtURL(g.BoxArtURL, 40, 53)
+		}
+		items = append(items, filterPickerItem{
+			Value:     g.GameName,
+			Label:     g.GameName,
+			AvatarURL: art,
+			Count:     g.ArchiveCount,
+			Selected:  selected != "" && strings.EqualFold(g.GameName, selected),
+		})
+	}
+	return filterPickerData{
+		Field:       "game",
+		Query:       query,
+		EmptyNoun:   "games",
+		GroupLabel:  "Games",
+		AvatarShape: "rect",
+		Items:       items,
+	}
 }
 
 func (s *Server) handleVODsGamesPartial(w http.ResponseWriter, r *http.Request) {
@@ -326,29 +370,8 @@ func (s *Server) handleVODsGamesPartial(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "Failed to load games", http.StatusInternalServerError)
 		return
 	}
-	items := make([]filterPickerItem, 0, len(games))
-	for _, g := range games {
-		art := ""
-		if g.BoxArtURL != "" {
-			art = boxArtURL(g.BoxArtURL, 40, 53)
-		}
-		items = append(items, filterPickerItem{
-			Value:     g.GameName,
-			Label:     g.GameName,
-			AvatarURL: art,
-			Count:     g.ArchiveCount,
-			Selected:  selected != "" && strings.EqualFold(g.GameName, selected),
-		})
-	}
 	w.Header().Set("Cache-Control", "no-cache")
-	s.renderPartial(w, "filter_picker_items", http.StatusOK, filterPickerData{
-		Field:       "game",
-		Query:       q,
-		EmptyNoun:   "games",
-		GroupLabel:  "Games",
-		AvatarShape: "rect",
-		Items:       items,
-	})
+	s.renderPartial(w, "filter_picker_items", http.StatusOK, buildGamesPickerData(games, q, selected))
 }
 
 func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {

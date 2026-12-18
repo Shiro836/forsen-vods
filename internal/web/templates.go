@@ -74,6 +74,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"index": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
+			"templates/partials/filter_picker_items.html",
 			"templates/partials/filter_bar.html",
 			"templates/partials/vod_grid.html",
 			"templates/index.html",
@@ -81,6 +82,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"links": {
 			"templates/base.html",
 			"templates/partials/live_banner.html",
+			"templates/partials/filter_picker_items.html",
 			"templates/partials/filter_bar.html",
 			"templates/partials/links_grid.html",
 			"templates/links.html",

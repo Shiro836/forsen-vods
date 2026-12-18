@@ -53,6 +53,7 @@ type filterCategory struct {
 	PickerField       string
 	PickerPlaceholder string
 	PickerLoading     string
+	PickerData        *filterPickerData
 	DateFrom          string
 	DateTo            string
 	Options           []filterOption

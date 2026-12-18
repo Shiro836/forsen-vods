@@ -169,6 +169,7 @@
     }
 
     function loadPicker(sub) {
+      if (sub.dataset.loading === '1') return;
       var urlBase = sub.getAttribute('data-list-url');
       var param = sub.getAttribute('data-list-param');
       var fName = sub.getAttribute('data-list-field');
@@ -180,11 +181,23 @@
       var params = new URLSearchParams();
       if (q && param) params.set(param, q);
       if (cur && fName) params.set(fName, cur);
-      window.htmx.ajax('GET', urlBase + (params.toString() ? '?' + params.toString() : ''), {
+      sub.dataset.loading = '1';
+      Promise.resolve(window.htmx.ajax('GET', urlBase + (params.toString() ? '?' + params.toString() : ''), {
         target: results,
         swap: 'innerHTML',
+      })).then(function () {
+        sub.dataset.loaded = '1';
+      }, function () {
+        delete sub.dataset.loaded;
+      }).finally(function () {
+        delete sub.dataset.loading;
       });
-      sub.dataset.loaded = '1';
+    }
+
+    function prefetchPickers() {
+      wrap.querySelectorAll('.lfb-sub-popover[data-list-url]').forEach(function (sub) {
+        if (!sub.dataset.loaded) loadPicker(sub);
+      });
     }
 
     function buildChip(group, label, value, subId, avatar, avatarShape) {
@@ -310,7 +323,12 @@
     }
 
     function applyFilters() {
-      syncUI();
+      if (filtersBtn) {
+      filtersBtn.addEventListener('pointerenter', prefetchPickers, { passive: true });
+      filtersBtn.addEventListener('focus', prefetchPickers);
+    }
+
+    syncUI();
       if (window.htmx) {
         window.htmx.trigger(form, 'lfb:apply');
       } else {
@@ -354,6 +372,7 @@
             closeSiblingSubmenus(pop.id);
           } else if (pop === filtersMenu) {
             safeHidePopover(sortMenu);
+            prefetchPickers();
           } else if (pop === sortMenu) {
             safeHidePopover(filtersMenu);
           }
@@ -557,6 +576,11 @@
       });
     }
 
+    if (filtersBtn) {
+      filtersBtn.addEventListener('pointerenter', prefetchPickers, { passive: true });
+      filtersBtn.addEventListener('focus', prefetchPickers);
+    }
+
     syncUI();
   }
 
@@ -586,7 +610,10 @@
   } else {
     hydrate(document);
   }
-  document.addEventListener('htmx:afterSwap', function (evt) {
-    hydrate(evt.detail && evt.detail.target ? evt.detail.target : (evt.target || document));
+  document.addEventListener('htmx:afterSwap', function () {
+    hydrate(document);
+  });
+  document.addEventListener('htmx:afterSettle', function () {
+    hydrate(document);
   });
 })();

@@ -164,7 +164,7 @@
            data-placement="side"
            data-list-url="{{.PickerURL}}"
            data-list-param="{{.PickerParam}}"
-           data-list-field="{{.PickerField}}">
+           data-list-field="{{.PickerField}}"{{if .PickerData}} data-loaded="1"{{end}}>
         <div class="lfb-channel-search-wrap">
           <svg class="lfb-channel-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5"/>
@@ -186,7 +186,11 @@
                  hx-swap="innerHTML">
         </div>
         <div id="{{.SubID}}-results" class="lfb-channel-results" data-fb-role="picker-results">
+          {{- if .PickerData -}}
+          {{template "filter_picker_items" .PickerData}}
+          {{- else -}}
           <p class="lfb-channel-empty">{{.PickerLoading}}</p>
+          {{- end -}}
         </div>
       </div>
       {{- else if eq .Kind "date" -}}
