@@ -45,6 +45,8 @@ func run(args []string) int {
 		return exitOnErr(runBackfillPosters(args[1:]))
 	case "backfill-link-views":
 		return exitOnErr(runBackfillLinkViews(args[1:]))
+	case "backfill-channel-avatars":
+		return exitOnErr(runBackfillChannelAvatars(args[1:]))
 	case "bench":
 		return exitOnErr(runBench(args[1:]))
 	case "reap":
@@ -88,7 +90,8 @@ Commands:
   import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   transcode        Manually run sprite generation and AV1 transcode for one archive
   backfill-posters    Generate missing 640x360 poster.webp thumbnails for existing archives
-  backfill-link-views Fetch and store YouTube view counts for archive links (--all to refresh)
+  backfill-link-views      Fetch and store YouTube view counts for archive links (--all to refresh)
+  backfill-channel-avatars Fetch and mirror YouTube channel avatars to MinIO (--all to refresh)
   bench            Run the SVT-AV1 / av1_nvenc + libvmaf calibration benchmark suite
   reap             One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
   grant-role       Grant a DB-backed role (admin|mod) to a Twitch user

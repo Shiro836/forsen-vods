@@ -170,6 +170,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /{$}", s.optionalUser(http.HandlerFunc(s.handleIndex)))
 	mux.Handle("GET /vods", s.optionalUser(http.HandlerFunc(s.handleIndex)))
 	mux.Handle("GET /links", s.optionalUser(http.HandlerFunc(s.handleLinks)))
+	mux.HandleFunc("GET /links/partials/channels", s.handleLinksChannelsPartial)
 	mux.Handle("GET /vod/{id}", s.optionalUser(http.HandlerFunc(s.handleVODWatch)))
 	mux.Handle("GET /metrics", s.optionalUser(http.HandlerFunc(s.handleMetrics)))
 	mux.Handle("GET /vod/{id}/partials/links", s.optionalUser(http.HandlerFunc(s.handleVODLinksPartial)))

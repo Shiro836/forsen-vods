@@ -5,9 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -336,6 +339,110 @@ func runBackfillLinkViews(args []string) error {
 		"with_views", withViews,
 		"rows_updated", updated,
 		"unavailable", len(ids)-resolved,
+	)
+	return nil
+}
+
+func runBackfillChannelAvatars(args []string) error {
+	fs := flag.NewFlagSet("backfill-channel-avatars", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	all := fs.Bool("all", false, "Re-fetch avatars for all channels, not only those missing keys")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeReap)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.YouTubeAPIKey) == "" {
+		return errors.New("backfill-channel-avatars: YOUTUBE_API_KEY is required")
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "backfill-channel-avatars", cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	urls, err := store.ListChannelURLsMissingAvatars(ctx, *all)
+	if err != nil {
+		return fmt.Errorf("backfill-channel-avatars: list channel urls: %w", err)
+	}
+	urlByID := make(map[string]string, len(urls))
+	channelIDs := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if cid := links.ExtractYouTubeChannelID(u); cid != "" {
+			if _, exists := urlByID[cid]; !exists {
+				urlByID[cid] = u
+				channelIDs = append(channelIDs, cid)
+			}
+		}
+	}
+	if len(channelIDs) == 0 {
+		logger.Info("backfill-channel-avatars: no YouTube channels to update", "all", *all)
+		return nil
+	}
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	resolver := links.NewYouTubeResolver(cfg.YouTubeAPIKey, httpClient)
+	avatarURLs, err := resolver.FetchChannelAvatars(ctx, channelIDs)
+	if err != nil {
+		return fmt.Errorf("backfill-channel-avatars: fetch channel avatars: %w", err)
+	}
+
+	type mirrorJob struct {
+		cid       string
+		chURL     string
+		avatarURL string
+	}
+	jobsCh := make(chan mirrorJob, len(avatarURLs))
+	for cid, avURL := range avatarURLs {
+		jobsCh <- mirrorJob{cid: cid, chURL: urlByID[cid], avatarURL: avURL}
+	}
+	close(jobsCh)
+
+	var (
+		mu       sync.Mutex
+		mirrored = make(map[string]string, len(avatarURLs))
+		failed   int
+		wg       sync.WaitGroup
+	)
+	const workers = 12
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobsCh {
+				key, mErr := links.MirrorImage(ctx, httpClient, minioClient, links.ChannelAvatarKey(job.cid), job.avatarURL, *all)
+				mu.Lock()
+				if mErr != nil {
+					failed++
+					logger.Warn("mirror channel avatar failed", "channel_id", job.cid, "error", mErr)
+				} else if key != "" {
+					mirrored[job.chURL] = key
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	updated, err := store.UpdateChannelAvatars(ctx, mirrored)
+	if err != nil {
+		return fmt.Errorf("backfill-channel-avatars: update db: %w", err)
+	}
+
+	logger.Info("backfill-channel-avatars completed",
+		"total_channels", len(channelIDs),
+		"resolved", len(avatarURLs),
+		"mirrored", len(mirrored),
+		"failed", failed,
+		"rows_updated", updated,
 	)
 	return nil
 }

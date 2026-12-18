@@ -156,20 +156,24 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 		},
 		links: map[uuid.UUID]*db.ArchiveLink{
 			linkID: {
-				ID:          linkID,
-				ArchiveID:   archID,
-				Kind:        db.LinkKindYouTube,
-				Source:      db.LinkSourceAuto,
-				YouTubeID:   "dQw4w9WgXcQ",
-				URL:         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-				Title:       "Viral Video",
-				ChannelName: "Juno",
-				WatchedMS:   60_000,
-				YTViewCount: &views,
+				ID:               linkID,
+				ArchiveID:        archID,
+				Kind:             db.LinkKindYouTube,
+				Source:           db.LinkSourceAuto,
+				YouTubeID:        "dQw4w9WgXcQ",
+				URL:              "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+				Title:            "Viral Video",
+				ChannelName:      "Juno",
+				ChannelAvatarKey: "assets/yt/ch/UCjuno.jpg",
+				WatchedMS:        60_000,
+				YTViewCount:      &views,
 			},
 		},
-		linkOrder:    []uuid.UUID{linkID},
-		linkChannels: []db.LinkChannelOption{{ChannelName: "Juno", LinkCount: 4}},
+		linkOrder: []uuid.UUID{linkID},
+		linkChannels: []db.LinkChannelOption{
+			{ChannelName: "Juno", AvatarKey: "assets/yt/ch/UCjuno.jpg", LinkCount: 4},
+			{ChannelName: "NoAvatarChan", LinkCount: 1},
+		},
 	}
 
 	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
@@ -183,18 +187,18 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 	body := rec.Body.String()
 	for _, needle := range []string{
 		"2.3M views",
-		`id="filter-channel-list"`,
-		`<option value="Juno">Juno (4)</option>`,
-		`name="from"`,
-		`name="to"`,
-		`name="sort"`,
-		`name="dir"`,
-		`value="2026-12-01"`,
-		`value="2026-12-18"`,
+		"/media/assets/yt/ch/UCjuno.jpg",
+		`id="lfb-filters-menu"`,
+		`id="lfb-sort-menu"`,
+		`id="lfb-sub-channel"`,
+		`data-chip="channel"`,
+		`data-chip="date"`,
+		`data-chip="duration"`,
+		`data-chip="min_watched"`,
 		"2026-12-01",
 		"Short (&lt; 5m)",
-		"Watched 30s+",
-		`href="/links">Reset</a>`,
+		"30s+",
+		`id="lfb-sort-label">Views<`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("GET /links body missing %q", needle)
@@ -202,5 +206,16 @@ func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
 	}
 	if fdb.lastLinkFilter.Channel != "Juno" || fdb.lastLinkFilter.Sort != db.LinkSortViews || fdb.lastLinkFilter.Dir != db.SortDirAsc {
 		t.Errorf("lastLinkFilter = %+v, unexpected", fdb.lastLinkFilter)
+	}
+
+	// Channels partial returns avatar + count and filters by channel_q.
+	chRec := httptest.NewRecorder()
+	srv.ServeHTTP(chRec, httptest.NewRequest(http.MethodGet, "/links/partials/channels?channel_q=jun&channel=Juno", nil))
+	if chRec.Code != http.StatusOK {
+		t.Fatalf("GET /links/partials/channels status = %d, want 200", chRec.Code)
+	}
+	chBody := chRec.Body.String()
+	if !strings.Contains(chBody, "/media/assets/yt/ch/UCjuno.jpg") || !strings.Contains(chBody, `aria-checked="true"`) || strings.Contains(chBody, "NoAvatarChan") {
+		t.Errorf("unexpected channels partial body: %s", chBody)
 	}
 }

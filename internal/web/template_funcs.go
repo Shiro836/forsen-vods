@@ -392,6 +392,13 @@ func formatCompactUnit(val float64, unit string) string {
 	return strings.TrimSuffix(fmt.Sprintf("%.1f", val), ".0") + unit
 }
 
+func avatarInitial(name string) string {
+	for _, r := range strings.TrimSpace(name) {
+		return strings.ToUpper(string(r))
+	}
+	return "?"
+}
+
 func buildLinksPageURL(filter linksFilterState, page int) string {
 	return filter.PageURL(page)
 }

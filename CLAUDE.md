@@ -21,6 +21,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `stitch --archive-id <uuid>` — detect & losslessly splice missing Twitch VOD gaps (`>= 15s`) into a live archive
   - `extract-links --archive-id <uuid> [--full-vod]` — run raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 link extraction
   - `backfill-link-views [--all]` — fetch and store YouTube view counts for existing archive links via YouTube Data API v3
+  - `backfill-channel-avatars [--all]` — fetch and mirror YouTube channel avatars to MinIO (`assets/yt/ch/<id>.jpg`)
   - `import-chat --archive-id <uuid>` — import JustLog chat + mirror 7TV/BTTV/FFZ/Twitch emotes for an existing archive
   - `transcode --archive-id <uuid>` — run WebP hover sprites + 1080p60 AV1 CMAF transcode
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`

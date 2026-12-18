@@ -455,6 +455,51 @@ func TestYouTubeResolverDataAPIBatch(t *testing.T) {
 	}
 }
 
+func TestExtractYouTubeChannelIDAndFetchAvatars(t *testing.T) {
+	cases := map[string]string{
+		"https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw":  "UCuAXFkgsw1L7xaCfnd5JJOw",
+		"https://m.youtube.com/channel/UC12345_abc/videos":          "UC12345_abc",
+		"https://www.youtube.com/@handle":                           "",
+		"https://twitch.tv/forsen":                                  "",
+	}
+	for in, want := range cases {
+		if got := ExtractYouTubeChannelID(in); got != want {
+			t.Errorf("ExtractYouTubeChannelID(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/channels" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"id": "UC12345",
+					"snippet": map[string]any{
+						"thumbnails": map[string]any{
+							"default": map[string]any{"url": "https://yt3.ggpht.com/avatar1.jpg"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	resolver := NewYouTubeResolver("test-key", srv.Client())
+	resolver.apiBaseURL = srv.URL
+	avatars, err := resolver.FetchChannelAvatars(context.Background(), []string{"UC12345", "UC12345"})
+	if err != nil {
+		t.Fatalf("FetchChannelAvatars: %v", err)
+	}
+	if avatars["UC12345"] != "https://yt3.ggpht.com/avatar1.jpg" {
+		t.Errorf("avatars = %+v", avatars)
+	}
+}
+
 func TestYouTubeResolverDisambiguatesWithTabTitleHint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ids := strings.Split(r.URL.Query().Get("id"), ",")

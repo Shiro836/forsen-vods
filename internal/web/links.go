@@ -20,7 +20,7 @@ import (
 
 const (
 	defaultLinksPerPage     = 24
-	defaultLinkChannelLimit = 1000
+	defaultLinkChannelLimit = 60
 	thumbCaptureTimeout     = 30 * time.Second
 )
 
@@ -32,16 +32,73 @@ var archiveOptionsTmpl = template.Must(template.New("archive_options").Funcs(tem
 ))
 
 type linksFilterState struct {
-	Query      string
-	Channel    string
-	DateFrom   string
-	DateTo     string
-	Kind       string
-	Source     string
-	Duration   string
-	MinWatched int
-	Sort       string
-	Dir        string
+	Query            string
+	Channel          string
+	ChannelAvatarKey string
+	DateFrom         string
+	DateTo           string
+	Kind             string
+	Source           string
+	Duration         string
+	MinWatched       int
+	Sort             string
+	Dir              string
+}
+
+func (f linksFilterState) ActiveFilterCount() int {
+	n := 0
+	if f.Channel != "" {
+		n++
+	}
+	if f.DateFrom != "" || f.DateTo != "" {
+		n++
+	}
+	if f.Kind != "" && f.Kind != "all" {
+		n++
+	}
+	if f.Source != "" && f.Source != "all" {
+		n++
+	}
+	if f.Duration != "" {
+		n++
+	}
+	if f.MinWatched > 0 {
+		n++
+	}
+	return n
+}
+
+func (f linksFilterState) DateRangeLabel() string {
+	if f.DateFrom != "" && f.DateTo != "" {
+		if f.DateFrom == f.DateTo {
+			return f.DateFrom
+		}
+		return f.DateFrom + " – " + f.DateTo
+	}
+	if f.DateFrom != "" {
+		return "From " + f.DateFrom
+	}
+	if f.DateTo != "" {
+		return "Until " + f.DateTo
+	}
+	return ""
+}
+
+func (f linksFilterState) SortLabel() string {
+	switch f.Sort {
+	case db.LinkSortViews:
+		return "Views"
+	case db.LinkSortWatched:
+		return "Watched"
+	case db.LinkSortDuration:
+		return "Length"
+	case db.LinkSortTitle:
+		return "Title"
+	case db.LinkSortChannel:
+		return "Channel"
+	default:
+		return "Date"
+	}
 }
 
 func (f linksFilterState) HasFilters() bool {
@@ -121,9 +178,9 @@ func (f linksFilterState) MinWatchedLabel() string {
 		return ""
 	}
 	if f.MinWatched%60 == 0 {
-		return fmt.Sprintf("Watched %dm+", f.MinWatched/60)
+		return fmt.Sprintf("%dm+", f.MinWatched/60)
 	}
-	return fmt.Sprintf("Watched %ds+", f.MinWatched)
+	return fmt.Sprintf("%ds+", f.MinWatched)
 }
 
 func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
@@ -206,9 +263,8 @@ func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
 
 type linksViewData struct {
 	baseViewData
-	Result   *db.LinkListResult
-	Filter   linksFilterState
-	Channels []db.LinkChannelOption
+	Result *db.LinkListResult
+	Filter linksFilterState
 }
 
 func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
@@ -237,11 +293,11 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("HX-Target") != "main-content" &&
 		r.Header.Get("HX-History-Restore-Request") != "true"
 
-	var channels []db.LinkChannelOption
-	if !isPartial {
-		channels, err = s.db.ListDistinctLinkChannels(r.Context(), defaultLinkChannelLimit)
-		if err != nil {
-			s.logger.Warn("list distinct link channels failed", "error", err)
+	if !isPartial && filterState.Channel != "" {
+		if avKey, avErr := s.db.GetChannelAvatarKey(r.Context(), filterState.Channel); avErr != nil {
+			s.logger.Warn("get channel avatar key failed", "channel", filterState.Channel, "error", avErr)
+		} else {
+			filterState.ChannelAvatarKey = avKey
 		}
 	}
 
@@ -253,9 +309,8 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		Result:   res,
-		Filter:   filterState,
-		Channels: channels,
+		Result: res,
+		Filter: filterState,
 	}
 
 	if isPartial {
@@ -264,6 +319,34 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPage(w, "links", http.StatusOK, view)
+}
+
+func (s *Server) handleLinksChannelsPartial(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("channel_q"))
+	selected := strings.TrimSpace(r.URL.Query().Get("channel"))
+	if selected == "" {
+		selected = strings.TrimSpace(r.URL.Query().Get("selected"))
+	}
+	channels, err := s.db.ListDistinctLinkChannels(r.Context(), q, defaultLinkChannelLimit)
+	if err != nil {
+		s.logger.Error("list distinct link channels failed", "query", q, "error", err)
+		http.Error(w, "Failed to load channels", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	s.renderPartial(w, "links_channels", http.StatusOK, struct {
+		Channels []db.LinkChannelOption
+		Query    string
+		Selected string
+	}{
+		Channels: channels,
+		Query:    q,
+		Selected: selected,
+	})
 }
 
 func (s *Server) renderAdminNoticeErr(w http.ResponseWriter, r *http.Request, status int, msg string) {

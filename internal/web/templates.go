@@ -135,6 +135,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 	partialSpecs := map[string]string{
 		"vod_grid":              "templates/partials/vod_grid.html",
 		"links_grid":            "templates/partials/links_grid.html",
+		"links_channels":        "templates/partials/links_channels.html",
 		"live_banner":           "templates/partials/live_banner.html",
 		"clip_status":           "templates/partials/clip_status.html",
 		"vod_header":            "templates/partials/vod_header.html",
@@ -222,8 +223,9 @@ func templateFuncs() template.FuncMap {
 		"upper":        strings.ToUpper,
 		"urlQuery":     url.QueryEscape,
 		"pageURL":      buildVODPageURL,
-		"linksPageURL": buildLinksPageURL,
-		"formatViews":  formatViews,
+		"linksPageURL":  buildLinksPageURL,
+		"formatViews":   formatViews,
+		"avatarInitial": avatarInitial,
 		"truncate":     truncateRunes,
 		"derefInt64": func(p *int64) int64 {
 			if p == nil {

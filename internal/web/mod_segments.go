@@ -113,6 +113,7 @@ func (s *Server) handleModCreateSegment(w http.ResponseWriter, r *http.Request) 
 			seg.Title = title
 			seg.ChannelName = meta.ChannelName
 			seg.ChannelURL = meta.ChannelURL
+			seg.ChannelAvatarKey = meta.ChannelAvatarKey
 			seg.ThumbnailKey = thumbKey
 			seg.YTDurationMS = meta.DurationMS
 			seg.YTStartSec = ytStartSec

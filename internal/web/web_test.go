@@ -271,13 +271,32 @@ func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.Lin
 	}, nil
 }
 
-func (f *fakeDB) ListDistinctLinkChannels(_ context.Context, limit int) ([]db.LinkChannelOption, error) {
+func (f *fakeDB) ListDistinctLinkChannels(_ context.Context, query string, limit int) ([]db.LinkChannelOption, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if limit > 0 && len(f.linkChannels) > limit {
-		return append([]db.LinkChannelOption(nil), f.linkChannels[:limit]...), nil
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]db.LinkChannelOption, 0, len(f.linkChannels))
+	for _, ch := range f.linkChannels {
+		if q != "" && !strings.Contains(strings.ToLower(ch.ChannelName), q) {
+			continue
+		}
+		out = append(out, ch)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
 	}
-	return append([]db.LinkChannelOption(nil), f.linkChannels...), nil
+	return out, nil
+}
+
+func (f *fakeDB) GetChannelAvatarKey(_ context.Context, channelName string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.linkChannels {
+		if strings.EqualFold(ch.ChannelName, strings.TrimSpace(channelName)) {
+			return ch.AvatarKey, nil
+		}
+	}
+	return "", nil
 }
 
 func (f *fakeDB) ListArchiveLinks(_ context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error) {

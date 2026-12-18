@@ -1342,115 +1342,683 @@
     }
   }
 
-  .links-filter-form {
-    display: flex;
-    flex-direction: column;
-    gap: 0.55rem;
+  /* Links unified filter bar & cascading popovers (BAJ VODS flat hairline style) */
+  .lfb-wrap {
+    position: relative;
+    margin-block-end: 0.9rem;
   }
 
-  .links-filter-row {
-    display: grid;
-    gap: 0.55rem;
+  .lfb-bar {
+    display: flex;
     align-items: center;
+    gap: 0.35rem;
+    min-block-size: 2.75rem;
+    padding: 0.25rem;
+    background: var(--bg-elevated);
+    border: 2px solid var(--border-btn);
+    border-radius: var(--radius-btn);
+    transition: border-color 140ms ease;
   }
 
-  .links-filter-primary {
-    grid-template-columns: minmax(0, 1.5fr) minmax(10rem, 1fr) minmax(9.5rem, 11.5rem) auto;
+  .lfb-bar:hover {
+    border-color: var(--border-input);
   }
 
-  .links-filter-secondary {
-    grid-template-columns: repeat(2, minmax(9.5rem, 1fr)) repeat(4, minmax(7.5rem, 1fr));
+  .lfb-bar:focus-within {
+    border-color: var(--accent);
   }
 
-  .links-filter-form .filter-date {
-    display: flex;
+  .lfb-filters-btn {
+    flex: none;
+    display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    min-inline-size: 0;
-  }
-
-  .links-filter-form .filter-inline-label {
-    font-size: 0.78rem;
-    font-weight: 600;
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .links-filter-form .input-date {
-    min-inline-size: 0;
-    flex: 1 1 auto;
-  }
-
-  .sort-dir-group {
-    display: inline-flex;
-    align-items: stretch;
-    border: 2px solid var(--border-ui);
-    border-radius: var(--radius-btn);
-    background: var(--bg-panel);
-    padding: 0;
-    margin: 0;
-    overflow: hidden;
-    block-size: 100%;
-    min-block-size: 2.45rem;
-  }
-
-  .sort-dir-option {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.25rem;
+    block-size: 2.05rem;
     padding-inline: 0.65rem;
-    font-size: 0.82rem;
+    font-size: 0.84rem;
     font-weight: 600;
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .sort-dir-option + .sort-dir-option {
-    border-inline-start: 2px solid var(--border-ui);
-  }
-
-  .sort-dir-option:hover {
     color: var(--text-primary);
-    background: var(--bg-elevated);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-btn);
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
   }
 
-  .sort-dir-option:has(input:checked) {
+  .lfb-filters-btn:hover {
+    border-color: var(--accent);
+  }
+
+  .lfb-filters-btn.has-active,
+  .lfb-filters-btn[aria-expanded="true"] {
     background: var(--color-accent-soft);
+    border-color: var(--color-accent-border);
     color: var(--color-accent);
   }
 
-  .sort-dir-option:has(input:focus-visible) {
+  .lfb-filters-btn:focus-visible,
+  .lfb-sort-btn:focus-visible,
+  .lfb-icon-btn:focus-visible,
+  .lfb-chip-edit:focus-visible,
+  .lfb-chip-remove:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .lfb-count {
+    display: inline-grid;
+    place-items: center;
+    min-inline-size: 1.15rem;
+    block-size: 1.15rem;
+    padding-inline: 0.25rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1;
+    border-radius: 999px;
+    background: var(--color-accent-hover);
+    color: #ffffff;
+  }
+
+  .lfb-input-area {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+    padding-inline: 0.15rem;
+  }
+
+  .lfb-chips {
+    display: contents;
+  }
+
+  .lfb-chip {
+    display: inline-flex;
+    align-items: center;
+    block-size: 1.85rem;
+    background: var(--color-accent-soft);
+    border: 1px solid var(--color-accent-border);
+    border-radius: calc(var(--radius-btn) - 1px);
+    font-size: 0.8rem;
+    max-inline-size: 16rem;
+    overflow: hidden;
+  }
+
+  .lfb-chip-edit {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    block-size: 100%;
+    padding-inline: 0.45rem 0.25rem;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    color: var(--text-primary);
+    min-inline-size: 0;
+  }
+
+  .lfb-chip-edit:hover {
+    background: rgb(169 112 255 / 0.08);
+  }
+
+  .lfb-chip-key {
+    color: var(--text-muted);
+    font-weight: 500;
+    font-size: 0.76rem;
+    flex: none;
+  }
+
+  .lfb-chip-val {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lfb-chip-avatar {
+    inline-size: 1rem;
+    block-size: 1rem;
+    border-radius: 999px;
+    object-fit: cover;
+    flex: none;
+    font-size: 0.62rem;
+  }
+
+  .lfb-chip-remove {
+    display: inline-grid;
+    place-items: center;
+    inline-size: 1.5rem;
+    block-size: 100%;
+    background: transparent;
+    border: 0;
+    color: var(--text-muted);
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .lfb-chip-remove:hover {
+    color: var(--text-primary);
+    background: rgb(169 112 255 / 0.14);
+  }
+
+  .lfb-search {
+    flex: 1 1 10rem;
+    min-inline-size: 6rem;
+    block-size: 2.05rem;
+    padding-inline: 0.35rem;
+    background: transparent;
+    border: 0;
+    outline: none;
+    font-size: 0.9rem;
+    color: var(--text-input);
+  }
+
+  .lfb-search::placeholder {
+    color: var(--text-muted);
+  }
+
+  .lfb-search::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+  }
+
+  .lfb-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+  }
+
+  .lfb-divider {
+    inline-size: 1px;
+    block-size: 1.35rem;
+    background: var(--border-btn);
+    margin-inline: 0.2rem;
+  }
+
+  .lfb-sort-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    block-size: 2.05rem;
+    padding-inline: 0.55rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .lfb-sort-btn:hover,
+  .lfb-sort-btn[aria-expanded="true"] {
+    color: var(--text-primary);
+    background: var(--bg-panel);
+    border-color: var(--border-btn);
+  }
+
+  .lfb-icon-btn {
+    display: inline-grid;
+    place-items: center;
+    inline-size: 2.05rem;
+    block-size: 2.05rem;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-btn) - 1px);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .lfb-icon-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-panel);
+    border-color: var(--border-btn);
+  }
+
+  /* Cascading Popovers */
+  .lfb-popover {
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--border-btn);
+    border-radius: var(--radius-btn);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.38), 0 2px 6px rgb(0 0 0 / 0.2);
+    inset: auto;
+    overflow: visible;
+  }
+
+  @supports (position-area: block-end) {
+    .lfb-menu-popover {
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      margin-block-start: 0.35rem;
+    }
+
+    .lfb-sort-popover {
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline;
+    }
+
+    .lfb-sub-popover {
+      position-area: inline-end span-block-end;
+      position-try-fallbacks: flip-inline, flip-block, --lfb-below;
+      margin-inline-start: 0.35rem;
+      margin-block-start: -0.25rem;
+    }
+
+    @position-try --lfb-below {
+      position-area: block-end span-inline-end;
+      margin-inline-start: 0.75rem;
+      margin-block-start: 0.2rem;
+      min-inline-size: 0;
+      max-inline-size: calc(100vw - 1.5rem);
+    }
+  }
+
+  @supports not (position-area: block-end) {
+    .lfb-popover {
+      position: fixed;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .lfb-popover {
+      opacity: 0;
+      transition: opacity, translate, display, overlay;
+      transition-duration: 140ms;
+      transition-behavior: allow-discrete;
+    }
+
+    @supports selector(:popover-open) {
+      .lfb-popover {
+        translate: 0 -0.2rem;
+      }
+      .lfb-sub-popover {
+        translate: -0.2rem 0;
+      }
+      .lfb-popover:popover-open {
+        opacity: 1;
+        translate: 0 0;
+        transition-duration: 100ms;
+        @starting-style {
+          opacity: 0;
+          translate: 0 -0.2rem;
+        }
+      }
+      .lfb-sub-popover:popover-open {
+        @starting-style {
+          opacity: 0;
+          translate: -0.2rem 0;
+        }
+      }
+    }
+  }
+
+  /* Safe triangle hover bridge for submenus */
+  .lfb-sub-popover[data-bridge]::before {
+    content: "";
+    position: absolute;
+    inset: -100vh -100vw;
+    --bridge-slack: 6px;
+    --bridge-side: sign(var(--pointer-x));
+    --bridge-edge: calc(50% + var(--bridge-side) * (50% - 100vw));
+    --bridge-apex: calc(100vw + var(--pointer-x) + var(--bridge-side) * var(--bridge-slack));
+    clip-path: polygon(
+      var(--bridge-apex) calc(100vh + var(--pointer-y) - var(--bridge-slack)),
+      var(--bridge-edge) 100vh,
+      var(--bridge-edge) calc(100% - 100vh),
+      var(--bridge-apex) calc(100vh + var(--pointer-y) + var(--bridge-slack))
+    );
+  }
+
+  @supports not (width: calc(sign(1px) * 1px)) {
+    .lfb-sub-popover[data-bridge]::before {
+      --bridge-edge: clamp(100vw, 50% + var(--pointer-x) * 1e6, 100% - 100vw);
+      --bridge-apex: calc(100vw + var(--pointer-x) + clamp(-1 * var(--bridge-slack), var(--pointer-x) * 1e6, var(--bridge-slack)));
+    }
+  }
+
+  .lfb-menu {
+    display: flex;
+    flex-direction: column;
+    padding: 0.25rem;
+    min-inline-size: 12.25rem;
+    gap: 1px;
+  }
+
+  .lfb-menu-item,
+  .lfb-radio-item {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    inline-size: 100%;
+    padding: 0.48rem 0.6rem;
+    font-size: 0.85rem;
+    font-weight: 500;
+    color: var(--text-primary);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+    text-align: start;
+    white-space: nowrap;
+    transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+  }
+
+  .lfb-menu-item:hover,
+  .lfb-radio-item:hover,
+  .lfb-menu-item[aria-expanded="true"] {
+    background: var(--bg-hover);
+  }
+
+  .lfb-menu-item[aria-expanded="true"] {
+    background: var(--color-accent-soft);
+    border-color: var(--color-accent-border);
+    color: var(--color-accent);
+  }
+
+  .lfb-menu-item:focus-visible,
+  .lfb-radio-item:focus-visible,
+  .lfb-channel-item:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
 
-  @media (max-width: 960px) {
-    .links-filter-primary {
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    }
+  .lfb-item-icon {
+    flex: none;
+    color: var(--text-muted);
+  }
 
-    .links-filter-secondary {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
+  .lfb-menu-item[aria-expanded="true"] .lfb-item-icon,
+  .lfb-menu-item.is-active .lfb-item-icon {
+    color: var(--color-accent);
+  }
+
+  .lfb-item-dot {
+    inline-size: 0.38rem;
+    block-size: 0.38rem;
+    border-radius: 999px;
+    background: var(--color-accent);
+    margin-inline-start: auto;
+    margin-inline-end: 0.2rem;
+  }
+
+  .lfb-chevron {
+    flex: none;
+    color: var(--text-muted);
+    margin-inline-start: auto;
+  }
+
+  .lfb-item-dot:not([hidden]) + .lfb-chevron {
+    margin-inline-start: 0;
+  }
+
+  .lfb-radio-item::before {
+    content: "";
+    flex: none;
+    inline-size: 0.9rem;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--color-accent);
+    text-align: center;
+  }
+
+  .lfb-radio-item[aria-checked="true"]::before {
+    content: "\2713" / "";
+  }
+
+  .lfb-radio-item[aria-checked="true"] {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  /* Channel Picker Submenu */
+  .lfb-channel-popover {
+    inline-size: min(18.5rem, calc(100vw - 1.5rem));
+  }
+
+  .lfb-channel-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 0.35rem;
+    border-block-end: 1px solid var(--border-btn);
+  }
+
+  .lfb-channel-search-icon {
+    position: absolute;
+    inset-inline-start: 0.75rem;
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+
+  .lfb-channel-search {
+    inline-size: 100%;
+    block-size: 2rem;
+    padding-inline: 1.9rem 0.55rem;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-btn);
+    border-radius: calc(var(--radius-btn) - 1px);
+    font-size: 0.83rem;
+    color: var(--text-input);
+    outline: none;
+  }
+
+  .lfb-channel-search:focus {
+    border-color: var(--accent);
+  }
+
+  .lfb-channel-search::placeholder {
+    color: var(--text-muted);
+  }
+
+  .lfb-channel-results {
+    max-block-size: 19rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.25rem;
+  }
+
+  .lfb-channel-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .lfb-channel-item {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    inline-size: 100%;
+    padding: 0.36rem 0.5rem;
+    font-size: 0.83rem;
+    color: var(--text-primary);
+    background: transparent;
+    border: 0;
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+    text-align: start;
+    transition: background-color 100ms ease;
+  }
+
+  .lfb-channel-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .lfb-channel-item.is-selected {
+    background: var(--color-accent-soft);
+    font-weight: 600;
+  }
+
+  .lfb-avatar {
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    border-radius: 999px;
+    object-fit: cover;
+    flex: none;
+    background: var(--bg-panel);
+  }
+
+  .lfb-avatar-fallback {
+    display: inline-grid;
+    place-items: center;
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--color-accent);
+    background: var(--color-accent-soft);
+    border: 1px solid var(--color-accent-border);
+  }
+
+  .lfb-channel-name {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lfb-channel-count {
+    flex: none;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+
+  .lfb-channel-check {
+    flex: none;
+    color: var(--color-accent);
+  }
+
+  .lfb-channel-empty {
+    padding: 1rem 0.75rem;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  /* Date Range Submenu */
+  .lfb-date-popover {
+    inline-size: min(17rem, calc(100vw - 1.5rem));
+    padding: 0.5rem;
+  }
+
+  .lfb-date-presets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.3rem;
+  }
+
+  .lfb-preset-btn {
+    block-size: 1.9rem;
+    padding-inline: 0.5rem;
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--text-primary);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-btn);
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+    transition: border-color 100ms ease, background-color 100ms ease, color 100ms ease;
+  }
+
+  .lfb-preset-btn:hover {
+    border-color: var(--accent);
+    color: var(--color-accent);
+  }
+
+  .lfb-sep {
+    border: 0;
+    border-block-start: 1px solid var(--border-btn);
+    margin-block: 0.55rem;
+  }
+
+  .lfb-date-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .lfb-date-label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .lfb-date-input {
+    inline-size: 100%;
+    block-size: 2.05rem;
+    padding-inline: 0.5rem;
+    font-size: 0.83rem;
+    color: var(--text-input);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-btn);
+    border-radius: calc(var(--radius-btn) - 1px);
+  }
+
+  .lfb-date-input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .lfb-date-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.35rem;
+    margin-block-start: 0.6rem;
+  }
+
+  .lfb-date-clear,
+  .lfb-date-apply {
+    block-size: 1.9rem;
+    padding-inline: 0.7rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    border-radius: calc(var(--radius-btn) - 1px);
+    cursor: pointer;
+  }
+
+  .lfb-date-clear {
+    background: transparent;
+    border: 1px solid var(--border-btn);
+    color: var(--text-secondary);
+  }
+
+  .lfb-date-clear:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .lfb-date-apply {
+    background: var(--color-accent-hover);
+    border: 1px solid var(--color-accent-hover);
+    color: #ffffff;
+  }
+
+  .lfb-date-apply:hover {
+    filter: brightness(1.08);
   }
 
   @media (max-width: 640px) {
-    .links-filter-primary,
-    .links-filter-secondary {
-      grid-template-columns: 1fr;
+    .lfb-bar {
+      flex-wrap: wrap;
     }
 
-    .sort-dir-group {
-      inline-size: 100%;
+    .lfb-input-area {
+      flex-basis: 100%;
     }
 
-    .sort-dir-option {
-      flex: 1 1 50%;
+    .lfb-actions {
+      margin-inline-start: auto;
     }
   }
 
@@ -3938,8 +4506,19 @@
   }
 
   .link-meta-channel {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
     color: var(--text-secondary);
     font-weight: 500;
+  }
+
+  .link-meta-avatar {
+    inline-size: 1rem;
+    block-size: 1rem;
+    border-radius: 999px;
+    object-fit: cover;
+    flex: none;
   }
 
   a.link-meta-channel:hover {

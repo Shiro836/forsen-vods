@@ -334,6 +334,9 @@ func mergeUpgradedLink(prev, cur db.ArchiveLink) db.ArchiveLink {
 	if strings.TrimSpace(out.ChannelName) == "" {
 		out.ChannelName = prev.ChannelName
 	}
+	if strings.TrimSpace(out.ChannelAvatarKey) == "" {
+		out.ChannelAvatarKey = prev.ChannelAvatarKey
+	}
 	if strings.TrimSpace(out.Title) == "" {
 		out.Title = prev.Title
 	}

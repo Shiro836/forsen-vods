@@ -14,7 +14,7 @@ import (
 
 const archiveLinkSelectColumns = `
 	id, archive_id, kind, source, youtube_id, url, title,
-	channel_name, channel_url, tag, thumbnail_key,
+	channel_name, channel_url, channel_avatar_key, tag, thumbnail_key,
 	start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec, yt_view_count,
 	created_by, created_at, updated_at
 `
@@ -46,6 +46,7 @@ func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 		&l.Title,
 		&l.ChannelName,
 		&l.ChannelURL,
+		&l.ChannelAvatarKey,
 		&l.Tag,
 		&l.ThumbnailKey,
 		&l.StartMS,
@@ -258,6 +259,7 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 			Set("title", l.Title).
 			Set("channel_name", l.ChannelName).
 			Set("channel_url", l.ChannelURL).
+			Set("channel_avatar_key", sq.Expr("CASE WHEN ? <> '' THEN ? ELSE channel_avatar_key END", strings.TrimSpace(l.ChannelAvatarKey), strings.TrimSpace(l.ChannelAvatarKey))).
 			Set("tag", l.Tag).
 			Set("thumbnail_key", l.ThumbnailKey).
 			Set("start_ms", l.StartMS).
@@ -278,13 +280,13 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 		insQ := psql.Insert("archive_links").
 			Columns(
 				"archive_id", "kind", "source", "youtube_id", "url", "title",
-				"channel_name", "channel_url", "tag", "thumbnail_key",
+				"channel_name", "channel_url", "channel_avatar_key", "tag", "thumbnail_key",
 				"start_ms", "end_ms", "watched_ms", "yt_duration_ms", "yt_start_sec", "yt_view_count",
 				"created_by",
 			).
 			Values(
 				archiveID, l.Kind, LinkSourceAuto, l.YouTubeID, l.URL, l.Title,
-				l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
+				l.ChannelName, l.ChannelURL, strings.TrimSpace(l.ChannelAvatarKey), l.Tag, l.ThumbnailKey,
 				l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec, l.YTViewCount,
 				l.CreatedBy,
 			)
@@ -334,13 +336,13 @@ func (s *Store) CreateArchiveLink(ctx context.Context, link ArchiveLink) (*Archi
 	q := psql.Insert("archive_links").
 		Columns(
 			"archive_id", "kind", "source", "youtube_id", "url", "title",
-			"channel_name", "channel_url", "tag", "thumbnail_key",
+			"channel_name", "channel_url", "channel_avatar_key", "tag", "thumbnail_key",
 			"start_ms", "end_ms", "watched_ms", "yt_duration_ms", "yt_start_sec", "yt_view_count",
 			"created_by",
 		).
 		Values(
 			link.ArchiveID, link.Kind, link.Source, link.YouTubeID, link.URL, link.Title,
-			link.ChannelName, link.ChannelURL, link.Tag, link.ThumbnailKey,
+			link.ChannelName, link.ChannelURL, strings.TrimSpace(link.ChannelAvatarKey), link.Tag, link.ThumbnailKey,
 			link.StartMS, link.EndMS, link.WatchedMS, link.YTDurationMS, link.YTStartSec, link.YTViewCount,
 			link.CreatedBy,
 		).
@@ -392,6 +394,7 @@ func (s *Store) UpgradeArchiveLink(ctx context.Context, link ArchiveLink) (*Arch
 	ytDurationMS := max(int64(0), link.YTDurationMS)
 	ytStartSec := max(0, link.YTStartSec)
 	thumbKey := strings.TrimSpace(link.ThumbnailKey)
+	avatarKey := strings.TrimSpace(link.ChannelAvatarKey)
 	viewCount := clampViewCount(link.YTViewCount)
 
 	q := psql.Update("archive_links").
@@ -400,6 +403,7 @@ func (s *Store) UpgradeArchiveLink(ctx context.Context, link ArchiveLink) (*Arch
 		Set("title", strings.TrimSpace(link.Title)).
 		Set("channel_name", strings.TrimSpace(link.ChannelName)).
 		Set("channel_url", strings.TrimSpace(link.ChannelURL)).
+		Set("channel_avatar_key", sq.Expr("CASE WHEN ? <> '' THEN ? ELSE channel_avatar_key END", avatarKey, avatarKey)).
 		Set("thumbnail_key", sq.Expr("CASE WHEN ? <> '' THEN ? ELSE thumbnail_key END", thumbKey, thumbKey)).
 		Set("start_ms", startMS).
 		Set("end_ms", endMS).
@@ -645,6 +649,7 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 			&item.Title,
 			&item.ChannelName,
 			&item.ChannelURL,
+			&item.ChannelAvatarKey,
 			&item.Tag,
 			&item.ThumbnailKey,
 			&item.StartMS,
@@ -677,13 +682,20 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 	}, nil
 }
 
-// ListDistinctLinkChannels returns distinct non-empty channel names ordered by link count
-// descending, then alphabetically.
-func (s *Store) ListDistinctLinkChannels(ctx context.Context, limit int) ([]LinkChannelOption, error) {
-	q := psql.Select("channel_name", "COUNT(*)::int AS link_count").
-		From("archive_links").
-		Where(sq.NotEq{"channel_name": ""}).
-		GroupBy("channel_name").
+// ListDistinctLinkChannels returns distinct non-empty channel names (with avatar key)
+// matching optional case-insensitive substring query, ordered by link count descending,
+// then alphabetically.
+func (s *Store) ListDistinctLinkChannels(ctx context.Context, query string, limit int) ([]LinkChannelOption, error) {
+	q := psql.Select(
+		"channel_name",
+		"COALESCE(MAX(NULLIF(channel_avatar_key, '')), '') AS avatar_key",
+		"COUNT(*)::int AS link_count",
+	).From("archive_links").
+		Where(sq.NotEq{"channel_name": ""})
+	if trimmed := strings.TrimSpace(query); trimmed != "" {
+		q = q.Where(sq.ILike{"channel_name": "%" + trimmed + "%"})
+	}
+	q = q.GroupBy("channel_name").
 		OrderBy("link_count DESC", "lower(channel_name) ASC")
 	if limit > 0 {
 		q = q.Limit(uint64(limit))
@@ -697,7 +709,7 @@ func (s *Store) ListDistinctLinkChannels(ctx context.Context, limit int) ([]Link
 	var out []LinkChannelOption
 	for rows.Next() {
 		var opt LinkChannelOption
-		if err := rows.Scan(&opt.ChannelName, &opt.LinkCount); err != nil {
+		if err := rows.Scan(&opt.ChannelName, &opt.AvatarKey, &opt.LinkCount); err != nil {
 			return nil, fmt.Errorf("db: scan distinct link channel: %w", err)
 		}
 		out = append(out, opt)
@@ -706,6 +718,88 @@ func (s *Store) ListDistinctLinkChannels(ctx context.Context, limit int) ([]Link
 		return nil, fmt.Errorf("db: iterate distinct link channels: %w", err)
 	}
 	return out, nil
+}
+
+// GetChannelAvatarKey returns the mirrored avatar key for an exact channel name (case-insensitive),
+// or "" if none is stored.
+func (s *Store) GetChannelAvatarKey(ctx context.Context, channelName string) (string, error) {
+	name := strings.TrimSpace(channelName)
+	if name == "" {
+		return "", nil
+	}
+	q := psql.Select("COALESCE(MAX(NULLIF(channel_avatar_key, '')), '')").
+		From("archive_links").
+		Where(sq.Expr("lower(channel_name) = lower(?)", name))
+	var key string
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&key); err != nil {
+		return "", fmt.Errorf("db: get channel avatar key for %q: %w", name, err)
+	}
+	return key, nil
+}
+
+// ListChannelURLsMissingAvatars returns distinct non-empty YouTube channel URLs from archive_links.
+// When includeExisting is false, only rows where channel_avatar_key = '' are returned.
+func (s *Store) ListChannelURLsMissingAvatars(ctx context.Context, includeExisting bool) ([]string, error) {
+	q := psql.Select("DISTINCT channel_url").
+		From("archive_links").
+		Where(sq.NotEq{"channel_url": ""}).
+		OrderBy("channel_url ASC")
+	if !includeExisting {
+		q = q.Where(sq.Eq{"channel_avatar_key": ""})
+	}
+	rows, err := querySQL(ctx, s.pool, q)
+	if err != nil {
+		return nil, fmt.Errorf("db: list channel urls for avatar backfill: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, fmt.Errorf("db: scan channel url: %w", err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate channel urls: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateChannelAvatars bulk-updates channel_avatar_key for matching channel_url rows.
+// Returns the number of rows whose avatar key changed.
+func (s *Store) UpdateChannelAvatars(ctx context.Context, avatars map[string]string) (int64, error) {
+	if len(avatars) == 0 {
+		return 0, nil
+	}
+	urls := make([]string, 0, len(avatars))
+	keys := make([]string, 0, len(avatars))
+	for u, k := range avatars {
+		u = strings.TrimSpace(u)
+		k = strings.TrimSpace(k)
+		if u == "" || k == "" {
+			continue
+		}
+		urls = append(urls, u)
+		keys = append(keys, k)
+	}
+	if len(urls) == 0 {
+		return 0, nil
+	}
+
+	q := psql.Update("archive_links AS l").
+		Prefix("WITH v(channel_url, avatar_key) AS (SELECT * FROM unnest(?::text[], ?::text[]))", urls, keys).
+		Set("channel_avatar_key", sq.Expr("v.avatar_key")).
+		Set("updated_at", sq.Expr("NOW()")).
+		From("v").
+		Where("l.channel_url = v.channel_url").
+		Where("l.channel_avatar_key IS DISTINCT FROM v.avatar_key")
+	tag, err := execSQL(ctx, s.pool, q)
+	if err != nil {
+		return 0, fmt.Errorf("db: update channel avatars: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // ListYouTubeIDsMissingViews returns distinct YouTube video IDs from archive_links.

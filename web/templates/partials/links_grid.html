@@ -15,17 +15,7 @@
         {{else}}
           <strong>{{.Result.TotalCount}}</strong> link{{if ne .Result.TotalCount 1}}s{{end}}
         {{end}}
-        {{if .Filter.Query}} &middot; &ldquo;{{.Filter.Query}}&rdquo;{{end}}
-        {{if .Filter.Channel}} &middot; {{.Filter.Channel}}{{end}}
-        {{if and .Filter.DateFrom .Filter.DateTo}} &middot; {{.Filter.DateFrom}} &ndash; {{.Filter.DateTo}}{{else if .Filter.DateFrom}} &middot; From {{.Filter.DateFrom}}{{else if .Filter.DateTo}} &middot; Until {{.Filter.DateTo}}{{end}}
-        {{if and .Filter.Kind (ne .Filter.Kind "all")}} &middot; {{if eq .Filter.Kind "youtube"}}YouTube{{else}}Custom{{end}}{{end}}
-        {{if and .Filter.Source (ne .Filter.Source "all")}} &middot; {{if eq .Filter.Source "auto"}}Auto{{else}}Manual{{end}}{{end}}
-        {{if .Filter.DurationLabel}} &middot; {{.Filter.DurationLabel}}{{end}}
-        {{if .Filter.MinWatchedLabel}} &middot; {{.Filter.MinWatchedLabel}}{{end}}
       </p>
-      {{if .Filter.HasAnyCustom}}
-      <a class="results-reset" href="/links">Reset</a>
-      {{end}}
     </div>
     {{if gt .Result.TotalPages 1}}
     <p class="results-page tabular-nums">Page {{.Result.Page}} of {{.Result.TotalPages}}</p>
@@ -108,9 +98,15 @@
         <div class="link-card-meta">
           {{- if $item.ChannelName -}}
             {{- if $item.ChannelURL -}}
-            <a class="link-meta-channel" href="{{$item.ChannelURL}}" target="_blank" rel="noopener noreferrer">{{$item.ChannelName}}</a>
+            <a class="link-meta-channel" href="{{$item.ChannelURL}}" target="_blank" rel="noopener noreferrer">
+              {{- if $item.ChannelAvatarKey -}}<img class="link-meta-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">{{- end -}}
+              <span>{{$item.ChannelName}}</span>
+            </a>
             {{- else -}}
-            <span class="link-meta-channel">{{$item.ChannelName}}</span>
+            <span class="link-meta-channel">
+              {{- if $item.ChannelAvatarKey -}}<img class="link-meta-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">{{- end -}}
+              <span>{{$item.ChannelName}}</span>
+            </span>
             {{- end -}}
           {{- else if $item.Tag -}}
           <span class="link-tag-pill">{{$item.Tag}}</span>

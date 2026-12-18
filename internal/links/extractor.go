@@ -439,6 +439,14 @@ func (e *Extractor) ResolveYouTubeLink(ctx context.Context, rawURL string) (*Vid
 				"error", err,
 			)
 		}
+		if avatarKey, avErr := e.mirrorChannelAvatar(ctx, meta.ChannelID, meta.ChannelURL); avErr != nil {
+			e.logger.Warn("links failed to mirror manual channel avatar",
+				"channel_id", meta.ChannelID,
+				"error", avErr,
+			)
+		} else {
+			meta.ChannelAvatarKey = avatarKey
+		}
 	}
 	return &meta, thumbKey, ytStartSec, nil
 }
@@ -586,7 +594,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 		}
 	}
 
-	var thumbKey string
+	var thumbKey, avatarKey string
 	if e.storage != nil {
 		var thumbErr error
 		thumbKey, thumbErr = e.mirrorYouTubeThumbnail(ctx, meta.ID, meta.ThumbnailURL)
@@ -597,18 +605,28 @@ func (e *Extractor) resolveAndMirrorSegment(
 				"error", thumbErr,
 			)
 		}
+		var avErr error
+		avatarKey, avErr = e.mirrorChannelAvatar(ctx, meta.ChannelID, meta.ChannelURL)
+		if avErr != nil {
+			e.logger.Warn("links failed to mirror channel avatar",
+				"archive_id", archiveID,
+				"channel_id", meta.ChannelID,
+				"error", avErr,
+			)
+		}
 	}
 
 	return db.ArchiveLink{
-		ArchiveID:    archiveID,
-		Kind:         db.LinkKindYouTube,
-		Source:       db.LinkSourceAuto,
-		YouTubeID:    meta.ID,
-		URL:          "https://www.youtube.com/watch?v=" + meta.ID,
-		Title:        meta.Title,
-		ChannelName:  meta.ChannelName,
-		ChannelURL:   meta.ChannelURL,
-		ThumbnailKey: thumbKey,
+		ArchiveID:        archiveID,
+		Kind:             db.LinkKindYouTube,
+		Source:           db.LinkSourceAuto,
+		YouTubeID:        meta.ID,
+		URL:              "https://www.youtube.com/watch?v=" + meta.ID,
+		Title:            meta.Title,
+		ChannelName:      meta.ChannelName,
+		ChannelURL:       meta.ChannelURL,
+		ChannelAvatarKey: avatarKey,
+		ThumbnailKey:     thumbKey,
 		StartMS:      seg.StartMS,
 		EndMS:        seg.EndMS,
 		WatchedMS:    seg.WatchedMS,
@@ -618,47 +636,96 @@ func (e *Extractor) resolveAndMirrorSegment(
 	}, true
 }
 
+type channelAvatarFetcher interface {
+	FetchChannelAvatars(ctx context.Context, channelIDs []string) (map[string]string, error)
+}
+
+// ChannelAvatarKey returns the deterministic MinIO key for a mirrored YouTube channel avatar.
+func ChannelAvatarKey(channelID string) string {
+	return fmt.Sprintf("assets/yt/ch/%s.jpg", channelID)
+}
+
+func (e *Extractor) mirrorChannelAvatar(ctx context.Context, channelID, channelURL string) (string, error) {
+	if e.storage == nil {
+		return "", nil
+	}
+	cid := strings.TrimSpace(channelID)
+	if cid == "" {
+		cid = ExtractYouTubeChannelID(channelURL)
+	}
+	if cid == "" {
+		return "", nil
+	}
+	key := ChannelAvatarKey(cid)
+	if exists, err := e.storage.Exists(ctx, key); err == nil && exists {
+		return key, nil
+	}
+	fetcher, ok := e.Resolver.(channelAvatarFetcher)
+	if !ok {
+		return "", nil
+	}
+	avatars, err := fetcher.FetchChannelAvatars(ctx, []string{cid})
+	if err != nil {
+		return "", err
+	}
+	avatarURL := strings.TrimSpace(avatars[cid])
+	if avatarURL == "" {
+		return "", nil
+	}
+	return MirrorImage(ctx, e.httpClient, e.storage, key, avatarURL, false)
+}
+
 func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbURL string) (string, error) {
 	if e.storage == nil || strings.TrimSpace(videoID) == "" {
 		return "", nil
 	}
-	key := fmt.Sprintf("assets/yt/%s.jpg", videoID)
-	exists, err := e.storage.Exists(ctx, key)
-	if err == nil && exists {
-		return key, nil
-	}
-
 	if strings.TrimSpace(thumbURL) == "" {
 		thumbURL = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", videoID)
 	}
+	return MirrorImage(ctx, e.httpClient, e.storage, fmt.Sprintf("assets/yt/%s.jpg", videoID), thumbURL, false)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, thumbURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("links: build thumbnail request: %w", err)
+// MirrorImage downloads imageURL and uploads it to MinIO at key (skipping if already present unless force is true).
+func MirrorImage(ctx context.Context, client *http.Client, store *storage.Client, key, imageURL string, force bool) (string, error) {
+	if store == nil || strings.TrimSpace(key) == "" || strings.TrimSpace(imageURL) == "" {
+		return "", nil
 	}
-	resp, err := e.httpClient.Do(req)
+	if !force {
+		if exists, err := store.Exists(ctx, key); err == nil && exists {
+			return key, nil
+		}
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("links: fetch thumbnail %q: %w", thumbURL, err)
+		return "", fmt.Errorf("links: build image request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("links: fetch image %q: %w", imageURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("links: fetch thumbnail %q returned status %d", thumbURL, resp.StatusCode)
+		return "", fmt.Errorf("links: fetch image %q returned status %d", imageURL, resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", fmt.Errorf("links: read thumbnail %q: %w", thumbURL, err)
+		return "", fmt.Errorf("links: read image %q: %w", imageURL, err)
 	}
 	if len(data) == 0 {
-		return "", fmt.Errorf("links: empty thumbnail body from %q", thumbURL)
+		return "", fmt.Errorf("links: empty image body from %q", imageURL)
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "image/") {
 		contentType = "image/jpeg"
 	}
-	if err := e.storage.PutBytes(ctx, key, data, contentType, ""); err != nil {
-		return "", fmt.Errorf("links: upload thumbnail %q: %w", key, err)
+	if err := store.PutBytes(ctx, key, data, contentType, ""); err != nil {
+		return "", fmt.Errorf("links: upload image %q: %w", key, err)
 	}
 	return key, nil
 }

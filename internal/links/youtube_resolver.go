@@ -20,11 +20,13 @@ const (
 
 // VideoMeta holds verified YouTube video metadata resolved via YouTube Data API v3 or oEmbed.
 type VideoMeta struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	ChannelName  string `json:"channel_name"`
-	ChannelURL   string `json:"channel_url"`
-	ThumbnailURL string `json:"thumbnail_url"`
+	ID               string `json:"id"`
+	Title            string `json:"title"`
+	ChannelID        string `json:"channel_id,omitempty"`
+	ChannelName      string `json:"channel_name"`
+	ChannelURL       string `json:"channel_url"`
+	ChannelAvatarKey string `json:"channel_avatar_key,omitempty"`
+	ThumbnailURL     string `json:"thumbnail_url"`
 	DurationMS   int64  `json:"duration_ms"`
 	ViewCount    *int64 `json:"view_count,omitempty"`
 	Verified     bool   `json:"verified"`
@@ -319,6 +321,7 @@ func (r *YouTubeResolver) fetchDataAPIBatch(ctx context.Context, ids []string) (
 		out[item.ID] = VideoMeta{
 			ID:           item.ID,
 			Title:        strings.TrimSpace(item.Snippet.Title),
+			ChannelID:    strings.TrimSpace(item.Snippet.ChannelID),
 			ChannelName:  strings.TrimSpace(item.Snippet.ChannelTitle),
 			ChannelURL:   channelURL,
 			ThumbnailURL: thumbURL,
@@ -337,6 +340,111 @@ func pickThumbnailURL(videoID string, thumbs ...*ytThumb) string {
 		}
 	}
 	return fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", videoID)
+}
+
+// ExtractYouTubeChannelID returns the YouTube UC... channel ID from a canonical channel URL,
+// or "" if the URL is not a /channel/<id> URL.
+func ExtractYouTubeChannelID(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	host = strings.TrimPrefix(host, "m.")
+	if host != "youtube.com" && host != "youtube-nocookie.com" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 || parts[0] != "channel" {
+		return ""
+	}
+	cid := strings.TrimSpace(parts[1])
+	if len(cid) < 4 || len(cid) > 64 {
+		return ""
+	}
+	for i := 0; i < len(cid); i++ {
+		c := cid[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return ""
+		}
+	}
+	return cid
+}
+
+type ytChannelsResponse struct {
+	Items []struct {
+		ID      string `json:"id"`
+		Snippet struct {
+			Thumbnails struct {
+				Default *ytThumb `json:"default"`
+				Medium  *ytThumb `json:"medium"`
+				High    *ytThumb `json:"high"`
+			} `json:"thumbnails"`
+		} `json:"snippet"`
+	} `json:"items"`
+}
+
+// FetchChannelAvatars fetches profile avatar URLs (preferring 88x88 default) for YouTube channel IDs
+// via YouTube Data API v3 in batches of 50. Returns an empty map when apiKey is empty.
+func (r *YouTubeResolver) FetchChannelAvatars(ctx context.Context, channelIDs []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if r.apiKey == "" || len(channelIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(channelIDs))
+	unique := make([]string, 0, len(channelIDs))
+	for _, id := range channelIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	base := strings.TrimRight(r.apiBaseURL, "/")
+	for start := 0; start < len(unique); start += maxYouTubeBatchSize {
+		end := min(start+maxYouTubeBatchSize, len(unique))
+		q := url.Values{}
+		q.Set("part", "snippet")
+		q.Set("id", strings.Join(unique[start:end], ","))
+		q.Set("key", r.apiKey)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/channels?"+q.Encode(), nil)
+		if err != nil {
+			return nil, fmt.Errorf("links: build youtube channels request: %w", err)
+		}
+		resp, err := r.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("links: youtube channels request failed: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("links: read youtube channels response: %w", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("links: youtube channels returned status %d", resp.StatusCode)
+		}
+		var decoded ytChannelsResponse
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			return nil, fmt.Errorf("links: decode youtube channels response: %w", err)
+		}
+		for _, item := range decoded.Items {
+			if item.ID == "" {
+				continue
+			}
+			for _, t := range []*ytThumb{item.Snippet.Thumbnails.Default, item.Snippet.Thumbnails.Medium, item.Snippet.Thumbnails.High} {
+				if t != nil && strings.TrimSpace(t.URL) != "" {
+					out[item.ID] = strings.TrimSpace(t.URL)
+					break
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 type ytOEmbedResponse struct {

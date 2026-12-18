@@ -89,6 +89,14 @@ func TestEmbeddedMigrationSQL(t *testing.T) {
 			t.Errorf("007_archive_links_views.sql missing expected DDL fragment %q", needle)
 		}
 	}
+
+	avatarData, err := fs.ReadFile(migrationsFS, "migrations/008_archive_links_channel_avatar.sql")
+	if err != nil {
+		t.Fatalf("read embedded 008_archive_links_channel_avatar.sql: %v", err)
+	}
+	if !strings.Contains(string(avatarData), "channel_avatar_key TEXT") {
+		t.Errorf("008_archive_links_channel_avatar.sql missing channel_avatar_key column")
+	}
 }
 
 func TestComputeShiftedOffset(t *testing.T) {

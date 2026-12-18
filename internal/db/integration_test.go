@@ -270,9 +270,38 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 		t.Fatalf("combined filter = (%+v, %v), want preservedID", filtered, err)
 	}
 
-	channels, err := store.ListDistinctLinkChannels(ctx, 100)
+	channels, err := store.ListDistinctLinkChannels(ctx, "", 100)
 	if err != nil || len(channels) < 2 {
 		t.Fatalf("ListDistinctLinkChannels = (%+v, %v), want >= 2", channels, err)
+	}
+	filteredCh, err := store.ListDistinctLinkChannels(ctx, "alpha", 100)
+	if err != nil || len(filteredCh) != 1 || filteredCh[0].ChannelName != "AlphaChannel" {
+		t.Fatalf("ListDistinctLinkChannels(alpha) = (%+v, %v), want AlphaChannel", filteredCh, err)
+	}
+	if _, err := store.UpdateArchiveLink(ctx, preservedID, db.UpdateArchiveLinkParams{
+		Title:       "Updated Title",
+		URL:         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		ChannelName: "TestChannel",
+		ChannelURL:  "https://www.youtube.com/channel/UCtest123",
+		StartMS:     105_000,
+		EndMS:       170_000,
+		WatchedMS:   65_000,
+	}); err != nil {
+		t.Fatalf("UpdateArchiveLink channel_url: %v", err)
+	}
+	missingAv, err := store.ListChannelURLsMissingAvatars(ctx, false)
+	if err != nil || len(missingAv) == 0 {
+		t.Fatalf("ListChannelURLsMissingAvatars = (%v, %v), want >= 1", missingAv, err)
+	}
+	avUpdated, err := store.UpdateChannelAvatars(ctx, map[string]string{
+		"https://www.youtube.com/channel/UCtest123": "assets/yt/ch/UCtest123.jpg",
+	})
+	if err != nil || avUpdated != 1 {
+		t.Fatalf("UpdateChannelAvatars = (%d, %v), want 1", avUpdated, err)
+	}
+	gotAv, err := store.GetChannelAvatarKey(ctx, "testchannel")
+	if err != nil || gotAv != "assets/yt/ch/UCtest123.jpg" {
+		t.Fatalf("GetChannelAvatarKey = (%q, %v), want assets/yt/ch/UCtest123.jpg", gotAv, err)
 	}
 
 	// 3. ShiftArchiveTimelineOffsets across prefix + middle gap shifts chapters, samples, and links.

@@ -283,9 +283,10 @@ type ArchiveLink struct {
 	YouTubeID    string    `json:"youtube_id"`
 	URL          string    `json:"url"`
 	Title        string    `json:"title"`
-	ChannelName  string    `json:"channel_name"`
-	ChannelURL   string    `json:"channel_url"`
-	Tag          string    `json:"tag"`
+	ChannelName      string    `json:"channel_name"`
+	ChannelURL       string    `json:"channel_url"`
+	ChannelAvatarKey string    `json:"channel_avatar_key,omitempty"`
+	Tag              string    `json:"tag"`
 	ThumbnailKey string    `json:"thumbnail_key"`
 	StartMS      int64     `json:"start_ms"`
 	EndMS        int64     `json:"end_ms"`
@@ -306,9 +307,10 @@ type ArchiveLinkWithVOD struct {
 	ArchiveStatus    string    `json:"archive_status"`
 }
 
-// LinkChannelOption represents a distinct channel entry for the links filter datalist.
+// LinkChannelOption represents a distinct channel entry for the links filter picker.
 type LinkChannelOption struct {
 	ChannelName string `json:"channel_name"`
+	AvatarKey   string `json:"avatar_key,omitempty"`
 	LinkCount   int    `json:"link_count"`
 }
 
