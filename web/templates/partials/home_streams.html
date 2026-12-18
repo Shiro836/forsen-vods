@@ -1,0 +1,53 @@
+{{define "home_streams"}}
+<section id="home-streams-section"
+         class="home-section"
+         aria-label="Recent streams"
+         hx-get="/partials/home/streams"
+         hx-trigger="sse:archive.updated delay:300ms, sse:links.updated delay:300ms"
+         hx-swap="outerHTML">
+  <div class="home-section-head">
+    <h2 class="home-section-title">Recent Streams</h2>
+    <a class="home-section-more" href="/vods">
+      <span>{{- if gt .TotalVODsCount 0 -}}All {{.TotalVODsCount}} VODs{{- else -}}All VODs{{- end -}}</span>
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+    </a>
+  </div>
+
+  {{if eq (len .RecentStreams) 0}}
+  <div class="home-empty-card">
+    <p class="home-empty-copy">No archived streams yet.</p>
+  </div>
+  {{else}}
+  <div class="home-stream-rows">
+    {{range $s := .RecentStreams}}
+    {{$games := streamDisplayGames $s.GameNames 4}}
+    <div class="home-stream-row">
+      <a class="home-stream-date" href="/vod/{{$s.ID}}">
+        <time datetime="{{$s.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $s.StartedAt}}</time>
+      </a>
+
+      <div class="home-stream-games">
+        {{- if eq $s.Status "recording" -}}
+        <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span>LIVE</span>
+        {{- else if eq $s.Status "transcoding" -}}
+        <span class="badge badge-info">PROCESSING</span>
+        {{- end -}}
+        {{- range $g := $games.Visible -}}
+        <a class="game-pill" href="/vods?game={{$g}}">{{$g}}</a>
+        {{- end -}}
+        {{- if gt $games.Overflow 0 -}}
+        <span class="game-pill home-stream-more">+{{$games.Overflow}}</span>
+        {{- end -}}
+      </div>
+
+      <span class="home-stream-stat tabular-nums">
+        {{- if gt $s.LinkCount 0 -}}{{$s.LinkCount}} link{{if ne $s.LinkCount 1}}s{{end}}{{- else -}}No links{{- end -}}
+      </span>
+      <span class="home-stream-stat tabular-nums">{{formatDuration $s.DurationMS}}</span>
+      <a class="btn btn-sm home-stream-watch" href="/vod/{{$s.ID}}">Watch</a>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+{{end}}

@@ -74,6 +74,54 @@ func linkExternalURL(args ...any) string {
 	return fmt.Sprintf("%s%st=%ds", rawURL, sep, ytStartSec)
 }
 
+// vodCardURL returns the watch URL for a VOD card, appending ?t=<sec> when gameFilter
+// matches a chapter that begins after the start of the stream.
+func vodCardURL(item db.ArchiveSummary, gameFilter string) string {
+	base := "/vod/" + item.ID.String()
+	if sec, ok := item.FirstChapterOffsetSec(gameFilter); ok && sec > 0 {
+		return fmt.Sprintf("%s?t=%d", base, sec)
+	}
+	return base
+}
+
+// vodCardStartMS returns the starting millisecond offset of the first chapter matching
+// gameFilter, or 0 if no filter is active or the chapter starts at 0.
+func vodCardStartMS(item db.ArchiveSummary, gameFilter string) int64 {
+	if sec, ok := item.FirstChapterOffsetSec(gameFilter); ok && sec > 0 {
+		return sec * 1000
+	}
+	return 0
+}
+
+type streamGamesSummary struct {
+	Visible  []string
+	Overflow int
+}
+
+// streamDisplayGames returns up to max game names for a compact stream row,
+// omitting "Just Chatting" when actual games were played in the same stream.
+func streamDisplayGames(names []string, max int) streamGamesSummary {
+	if len(names) == 0 || max <= 0 {
+		return streamGamesSummary{}
+	}
+	filtered := make([]string, 0, len(names))
+	for _, n := range names {
+		if !strings.EqualFold(strings.TrimSpace(n), "Just Chatting") {
+			filtered = append(filtered, n)
+		}
+	}
+	if len(filtered) == 0 {
+		filtered = names
+	}
+	if len(filtered) <= max {
+		return streamGamesSummary{Visible: filtered}
+	}
+	return streamGamesSummary{
+		Visible:  filtered[:max],
+		Overflow: len(filtered) - max,
+	}
+}
+
 func calcPercent(cur, total int) int {
 	if total <= 0 || cur <= 0 {
 		return 0

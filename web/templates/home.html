@@ -1,0 +1,13 @@
+{{define "title"}}BAJ VODS{{end}}
+{{define "body_class"}}page-home{{end}}
+{{define "sse_url"}}/sse?topic=live,archives,links{{end}}
+
+{{define "content"}}
+<div class="home-stack">
+  <div class="home-hub-split">
+    {{template "home_links" .}}
+    {{template "home_games" .}}
+  </div>
+  {{template "home_streams" .}}
+</div>
+{{end}}

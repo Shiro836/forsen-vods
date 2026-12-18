@@ -93,6 +93,9 @@
            hx-push-url="true"
            hx-sync="#tabs:abort">
         <div class="side-tab-item">
+          <a class="side-tab{{if eq .ActiveNav "home"}} tab-active{{end}}" href="/" hx-get="/"{{if eq .ActiveNav "home"}} aria-current="page"{{end}}>Home</a>
+        </div>
+        <div class="side-tab-item">
           <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods" hx-get="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
         </div>
         <div class="side-tab-item">

@@ -1,0 +1,48 @@
+{{define "home_games"}}
+<section id="home-games-section"
+         class="home-section"
+         aria-label="Recent games"
+         hx-get="/partials/home/games"
+         hx-trigger="sse:archive.updated delay:300ms"
+         hx-swap="outerHTML">
+  <div class="home-section-head">
+    <h2 class="home-section-title">Recent Games</h2>
+    <a class="home-section-more" href="/vods">
+      <span>All VODs</span>
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+    </a>
+  </div>
+
+  {{if eq (len .RecentGames) 0}}
+  <div class="home-empty-card">
+    <p class="home-empty-copy">No games recorded yet.</p>
+  </div>
+  {{else}}
+  <div class="home-games-list">
+    {{range $idx, $g := .RecentGames}}
+    <a class="home-game-row" href="/vods?game={{$g.GameName}}">
+      <div class="home-game-art">
+        {{- if $g.BoxArtURL -}}
+        <img src="{{boxArtURL $g.BoxArtURL 88 117}}"
+             alt=""
+             width="44"
+             height="58"
+             {{if lt $idx 4}}fetchpriority="high" loading="eager"{{else}}loading="lazy"{{end}}
+             decoding="async">
+        {{- else -}}
+        <div class="home-game-art-placeholder" aria-hidden="true"></div>
+        {{- end -}}
+      </div>
+      <div class="home-game-info">
+        <div class="home-game-name">{{$g.GameName}}</div>
+        <div class="home-game-sub">
+          <time datetime="{{$g.LastPlayedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $g.LastPlayedAt}}</time>
+        </div>
+      </div>
+      <span class="home-game-count tabular-nums">{{$g.ArchiveCount}} VOD{{if ne $g.ArchiveCount 1}}s{{end}}</span>
+    </a>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+{{end}}

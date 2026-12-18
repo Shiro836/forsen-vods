@@ -709,6 +709,7 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 	}
 
 	chaptersByArchive := make(map[uuid.UUID][]ArchiveChapter, len(ids))
+	linkCountsByArchive := make(map[uuid.UUID]int, len(ids))
 	if len(ids) > 0 {
 		chQ := psql.Select("id", "archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url", "created_at").
 			From("archive_chapters").
@@ -733,6 +734,28 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 		if err := chRows.Err(); err != nil {
 			return nil, fmt.Errorf("db: iterate batch chapters: %w", err)
 		}
+
+		lcQ := psql.Select("archive_id", "COUNT(*)::int").
+			From("archive_links").
+			Where(sq.Expr("archive_id = ANY(?)", ids)).
+			GroupBy("archive_id")
+		lcRows, err := querySQL(ctx, s.pool, lcQ)
+		if err != nil {
+			return nil, fmt.Errorf("db: batch load archive link counts: %w", err)
+		}
+		defer lcRows.Close()
+
+		for lcRows.Next() {
+			var aid uuid.UUID
+			var cnt int
+			if err := lcRows.Scan(&aid, &cnt); err != nil {
+				return nil, fmt.Errorf("db: scan batch link count: %w", err)
+			}
+			linkCountsByArchive[aid] = cnt
+		}
+		if err := lcRows.Err(); err != nil {
+			return nil, fmt.Errorf("db: iterate batch link counts: %w", err)
+		}
 	}
 
 	items := make([]ArchiveSummary, 0, len(archives))
@@ -745,6 +768,7 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 			Archive:   a,
 			Chapters:  chs,
 			GameNames: distinctGameNames(chs),
+			LinkCount: linkCountsByArchive[a.ID],
 		})
 	}
 
@@ -791,6 +815,46 @@ func (s *Store) ListDistinctGames(ctx context.Context, query string, limit int) 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("db: iterate distinct games: %w", err)
+	}
+	return out, nil
+}
+
+// ListRecentGames returns recently played games (excluding Just Chatting)
+// ordered by most recent stream date descending, then archive count descending.
+func (s *Store) ListRecentGames(ctx context.Context, limit int) ([]RecentGameOption, error) {
+	if limit <= 0 {
+		limit = 8
+	}
+	q := psql.Select(
+		"COALESCE(MAX(NULLIF(c.game_id, '')), '') AS game_id",
+		"c.game_name",
+		"COALESCE(MAX(NULLIF(c.box_art_url, '')), '') AS box_art_url",
+		"COUNT(DISTINCT c.archive_id)::int AS archive_count",
+		"MAX(a.started_at) AS last_played_at",
+	).From("archive_chapters c").
+		Join("archives a ON a.id = c.archive_id").
+		Where(sq.NotEq{"c.game_name": ""}).
+		Where(sq.Expr("lower(c.game_name) <> ?", "just chatting")).
+		GroupBy("c.game_name").
+		OrderBy("last_played_at DESC", "archive_count DESC", "lower(c.game_name) ASC").
+		Limit(uint64(limit))
+
+	rows, err := querySQL(ctx, s.pool, q)
+	if err != nil {
+		return nil, fmt.Errorf("db: list recent games: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]RecentGameOption, 0, limit)
+	for rows.Next() {
+		var opt RecentGameOption
+		if err := rows.Scan(&opt.GameID, &opt.GameName, &opt.BoxArtURL, &opt.ArchiveCount, &opt.LastPlayedAt); err != nil {
+			return nil, fmt.Errorf("db: scan recent game: %w", err)
+		}
+		out = append(out, opt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate recent games: %w", err)
 	}
 	return out, nil
 }

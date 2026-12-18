@@ -31,8 +31,10 @@
   {{else}}
   <div class="vod-grid">
     {{range $idx, $item := .Result.Items}}
+    {{$vodHref := vodCardURL $item $.Filter.Game}}
+    {{$jumpMS := vodCardStartMS $item $.Filter.Game}}
     <article class="vod-card hover-lift">
-      <a class="vod-card-media" href="/vod/{{$item.ID}}">
+      <a class="vod-card-media" href="{{$vodHref}}">
         <div class="vod-thumb-frame">
           {{- if $item.ThumbsVTTKey -}}
           <img class="vod-thumb-poster"
@@ -80,11 +82,15 @@
 
       <div class="vod-card-body">
         <h2 class="vod-card-title">
-          <a href="/vod/{{$item.ID}}">{{if $item.Title}}{{$item.Title}}{{else}}Untitled Broadcast{{end}}</a>
+          <a href="{{$vodHref}}">{{if $item.Title}}{{$item.Title}}{{else}}Untitled Broadcast{{end}}</a>
         </h2>
 
         <div class="vod-card-meta">
           <time datetime="{{$item.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $item.StartedAt}}</time>
+          {{- if gt $jumpMS 0 -}}
+          <span aria-hidden="true">&middot;</span>
+          <span class="vod-jump-note tabular-nums">Starts at {{formatClockMS $jumpMS}}</span>
+          {{- end -}}
           {{- if gt (len $item.MutedSegments) 0 -}}
           <span aria-hidden="true">&middot;</span>
           <span class="vod-muted-note" title="Contains muted segments from Twitch VOD backfill">{{len $item.MutedSegments}} muted</span>
@@ -95,7 +101,7 @@
         <ul class="game-pills" aria-label="Games played">
           {{range $g := $item.GameNames}}
           <li>
-            <a class="game-pill"
+            <a class="game-pill{{if and $.Filter.Game (eqFold $g $.Filter.Game)}} is-active{{end}}"
                href="/vods?game={{$g}}"
                hx-get="/vods?game={{urlQuery $g}}"
                hx-target="#vods-catalog"

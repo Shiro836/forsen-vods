@@ -2227,6 +2227,16 @@
     background: var(--bg-hover);
   }
 
+  .game-pill.is-active {
+    color: var(--text-primary);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .vod-jump-note {
+    color: var(--color-accent);
+    font-weight: 600;
+  }
+
   .pagination {
     margin-block-start: 1.75rem;
     display: grid;
@@ -6154,6 +6164,396 @@
     background: var(--bg-elevated);
     padding: 0.1rem 0.35rem;
     border-radius: var(--radius-sm);
+  }
+
+  /* Home Page — Split Activity Hub (Latest Stream Links + Recent Games + Recent Streams) */
+  .home-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1.75rem;
+  }
+
+  .home-hub-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(16.5rem, 1fr);
+    gap: 1.65rem;
+    align-items: start;
+  }
+
+  .home-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .home-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding-bottom: 0.45rem;
+    border-bottom: 1px solid var(--border-ui);
+  }
+
+  .home-section-heading {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .home-section-title {
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .home-section-sub {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .home-section-more {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-decoration: none;
+  }
+
+  .home-section-more:hover {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .home-empty-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    padding: 1rem 1.1rem;
+    border: 2px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-panel);
+  }
+
+  .home-empty-copy {
+    font-size: 0.86rem;
+    color: var(--text-muted);
+  }
+
+  .home-empty-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .home-link-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .home-link-row {
+    display: grid;
+    grid-template-columns: 6.75rem minmax(0, 1fr) auto;
+    gap: 0.75rem;
+    align-items: center;
+    padding: 0.38rem 0.6rem 0.38rem 0.38rem;
+    border: 2px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-panel);
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .home-link-row:hover {
+    border-color: var(--accent);
+    text-decoration: none;
+  }
+
+  .home-link-row:hover .home-link-cta {
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+
+  .home-link-thumb {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    border-radius: 2px;
+    overflow: hidden;
+    background: #000;
+  }
+
+  .home-link-thumb img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .home-link-thumb-placeholder {
+    inline-size: 100%;
+    block-size: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+
+  .home-link-thumb .badge-duration {
+    position: absolute;
+    bottom: 0.2rem;
+    right: 0.2rem;
+    font-size: 0.64rem;
+    line-height: 1.15;
+    padding: 0.08rem 0.28rem;
+  }
+
+  .home-link-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .home-link-title {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.28;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .home-link-sub {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    min-width: 0;
+  }
+
+  .home-link-avatar {
+    inline-size: 14px;
+    block-size: 14px;
+    border-radius: 999px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+
+  .home-link-channel {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .home-link-tag {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 0.05rem 0.35rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    color: var(--text-muted);
+  }
+
+  .home-link-cta {
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+
+  .home-list-footer-link {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.2rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    border: 2px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    text-decoration: none;
+  }
+
+  .home-list-footer-link:hover {
+    border-color: var(--accent);
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .home-games-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .home-game-row {
+    display: grid;
+    grid-template-columns: 2.75rem minmax(0, 1fr) auto;
+    gap: 0.7rem;
+    align-items: center;
+    padding: 0.35rem 0.6rem 0.35rem 0.35rem;
+    border: 2px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-panel);
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .home-game-row:hover {
+    border-color: var(--accent);
+    text-decoration: none;
+  }
+
+  .home-game-art {
+    aspect-ratio: 3 / 4;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--bg-elevated);
+  }
+
+  .home-game-art img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .home-game-art-placeholder {
+    inline-size: 100%;
+    block-size: 100%;
+    background: var(--bg-elevated);
+  }
+
+  .home-game-info {
+    min-width: 0;
+  }
+
+  .home-game-name {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .home-game-sub {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    margin-top: 0.08rem;
+  }
+
+  .home-game-count {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 0.14rem 0.42rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    white-space: nowrap;
+  }
+
+  .home-stream-rows {
+    display: flex;
+    flex-direction: column;
+    border: 2px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    overflow: hidden;
+    background: var(--bg-panel);
+  }
+
+  .home-stream-row {
+    display: grid;
+    grid-template-columns: 7rem minmax(0, 1fr) 5rem 4.75rem auto;
+    gap: 0.85rem;
+    align-items: center;
+    padding: 0.58rem 0.85rem;
+    border-bottom: 1px solid var(--border-ui);
+  }
+
+  .home-stream-row:last-child {
+    border-bottom: 0;
+  }
+
+  .home-stream-date {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .home-stream-date:hover {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .home-stream-games {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .home-stream-more {
+    cursor: default;
+  }
+
+  .home-stream-stat {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .home-stream-watch {
+    justify-self: end;
+  }
+
+  @media (max-width: 960px) {
+    .home-hub-split {
+      grid-template-columns: 1fr;
+      gap: 1.5rem;
+    }
+  }
+
+  @media (max-width: 680px) {
+    .home-link-row {
+      grid-template-columns: 5.5rem minmax(0, 1fr);
+    }
+
+    .home-link-cta {
+      display: none;
+    }
+
+    .home-stream-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.45rem 0.75rem;
+    }
+
+    .home-stream-games {
+      grid-column: 1 / -1;
+    }
+
+    .home-stream-stat {
+      text-align: left;
+    }
   }
 }
 

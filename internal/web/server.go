@@ -167,7 +167,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/internal/archives/{id}/av1-bundle", s.handleUploadAV1Bundle)
 
 	// Public viewing pages (optionalUser hydrates .User if logged in; zero login wall)
-	mux.Handle("GET /{$}", s.optionalUser(http.HandlerFunc(s.handleIndex)))
+	mux.Handle("GET /{$}", s.optionalUser(http.HandlerFunc(s.handleHome)))
 	mux.Handle("GET /vods", s.optionalUser(http.HandlerFunc(s.handleIndex)))
 	mux.HandleFunc("GET /vods/partials/games", s.handleVODsGamesPartial)
 	mux.Handle("GET /links", s.optionalUser(http.HandlerFunc(s.handleLinks)))
@@ -177,6 +177,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /vod/{id}/partials/links", s.optionalUser(http.HandlerFunc(s.handleVODLinksPartial)))
 
 	// Hot-path public partials, media, chat chunks, and clip/VOD downloads (zero cookie/DB auth overhead)
+	mux.HandleFunc("GET /partials/home/links", s.handleHomeLinksPartial)
+	mux.HandleFunc("GET /partials/home/games", s.handleHomeGamesPartial)
+	mux.HandleFunc("GET /partials/home/streams", s.handleHomeStreamsPartial)
 	mux.HandleFunc("GET /vod/{id}/download", s.handleVODDownload)
 	mux.HandleFunc("HEAD /vod/{id}/download", s.handleVODDownload)
 	mux.HandleFunc("GET /vod/{id}/partials/header", s.handleVODHeaderPartial)

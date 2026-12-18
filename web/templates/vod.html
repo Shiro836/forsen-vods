@@ -4,6 +4,7 @@
 
 {{define "header_nav"}}
 <nav class="header-watch-nav" aria-label="Primary">
+  <a class="btn-1 header-nav-link" href="/">Home</a>
   <a class="btn-1 header-nav-link" href="/vods">VODs</a>
   <a class="btn-1 header-nav-link" href="/links">Links</a>
   {{if and .User (or .User.IsMod .User.IsAdmin)}}

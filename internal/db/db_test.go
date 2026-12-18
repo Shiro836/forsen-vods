@@ -366,4 +366,24 @@ func TestArchiveHelpers(t *testing.T) {
 	if len(names) != 3 || names[0] != "Just Chatting" || names[1] != "Minecraft" || names[2] != "League of Legends" {
 		t.Fatalf("distinctGameNames = %v, want [Just Chatting Minecraft League of Legends]", names)
 	}
+
+	summary := ArchiveSummary{
+		Chapters: []ArchiveChapter{
+			{GameName: "Just Chatting", OffsetMS: 0},
+			{GameName: "World of Warcraft", OffsetMS: 2_715_400},
+			{GameName: "World of Warcraft", OffsetMS: 9_000_000},
+		},
+	}
+	if sec, ok := summary.FirstChapterOffsetSec("world of warcraft"); !ok || sec != 2715 {
+		t.Errorf("FirstChapterOffsetSec(world of warcraft) = (%d, %v), want (2715, true)", sec, ok)
+	}
+	if sec, ok := summary.FirstChapterOffsetSec("Just Chatting"); !ok || sec != 0 {
+		t.Errorf("FirstChapterOffsetSec(Just Chatting) = (%d, %v), want (0, true)", sec, ok)
+	}
+	if _, ok := summary.FirstChapterOffsetSec("Unknown Game"); ok {
+		t.Errorf("FirstChapterOffsetSec(Unknown Game) = true, want false")
+	}
+	if _, ok := summary.FirstChapterOffsetSec("  "); ok {
+		t.Errorf("FirstChapterOffsetSec(empty) = true, want false")
+	}
 }

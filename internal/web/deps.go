@@ -88,6 +88,7 @@ type ArchiveDB interface {
 	Ping(ctx context.Context) error
 	ListArchives(ctx context.Context, filter db.ArchiveFilter) (*db.ArchiveListResult, error)
 	ListDistinctGames(ctx context.Context, query string, limit int) ([]db.GameOption, error)
+	ListRecentGames(ctx context.Context, limit int) ([]db.RecentGameOption, error)
 	GetGameBoxArtURL(ctx context.Context, gameName string) (string, error)
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 	GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt time.Time) (prev *db.AdjacentArchive, next *db.AdjacentArchive, err error)

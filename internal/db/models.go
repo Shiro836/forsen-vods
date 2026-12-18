@@ -1,6 +1,7 @@
 package db
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -272,11 +273,30 @@ type ArchiveFilter struct {
 	PerPage  int
 }
 
-// ArchiveSummary combines an Archive with its batch-loaded chapters and distinct game tags.
+// ArchiveSummary combines an Archive with its batch-loaded chapters, distinct game tags, and link count.
 type ArchiveSummary struct {
 	Archive
 	Chapters  []ArchiveChapter `json:"chapters"`
 	GameNames []string         `json:"game_names"`
+	LinkCount int              `json:"link_count"`
+}
+
+// FirstChapterOffsetSec returns the starting second of the first chapter matching gameName
+// (case-insensitive). Returns (0, false) if gameName is empty or not present in Chapters.
+func (a ArchiveSummary) FirstChapterOffsetSec(gameName string) (int64, bool) {
+	target := strings.TrimSpace(gameName)
+	if target == "" {
+		return 0, false
+	}
+	for _, ch := range a.Chapters {
+		if strings.EqualFold(ch.GameName, target) {
+			if ch.OffsetMS <= 0 {
+				return 0, true
+			}
+			return ch.OffsetMS / 1000, true
+		}
+	}
+	return 0, false
 }
 
 // ArchiveListResult holds a paginated list of archives.
@@ -294,6 +314,15 @@ type GameOption struct {
 	GameName     string `json:"game_name"`
 	BoxArtURL    string `json:"box_art_url,omitempty"`
 	ArchiveCount int    `json:"archive_count"`
+}
+
+// RecentGameOption represents a recently played game for the Home games list.
+type RecentGameOption struct {
+	GameID       string    `json:"game_id"`
+	GameName     string    `json:"game_name"`
+	BoxArtURL    string    `json:"box_art_url,omitempty"`
+	ArchiveCount int       `json:"archive_count"`
+	LastPlayedAt time.Time `json:"last_played_at"`
 }
 
 // ArchiveLink represents a detected YouTube link or manually added custom segment

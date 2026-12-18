@@ -39,9 +39,10 @@ type fakeDB struct {
 	pingCalls     int
 	roleCalls     int
 	archives      map[uuid.UUID]*db.Archive
-	chapters      map[uuid.UUID][]db.ArchiveChapter
-	viewerSamples map[uuid.UUID][]db.ViewerSample
+	chapters          map[uuid.UUID][]db.ArchiveChapter
+	viewerSamples     map[uuid.UUID][]db.ViewerSample
 	games             []db.GameOption
+	recentGames       []db.RecentGameOption
 	lastArchiveFilter db.ArchiveFilter
 	clips         map[uuid.UUID]*db.Clip
 	links          map[uuid.UUID]*db.ArchiveLink
@@ -78,29 +79,107 @@ func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.A
 		}
 		chs := f.chapters[a.ID]
 		gameNames := make([]string, 0, len(chs))
+		matchedGame := filter.Game == ""
 		for _, ch := range chs {
 			if ch.GameName != "" {
 				gameNames = append(gameNames, ch.GameName)
+				if filter.Game != "" && strings.EqualFold(ch.GameName, filter.Game) {
+					matchedGame = true
+				}
+			}
+		}
+		if !matchedGame {
+			continue
+		}
+		linkCount := 0
+		for _, l := range f.links {
+			if l.ArchiveID == a.ID {
+				linkCount++
 			}
 		}
 		items = append(items, db.ArchiveSummary{
 			Archive:   *a,
 			Chapters:  chs,
 			GameNames: gameNames,
+			LinkCount: linkCount,
 		})
 	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].StartedAt.Equal(items[j].StartedAt) {
+			return items[i].StartedAt.After(items[j].StartedAt)
+		}
+		return items[i].ID.String() > items[j].ID.String()
+	})
 	perPage := filter.PerPage
 	if perPage <= 0 {
 		perPage = 24
 	}
-	totalPages := max(1, (len(items)+perPage-1)/perPage)
+	totalCount := len(items)
+	if len(items) > perPage {
+		items = items[:perPage]
+	}
+	totalPages := max(1, (totalCount+perPage-1)/perPage)
 	return &db.ArchiveListResult{
 		Items:      items,
-		TotalCount: len(items),
+		TotalCount: totalCount,
 		Page:       max(1, filter.Page),
 		PerPage:    perPage,
 		TotalPages: totalPages,
 	}, nil
+}
+
+func (f *fakeDB) ListRecentGames(_ context.Context, limit int) ([]db.RecentGameOption, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.recentGames) > 0 {
+		if limit > 0 && len(f.recentGames) > limit {
+			return append([]db.RecentGameOption(nil), f.recentGames[:limit]...), nil
+		}
+		return append([]db.RecentGameOption(nil), f.recentGames...), nil
+	}
+	byGame := make(map[string]*db.RecentGameOption)
+	seen := make(map[string]map[uuid.UUID]struct{})
+	for id, a := range f.archives {
+		for _, ch := range f.chapters[id] {
+			if ch.GameName == "" || strings.EqualFold(ch.GameName, "Just Chatting") {
+				continue
+			}
+			key := strings.ToLower(ch.GameName)
+			opt, ok := byGame[key]
+			if !ok {
+				opt = &db.RecentGameOption{
+					GameID:       ch.GameID,
+					GameName:     ch.GameName,
+					BoxArtURL:    ch.BoxArtURL,
+					LastPlayedAt: a.StartedAt,
+				}
+				byGame[key] = opt
+				seen[key] = make(map[uuid.UUID]struct{})
+			}
+			if a.StartedAt.After(opt.LastPlayedAt) {
+				opt.LastPlayedAt = a.StartedAt
+			}
+			if opt.BoxArtURL == "" && ch.BoxArtURL != "" {
+				opt.BoxArtURL = ch.BoxArtURL
+			}
+			seen[key][id] = struct{}{}
+			opt.ArchiveCount = len(seen[key])
+		}
+	}
+	out := make([]db.RecentGameOption, 0, len(byGame))
+	for _, opt := range byGame {
+		out = append(out, *opt)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastPlayedAt.Equal(out[j].LastPlayedAt) {
+			return out[i].LastPlayedAt.After(out[j].LastPlayedAt)
+		}
+		return out[i].ArchiveCount > out[j].ArchiveCount
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (f *fakeDB) ListDistinctGames(_ context.Context, query string, limit int) ([]db.GameOption, error) {
@@ -1251,17 +1330,19 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		return r
 	}
 
-	// 0. Public viewing: unauthenticated GET / and GET /vods render VOD catalog with sidebar and Login link; GET /login renders centered Twitch login page.
+	// 0. Public viewing: unauthenticated GET / renders Home and GET /vods renders VOD catalog with sidebar and Login link; GET /login renders centered Twitch login page.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	publicBody := rec.Body.String()
 	if rec.Code != http.StatusOK ||
 		!strings.Contains(publicBody, "BAJ VODS") ||
-		!strings.Contains(publicBody, `id="vod-grid-partial"`) ||
+		!strings.Contains(publicBody, `id="home-links-section"`) ||
+		!strings.Contains(publicBody, `id="home-games-section"`) ||
+		!strings.Contains(publicBody, `id="home-streams-section"`) ||
 		!strings.Contains(publicBody, `id="tabs"`) ||
 		!strings.Contains(publicBody, `href="/login"`) ||
 		strings.Contains(publicBody, "<footer") {
-		t.Fatalf("unauthenticated GET / should render public VOD catalog with sidebar and Login link: status=%d", rec.Code)
+		t.Fatalf("unauthenticated GET / should render public Home page with sidebar and Login link: status=%d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
@@ -1279,7 +1360,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 		t.Fatalf("unauthenticated GET /vods = %d, want 200 public catalog", rec.Code)
 	}
 
-	// 1. Authenticated Index full page
+	// 1. Authenticated Home full page
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, authedGet("/"))
 	if rec.Code != http.StatusOK {
@@ -1287,7 +1368,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, "<!DOCTYPE html>") ||
-		!strings.Contains(body, `id="vod-grid-partial"`) ||
+		!strings.Contains(body, `id="home-links-section"`) ||
 		!strings.Contains(body, `data-layout="sidebar"`) ||
 		!strings.Contains(body, `id="tabs"`) ||
 		!strings.Contains(body, "Logout") ||

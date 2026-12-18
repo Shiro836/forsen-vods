@@ -1,0 +1,95 @@
+{{define "home_links"}}
+<section id="home-links-section"
+         class="home-section"
+         aria-label="Latest stream links"
+         hx-get="/partials/home/links"
+         hx-trigger="sse:links.updated delay:250ms, sse:archive.updated delay:300ms"
+         hx-swap="outerHTML">
+  <div class="home-section-head">
+    <div class="home-section-heading">
+      <h2 class="home-section-title">Latest Stream Links</h2>
+      {{- if .LatestArchive -}}
+      <span class="home-section-sub">
+        <time datetime="{{.LatestArchive.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate .LatestArchive.StartedAt}}</time>
+        {{- if gt .LatestLinksTotal 0 }} &middot; <span class="tabular-nums">{{.LatestLinksTotal}} link{{if ne .LatestLinksTotal 1}}s{{end}}</span>{{end -}}
+      </span>
+      {{- end -}}
+    </div>
+    <a class="home-section-more" href="/links">
+      <span>All links</span>
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+    </a>
+  </div>
+
+  {{if eq (len .LatestLinks) 0}}
+  <div class="home-empty-card">
+    <p class="home-empty-copy">
+      {{- if and .LatestArchive (eq .LatestArchive.Status "recording") -}}
+        No links watched on this stream yet.
+      {{- else -}}
+        No links watched on the latest stream.
+      {{- end -}}
+    </p>
+    <div class="home-empty-actions">
+      <a class="btn btn-sm" href="/links">Browse all links</a>
+      {{- if .LatestArchive -}}
+      <a class="btn btn-sm" href="/vod/{{.LatestArchive.ID}}">Open stream</a>
+      {{- end -}}
+    </div>
+  </div>
+  {{else}}
+  <div class="home-link-list">
+    {{range $idx, $item := .LatestLinks}}
+    <a class="home-link-row" href="/vod/{{$item.ArchiveID}}?link={{$item.ID}}">
+      <div class="home-link-thumb">
+        {{- if $item.ThumbnailKey -}}
+        <img src="/media/{{$item.ThumbnailKey}}"
+             alt=""
+             width="208"
+             height="117"
+             {{if lt $idx 4}}fetchpriority="high" loading="eager"{{else}}loading="lazy"{{end}}
+             decoding="async">
+        {{- else -}}
+        <div class="home-link-thumb-placeholder" aria-hidden="true">
+          {{- if eq $item.Kind "youtube" -}}YT{{- else -}}SEG{{- end -}}
+        </div>
+        {{- end -}}
+        <span class="badge badge-duration tabular-nums">
+          {{- if gt $item.YTDurationMS 0 -}}
+            {{formatClockMS $item.WatchedMS}} / {{formatClockMS $item.YTDurationMS}}
+          {{- else -}}
+            {{formatClockMS $item.WatchedMS}}
+          {{- end -}}
+        </span>
+      </div>
+
+      <div class="home-link-info">
+        <div class="home-link-title">{{if $item.Title}}{{$item.Title}}{{else}}Untitled Segment{{end}}</div>
+        <div class="home-link-sub">
+          {{- if $item.ChannelName -}}
+            {{- if $item.ChannelAvatarKey -}}
+            <img class="home-link-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="14" height="14" alt="" loading="lazy" decoding="async">
+            {{- end -}}
+            <span class="home-link-channel">{{$item.ChannelName}}</span>
+          {{- else if $item.Tag -}}
+            <span class="home-link-tag">{{$item.Tag}}</span>
+          {{- else if eq $item.Kind "custom" -}}
+            <span class="home-link-tag">Custom</span>
+          {{- end -}}
+        </div>
+      </div>
+
+      <span class="btn btn-sm home-link-cta" aria-hidden="true">Watch</span>
+    </a>
+    {{end}}
+  </div>
+
+  {{if and .LatestArchive (gt .LatestLinksTotal (len .LatestLinks))}}
+  <a class="home-list-footer-link" href="/vod/{{.LatestArchive.ID}}#links">
+    <span>View all {{.LatestLinksTotal}} links from this stream</span>
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+  </a>
+  {{end}}
+  {{end}}
+</section>
+{{end}}
