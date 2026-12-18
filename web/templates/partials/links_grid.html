@@ -97,17 +97,15 @@
 
         <div class="link-card-meta">
           {{- if $item.ChannelName -}}
-            {{- if $item.ChannelURL -}}
-            <a class="link-meta-channel" href="{{$item.ChannelURL}}" target="_blank" rel="noopener noreferrer">
-              {{- if $item.ChannelAvatarKey -}}<img class="link-meta-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">{{- end -}}
-              <span>{{$item.ChannelName}}</span>
-            </a>
-            {{- else -}}
-            <span class="link-meta-channel">
-              {{- if $item.ChannelAvatarKey -}}<img class="link-meta-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">{{- end -}}
-              <span>{{$item.ChannelName}}</span>
-            </span>
-            {{- end -}}
+          <a class="link-meta-channel"
+             href="/links?channel={{urlQuery $item.ChannelName}}"
+             hx-get="/links?channel={{urlQuery $item.ChannelName}}"
+             hx-target="#links-catalog"
+             hx-swap="outerHTML"
+             title="Filter by {{$item.ChannelName}}">
+            {{- if $item.ChannelAvatarKey -}}<img class="link-meta-avatar" src="/media/{{$item.ChannelAvatarKey}}" width="16" height="16" alt="" loading="lazy" decoding="async">{{- end -}}
+            <span>{{$item.ChannelName}}</span>
+          </a>
           {{- else if $item.Tag -}}
           <span class="link-tag-pill">{{$item.Tag}}</span>
           {{- else if eq $item.Kind "custom" -}}
