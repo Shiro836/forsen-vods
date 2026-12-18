@@ -1446,7 +1446,7 @@
   }
 
   .lfb-chip-edit:hover {
-    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .lfb-chip-key {
@@ -1494,8 +1494,7 @@
   }
 
   .lfb-chip-remove:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
+    color: var(--accent);
     text-decoration: none;
   }
 
@@ -1664,7 +1663,7 @@
     flex-direction: column;
     padding: 0.25rem;
     min-inline-size: 12.25rem;
-    gap: 1px;
+    gap: 2px;
   }
 
   .lfb-menu-item,
@@ -1684,20 +1683,16 @@
     cursor: pointer;
     text-align: start;
     white-space: nowrap;
-    transition: background-color 100ms ease, border-color 100ms ease;
+    transition: border-color 140ms ease, color 140ms ease;
   }
 
   .lfb-menu-item:hover,
-  .lfb-radio-item:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-    text-decoration: none;
-  }
-
+  .lfb-radio-item:hover,
   .lfb-menu-item:has(+ .lfb-sub-popover:popover-open) {
-    background: var(--bg-elevated);
+    background: transparent;
     border-color: var(--accent);
     color: var(--text-primary);
+    text-decoration: none;
   }
 
   .lfb-menu-item:focus-visible,
@@ -1806,7 +1801,7 @@
   .lfb-channel-list {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .lfb-channel-item {
@@ -1825,18 +1820,18 @@
     text-align: start;
     content-visibility: auto;
     contain-intrinsic-block-size: 2.2rem;
-    transition: background-color 100ms ease, border-color 100ms ease;
+    transition: border-color 140ms ease, color 140ms ease;
   }
 
-  .lfb-channel-item:hover {
-    background: var(--bg-hover);
+  .lfb-channel-item:hover,
+  .lfb-channel-item.is-selected {
+    background: transparent;
+    border-color: var(--accent);
     color: var(--text-primary);
     text-decoration: none;
   }
 
   .lfb-channel-item.is-selected {
-    background: var(--bg-elevated);
-    border-color: var(--accent);
     font-weight: 700;
   }
 
@@ -1934,7 +1929,7 @@
   }
 
   .lfb-date-apply:hover {
-    background: var(--bg-hover);
+    color: var(--accent);
   }
 
   .lfb-sep {
