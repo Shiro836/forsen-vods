@@ -38,6 +38,8 @@ Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets 
 | `backfill` | Import past Twitch VODs, chapters, and JustLog chat |
 | `stitch` | Splice missing Twitch VOD gaps (`>= 15s`) and chat into an archive |
 | `extract-links` | Scan Just Chatting (or full VOD) for YouTube links via Vision LLM + YouTube API |
+| `backfill-link-views` | Fetch and store YouTube view counts for existing archive links (`--all` to refresh) |
+| `backfill-channel-avatars` | Fetch and mirror YouTube channel avatars to MinIO (`--all` to refresh) |
 | `import-chat` | Import JustLog chat and mirror 7TV/BTTV/FFZ/Twitch emotes for an archive |
 | `transcode` | Generate WebP hover sprites and 1080p60 AV1 CMAF for an archive |
 | `bench` | Run encoder + `libvmaf` calibration benchmarks |
