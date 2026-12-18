@@ -847,6 +847,44 @@
     }
   }
 
+  .header-site-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    font-weight: 700;
+    color: var(--text-body);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .header-site-link:hover {
+    text-decoration: none;
+    color: var(--text-body);
+  }
+
+  .header-site-logo {
+    inline-size: 20px;
+    block-size: 20px;
+    border-radius: 2px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+
+  .header-site-arrow {
+    opacity: 0.6;
+    flex-shrink: 0;
+  }
+
+  .header-divider {
+    inline-size: 1px;
+    block-size: 1.25rem;
+    margin-inline: 0.75rem;
+    background: currentColor;
+    opacity: 0.18;
+    flex-shrink: 0;
+  }
+
   /* Theme Toggle Switch (#light_switch) & GitHub Link */
   .theme-toggle,
   .header-github-link {
@@ -942,8 +980,18 @@
       padding: 0.45rem 0.75rem;
     }
 
-    .logout-label {
+    .logout-label,
+    .header-site-label,
+    .header-site-arrow {
       display: none;
+    }
+
+    .header-site-link {
+      padding: 0.45rem 0.55rem;
+    }
+
+    .header-divider {
+      margin-inline: 0.35rem;
     }
   }
 
