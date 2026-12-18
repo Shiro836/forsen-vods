@@ -3,16 +3,22 @@ package db
 import (
 	"context"
 	"fmt"
+
+	sq "github.com/Masterminds/squirrel"
 )
+
+var emoteAssetColumns = []string{
+	"provider", "external_id", "scale", "storage_key",
+	"width", "height", "animated", "zero_width", "content_type", "created_at",
+}
 
 // GetEmoteAsset looks up a single deduplicated emote or badge asset by primary key.
 func (s *Store) GetEmoteAsset(ctx context.Context, provider, externalID, scale string) (*EmoteAsset, error) {
 	var a EmoteAsset
-	err := s.pool.QueryRow(ctx, `
-		SELECT provider, external_id, scale, storage_key, width, height, animated, zero_width, content_type, created_at
-		FROM emote_assets
-		WHERE provider = $1 AND external_id = $2 AND scale = $3
-	`, provider, externalID, scale).Scan(
+	q := psql.Select(emoteAssetColumns...).
+		From("emote_assets").
+		Where(sq.Eq{"provider": provider, "external_id": externalID, "scale": scale})
+	err := queryRowSQL(ctx, s.pool, q).Scan(
 		&a.Provider, &a.ExternalID, &a.Scale, &a.StorageKey,
 		&a.Width, &a.Height, &a.Animated, &a.ZeroWidth, &a.ContentType, &a.CreatedAt,
 	)
@@ -25,17 +31,11 @@ func (s *Store) GetEmoteAsset(ctx context.Context, provider, externalID, scale s
 // UpsertEmoteAsset records a mirrored emote/badge asset in the deduplicated registry.
 // Existing entries are preserved via ON CONFLICT DO NOTHING.
 func (s *Store) UpsertEmoteAsset(ctx context.Context, asset EmoteAsset) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO emote_assets (
-			provider, external_id, scale, storage_key,
-			width, height, animated, zero_width, content_type
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT (provider, external_id, scale) DO NOTHING
-	`,
-		asset.Provider, asset.ExternalID, asset.Scale, asset.StorageKey,
-		asset.Width, asset.Height, asset.Animated, asset.ZeroWidth, asset.ContentType,
-	)
-	if err != nil {
+	q := psql.Insert("emote_assets").
+		Columns("provider", "external_id", "scale", "storage_key", "width", "height", "animated", "zero_width", "content_type").
+		Values(asset.Provider, asset.ExternalID, asset.Scale, asset.StorageKey, asset.Width, asset.Height, asset.Animated, asset.ZeroWidth, asset.ContentType).
+		Suffix("ON CONFLICT (provider, external_id, scale) DO NOTHING")
+	if _, err := execSQL(ctx, s.pool, q); err != nil {
 		return fmt.Errorf("db: upsert emote asset %s/%s/%s: %w", asset.Provider, asset.ExternalID, asset.Scale, err)
 	}
 	return nil
@@ -49,11 +49,11 @@ func (s *Store) ListExistingEmoteKeys(ctx context.Context, provider, scale strin
 		return result, nil
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT provider, external_id, scale, storage_key, width, height, animated, zero_width, content_type, created_at
-		FROM emote_assets
-		WHERE provider = $1 AND scale = $2 AND external_id = ANY($3)
-	`, provider, scale, externalIDs)
+	q := psql.Select(emoteAssetColumns...).
+		From("emote_assets").
+		Where(sq.Eq{"provider": provider, "scale": scale}).
+		Where(sq.Expr("external_id = ANY(?)", externalIDs))
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list existing emote keys (%s/%s): %w", provider, scale, err)
 	}

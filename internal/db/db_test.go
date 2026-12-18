@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -71,6 +72,21 @@ func TestEmbeddedMigrationSQL(t *testing.T) {
 	for _, needle := range hardenRequired {
 		if !strings.Contains(hardenSQL, needle) {
 			t.Errorf("006_schema_hardening.sql missing expected DDL fragment %q", needle)
+		}
+	}
+
+	viewsData, err := fs.ReadFile(migrationsFS, "migrations/007_archive_links_views.sql")
+	if err != nil {
+		t.Fatalf("read embedded 007_archive_links_views.sql: %v", err)
+	}
+	viewsSQL := string(viewsData)
+	for _, needle := range []string{
+		"yt_view_count BIGINT",
+		"idx_archive_links_channel_name_lower",
+		"idx_archive_links_yt_view_count",
+	} {
+		if !strings.Contains(viewsSQL, needle) {
+			t.Errorf("007_archive_links_views.sql missing expected DDL fragment %q", needle)
 		}
 	}
 }
@@ -202,14 +218,121 @@ func TestClipAndLinkValidation(t *testing.T) {
 	if _, err := s.FindReusableClip(ctx, uuid.New(), 0, 1000, "   "); !errors.Is(err, ErrNotFound) {
 		t.Errorf("FindReusableClip(blank format) err = %v, want ErrNotFound", err)
 	}
+	reusableSQL, reusableArgs, err := buildFindReusableClipQuery(uuid.New(), 1000, 5000, ClipModeCopy).ToSql()
+	if err != nil {
+		t.Fatalf("buildFindReusableClipQuery.ToSql: %v", err)
+	}
+	if len(reusableArgs) != 4 {
+		t.Errorf("buildFindReusableClipQuery args = %d, want 4", len(reusableArgs))
+	}
 	for _, needle := range []string{
 		"status IN ('queued', 'running')",
 		"status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour'",
 		"ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, created_at DESC",
+		"$1", "$2", "$3", "$4",
 	} {
-		if !strings.Contains(findReusableClipQuery, needle) {
-			t.Errorf("findReusableClipQuery missing clause %q", needle)
+		if !strings.Contains(reusableSQL, needle) {
+			t.Errorf("reusableSQL missing clause %q in %s", needle, reusableSQL)
 		}
+	}
+}
+
+func TestBuildLinksFeedQueries(t *testing.T) {
+	// Default ordering: newest stream first, AND newest link within each stream first.
+	_, defaultSQLBuilder := buildLinksFeedQueries(LinkFilter{}, 24, 0)
+	defaultSQL, defaultArgs, err := defaultSQLBuilder.ToSql()
+	if err != nil {
+		t.Fatalf("default ToSql: %v", err)
+	}
+	if len(defaultArgs) != 0 {
+		t.Errorf("default args = %d, want 0", len(defaultArgs))
+	}
+	wantDefaultOrder := "ORDER BY a.started_at DESC, l.start_ms DESC, l.created_at DESC, l.id DESC"
+	if !strings.Contains(defaultSQL, wantDefaultOrder) {
+		t.Errorf("defaultSQL = %s, want %q", defaultSQL, wantDefaultOrder)
+	}
+
+	// Combined filters + views ASC ordering.
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	archID := uuid.New()
+	countQ, listQ := buildLinksFeedQueries(LinkFilter{
+		Query:        "https://youtu.be/dQw4w9WgXcQ",
+		Kind:         LinkKindYouTube,
+		Channel:      "Juno",
+		Source:       LinkSourceAuto,
+		Tag:          "music",
+		DateFrom:     &from,
+		DateTo:       &to,
+		Duration:     LinkDurationMedium,
+		MinWatchedMS: 120_000,
+		ArchiveID:    &archID,
+		Sort:         LinkSortViews,
+		Dir:          SortDirAsc,
+	}, 24, 48)
+	listSQL, listArgs, err := listQ.ToSql()
+	if err != nil {
+		t.Fatalf("filtered list ToSql: %v", err)
+	}
+	countSQL, countArgs, err := countQ.ToSql()
+	if err != nil {
+		t.Fatalf("filtered count ToSql: %v", err)
+	}
+	if len(listArgs) != len(countArgs) {
+		t.Errorf("listArgs (%d) != countArgs (%d)", len(listArgs), len(countArgs))
+	}
+	if strings.Contains(listSQL, "?") || strings.Contains(countSQL, "?") {
+		t.Errorf("unexpected '?' placeholder in dollar-formatted SQL:\nlist=%s\ncount=%s", listSQL, countSQL)
+	}
+	for _, needle := range []string{
+		"l.youtube_id = $1",
+		"l.kind =",
+		"l.channel_name ILIKE",
+		"l.source =",
+		"lower(l.tag) = lower(",
+		"a.started_at >=",
+		"a.started_at <",
+		"l.yt_duration_ms >=",
+		"l.yt_duration_ms <=",
+		"l.watched_ms >=",
+		"l.archive_id =",
+		"ORDER BY l.yt_view_count ASC NULLS LAST, a.started_at DESC, l.start_ms DESC, l.id DESC",
+		"LIMIT 24 OFFSET 48",
+	} {
+		if !strings.Contains(listSQL, needle) {
+			t.Errorf("listSQL missing %q in:\n%s", needle, listSQL)
+		}
+	}
+
+	// Verify all other sort modes.
+	sortCases := []struct {
+		sort, dir, want string
+	}{
+		{LinkSortDate, SortDirAsc, "ORDER BY a.started_at ASC, l.start_ms ASC, l.created_at ASC, l.id ASC"},
+		{LinkSortViews, SortDirDesc, "ORDER BY l.yt_view_count DESC NULLS LAST"},
+		{LinkSortWatched, SortDirDesc, "ORDER BY l.watched_ms DESC"},
+		{LinkSortDuration, SortDirAsc, "ORDER BY NULLIF(l.yt_duration_ms, 0) ASC NULLS LAST"},
+		{LinkSortTitle, SortDirAsc, "ORDER BY lower(l.title) ASC"},
+		{LinkSortChannel, SortDirAsc, "ORDER BY lower(NULLIF(l.channel_name, '')) ASC NULLS LAST"},
+	}
+	for _, tc := range sortCases {
+		_, b := buildLinksFeedQueries(LinkFilter{Sort: tc.sort, Dir: tc.dir}, 10, 0)
+		got, _, err := b.ToSql()
+		if err != nil {
+			t.Fatalf("sort (%s,%s) ToSql: %v", tc.sort, tc.dir, err)
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("sort (%s,%s) SQL missing %q:\n%s", tc.sort, tc.dir, tc.want, got)
+		}
+	}
+
+	neg := int64(-42)
+	clamped := clampViewCount(&neg)
+	if clamped == nil || *clamped != 0 {
+		t.Errorf("clampViewCount(-42) = %v, want 0", clamped)
+	}
+	if clampViewCount(nil) != nil {
+		t.Errorf("clampViewCount(nil) != nil")
 	}
 }
 

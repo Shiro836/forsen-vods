@@ -14,6 +14,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
@@ -259,5 +260,82 @@ func runBackfillPosters(args []string) error {
 	if failed > 0 {
 		return fmt.Errorf("backfill-posters: %d archive(s) failed", failed)
 	}
+	return nil
+}
+
+func runBackfillLinkViews(args []string) error {
+	fs := flag.NewFlagSet("backfill-link-views", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	all := fs.Bool("all", false, "Refresh view counts for all YouTube links, not only those missing counts")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeMigrate)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.YouTubeAPIKey) == "" {
+		return errors.New("backfill-link-views: YOUTUBE_API_KEY is required")
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns)
+	if err != nil {
+		return fmt.Errorf("backfill-link-views: open database: %w", err)
+	}
+	defer store.Close()
+
+	ids, err := store.ListYouTubeIDsMissingViews(ctx, *all)
+	if err != nil {
+		return fmt.Errorf("backfill-link-views: list youtube ids: %w", err)
+	}
+	if len(ids) == 0 {
+		logger.Info("backfill-link-views: no YouTube links to update", "all", *all)
+		return nil
+	}
+
+	resolver := links.NewYouTubeResolver(cfg.YouTubeAPIKey, nil)
+	const chunkSize = 500
+	var resolved, withViews int
+	var updated int64
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		batchIDs := ids[start:end]
+		metaMap, err := resolver.ResolveBatch(ctx, batchIDs)
+		if err != nil {
+			return fmt.Errorf("backfill-link-views: resolve batch [%d:%d]: %w", start, end, err)
+		}
+		counts := make(map[string]int64, len(metaMap))
+		for id, meta := range metaMap {
+			resolved++
+			if meta.ViewCount != nil {
+				counts[id] = *meta.ViewCount
+				withViews++
+			}
+		}
+		n, err := store.UpdateLinkViewCounts(ctx, counts)
+		if err != nil {
+			return fmt.Errorf("backfill-link-views: update batch [%d:%d]: %w", start, end, err)
+		}
+		updated += n
+		logger.Info("backfill-link-views batch completed",
+			"processed", end,
+			"total_ids", len(ids),
+			"resolved", len(metaMap),
+			"rows_updated", n,
+		)
+	}
+
+	logger.Info("backfill-link-views completed",
+		"total_ids", len(ids),
+		"resolved", resolved,
+		"with_views", withViews,
+		"rows_updated", updated,
+		"unavailable", len(ids)-resolved,
+	)
 	return nil
 }

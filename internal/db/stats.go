@@ -32,16 +32,15 @@ type PublicStats struct {
 func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 	stats := &PublicStats{}
 
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(COUNT(*), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE active_codec = 'av1'), 0)::int,
-			COALESCE(SUM(duration_ms), 0)::bigint,
-			COALESCE(SUM(source_size_bytes), 0)::bigint,
-			COALESCE(SUM(archived_size_bytes), 0)::bigint
-		FROM archives
-	`).Scan(
+	archivesQ := psql.Select(
+		"COALESCE(COUNT(*), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE active_codec = 'av1'), 0)::int",
+		"COALESCE(SUM(duration_ms), 0)::bigint",
+		"COALESCE(SUM(source_size_bytes), 0)::bigint",
+		"COALESCE(SUM(archived_size_bytes), 0)::bigint",
+	).From("archives")
+	if err := queryRowSQL(ctx, s.pool, archivesQ).Scan(
 		&stats.TotalArchives,
 		&stats.ReadyArchives,
 		&stats.AV1Archives,
@@ -52,13 +51,12 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats archives: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(COUNT(*), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE kind = 'youtube'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE kind = 'custom'), 0)::int
-		FROM archive_links
-	`).Scan(
+	linksQ := psql.Select(
+		"COALESCE(COUNT(*), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE kind = 'youtube'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE kind = 'custom'), 0)::int",
+	).From("archive_links")
+	if err := queryRowSQL(ctx, s.pool, linksQ).Scan(
 		&stats.TotalLinks,
 		&stats.YouTubeLinks,
 		&stats.CustomSegments,
@@ -66,27 +64,25 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats archive_links: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(COUNT(*), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int
-		FROM clips
-	`).Scan(
+	clipsQ := psql.Select(
+		"COALESCE(COUNT(*), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int",
+	).From("clips")
+	if err := queryRowSQL(ctx, s.pool, clipsQ).Scan(
 		&stats.TotalClips,
 		&stats.ReadyClips,
 	); err != nil {
 		return nil, fmt.Errorf("db: public stats clips: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(COUNT(*) FILTER (WHERE status = 'running'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'pending'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'blocked'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'failed'), 0)::int,
-			COALESCE(COUNT(*) FILTER (WHERE status = 'completed'), 0)::int
-		FROM jobs
-	`).Scan(
+	jobsQ := psql.Select(
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'running'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'pending'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'blocked'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'failed'), 0)::int",
+		"COALESCE(COUNT(*) FILTER (WHERE status = 'completed'), 0)::int",
+	).From("jobs")
+	if err := queryRowSQL(ctx, s.pool, jobsQ).Scan(
 		&stats.JobsRunning,
 		&stats.JobsPending,
 		&stats.JobsBlocked,

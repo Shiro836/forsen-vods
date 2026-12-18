@@ -8,78 +8,78 @@ import (
 	"strings"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
+
+const uncompletedDepsSubquery = `SELECT 1
+	FROM job_dependencies d
+	JOIN jobs dep ON dep.id = d.depends_on
+	WHERE d.job_id = %s
+	  AND dep.status <> 'completed'`
+
+func buildRetryJobsUpdate() sq.UpdateBuilder {
+	return psql.Update("jobs").
+		Set("status", sq.Expr(`CASE
+			WHEN EXISTS (`+fmt.Sprintf(uncompletedDepsSubquery, "jobs.id")+`) THEN 'blocked'
+			ELSE 'pending'
+		END`)).
+		Set("attempts", 0).
+		Set("scheduled_at", sq.Expr("NOW()")).
+		Set("worker_id", nil).
+		Set("claimed_at", nil).
+		Set("lease_expires_at", nil).
+		Set("completed_at", nil).
+		Set("error", nil).
+		Set("error_class", nil).
+		Set("progress", nil).
+		Set("updated_at", sq.Expr("NOW()"))
+}
+
+func descendantsCTE(rootPredicate string) string {
+	return `WITH RECURSIVE descendants AS (
+		SELECT d.job_id
+		FROM job_dependencies d
+		WHERE ` + rootPredicate + `
+		UNION
+		SELECT d.job_id
+		FROM job_dependencies d
+		INNER JOIN descendants anc ON d.depends_on = anc.job_id
+	)`
+}
 
 // Claim atomically claims the next claimable pending job using FOR UPDATE SKIP LOCKED
 // and grants a 120-second lease. Returns (nil, nil) when no job is ready to run.
 func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) (*Job, error) {
-	var row pgx.Row
+	nextJob := sq.Select("j.id AS next_id").
+		From("jobs j").
+		Where(sq.Eq{"j.status": StatusPending}).
+		Where("j.scheduled_at <= NOW()").
+		Where("NOT EXISTS (" + fmt.Sprintf(uncompletedDepsSubquery, "j.id") + ")").
+		OrderBy("j.priority DESC", "j.scheduled_at ASC", "j.created_at ASC").
+		Limit(1).
+		Suffix("FOR UPDATE OF j SKIP LOCKED")
 	if len(jobTypes) > 0 {
-		row = r.pool.QueryRow(ctx, `
-			WITH next_job AS (
-				SELECT j.id AS next_id
-				FROM jobs j
-				WHERE j.status = 'pending'
-				  AND j.scheduled_at <= NOW()
-				  AND j.job_type = ANY($2::text[])
-				  AND NOT EXISTS (
-					  SELECT 1
-					  FROM job_dependencies d
-					  JOIN jobs dep ON dep.id = d.depends_on
-					  WHERE d.job_id = j.id
-					    AND dep.status <> 'completed'
-				  )
-				ORDER BY j.priority DESC, j.scheduled_at ASC, j.created_at ASC
-				FOR UPDATE OF j SKIP LOCKED
-				LIMIT 1
-			)
-			UPDATE jobs
-			SET status = 'running',
-			    worker_id = $1,
-			    attempts = attempts + 1,
-			    claimed_at = NOW(),
-			    lease_expires_at = NOW() + interval '120 seconds',
-			    updated_at = NOW()
-			FROM next_job
-			WHERE jobs.id = next_job.next_id
-			RETURNING `+jobsTableSelectColumns,
-			workerID, jobTypes,
-		)
-	} else {
-		row = r.pool.QueryRow(ctx, `
-			WITH next_job AS (
-				SELECT j.id AS next_id
-				FROM jobs j
-				WHERE j.status = 'pending'
-				  AND j.scheduled_at <= NOW()
-				  AND NOT EXISTS (
-					  SELECT 1
-					  FROM job_dependencies d
-					  JOIN jobs dep ON dep.id = d.depends_on
-					  WHERE d.job_id = j.id
-					    AND dep.status <> 'completed'
-				  )
-				ORDER BY j.priority DESC, j.scheduled_at ASC, j.created_at ASC
-				FOR UPDATE OF j SKIP LOCKED
-				LIMIT 1
-			)
-			UPDATE jobs
-			SET status = 'running',
-			    worker_id = $1,
-			    attempts = attempts + 1,
-			    claimed_at = NOW(),
-			    lease_expires_at = NOW() + interval '120 seconds',
-			    updated_at = NOW()
-			FROM next_job
-			WHERE jobs.id = next_job.next_id
-			RETURNING `+jobsTableSelectColumns,
-			workerID,
-		)
+		nextJob = nextJob.Where(sq.Expr("j.job_type = ANY(?::text[])", jobTypes))
+	}
+	nextSQL, nextArgs, err := nextJob.ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("jobs: build claim cte: %w", err)
 	}
 
-	j, err := scanJob(row)
+	claimQ := psql.Update("jobs").
+		Prefix("WITH next_job AS ("+nextSQL+")", nextArgs...).
+		Set("status", StatusRunning).
+		Set("worker_id", workerID).
+		Set("attempts", sq.Expr("attempts + 1")).
+		Set("claimed_at", sq.Expr("NOW()")).
+		Set("lease_expires_at", sq.Expr("NOW() + interval '120 seconds'")).
+		Set("updated_at", sq.Expr("NOW()")).
+		From("next_job").
+		Where("jobs.id = next_job.next_id").
+		Suffix("RETURNING " + jobsTableSelectColumns)
+
+	j, err := scanJob(queryRowSQL(ctx, r.pool, claimQ))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, nil
@@ -99,19 +99,15 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'completed',
-		    completed_at = NOW(),
-		    lease_expires_at = NULL,
-		    updated_at = NOW(),
-		    error = NULL,
-		    error_class = NULL
-		WHERE id = $1
-		  AND status = 'running'
-		  AND worker_id = $2
-		  AND attempts = $3
-	`, id, workerID, attempts)
+	completeQ := psql.Update("jobs").
+		Set("status", StatusCompleted).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("lease_expires_at", nil).
+		Set("updated_at", sq.Expr("NOW()")).
+		Set("error", nil).
+		Set("error_class", nil).
+		Where(sq.Eq{"id": id, "status": StatusRunning, "worker_id": workerID, "attempts": attempts})
+	tag, err := execSQL(ctx, tx, completeQ)
 	if err != nil {
 		return false, nil, fmt.Errorf("jobs: mark completed %s: %w", id, err)
 	}
@@ -121,18 +117,13 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 
 	// Lock candidate blocked dependents in deterministic UUID order so concurrent
 	// completions of sibling parents serialize cleanly on the shared child.
-	candRows, err := tx.Query(ctx, `
-		SELECT j.id
-		FROM jobs j
-		WHERE j.status = 'blocked'
-		  AND j.id IN (
-			  SELECT d.job_id
-			  FROM job_dependencies d
-			  WHERE d.depends_on = $1
-		  )
-		ORDER BY j.id
-		FOR UPDATE
-	`, id)
+	candQ := psql.Select("j.id").
+		From("jobs j").
+		Where(sq.Eq{"j.status": StatusBlocked}).
+		Where("j.id IN (SELECT d.job_id FROM job_dependencies d WHERE d.depends_on = ?)", id).
+		OrderBy("j.id").
+		Suffix("FOR UPDATE")
+	candRows, err := querySQL(ctx, tx, candQ)
 	if err != nil {
 		return false, nil, fmt.Errorf("jobs: lock candidate dependents of %s: %w", id, err)
 	}
@@ -152,22 +143,14 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 
 	var promoted []*Job
 	if len(candidateIDs) > 0 {
-		promoRows, err := tx.Query(ctx, `
-			UPDATE jobs
-			SET status = 'pending',
-			    updated_at = NOW()
-			WHERE id = ANY($1::uuid[])
-			  AND status = 'blocked'
-			  AND NOT EXISTS (
-				  SELECT 1
-				  FROM job_dependencies d
-				  JOIN jobs dep ON dep.id = d.depends_on
-				  WHERE d.job_id = jobs.id
-				    AND dep.status <> 'completed'
-			  )
-			RETURNING `+jobSelectColumns,
-			candidateIDs,
-		)
+		promoQ := psql.Update("jobs").
+			Set("status", StatusPending).
+			Set("updated_at", sq.Expr("NOW()")).
+			Where(sq.Expr("id = ANY(?::uuid[])", candidateIDs)).
+			Where(sq.Eq{"status": StatusBlocked}).
+			Where("NOT EXISTS (" + fmt.Sprintf(uncompletedDepsSubquery, "jobs.id") + ")").
+			Suffix("RETURNING " + jobSelectColumns)
+		promoRows, err := querySQL(ctx, tx, promoQ)
 		if err != nil {
 			return false, nil, fmt.Errorf("jobs: promote dependents of %s: %w", id, err)
 		}
@@ -192,19 +175,15 @@ func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attemp
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'failed',
-		    error_class = NULLIF($4, ''),
-		    error = $5,
-		    lease_expires_at = NULL,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-		  AND worker_id = $2
-		  AND attempts = $3
-	`, id, workerID, attempts, errClass, errMsg)
+	failQ := psql.Update("jobs").
+		Set("status", StatusFailed).
+		Set("error_class", sq.Expr("NULLIF(?, '')", errClass)).
+		Set("error", errMsg).
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id, "status": StatusRunning, "worker_id": workerID, "attempts": attempts})
+	tag, err := execSQL(ctx, tx, failQ)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: fail job %s: %w", id, err)
 	}
@@ -212,28 +191,18 @@ func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attemp
 		return nil, ErrLeaseLost
 	}
 
-	cascRows, err := tx.Query(ctx, `
-		WITH RECURSIVE descendants AS (
-			SELECT d.job_id
-			FROM job_dependencies d
-			WHERE d.depends_on = $1
-			UNION
-			SELECT d.job_id
-			FROM job_dependencies d
-			INNER JOIN descendants anc ON d.depends_on = anc.job_id
-		)
-		UPDATE jobs
-		SET status = 'failed',
-		    error_class = 'permanent',
-		    error = 'upstream job failed',
-		    lease_expires_at = NULL,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id IN (SELECT job_id FROM descendants)
-		  AND status = 'blocked'
-		RETURNING `+jobSelectColumns,
-		id,
-	)
+	cascQ := psql.Update("jobs").
+		Prefix(descendantsCTE("d.depends_on = ?"), id).
+		Set("status", StatusFailed).
+		Set("error_class", ErrClassPermanent).
+		Set("error", "upstream job failed").
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where("id IN (SELECT job_id FROM descendants)").
+		Where(sq.Eq{"status": StatusBlocked}).
+		Suffix("RETURNING " + jobSelectColumns)
+	cascRows, err := querySQL(ctx, tx, cascQ)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: cascade fail descendants of %s: %w", id, err)
 	}
@@ -252,21 +221,17 @@ func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attemp
 // (fenced on workerID & attempts), preserving the incremented attempts count and
 // persisting the transient error message for admin visibility.
 func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    lease_expires_at = NULL,
-		    error_class = 'transient',
-		    error = NULLIF($4, ''),
-		    scheduled_at = $5,
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-		  AND worker_id = $2
-		  AND attempts = $3
-	`, id, workerID, attempts, errMsg, scheduledAt)
+	q := psql.Update("jobs").
+		Set("status", StatusPending).
+		Set("worker_id", nil).
+		Set("claimed_at", nil).
+		Set("lease_expires_at", nil).
+		Set("error_class", ErrClassTransient).
+		Set("error", sq.Expr("NULLIF(?, '')", errMsg)).
+		Set("scheduled_at", scheduledAt).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id, "status": StatusRunning, "worker_id": workerID, "attempts": attempts})
+	tag, err := execSQL(ctx, r.pool, q)
 	if err != nil {
 		return fmt.Errorf("jobs: retry scheduled %s: %w", id, err)
 	}
@@ -279,33 +244,10 @@ func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID stri
 // RetryJob manually resets a failed or cancelled job back to pending (or blocked
 // if any dependency is not yet completed), clearing attempts and errors.
 func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	j, err := scanJob(r.pool.QueryRow(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN EXISTS (
-					SELECT 1
-					FROM job_dependencies d
-					JOIN jobs dep ON dep.id = d.depends_on
-					WHERE d.job_id = jobs.id
-					  AND dep.status <> 'completed'
-				) THEN 'blocked'
-				ELSE 'pending'
-			END,
-			attempts = 0,
-			scheduled_at = NOW(),
-			worker_id = NULL,
-			claimed_at = NULL,
-			lease_expires_at = NULL,
-			completed_at = NULL,
-			error = NULL,
-			error_class = NULL,
-			progress = NULL,
-			updated_at = NOW()
-		WHERE id = $1
-		  AND status IN ('failed', 'cancelled')
-		RETURNING `+jobSelectColumns,
-		id,
-	))
+	q := buildRetryJobsUpdate().
+		Where(sq.Eq{"id": id, "status": []string{StatusFailed, StatusCancelled}}).
+		Suffix("RETURNING " + jobSelectColumns)
+	j, err := scanJob(queryRowSQL(ctx, r.pool, q))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrNotFound
@@ -321,33 +263,10 @@ func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
 // RetryBatch resets all failed jobs in batchID back to pending or blocked
 // depending on their upstream dependencies, with attempts=0 and scheduled_at=NOW().
 func (r *PGRepo) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
-	rows, err := r.pool.Query(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN EXISTS (
-					SELECT 1
-					FROM job_dependencies d
-					JOIN jobs dep ON dep.id = d.depends_on
-					WHERE d.job_id = jobs.id
-					  AND dep.status <> 'completed'
-				) THEN 'blocked'
-				ELSE 'pending'
-			END,
-			attempts = 0,
-			scheduled_at = NOW(),
-			worker_id = NULL,
-			claimed_at = NULL,
-			lease_expires_at = NULL,
-			completed_at = NULL,
-			error = NULL,
-			error_class = NULL,
-			progress = NULL,
-			updated_at = NOW()
-		WHERE batch_id = $1
-		  AND status = 'failed'
-		RETURNING `+jobSelectColumns,
-		batchID,
-	)
+	q := buildRetryJobsUpdate().
+		Where(sq.Eq{"batch_id": batchID, "status": StatusFailed}).
+		Suffix("RETURNING " + jobSelectColumns)
+	rows, err := querySQL(ctx, r.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: retry batch %s: %w", batchID, err)
 	}
@@ -370,15 +289,13 @@ func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (bool, []*Job, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'cancelled',
-		    lease_expires_at = NULL,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status IN ('pending', 'blocked', 'running')
-	`, id)
+	cancelQ := psql.Update("jobs").
+		Set("status", StatusCancelled).
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id, "status": []string{StatusPending, StatusBlocked, StatusRunning}})
+	tag, err := execSQL(ctx, tx, cancelQ)
 	if err != nil {
 		return false, nil, fmt.Errorf("jobs: cancel job %s: %w", id, err)
 	}
@@ -386,26 +303,16 @@ func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (bool, []*Job, err
 		return false, nil, nil
 	}
 
-	cascRows, err := tx.Query(ctx, `
-		WITH RECURSIVE descendants AS (
-			SELECT d.job_id
-			FROM job_dependencies d
-			WHERE d.depends_on = $1
-			UNION
-			SELECT d.job_id
-			FROM job_dependencies d
-			INNER JOIN descendants anc ON d.depends_on = anc.job_id
-		)
-		UPDATE jobs
-		SET status = 'cancelled',
-		    lease_expires_at = NULL,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE id IN (SELECT job_id FROM descendants)
-		  AND status = 'blocked'
-		RETURNING `+jobSelectColumns,
-		id,
-	)
+	cascQ := psql.Update("jobs").
+		Prefix(descendantsCTE("d.depends_on = ?"), id).
+		Set("status", StatusCancelled).
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where("id IN (SELECT job_id FROM descendants)").
+		Where(sq.Eq{"status": StatusBlocked}).
+		Suffix("RETURNING " + jobSelectColumns)
+	cascRows, err := querySQL(ctx, tx, cascQ)
 	if err != nil {
 		return false, nil, fmt.Errorf("jobs: cascade cancel descendants of %s: %w", id, err)
 	}
@@ -422,15 +329,13 @@ func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (bool, []*Job, err
 
 // CancelBatch cancels all pending, blocked, and running jobs in a batch.
 func (r *PGRepo) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'cancelled',
-		    lease_expires_at = NULL,
-		    completed_at = NOW(),
-		    updated_at = NOW()
-		WHERE batch_id = $1
-		  AND status IN ('pending', 'blocked', 'running')
-	`, batchID)
+	q := psql.Update("jobs").
+		Set("status", StatusCancelled).
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"batch_id": batchID, "status": []string{StatusPending, StatusBlocked, StatusRunning}})
+	tag, err := execSQL(ctx, r.pool, q)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: cancel batch %s: %w", batchID, err)
 	}
@@ -440,41 +345,22 @@ func (r *PGRepo) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error
 // Heartbeat refreshes lease_expires_at and updated_at (and optional progress JSONB)
 // on a running job fenced by workerID & attempts. Returns ErrLeaseLost if ownership was lost.
 func (r *PGRepo) Heartbeat(ctx context.Context, id uuid.UUID, workerID string, attempts int, progress *JobProgress) error {
-	if progress == nil {
-		tag, err := r.pool.Exec(ctx, `
-			UPDATE jobs
-			SET lease_expires_at = NOW() + interval '120 seconds',
-			    updated_at = NOW()
-			WHERE id = $1
-			  AND status = 'running'
-			  AND worker_id = $2
-			  AND attempts = $3
-		`, id, workerID, attempts)
+	q := psql.Update("jobs").
+		Set("lease_expires_at", sq.Expr("NOW() + interval '120 seconds'")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id, "status": StatusRunning, "worker_id": workerID, "attempts": attempts})
+
+	if progress != nil {
+		b, err := json.Marshal(progress)
 		if err != nil {
-			return fmt.Errorf("jobs: heartbeat %s: %w", id, err)
+			return fmt.Errorf("jobs: marshal heartbeat progress %s: %w", id, err)
 		}
-		if tag.RowsAffected() == 0 {
-			return ErrLeaseLost
-		}
-		return nil
+		q = q.Set("progress", sq.Expr("?::jsonb", b))
 	}
 
-	b, err := json.Marshal(progress)
+	tag, err := execSQL(ctx, r.pool, q)
 	if err != nil {
-		return fmt.Errorf("jobs: marshal heartbeat progress %s: %w", id, err)
-	}
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET progress = $4::jsonb,
-		    lease_expires_at = NOW() + interval '120 seconds',
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-		  AND worker_id = $2
-		  AND attempts = $3
-	`, id, workerID, attempts, b)
-	if err != nil {
-		return fmt.Errorf("jobs: heartbeat progress %s: %w", id, err)
+		return fmt.Errorf("jobs: heartbeat %s: %w", id, err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrLeaseLost
@@ -485,19 +371,15 @@ func (r *PGRepo) Heartbeat(ctx context.Context, id uuid.UUID, workerID string, a
 // Unclaim returns a running job to pending during graceful shutdown (fenced on workerID & attempts)
 // and decrements attempts (floored at 0) so restarts do not consume retry budget.
 func (r *PGRepo) Unclaim(ctx context.Context, id uuid.UUID, workerID string, attempts int) error {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    lease_expires_at = NULL,
-		    attempts = GREATEST(attempts - 1, 0),
-		    updated_at = NOW()
-		WHERE id = $1
-		  AND status = 'running'
-		  AND worker_id = $2
-		  AND attempts = $3
-	`, id, workerID, attempts)
+	q := psql.Update("jobs").
+		Set("status", StatusPending).
+		Set("worker_id", nil).
+		Set("claimed_at", nil).
+		Set("lease_expires_at", nil).
+		Set("attempts", sq.Expr("GREATEST(attempts - 1, 0)")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id, "status": StatusRunning, "worker_id": workerID, "attempts": attempts})
+	tag, err := execSQL(ctx, r.pool, q)
 	if err != nil {
 		return fmt.Errorf("jobs: unclaim job %s: %w", id, err)
 	}
@@ -511,36 +393,23 @@ func (r *PGRepo) Unclaim(ctx context.Context, id uuid.UUID, workerID string, att
 // cleanly decrementing attempts so crashes do not burn retries.
 func (r *PGRepo) ResetOrphanedJobs(ctx context.Context, workerPrefix string) (int, error) {
 	prefix := strings.TrimSpace(workerPrefix)
-	if prefix == "" {
-		tag, err := r.pool.Exec(ctx, `
-			UPDATE jobs
-			SET status = 'pending',
-			    worker_id = NULL,
-			    claimed_at = NULL,
-			    lease_expires_at = NULL,
-			    attempts = GREATEST(attempts - 1, 0),
-			    updated_at = NOW()
-			WHERE status = 'running'
-		`)
-		if err != nil {
-			return 0, fmt.Errorf("jobs: reset orphaned jobs: %w", err)
-		}
-		return int(tag.RowsAffected()), nil
+	q := psql.Update("jobs").
+		Set("status", StatusPending).
+		Set("worker_id", nil).
+		Set("claimed_at", nil).
+		Set("lease_expires_at", nil).
+		Set("attempts", sq.Expr("GREATEST(attempts - 1, 0)")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"status": StatusRunning})
+	if prefix != "" {
+		q = q.Where("starts_with(COALESCE(worker_id, ''), ? || ':')", prefix)
 	}
-
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending',
-		    worker_id = NULL,
-		    claimed_at = NULL,
-		    lease_expires_at = NULL,
-		    attempts = GREATEST(attempts - 1, 0),
-		    updated_at = NOW()
-		WHERE status = 'running'
-		  AND starts_with(COALESCE(worker_id, ''), $1 || ':')
-	`, prefix)
+	tag, err := execSQL(ctx, r.pool, q)
 	if err != nil {
-		return 0, fmt.Errorf("jobs: reset orphaned jobs for prefix %q: %w", prefix, err)
+		if prefix != "" {
+			return 0, fmt.Errorf("jobs: reset orphaned jobs for prefix %q: %w", prefix, err)
+		}
+		return 0, fmt.Errorf("jobs: reset orphaned jobs: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
 }
@@ -554,32 +423,19 @@ func (r *PGRepo) ReapStale(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `
-		UPDATE jobs
-		SET status = CASE
-				WHEN attempts < max_retries THEN 'pending'
-				ELSE 'failed'
-			END,
-			worker_id = NULL,
-			claimed_at = NULL,
-			lease_expires_at = NULL,
-			completed_at = CASE
-				WHEN attempts < max_retries THEN NULL
-				ELSE NOW()
-			END,
-			error_class = CASE
-				WHEN attempts < max_retries THEN 'transient'
-				ELSE 'transient'
-			END,
-			error = CASE
-				WHEN attempts < max_retries THEN 'job lease expired (retrying)'
-				ELSE 'job timed out (stale lease)'
-			END,
-			updated_at = NOW()
-		WHERE status = 'running'
-		  AND COALESCE(lease_expires_at, updated_at + make_interval(secs => timeout_seconds)) < NOW()
-		RETURNING id, status
-	`)
+	reapQ := psql.Update("jobs").
+		Set("status", sq.Expr("CASE WHEN attempts < max_retries THEN 'pending' ELSE 'failed' END")).
+		Set("worker_id", nil).
+		Set("claimed_at", nil).
+		Set("lease_expires_at", nil).
+		Set("completed_at", sq.Expr("CASE WHEN attempts < max_retries THEN NULL ELSE NOW() END")).
+		Set("error_class", ErrClassTransient).
+		Set("error", sq.Expr("CASE WHEN attempts < max_retries THEN 'job lease expired (retrying)' ELSE 'job timed out (stale lease)' END")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"status": StatusRunning}).
+		Where("COALESCE(lease_expires_at, updated_at + make_interval(secs => timeout_seconds)) < NOW()").
+		Suffix("RETURNING id, status")
+	rows, err := querySQL(ctx, tx, reapQ)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: reap stale jobs: %w", err)
 	}
@@ -608,26 +464,17 @@ func (r *PGRepo) ReapStale(ctx context.Context) (int, error) {
 	}
 
 	if len(failedIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			WITH RECURSIVE descendants AS (
-				SELECT d.job_id
-				FROM job_dependencies d
-				WHERE d.depends_on = ANY($1::uuid[])
-				UNION
-				SELECT d.job_id
-				FROM job_dependencies d
-				INNER JOIN descendants anc ON d.depends_on = anc.job_id
-			)
-			UPDATE jobs
-			SET status = 'failed',
-			    error_class = 'permanent',
-			    error = 'upstream job failed',
-			    lease_expires_at = NULL,
-			    completed_at = NOW(),
-			    updated_at = NOW()
-			WHERE id IN (SELECT job_id FROM descendants)
-			  AND status = 'blocked'
-		`, failedIDs); err != nil {
+		cascQ := psql.Update("jobs").
+			Prefix(descendantsCTE("d.depends_on = ANY(?::uuid[])"), failedIDs).
+			Set("status", StatusFailed).
+			Set("error_class", ErrClassPermanent).
+			Set("error", "upstream job failed").
+			Set("lease_expires_at", nil).
+			Set("completed_at", sq.Expr("NOW()")).
+			Set("updated_at", sq.Expr("NOW()")).
+			Where("id IN (SELECT job_id FROM descendants)").
+			Where(sq.Eq{"status": StatusBlocked})
+		if _, err := execSQL(ctx, tx, cascQ); err != nil {
 			return 0, fmt.Errorf("jobs: cascade reap stale failures: %w", err)
 		}
 	}

@@ -369,22 +369,31 @@ func buildVODPageURL(q, game, codec string, page int) string {
 	return "/vods?" + enc
 }
 
-func buildLinksPageURL(q, kind string, page int) string {
-	vals := url.Values{}
-	if q != "" {
-		vals.Set("q", q)
+func formatViews(n int64) string {
+	if n < 0 {
+		return "0"
 	}
-	if kind != "" && kind != "all" {
-		vals.Set("kind", kind)
+	switch {
+	case n >= 1_000_000_000:
+		return formatCompactUnit(float64(n)/1_000_000_000, "B")
+	case n >= 1_000_000:
+		return formatCompactUnit(float64(n)/1_000_000, "M")
+	case n >= 1_000:
+		return formatCompactUnit(float64(n)/1_000, "K")
+	default:
+		return strconv.FormatInt(n, 10)
 	}
-	if page > 1 {
-		vals.Set("page", strconv.Itoa(page))
+}
+
+func formatCompactUnit(val float64, unit string) string {
+	if val >= 100 {
+		return fmt.Sprintf("%.0f%s", val, unit)
 	}
-	enc := vals.Encode()
-	if enc == "" {
-		return "/links"
-	}
-	return "/links?" + enc
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", val), ".0") + unit
+}
+
+func buildLinksPageURL(filter linksFilterState, page int) string {
+	return filter.PageURL(page)
 }
 
 func truncateRunes(s string, maxLen int) string {

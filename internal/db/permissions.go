@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	sq "github.com/Masterminds/squirrel"
 )
 
 var (
@@ -45,17 +47,18 @@ func (s *Store) UpsertUser(ctx context.Context, twitchUserID, login, displayName
 		displayName = login
 	}
 
-	var u User
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (twitch_user_id, twitch_login, display_name, avatar_url)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (twitch_user_id) DO UPDATE SET
+	q := psql.Insert("users").
+		Columns("twitch_user_id", "twitch_login", "display_name", "avatar_url").
+		Values(twitchUserID, login, displayName, avatarURL).
+		Suffix(`ON CONFLICT (twitch_user_id) DO UPDATE SET
 			twitch_login = EXCLUDED.twitch_login,
 			display_name = EXCLUDED.display_name,
 			avatar_url   = EXCLUDED.avatar_url,
 			updated_at   = NOW()
-		RETURNING id, twitch_user_id, twitch_login, display_name, avatar_url, created_at, updated_at
-	`, twitchUserID, login, displayName, avatarURL).Scan(
+		RETURNING id, twitch_user_id, twitch_login, display_name, avatar_url, created_at, updated_at`)
+
+	var u User
+	if err := queryRowSQL(ctx, s.pool, q).Scan(
 		&u.ID,
 		&u.TwitchUserID,
 		&u.TwitchLogin,
@@ -63,8 +66,7 @@ func (s *Store) UpsertUser(ctx context.Context, twitchUserID, login, displayName
 		&u.AvatarURL,
 		&u.CreatedAt,
 		&u.UpdatedAt,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, fmt.Errorf("db: upsert user %q: %w", login, err)
 	}
 	return &u, nil
@@ -78,12 +80,10 @@ func (s *Store) GetUserRoles(ctx context.Context, twitchUserID string) (isMod bo
 		return false, false, nil
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT role
-		FROM permissions
-		WHERE twitch_user_id = $1
-		  AND status = $2
-	`, twitchUserID, PermissionStatusGranted)
+	q := psql.Select("role").
+		From("permissions").
+		Where(sq.Eq{"twitch_user_id": twitchUserID, "status": PermissionStatusGranted})
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return false, false, fmt.Errorf("db: get user roles for %q: %w", twitchUserID, err)
 	}
@@ -128,18 +128,17 @@ func (s *Store) GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, 
 		return errors.New("db: grant role: twitch_login is required")
 	}
 
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO permissions (twitch_user_id, twitch_login, role, status, granted_by, revoked_by, revoked_at)
-		VALUES ($1, $2, $3, $4, $5, '', NULL)
-		ON CONFLICT (twitch_user_id, role) DO UPDATE SET
+	q := psql.Insert("permissions").
+		Columns("twitch_user_id", "twitch_login", "role", "status", "granted_by", "revoked_by", "revoked_at").
+		Values(twitchUserID, twitchLogin, normRole, PermissionStatusGranted, grantedBy, "", nil).
+		Suffix(`ON CONFLICT (twitch_user_id, role) DO UPDATE SET
 			twitch_login = EXCLUDED.twitch_login,
-			status       = $4,
+			status       = ?,
 			granted_by   = EXCLUDED.granted_by,
 			revoked_by   = '',
 			revoked_at   = NULL,
-			updated_at   = NOW()
-	`, twitchUserID, twitchLogin, normRole, PermissionStatusGranted, grantedBy)
-	if err != nil {
+			updated_at   = NOW()`, PermissionStatusGranted)
+	if _, err := execSQL(ctx, s.pool, q); err != nil {
 		return fmt.Errorf("db: grant role %q to %q: %w", normRole, twitchLogin, err)
 	}
 	return nil
@@ -169,12 +168,11 @@ func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy st
 
 	if normRole == RoleAdmin {
 		// Lock currently granted admin rows to prevent concurrent revocation of the last admin.
-		rows, qErr := tx.Query(ctx, `
-			SELECT twitch_user_id
-			FROM permissions
-			WHERE role = $1 AND status = $2
-			FOR UPDATE
-		`, RoleAdmin, PermissionStatusGranted)
+		lockQ := psql.Select("twitch_user_id").
+			From("permissions").
+			Where(sq.Eq{"role": RoleAdmin, "status": PermissionStatusGranted}).
+			Suffix("FOR UPDATE")
+		rows, qErr := querySQL(ctx, tx, lockQ)
 		if qErr != nil {
 			return fmt.Errorf("db: revoke role lock admins: %w", qErr)
 		}
@@ -206,16 +204,17 @@ func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy st
 		}
 	}
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE permissions
-		SET status     = $1,
-		    revoked_by = $2,
-		    revoked_at = NOW(),
-		    updated_at = NOW()
-		WHERE twitch_user_id = $3
-		  AND role = $4
-		  AND status = $5
-	`, PermissionStatusDenied, revokedBy, twitchUserID, normRole, PermissionStatusGranted)
+	updQ := psql.Update("permissions").
+		Set("status", PermissionStatusDenied).
+		Set("revoked_by", revokedBy).
+		Set("revoked_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{
+			"twitch_user_id": twitchUserID,
+			"role":           normRole,
+			"status":         PermissionStatusGranted,
+		})
+	tag, err := execSQL(ctx, tx, updQ)
 	if err != nil {
 		return fmt.Errorf("db: revoke role %q for %q: %w", normRole, twitchUserID, err)
 	}
@@ -237,13 +236,11 @@ func (s *Store) ListGrantedRoles(ctx context.Context, role string) ([]Permission
 		return nil, fmt.Errorf("db: list granted roles: %w", err)
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, twitch_user_id, twitch_login, role, status, granted_by, revoked_by, revoked_at, created_at, updated_at
-		FROM permissions
-		WHERE role = $1
-		  AND status = $2
-		ORDER BY lower(twitch_login) ASC
-	`, normRole, PermissionStatusGranted)
+	q := psql.Select("id", "twitch_user_id", "twitch_login", "role", "status", "granted_by", "revoked_by", "revoked_at", "created_at", "updated_at").
+		From("permissions").
+		Where(sq.Eq{"role": normRole, "status": PermissionStatusGranted}).
+		OrderBy("lower(twitch_login) ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list granted roles %q: %w", normRole, err)
 	}

@@ -1,0 +1,206 @@
+package web
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
+)
+
+func TestParseLinksFilterAndPageURL(t *testing.T) {
+	// Defaults.
+	state, dbf := parseLinksFilter(url.Values{})
+	if state.Kind != "all" || state.Source != "all" || state.Sort != db.LinkSortDate || state.Dir != db.SortDirDesc {
+		t.Fatalf("unexpected default state: %+v", state)
+	}
+	if state.HasFilters() || state.HasAnyCustom() {
+		t.Fatalf("expected default state to have no active filters/custom sort")
+	}
+	if got := state.PageURL(1); got != "/links" {
+		t.Errorf("default PageURL(1) = %q, want /links", got)
+	}
+	if got := state.PageURL(3); got != "/links?page=3" {
+		t.Errorf("default PageURL(3) = %q, want /links?page=3", got)
+	}
+	if dbf.Sort != db.LinkSortDate || dbf.Dir != db.SortDirDesc || dbf.Page != 1 {
+		t.Fatalf("unexpected default dbFilter: %+v", dbf)
+	}
+
+	// Combined filters + invalid values ignored.
+	q := url.Values{
+		"q":           {"  cats  "},
+		"channel":     {"Juno"},
+		"from":        {"2026-12-01"},
+		"to":          {"2026-12-18"},
+		"kind":        {"YOUTUBE"},
+		"source":      {"manual"},
+		"duration":    {"medium"},
+		"min_watched": {"120"},
+		"sort":        {"views"},
+		"dir":         {"asc"},
+		"page":        {"2"},
+	}
+	state, dbf = parseLinksFilter(q)
+	if !state.HasFilters() || !state.HasAnyCustom() {
+		t.Fatalf("expected active filters on %+v", state)
+	}
+	if dbf.Query != "cats" || dbf.Channel != "Juno" || dbf.Kind != db.LinkKindYouTube || dbf.Source != db.LinkSourceManual {
+		t.Fatalf("unexpected dbFilter basics: %+v", dbf)
+	}
+	if dbf.Duration != db.LinkDurationMedium || dbf.MinWatchedMS != 120_000 {
+		t.Fatalf("unexpected dbFilter duration/watched: %+v", dbf)
+	}
+	if dbf.DateFrom == nil || dbf.DateFrom.Format(time.RFC3339) != "2026-12-01T00:00:00Z" {
+		t.Fatalf("unexpected DateFrom: %v", dbf.DateFrom)
+	}
+	if dbf.DateTo == nil || dbf.DateTo.Format(time.RFC3339) != "2026-12-19T00:00:00Z" {
+		t.Fatalf("unexpected DateTo (exclusive next day): %v", dbf.DateTo)
+	}
+	if dbf.Sort != db.LinkSortViews || dbf.Dir != db.SortDirAsc || dbf.Page != 2 {
+		t.Fatalf("unexpected sort/dir/page: %+v", dbf)
+	}
+
+	pageURL := state.PageURL(4)
+	parsed, err := url.Parse(pageURL)
+	if err != nil {
+		t.Fatalf("parse PageURL: %v", err)
+	}
+	for k, want := range map[string]string{
+		"q":           "cats",
+		"channel":     "Juno",
+		"from":        "2026-12-01",
+		"to":          "2026-12-18",
+		"kind":        "youtube",
+		"source":      "manual",
+		"duration":    "medium",
+		"min_watched": "120",
+		"sort":        "views",
+		"dir":         "asc",
+		"page":        "4",
+	} {
+		if got := parsed.Query().Get(k); got != want {
+			t.Errorf("PageURL param %q = %q, want %q", k, got, want)
+		}
+	}
+
+	// Sort-only change marks HasAnyCustom without HasFilters.
+	sortOnly, _ := parseLinksFilter(url.Values{"sort": {"views"}})
+	if sortOnly.HasFilters() || !sortOnly.HasAnyCustom() {
+		t.Errorf("sortOnly HasFilters=%v HasAnyCustom=%v, want false/true", sortOnly.HasFilters(), sortOnly.HasAnyCustom())
+	}
+
+	// Invalid values fall back to safe defaults.
+	bad, badDB := parseLinksFilter(url.Values{
+		"from":        {"not-a-date"},
+		"to":          {"2026-99-99"},
+		"kind":        {"bogus"},
+		"source":      {"bogus"},
+		"duration":    {"bogus"},
+		"min_watched": {"-5"},
+		"sort":        {"sql_injection; DROP TABLE"},
+		"dir":         {"sideways"},
+		"page":        {"0"},
+	})
+	if bad.Sort != db.LinkSortDate || bad.Dir != db.SortDirDesc || badDB.DateFrom != nil || badDB.DateTo != nil || badDB.MinWatchedMS != 0 || badDB.Page != 1 {
+		t.Fatalf("invalid inputs not sanitized: state=%+v db=%+v", bad, badDB)
+	}
+}
+
+func TestFormatViews(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{-1, "0"},
+		{0, "0"},
+		{812, "812"},
+		{1000, "1K"},
+		{1500, "1.5K"},
+		{45_300, "45.3K"},
+		{120_400, "120K"},
+		{1_000_000, "1M"},
+		{2_340_000, "2.3M"},
+		{1_500_000_000, "1.5B"},
+	}
+	for _, tc := range cases {
+		if got := formatViews(tc.in); got != tc.want {
+			t.Errorf("formatViews(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHandleLinksFiltersAndViewsRendering(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-secret-key-for-links-tests-1234"
+	cfg.PublicBaseURL = "https://vods.forsen.fun"
+
+	archID := uuid.New()
+	linkID := uuid.New()
+	views := int64(2_340_000)
+
+	fdb := &fakeDB{
+		archives: map[uuid.UUID]*db.Archive{
+			archID: {
+				ID:        archID,
+				Title:     "React Stream",
+				Status:    db.StatusReady,
+				StartedAt: time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC),
+			},
+		},
+		links: map[uuid.UUID]*db.ArchiveLink{
+			linkID: {
+				ID:          linkID,
+				ArchiveID:   archID,
+				Kind:        db.LinkKindYouTube,
+				Source:      db.LinkSourceAuto,
+				YouTubeID:   "dQw4w9WgXcQ",
+				URL:         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+				Title:       "Viral Video",
+				ChannelName: "Juno",
+				WatchedMS:   60_000,
+				YTViewCount: &views,
+			},
+		},
+		linkOrder:    []uuid.UUID{linkID},
+		linkChannels: []db.LinkChannelOption{{ChannelName: "Juno", LinkCount: 4}},
+	}
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/links?channel=Juno&from=2026-12-01&to=2026-12-18&sort=views&dir=asc&duration=short&min_watched=30", nil)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /links status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		"2.3M views",
+		`id="filter-channel-list"`,
+		`<option value="Juno">Juno (4)</option>`,
+		`name="from"`,
+		`name="to"`,
+		`name="sort"`,
+		`name="dir"`,
+		`value="2026-12-01"`,
+		`value="2026-12-18"`,
+		"2026-12-01",
+		"Short (&lt; 5m)",
+		"Watched 30s+",
+		`href="/links">Reset</a>`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("GET /links body missing %q", needle)
+		}
+	}
+	if fdb.lastLinkFilter.Channel != "Juno" || fdb.lastLinkFilter.Sort != db.LinkSortViews || fdb.lastLinkFilter.Dir != db.SortDirAsc {
+		t.Errorf("lastLinkFilter = %+v, unexpected", fdb.lastLinkFilter)
+	}
+}

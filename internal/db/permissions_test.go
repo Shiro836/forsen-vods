@@ -123,8 +123,8 @@ func TestPermissionsPostgresIntegration(t *testing.T) {
 	// Clean up test rows after run.
 	testIDs := []string{"test-perm-u1", "test-perm-u2", "test-perm-u3"}
 	defer func() {
-		_, _ = store.Pool().Exec(ctx, `DELETE FROM permissions WHERE twitch_user_id = ANY($1)`, testIDs)
-		_, _ = store.Pool().Exec(ctx, `DELETE FROM users WHERE twitch_user_id = ANY($1)`, testIDs)
+		_, _ = execSQL(ctx, store.Pool(), psql.Delete("permissions").Where("twitch_user_id = ANY(?)", testIDs))
+		_, _ = execSQL(ctx, store.Pool(), psql.Delete("users").Where("twitch_user_id = ANY(?)", testIDs))
 	}()
 
 	// Pre-grant mod before user ever logs in.

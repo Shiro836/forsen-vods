@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
@@ -181,6 +182,99 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 		t.Fatalf("ListLinksFeed URL query = (%v, %v), want 1 match", feed, err)
 	}
 
+	// Verify views backfill + ordering + filtering + preservation on ReplaceAutoArchiveLinks.
+	missingIDs, err := store.ListYouTubeIDsMissingViews(ctx, false)
+	if err != nil || len(missingIDs) == 0 {
+		t.Fatalf("ListYouTubeIDsMissingViews = (%v, %v), want >= 1", missingIDs, err)
+	}
+	updatedViews, err := store.UpdateLinkViewCounts(ctx, map[string]int64{"dQw4w9WgXcQ": 1_500_000_000})
+	if err != nil || updatedViews != 1 {
+		t.Fatalf("UpdateLinkViewCounts = (%d, %v), want 1", updatedViews, err)
+	}
+	// ReplaceAutoArchiveLinks with nil YTViewCount must preserve existing view count.
+	if err := store.ReplaceAutoArchiveLinks(ctx, arch.ID, []db.ArchiveLink{
+		{
+			YouTubeID:    "dQw4w9WgXcQ",
+			URL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			Title:        "Updated Title",
+			ChannelName:  "TestChannel",
+			StartMS:      105_000,
+			EndMS:        170_000,
+			WatchedMS:    65_000,
+			YTDurationMS: 212_000,
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceAutoArchiveLinks #3 (preserve views): %v", err)
+	}
+	// Add a second later link on the same archive to check default DESC intra-stream ordering.
+	viewsLow := int64(500)
+	laterLink, err := store.CreateArchiveLink(ctx, db.ArchiveLink{
+		ArchiveID:    arch.ID,
+		Kind:         db.LinkKindYouTube,
+		Source:       db.LinkSourceManual,
+		YouTubeID:    "laterVid123",
+		URL:          "https://www.youtube.com/watch?v=laterVid123",
+		Title:        "Later Video",
+		ChannelName:  "AlphaChannel",
+		StartMS:      300_000,
+		EndMS:        340_000,
+		WatchedMS:    40_000,
+		YTDurationMS: 900_000,
+		YTViewCount:  &viewsLow,
+	})
+	if err != nil {
+		t.Fatalf("CreateArchiveLink laterLink: %v", err)
+	}
+	t.Cleanup(func() { _ = store.DeleteArchiveLink(context.Background(), laterLink.ID) })
+
+	// Default sort (date desc): highest start_ms in same archive comes first (manualLink at 500k or laterLink at 300k > preserved at 105k).
+	ytDesc, err := store.ListLinksFeed(ctx, db.LinkFilter{
+		ArchiveID: &arch.ID,
+		Kind:      db.LinkKindYouTube,
+	})
+	if err != nil || len(ytDesc.Items) != 2 || ytDesc.Items[0].ID != laterLink.ID {
+		t.Fatalf("default date DESC ordering failed: got %+v (err=%v), want laterLink first", ytDesc, err)
+	}
+	if ytDesc.Items[1].YTViewCount == nil || *ytDesc.Items[1].YTViewCount != 1_500_000_000 {
+		t.Fatalf("preserved link lost YTViewCount: %+v", ytDesc.Items[1].YTViewCount)
+	}
+
+	// Sort by views DESC: preserved link (1.5B) comes first.
+	byViews, err := store.ListLinksFeed(ctx, db.LinkFilter{
+		ArchiveID: &arch.ID,
+		Sort:      db.LinkSortViews,
+		Dir:       db.SortDirDesc,
+	})
+	if err != nil || len(byViews.Items) < 2 || byViews.Items[0].ID != preservedID {
+		t.Fatalf("views DESC ordering failed: got %+v (err=%v), want preservedID first", byViews, err)
+	}
+
+	// Sort by views ASC: NULLS LAST puts laterLink (500) before manualLink (nil).
+	byViewsAsc, err := store.ListLinksFeed(ctx, db.LinkFilter{
+		ArchiveID: &arch.ID,
+		Sort:      db.LinkSortViews,
+		Dir:       db.SortDirAsc,
+	})
+	if err != nil || len(byViewsAsc.Items) < 2 || byViewsAsc.Items[0].ID != laterLink.ID || byViewsAsc.Items[len(byViewsAsc.Items)-1].YTViewCount != nil {
+		t.Fatalf("views ASC NULLS LAST failed: got %+v (err=%v)", byViewsAsc, err)
+	}
+
+	// Combined filter: channel + duration=short + min_watched=60s.
+	filtered, err := store.ListLinksFeed(ctx, db.LinkFilter{
+		ArchiveID:    &arch.ID,
+		Channel:      "testchan",
+		Duration:     db.LinkDurationShort,
+		MinWatchedMS: 60_000,
+	})
+	if err != nil || filtered.TotalCount != 1 || filtered.Items[0].ID != preservedID {
+		t.Fatalf("combined filter = (%+v, %v), want preservedID", filtered, err)
+	}
+
+	channels, err := store.ListDistinctLinkChannels(ctx, 100)
+	if err != nil || len(channels) < 2 {
+		t.Fatalf("ListDistinctLinkChannels = (%+v, %v), want >= 2", channels, err)
+	}
+
 	// 3. ShiftArchiveTimelineOffsets across prefix + middle gap shifts chapters, samples, and links.
 	if _, err := store.InsertChapterAndClosePrevious(ctx, db.ArchiveChapter{
 		ArchiveID: arch.ID, OffsetMS: 0, DurationMS: 100_000, GameName: "Just Chatting", Title: "Intro",
@@ -250,7 +344,8 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if clip.JobID != nil {
-			_, _ = store.Pool().Exec(context.Background(), `DELETE FROM jobs WHERE id = $1`, *clip.JobID)
+			q, args, _ := sq.StatementBuilder.PlaceholderFormat(sq.Dollar).Delete("jobs").Where(sq.Eq{"id": *clip.JobID}).ToSql()
+			_, _ = store.Pool().Exec(context.Background(), q, args...)
 		}
 	})
 
@@ -279,7 +374,8 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 		t.Fatalf("EnqueueBatchDedupTx: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = store.Pool().Exec(context.Background(), `DELETE FROM job_batches WHERE id = $1`, batch.ID)
+		q, args, _ := sq.StatementBuilder.PlaceholderFormat(sq.Dollar).Delete("job_batches").Where(sq.Eq{"id": batch.ID}).ToSql()
+		_, _ = store.Pool().Exec(context.Background(), q, args...)
 	})
 
 	if _, _, err := repo.EnqueueBatchDedupTx(ctx, b.Params(), []string{jobs.TypeReconcileVOD}); !errors.Is(err, jobs.ErrBatchAlreadyActive) {
@@ -313,13 +409,15 @@ func TestPostgresIntegration_SchemaLinksShiftClipsAndDAG(t *testing.T) {
 		t.Fatalf("CreateJob stale: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = store.Pool().Exec(context.Background(), `DELETE FROM jobs WHERE id = $1`, staleJob.ID)
+		q, args, _ := sq.StatementBuilder.PlaceholderFormat(sq.Dollar).Delete("jobs").Where(sq.Eq{"id": staleJob.ID}).ToSql()
+		_, _ = store.Pool().Exec(context.Background(), q, args...)
 	})
 	claimedStale, err := repo.Claim(ctx, "itest:io:2", []string{jobs.TypeImportChat})
 	if err != nil || claimedStale == nil {
 		t.Fatalf("Claim stale = (%v, %v)", claimedStale, err)
 	}
-	if _, err := store.Pool().Exec(ctx, `UPDATE jobs SET lease_expires_at = NOW() - interval '10 seconds' WHERE id = $1`, staleJob.ID); err != nil {
+	expireSQL, expireArgs, _ := sq.StatementBuilder.PlaceholderFormat(sq.Dollar).Update("jobs").Set("lease_expires_at", sq.Expr("NOW() - interval '10 seconds'")).Where(sq.Eq{"id": staleJob.ID}).ToSql()
+	if _, err := store.Pool().Exec(ctx, expireSQL, expireArgs...); err != nil {
 		t.Fatalf("expire lease: %v", err)
 	}
 	reaped, err := repo.ReapStale(ctx)

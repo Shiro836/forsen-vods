@@ -20,6 +20,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `backfill [--vod-id <id>] [--limit N]` — import recent or specific Twitch VODs + JustLog chat
   - `stitch --archive-id <uuid>` — detect & losslessly splice missing Twitch VOD gaps (`>= 15s`) into a live archive
   - `extract-links --archive-id <uuid> [--full-vod]` — run raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 link extraction
+  - `backfill-link-views [--all]` — fetch and store YouTube view counts for existing archive links via YouTube Data API v3
   - `import-chat --archive-id <uuid>` — import JustLog chat + mirror 7TV/BTTV/FFZ/Twitch emotes for an existing archive
   - `transcode --archive-id <uuid>` — run WebP hover sprites + 1080p60 AV1 CMAF transcode
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`
@@ -43,6 +44,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
 
 ## Code & workflow conventions
 - **Tests first:** For bugs and features, write or update a test that reproduces the behavior, verify it fails/covers the case, implement cleanly, and pass `go vet ./... && go test -race -count=1 ./...` (plus `node --test web/static/js/*.test.mjs` / `make test` for frontend logic).
+- **Always use Squirrel for SQL:** Build all PostgreSQL DML/queries (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) with `github.com/Masterminds/squirrel` (`PlaceholderFormat(squirrel.Dollar)`) over `pgx/v5` — never hand-concatenate SQL strings or numbered `$N` placeholders. Only DDL migration `.sql` files and `LISTEN` session commands are exempt.
 - **Consumer-side interfaces & hand-written fakes:** Define narrow interfaces in the consuming package (`internal/web`, `internal/ingest`, `internal/links`); write clean hand-written fakes in `*_test.go` (no mock frameworks).
 - **Explicit errors & structured logs:** Log with `log/slog`. Never swallow errors (`_ =` on a DB/IO error is a bug unless intentionally best-effort cleanup with a comment).
 - **HTMX-first, full-site SSE:** Server-rendered Go templates + HTMX + multiplexed `/sse?topic=...` everywhere server state can change. Client JS is strictly modular ES modules under `web/static/js/` (`player*`, `chat*`, `cutter.js`, `sse.js`, `theme*`, `time_local.js`). Never put implementation details or legacy labels in UI copy.

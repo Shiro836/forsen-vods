@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -14,7 +15,7 @@ import (
 const archiveLinkSelectColumns = `
 	id, archive_id, kind, source, youtube_id, url, title,
 	channel_name, channel_url, tag, thumbnail_key,
-	start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec,
+	start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec, yt_view_count,
 	created_by, created_at, updated_at
 `
 
@@ -52,6 +53,7 @@ func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 		&l.WatchedMS,
 		&l.YTDurationMS,
 		&l.YTStartSec,
+		&l.YTViewCount,
 		&l.CreatedBy,
 		&l.CreatedAt,
 		&l.UpdatedAt,
@@ -60,6 +62,14 @@ func scanArchiveLink(row pgx.Row) (*ArchiveLink, error) {
 		return nil, mapNotFound(err)
 	}
 	return &l, nil
+}
+
+func clampViewCount(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	val := max(int64(0), *v)
+	return &val
 }
 
 type matchedAutoLink struct {
@@ -87,6 +97,7 @@ func normalizeAutoLink(l ArchiveLink) ArchiveLink {
 	if l.YTStartSec < 0 {
 		l.YTStartSec = 0
 	}
+	l.YTViewCount = clampViewCount(l.YTViewCount)
 	return l
 }
 
@@ -110,11 +121,11 @@ func matchAutoLinks(existing []ArchiveLink, incoming []ArchiveLink) (updates []m
 	}
 
 	type pair struct {
-		exIdx      int
-		inIdx      int
-		overlaps   bool
-		overlapMS  int64
-		startDiff  int64
+		exIdx     int
+		inIdx     int
+		overlaps  bool
+		overlapMS int64
+		startDiff int64
 	}
 
 	byKey := make(map[string][]int)
@@ -206,13 +217,12 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `
-		SELECT `+archiveLinkSelectColumns+`
-		FROM archive_links
-		WHERE archive_id = $1 AND source = $2
-		ORDER BY start_ms ASC, created_at ASC
-		FOR UPDATE
-	`, archiveID, LinkSourceAuto)
+	lockQ := psql.Select(archiveLinkSelectColumns).
+		From("archive_links").
+		Where(sq.Eq{"archive_id": archiveID, "source": LinkSourceAuto}).
+		OrderBy("start_ms ASC", "created_at ASC").
+		Suffix("FOR UPDATE")
+	rows, err := querySQL(ctx, tx, lockQ)
 	if err != nil {
 		return fmt.Errorf("db: lock existing auto links for archive %s: %w", archiveID, err)
 	}
@@ -221,7 +231,7 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 		l, scanErr := scanArchiveLink(rows)
 		if scanErr != nil {
 			rows.Close()
-			return fmt.Errorf("db: scan existing auto link for archive %s: %w", archiveID, scanErr)
+			return fmt.Errorf("db: scan existing auto link for archive %s: %w", archiveID, err)
 		}
 		existing = append(existing, *l)
 	}
@@ -233,63 +243,52 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 	updates, inserts, deleteIDs := matchAutoLinks(existing, links)
 
 	if len(deleteIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM archive_links
-			WHERE id = ANY($1::uuid[])
-		`, deleteIDs); err != nil {
+		delQ := psql.Delete("archive_links").Where(sq.Expr("id = ANY(?::uuid[])", deleteIDs))
+		if _, err := execSQL(ctx, tx, delQ); err != nil {
 			return fmt.Errorf("db: delete obsolete auto links for archive %s: %w", archiveID, err)
 		}
 	}
 
 	for _, u := range updates {
 		l := u.incoming
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_links
-			SET kind = $2,
-			    youtube_id = $3,
-			    url = $4,
-			    title = $5,
-			    channel_name = $6,
-			    channel_url = $7,
-			    tag = $8,
-			    thumbnail_key = $9,
-			    start_ms = $10,
-			    end_ms = $11,
-			    watched_ms = $12,
-			    yt_duration_ms = $13,
-			    yt_start_sec = $14,
-			    created_by = $15,
-			    updated_at = NOW()
-			WHERE id = $1
-		`,
-			u.existingID, l.Kind, l.YouTubeID, l.URL, l.Title,
-			l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
-			l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec,
-			l.CreatedBy,
-		); err != nil {
+		updQ := psql.Update("archive_links").
+			Set("kind", l.Kind).
+			Set("youtube_id", l.YouTubeID).
+			Set("url", l.URL).
+			Set("title", l.Title).
+			Set("channel_name", l.ChannelName).
+			Set("channel_url", l.ChannelURL).
+			Set("tag", l.Tag).
+			Set("thumbnail_key", l.ThumbnailKey).
+			Set("start_ms", l.StartMS).
+			Set("end_ms", l.EndMS).
+			Set("watched_ms", l.WatchedMS).
+			Set("yt_duration_ms", l.YTDurationMS).
+			Set("yt_start_sec", l.YTStartSec).
+			Set("yt_view_count", sq.Expr("COALESCE(?, yt_view_count)", l.YTViewCount)).
+			Set("created_by", l.CreatedBy).
+			Set("updated_at", sq.Expr("NOW()")).
+			Where(sq.Eq{"id": u.existingID})
+		if _, err := execSQL(ctx, tx, updQ); err != nil {
 			return fmt.Errorf("db: update matched auto archive link %s for archive %s: %w", u.existingID, archiveID, err)
 		}
 	}
 
 	for _, l := range inserts {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO archive_links (
-				archive_id, kind, source, youtube_id, url, title,
-				channel_name, channel_url, tag, thumbnail_key,
-				start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec,
-				created_by
-			) VALUES (
-				$1, $2, $3, $4, $5, $6,
-				$7, $8, $9, $10,
-				$11, $12, $13, $14, $15,
-				$16
+		insQ := psql.Insert("archive_links").
+			Columns(
+				"archive_id", "kind", "source", "youtube_id", "url", "title",
+				"channel_name", "channel_url", "tag", "thumbnail_key",
+				"start_ms", "end_ms", "watched_ms", "yt_duration_ms", "yt_start_sec", "yt_view_count",
+				"created_by",
+			).
+			Values(
+				archiveID, l.Kind, LinkSourceAuto, l.YouTubeID, l.URL, l.Title,
+				l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
+				l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec, l.YTViewCount,
+				l.CreatedBy,
 			)
-		`,
-			archiveID, l.Kind, LinkSourceAuto, l.YouTubeID, l.URL, l.Title,
-			l.ChannelName, l.ChannelURL, l.Tag, l.ThumbnailKey,
-			l.StartMS, l.EndMS, l.WatchedMS, l.YTDurationMS, l.YTStartSec,
-			l.CreatedBy,
-		); err != nil {
+		if _, err := execSQL(ctx, tx, insQ); err != nil {
 			return fmt.Errorf("db: insert auto archive link %q for archive %s: %w", l.Title, archiveID, err)
 		}
 	}
@@ -330,27 +329,24 @@ func (s *Store) CreateArchiveLink(ctx context.Context, link ArchiveLink) (*Archi
 	if link.YTStartSec < 0 {
 		link.YTStartSec = 0
 	}
+	link.YTViewCount = clampViewCount(link.YTViewCount)
 
-	query := `
-		INSERT INTO archive_links (
-			archive_id, kind, source, youtube_id, url, title,
-			channel_name, channel_url, tag, thumbnail_key,
-			start_ms, end_ms, watched_ms, yt_duration_ms, yt_start_sec,
-			created_by
-		) VALUES (
-			$1, $2, $3, $4, $5, $6,
-			$7, $8, $9, $10,
-			$11, $12, $13, $14, $15,
-			$16
-		)
-		RETURNING ` + archiveLinkSelectColumns
+	q := psql.Insert("archive_links").
+		Columns(
+			"archive_id", "kind", "source", "youtube_id", "url", "title",
+			"channel_name", "channel_url", "tag", "thumbnail_key",
+			"start_ms", "end_ms", "watched_ms", "yt_duration_ms", "yt_start_sec", "yt_view_count",
+			"created_by",
+		).
+		Values(
+			link.ArchiveID, link.Kind, link.Source, link.YouTubeID, link.URL, link.Title,
+			link.ChannelName, link.ChannelURL, link.Tag, link.ThumbnailKey,
+			link.StartMS, link.EndMS, link.WatchedMS, link.YTDurationMS, link.YTStartSec, link.YTViewCount,
+			link.CreatedBy,
+		).
+		Suffix("RETURNING " + archiveLinkSelectColumns)
 
-	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query,
-		link.ArchiveID, link.Kind, link.Source, link.YouTubeID, link.URL, link.Title,
-		link.ChannelName, link.ChannelURL, link.Tag, link.ThumbnailKey,
-		link.StartMS, link.EndMS, link.WatchedMS, link.YTDurationMS, link.YTStartSec,
-		link.CreatedBy,
-	))
+	out, err := scanArchiveLink(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: create archive link: %w", err)
 	}
@@ -369,15 +365,14 @@ func (s *Store) UpdateArchiveLinkSpan(ctx context.Context, id uuid.UUID, endMS, 
 	if ytStartSec < 0 {
 		ytStartSec = 0
 	}
-	query := `
-		UPDATE archive_links
-		SET end_ms = GREATEST(end_ms, $2),
-		    watched_ms = GREATEST(watched_ms, $3),
-		    yt_start_sec = CASE WHEN yt_start_sec = 0 AND $4 > 0 THEN $4 ELSE yt_start_sec END,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING ` + archiveLinkSelectColumns
-	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query, id, endMS, watchedMS, ytStartSec))
+	q := psql.Update("archive_links").
+		Set("end_ms", sq.Expr("GREATEST(end_ms, ?)", endMS)).
+		Set("watched_ms", sq.Expr("GREATEST(watched_ms, ?)", watchedMS)).
+		Set("yt_start_sec", sq.Expr("CASE WHEN yt_start_sec = 0 AND ? > 0 THEN ? ELSE yt_start_sec END", ytStartSec, ytStartSec)).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id}).
+		Suffix("RETURNING " + archiveLinkSelectColumns)
+	out, err := scanArchiveLink(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: update archive link span %s: %w", id, err)
 	}
@@ -396,37 +391,26 @@ func (s *Store) UpgradeArchiveLink(ctx context.Context, link ArchiveLink) (*Arch
 	}
 	ytDurationMS := max(int64(0), link.YTDurationMS)
 	ytStartSec := max(0, link.YTStartSec)
+	thumbKey := strings.TrimSpace(link.ThumbnailKey)
+	viewCount := clampViewCount(link.YTViewCount)
 
-	query := `
-		UPDATE archive_links
-		SET youtube_id = $2,
-		    url = $3,
-		    title = $4,
-		    channel_name = $5,
-		    channel_url = $6,
-		    thumbnail_key = CASE WHEN $7 <> '' THEN $7 ELSE thumbnail_key END,
-		    start_ms = $8,
-		    end_ms = $9,
-		    watched_ms = $10,
-		    yt_duration_ms = $11,
-		    yt_start_sec = $12,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING ` + archiveLinkSelectColumns
-	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query,
-		link.ID,
-		strings.TrimSpace(link.YouTubeID),
-		strings.TrimSpace(link.URL),
-		strings.TrimSpace(link.Title),
-		strings.TrimSpace(link.ChannelName),
-		strings.TrimSpace(link.ChannelURL),
-		strings.TrimSpace(link.ThumbnailKey),
-		startMS,
-		endMS,
-		watchedMS,
-		ytDurationMS,
-		ytStartSec,
-	))
+	q := psql.Update("archive_links").
+		Set("youtube_id", strings.TrimSpace(link.YouTubeID)).
+		Set("url", strings.TrimSpace(link.URL)).
+		Set("title", strings.TrimSpace(link.Title)).
+		Set("channel_name", strings.TrimSpace(link.ChannelName)).
+		Set("channel_url", strings.TrimSpace(link.ChannelURL)).
+		Set("thumbnail_key", sq.Expr("CASE WHEN ? <> '' THEN ? ELSE thumbnail_key END", thumbKey, thumbKey)).
+		Set("start_ms", startMS).
+		Set("end_ms", endMS).
+		Set("watched_ms", watchedMS).
+		Set("yt_duration_ms", ytDurationMS).
+		Set("yt_start_sec", ytStartSec).
+		Set("yt_view_count", sq.Expr("COALESCE(?, yt_view_count)", viewCount)).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": link.ID}).
+		Suffix("RETURNING " + archiveLinkSelectColumns)
+	out, err := scanArchiveLink(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: upgrade archive link %s: %w", link.ID, err)
 	}
@@ -453,36 +437,24 @@ func (s *Store) UpdateArchiveLink(ctx context.Context, id uuid.UUID, p UpdateArc
 		ytStartSec = 0
 	}
 
-	query := `
-		UPDATE archive_links
-		SET title = $2,
-		    url = $3,
-		    channel_name = $4,
-		    channel_url = $5,
-		    tag = $6,
-		    start_ms = $7,
-		    end_ms = $8,
-		    watched_ms = $9,
-		    yt_start_sec = $10,
-		    thumbnail_key = CASE WHEN $11 THEN $12 ELSE thumbnail_key END,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING ` + archiveLinkSelectColumns
+	q := psql.Update("archive_links").
+		Set("title", strings.TrimSpace(p.Title)).
+		Set("url", strings.TrimSpace(p.URL)).
+		Set("channel_name", strings.TrimSpace(p.ChannelName)).
+		Set("channel_url", strings.TrimSpace(p.ChannelURL)).
+		Set("tag", strings.TrimSpace(p.Tag)).
+		Set("start_ms", p.StartMS).
+		Set("end_ms", p.EndMS).
+		Set("watched_ms", watchedMS).
+		Set("yt_start_sec", ytStartSec).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id}).
+		Suffix("RETURNING " + archiveLinkSelectColumns)
+	if p.UpdateThumbnail {
+		q = q.Set("thumbnail_key", strings.TrimSpace(p.ThumbnailKey))
+	}
 
-	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query,
-		id,
-		strings.TrimSpace(p.Title),
-		strings.TrimSpace(p.URL),
-		strings.TrimSpace(p.ChannelName),
-		strings.TrimSpace(p.ChannelURL),
-		strings.TrimSpace(p.Tag),
-		p.StartMS,
-		p.EndMS,
-		watchedMS,
-		ytStartSec,
-		p.UpdateThumbnail,
-		strings.TrimSpace(p.ThumbnailKey),
-	))
+	out, err := scanArchiveLink(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: update archive link %s: %w", id, err)
 	}
@@ -491,8 +463,8 @@ func (s *Store) UpdateArchiveLink(ctx context.Context, id uuid.UUID, p UpdateArc
 
 // GetArchiveLinkByID fetches a single archive link by UUID.
 func (s *Store) GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*ArchiveLink, error) {
-	query := `SELECT ` + archiveLinkSelectColumns + ` FROM archive_links WHERE id = $1`
-	out, err := scanArchiveLink(s.pool.QueryRow(ctx, query, id))
+	q := psql.Select(archiveLinkSelectColumns).From("archive_links").Where(sq.Eq{"id": id})
+	out, err := scanArchiveLink(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get archive link %s: %w", id, err)
 	}
@@ -501,7 +473,7 @@ func (s *Store) GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*ArchiveL
 
 // DeleteArchiveLink removes an archive link by UUID.
 func (s *Store) DeleteArchiveLink(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM archive_links WHERE id = $1`, id)
+	tag, err := execSQL(ctx, s.pool, psql.Delete("archive_links").Where(sq.Eq{"id": id}))
 	if err != nil {
 		return fmt.Errorf("db: delete archive link %s: %w", id, err)
 	}
@@ -513,13 +485,11 @@ func (s *Store) DeleteArchiveLink(ctx context.Context, id uuid.UUID) error {
 
 // ListArchiveLinks returns all links and custom segments for an archive ordered by start_ms ascending.
 func (s *Store) ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]ArchiveLink, error) {
-	query := `
-		SELECT ` + archiveLinkSelectColumns + `
-		FROM archive_links
-		WHERE archive_id = $1
-		ORDER BY start_ms ASC, created_at ASC
-	`
-	rows, err := s.pool.Query(ctx, query, archiveID)
+	q := psql.Select(archiveLinkSelectColumns).
+		From("archive_links").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("start_ms ASC", "created_at ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list archive links for %s: %w", archiveID, err)
 	}
@@ -539,8 +509,97 @@ func (s *Store) ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]Ar
 	return out, nil
 }
 
+func applyLinkFilter(b sq.SelectBuilder, filter LinkFilter) sq.SelectBuilder {
+	if q := strings.TrimSpace(filter.Query); q != "" {
+		pat := "%" + q + "%"
+		or := sq.Or{
+			sq.ILike{"l.title": pat},
+			sq.ILike{"l.channel_name": pat},
+			sq.ILike{"l.tag": pat},
+			sq.ILike{"l.youtube_id": pat},
+			sq.ILike{"l.url": pat},
+			sq.ILike{"a.title": pat},
+		}
+		if ytID := extractYouTubeIDFromQuery(q); ytID != "" {
+			or = append(sq.Or{sq.Eq{"l.youtube_id": ytID}}, or...)
+		}
+		b = b.Where(or)
+	}
+	if kind := strings.TrimSpace(filter.Kind); kind != "" {
+		b = b.Where(sq.Eq{"l.kind": kind})
+	}
+	if ch := strings.TrimSpace(filter.Channel); ch != "" {
+		b = b.Where(sq.ILike{"l.channel_name": "%" + ch + "%"})
+	}
+	if src := strings.TrimSpace(filter.Source); src != "" {
+		b = b.Where(sq.Eq{"l.source": src})
+	}
+	if tag := strings.TrimSpace(filter.Tag); tag != "" {
+		b = b.Where(sq.Expr("lower(l.tag) = lower(?)", tag))
+	}
+	if filter.DateFrom != nil && !filter.DateFrom.IsZero() {
+		b = b.Where(sq.GtOrEq{"a.started_at": filter.DateFrom.UTC()})
+	}
+	if filter.DateTo != nil && !filter.DateTo.IsZero() {
+		b = b.Where(sq.Lt{"a.started_at": filter.DateTo.UTC()})
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.Duration)) {
+	case LinkDurationShort:
+		b = b.Where(sq.Gt{"l.yt_duration_ms": 0}).Where(sq.Lt{"l.yt_duration_ms": 5 * 60 * 1000})
+	case LinkDurationMedium:
+		b = b.Where(sq.GtOrEq{"l.yt_duration_ms": 5 * 60 * 1000}).Where(sq.LtOrEq{"l.yt_duration_ms": 20 * 60 * 1000})
+	case LinkDurationLong:
+		b = b.Where(sq.Gt{"l.yt_duration_ms": 20 * 60 * 1000})
+	}
+	if filter.MinWatchedMS > 0 {
+		b = b.Where(sq.GtOrEq{"l.watched_ms": filter.MinWatchedMS})
+	}
+	if filter.ArchiveID != nil {
+		b = b.Where(sq.Eq{"l.archive_id": *filter.ArchiveID})
+	}
+	return b
+}
+
+func buildLinksFeedOrderBy(sortBy, dir string) []string {
+	d := "DESC"
+	if strings.EqualFold(strings.TrimSpace(dir), SortDirAsc) {
+		d = "ASC"
+	}
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case LinkSortViews:
+		return []string{"l.yt_view_count " + d + " NULLS LAST", "a.started_at DESC", "l.start_ms DESC", "l.id DESC"}
+	case LinkSortWatched:
+		return []string{"l.watched_ms " + d, "a.started_at DESC", "l.start_ms DESC", "l.id DESC"}
+	case LinkSortDuration:
+		return []string{"NULLIF(l.yt_duration_ms, 0) " + d + " NULLS LAST", "a.started_at DESC", "l.start_ms DESC", "l.id DESC"}
+	case LinkSortTitle:
+		return []string{"lower(l.title) " + d, "a.started_at DESC", "l.start_ms DESC", "l.id DESC"}
+	case LinkSortChannel:
+		return []string{"lower(NULLIF(l.channel_name, '')) " + d + " NULLS LAST", "a.started_at DESC", "l.start_ms DESC", "l.id DESC"}
+	default:
+		return []string{"a.started_at " + d, "l.start_ms " + d, "l.created_at " + d, "l.id " + d}
+	}
+}
+
+func buildLinksFeedQueries(filter LinkFilter, perPage, offset int) (sq.SelectBuilder, sq.SelectBuilder) {
+	countQ := applyLinkFilter(
+		psql.Select("COUNT(*)").From("archive_links l").Join("archives a ON a.id = l.archive_id"),
+		filter,
+	)
+	listQ := applyLinkFilter(
+		psql.Select(prefixColumns("l", archiveLinkSelectColumns), "a.title", "a.started_at", "a.status").
+			From("archive_links l").
+			Join("archives a ON a.id = l.archive_id"),
+		filter,
+	).OrderBy(buildLinksFeedOrderBy(filter.Sort, filter.Dir)...).
+		Limit(uint64(perPage)).
+		Offset(uint64(offset))
+	return countQ, listQ
+}
+
 // ListLinksFeed returns a paginated global feed of archive links joined with parent VOD metadata,
-// supporting case-insensitive search across link title, channel name, tag, YouTube ID, and VOD title.
+// supporting combineable filters (search, kind, channel, source, tag, date range, duration,
+// minimum watched time, archive) and explicit sort order/direction.
 func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkListResult, error) {
 	page := filter.Page
 	if page < 1 {
@@ -554,52 +613,11 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 		perPage = 100
 	}
 
-	var (
-		clauses []string
-		args    []any
-		argIdx  = 1
-	)
-
-	if q := strings.TrimSpace(filter.Query); q != "" {
-		if ytID := extractYouTubeIDFromQuery(q); ytID != "" {
-			clauses = append(clauses, fmt.Sprintf(
-				`(l.youtube_id = $%d OR l.title ILIKE $%d OR l.channel_name ILIKE $%d OR l.tag ILIKE $%d OR l.youtube_id ILIKE $%d OR l.url ILIKE $%d OR a.title ILIKE $%d)`,
-				argIdx, argIdx+1, argIdx+1, argIdx+1, argIdx+1, argIdx+1, argIdx+1,
-			))
-			args = append(args, ytID, "%"+q+"%")
-			argIdx += 2
-		} else {
-			clauses = append(clauses, fmt.Sprintf(
-				`(l.title ILIKE $%d OR l.channel_name ILIKE $%d OR l.tag ILIKE $%d OR l.youtube_id ILIKE $%d OR l.url ILIKE $%d OR a.title ILIKE $%d)`,
-				argIdx, argIdx, argIdx, argIdx, argIdx, argIdx,
-			))
-			args = append(args, "%"+q+"%")
-			argIdx++
-		}
-	}
-	if kind := strings.TrimSpace(filter.Kind); kind != "" {
-		clauses = append(clauses, fmt.Sprintf(`l.kind = $%d`, argIdx))
-		args = append(args, kind)
-		argIdx++
-	}
-	if filter.ArchiveID != nil {
-		clauses = append(clauses, fmt.Sprintf(`l.archive_id = $%d`, argIdx))
-		args = append(args, *filter.ArchiveID)
-		argIdx++
-	}
-
-	whereSQL := ""
-	if len(clauses) > 0 {
-		whereSQL = "WHERE " + strings.Join(clauses, " AND ")
-	}
+	offset := (page - 1) * perPage
+	countQ, listQ := buildLinksFeedQueries(filter, perPage, offset)
 
 	var totalCount int
-	countSQL := `
-		SELECT COUNT(*)
-		FROM archive_links l
-		JOIN archives a ON a.id = l.archive_id
-		` + whereSQL
-	if err := s.pool.QueryRow(ctx, countSQL, args...).Scan(&totalCount); err != nil {
+	if err := queryRowSQL(ctx, s.pool, countQ).Scan(&totalCount); err != nil {
 		return nil, fmt.Errorf("db: count links feed: %w", err)
 	}
 
@@ -608,18 +626,7 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 		totalPages = (totalCount + perPage - 1) / perPage
 	}
 
-	offset := (page - 1) * perPage
-	listArgs := append(append([]any{}, args...), perPage, offset)
-	listSQL := fmt.Sprintf(`
-		SELECT %s, a.title, a.started_at, a.status
-		FROM archive_links l
-		JOIN archives a ON a.id = l.archive_id
-		%s
-		ORDER BY a.started_at DESC, l.start_ms ASC
-		LIMIT $%d OFFSET $%d
-	`, prefixColumns("l", archiveLinkSelectColumns), whereSQL, argIdx, argIdx+1)
-
-	rows, err := s.pool.Query(ctx, listSQL, listArgs...)
+	rows, err := querySQL(ctx, s.pool, listQ)
 	if err != nil {
 		return nil, fmt.Errorf("db: list links feed: %w", err)
 	}
@@ -645,6 +652,7 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 			&item.WatchedMS,
 			&item.YTDurationMS,
 			&item.YTStartSec,
+			&item.YTViewCount,
 			&item.CreatedBy,
 			&item.CreatedAt,
 			&item.UpdatedAt,
@@ -667,6 +675,101 @@ func (s *Store) ListLinksFeed(ctx context.Context, filter LinkFilter) (*LinkList
 		PerPage:    perPage,
 		TotalPages: totalPages,
 	}, nil
+}
+
+// ListDistinctLinkChannels returns distinct non-empty channel names ordered by link count
+// descending, then alphabetically.
+func (s *Store) ListDistinctLinkChannels(ctx context.Context, limit int) ([]LinkChannelOption, error) {
+	q := psql.Select("channel_name", "COUNT(*)::int AS link_count").
+		From("archive_links").
+		Where(sq.NotEq{"channel_name": ""}).
+		GroupBy("channel_name").
+		OrderBy("link_count DESC", "lower(channel_name) ASC")
+	if limit > 0 {
+		q = q.Limit(uint64(limit))
+	}
+	rows, err := querySQL(ctx, s.pool, q)
+	if err != nil {
+		return nil, fmt.Errorf("db: list distinct link channels: %w", err)
+	}
+	defer rows.Close()
+
+	var out []LinkChannelOption
+	for rows.Next() {
+		var opt LinkChannelOption
+		if err := rows.Scan(&opt.ChannelName, &opt.LinkCount); err != nil {
+			return nil, fmt.Errorf("db: scan distinct link channel: %w", err)
+		}
+		out = append(out, opt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate distinct link channels: %w", err)
+	}
+	return out, nil
+}
+
+// ListYouTubeIDsMissingViews returns distinct YouTube video IDs from archive_links.
+// When includeExisting is false, only rows where yt_view_count IS NULL are returned.
+func (s *Store) ListYouTubeIDsMissingViews(ctx context.Context, includeExisting bool) ([]string, error) {
+	q := psql.Select("DISTINCT youtube_id").
+		From("archive_links").
+		Where(sq.NotEq{"youtube_id": ""}).
+		OrderBy("youtube_id ASC")
+	if !includeExisting {
+		q = q.Where("yt_view_count IS NULL")
+	}
+	rows, err := querySQL(ctx, s.pool, q)
+	if err != nil {
+		return nil, fmt.Errorf("db: list youtube ids for views backfill: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("db: scan youtube id: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: iterate youtube ids: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateLinkViewCounts bulk-updates yt_view_count for matching youtube_id rows.
+// Returns the number of rows whose view count changed.
+func (s *Store) UpdateLinkViewCounts(ctx context.Context, counts map[string]int64) (int64, error) {
+	if len(counts) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, 0, len(counts))
+	views := make([]int64, 0, len(counts))
+	for id, v := range counts {
+		id = strings.TrimSpace(id)
+		if id == "" || v < 0 {
+			continue
+		}
+		ids = append(ids, id)
+		views = append(views, v)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	q := psql.Update("archive_links AS l").
+		Prefix("WITH v(youtube_id, view_count) AS (SELECT * FROM unnest(?::text[], ?::bigint[]))", ids, views).
+		Set("yt_view_count", sq.Expr("v.view_count")).
+		Set("updated_at", sq.Expr("NOW()")).
+		From("v").
+		Where("l.youtube_id = v.youtube_id").
+		Where("l.yt_view_count IS DISTINCT FROM v.view_count")
+	tag, err := execSQL(ctx, s.pool, q)
+	if err != nil {
+		return 0, fmt.Errorf("db: update link view counts: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 func isValidYouTubeID(s string) bool {

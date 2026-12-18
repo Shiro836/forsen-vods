@@ -43,8 +43,10 @@ type fakeDB struct {
 	viewerSamples map[uuid.UUID][]db.ViewerSample
 	games         []db.GameOption
 	clips         map[uuid.UUID]*db.Clip
-	links         map[uuid.UUID]*db.ArchiveLink
-	linkOrder     []uuid.UUID
+	links          map[uuid.UUID]*db.ArchiveLink
+	linkOrder      []uuid.UUID
+	linkChannels   []db.LinkChannelOption
+	lastLinkFilter db.LinkFilter
 	retriedIDs    []uuid.UUID
 	users         map[string]*db.User
 	permissions   map[string]map[string]*db.PermissionEntry
@@ -217,6 +219,7 @@ func (f *fakeDB) MarkArchiveRecordedForRetry(_ context.Context, id uuid.UUID) er
 func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.LinkListResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastLinkFilter = filter
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
 	kind := strings.TrimSpace(filter.Kind)
 	var items []db.ArchiveLinkWithVOD
@@ -266,6 +269,15 @@ func (f *fakeDB) ListLinksFeed(_ context.Context, filter db.LinkFilter) (*db.Lin
 		PerPage:    perPage,
 		TotalPages: totalPages,
 	}, nil
+}
+
+func (f *fakeDB) ListDistinctLinkChannels(_ context.Context, limit int) ([]db.LinkChannelOption, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if limit > 0 && len(f.linkChannels) > limit {
+		return append([]db.LinkChannelOption(nil), f.linkChannels[:limit]...), nil
+	}
+	return append([]db.LinkChannelOption(nil), f.linkChannels...), nil
 }
 
 func (f *fakeDB) ListArchiveLinks(_ context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error) {

@@ -390,6 +390,9 @@ func TestYouTubeResolverDataAPIBatch(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if gotPart := r.URL.Query().Get("part"); gotPart != "snippet,contentDetails,statistics" {
+			t.Errorf("part = %q, want snippet,contentDetails,statistics", gotPart)
+		}
 		ids := strings.Split(r.URL.Query().Get("id"), ",")
 		var items []map[string]any
 		for _, id := range ids {
@@ -406,6 +409,9 @@ func TestYouTubeResolverDataAPIBatch(t *testing.T) {
 					},
 					"contentDetails": map[string]any{
 						"duration": "PT8M39S",
+					},
+					"statistics": map[string]any{
+						"viewCount": "1234567",
 					},
 				})
 			}
@@ -440,6 +446,9 @@ func TestYouTubeResolverDataAPIBatch(t *testing.T) {
 	}
 	if meta.DurationMS != (8*60+39)*1000 {
 		t.Errorf("meta.DurationMS = %d, want %d", meta.DurationMS, (8*60+39)*1000)
+	}
+	if meta.ViewCount == nil || *meta.ViewCount != 1234567 {
+		t.Errorf("meta.ViewCount = %v, want 1234567", meta.ViewCount)
 	}
 	if !meta.Verified {
 		t.Errorf("meta.Verified = false, want true")

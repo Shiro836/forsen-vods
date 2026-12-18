@@ -116,6 +116,7 @@ func (s *Server) handleModCreateSegment(w http.ResponseWriter, r *http.Request) 
 			seg.ThumbnailKey = thumbKey
 			seg.YTDurationMS = meta.DurationMS
 			seg.YTStartSec = ytStartSec
+			seg.YTViewCount = meta.ViewCount
 		}
 	} else {
 		if rawURL != "" {

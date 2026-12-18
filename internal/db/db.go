@@ -6,9 +6,47 @@ import (
 	"fmt"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var psql = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+
+type queryExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func execSQL(ctx context.Context, q queryExecer, b sq.Sqlizer) (pgconn.CommandTag, error) {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return pgconn.CommandTag{}, fmt.Errorf("build sql: %w", err)
+	}
+	return q.Exec(ctx, query, args...)
+}
+
+func querySQL(ctx context.Context, q queryExecer, b sq.Sqlizer) (pgx.Rows, error) {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("build sql: %w", err)
+	}
+	return q.Query(ctx, query, args...)
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
+
+func queryRowSQL(ctx context.Context, q queryExecer, b sq.Sqlizer) pgx.Row {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return errRow{err: fmt.Errorf("build sql: %w", err)}
+	}
+	return q.QueryRow(ctx, query, args...)
+}
 
 // ErrNotFound is returned when a query matches no rows.
 var ErrNotFound = errors.New("db: record not found")

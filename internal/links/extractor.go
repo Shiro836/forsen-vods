@@ -614,6 +614,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 		WatchedMS:    seg.WatchedMS,
 		YTDurationMS: meta.DurationMS,
 		YTStartSec:   seg.YTStartSec,
+		YTViewCount:  meta.ViewCount,
 	}, true
 }
 

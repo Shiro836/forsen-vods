@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,7 @@ type VideoMeta struct {
 	ChannelURL   string `json:"channel_url"`
 	ThumbnailURL string `json:"thumbnail_url"`
 	DurationMS   int64  `json:"duration_ms"`
+	ViewCount    *int64 `json:"view_count,omitempty"`
 	Verified     bool   `json:"verified"`
 }
 
@@ -249,6 +251,9 @@ type ytVideosResponse struct {
 		ContentDetails struct {
 			Duration string `json:"duration"`
 		} `json:"contentDetails"`
+		Statistics struct {
+			ViewCount string `json:"viewCount"`
+		} `json:"statistics"`
 	} `json:"items"`
 }
 
@@ -259,7 +264,7 @@ type ytThumb struct {
 func (r *YouTubeResolver) fetchDataAPIBatch(ctx context.Context, ids []string) (map[string]VideoMeta, error) {
 	base := strings.TrimRight(r.apiBaseURL, "/")
 	q := url.Values{}
-	q.Set("part", "snippet,contentDetails")
+	q.Set("part", "snippet,contentDetails,statistics")
 	q.Set("id", strings.Join(ids, ","))
 	q.Set("key", r.apiKey)
 
@@ -305,6 +310,12 @@ func (r *YouTubeResolver) fetchDataAPIBatch(ctx context.Context, ids []string) (
 		if item.Snippet.ChannelID != "" {
 			channelURL = "https://www.youtube.com/channel/" + item.Snippet.ChannelID
 		}
+		var viewCount *int64
+		if rawViews := strings.TrimSpace(item.Statistics.ViewCount); rawViews != "" {
+			if parsed, err := strconv.ParseInt(rawViews, 10, 64); err == nil && parsed >= 0 {
+				viewCount = &parsed
+			}
+		}
 		out[item.ID] = VideoMeta{
 			ID:           item.ID,
 			Title:        strings.TrimSpace(item.Snippet.Title),
@@ -312,6 +323,7 @@ func (r *YouTubeResolver) fetchDataAPIBatch(ctx context.Context, ids []string) (
 			ChannelURL:   channelURL,
 			ThumbnailURL: thumbURL,
 			DurationMS:   ParseISO8601Duration(item.ContentDetails.Duration),
+			ViewCount:    viewCount,
 			Verified:     true,
 		}
 	}

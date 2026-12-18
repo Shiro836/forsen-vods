@@ -6,10 +6,48 @@ import (
 	"fmt"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var psql = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+
+type queryExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
+
+func execSQL(ctx context.Context, q queryExecer, b sq.Sqlizer) (pgconn.CommandTag, error) {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return pgconn.CommandTag{}, fmt.Errorf("build sql: %w", err)
+	}
+	return q.Exec(ctx, query, args...)
+}
+
+func querySQL(ctx context.Context, q queryExecer, b sq.Sqlizer) (pgx.Rows, error) {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("build sql: %w", err)
+	}
+	return q.Query(ctx, query, args...)
+}
+
+func queryRowSQL(ctx context.Context, q queryExecer, b sq.Sqlizer) pgx.Row {
+	query, args, err := b.ToSql()
+	if err != nil {
+		return errRow{err: fmt.Errorf("build sql: %w", err)}
+	}
+	return q.QueryRow(ctx, query, args...)
+}
 
 // Repository defines the persistence operations required by Service and Pool.
 // Implementations must be safe for concurrent use by multiple worker goroutines.
@@ -79,6 +117,19 @@ func NewPGRepo(pool *pgxpool.Pool) *PGRepo {
 	return &PGRepo{pool: pool}
 }
 
+func buildActiveArchiveJobsExistsQuery(archiveID uuid.UUID, jobTypes []string) sq.SelectBuilder {
+	q := sq.Select("1").
+		From("jobs").
+		Where(sq.Eq{
+			"archive_id": archiveID,
+			"status":     []string{StatusPending, StatusBlocked, StatusRunning},
+		})
+	if len(jobTypes) > 0 {
+		q = q.Where(sq.Expr("job_type = ANY(?::text[])", jobTypes))
+	}
+	return q.Prefix("SELECT EXISTS (").Suffix(")").PlaceholderFormat(sq.Dollar)
+}
+
 // EnqueueBatchTx validates the DAG and inserts the batch, all jobs, and all
 // dependency edges atomically in a single PostgreSQL transaction.
 func (r *PGRepo) EnqueueBatchTx(ctx context.Context, params *CreateBatchParams) (*JobBatch, []*Job, error) {
@@ -125,32 +176,13 @@ func (r *PGRepo) EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchPar
 
 	if params.ArchiveID != nil {
 		// Serialize concurrent triggers for the same archive without blocking other archives.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, params.ArchiveID.String()); err != nil {
+		lockQ := psql.Select().Column("pg_advisory_xact_lock(hashtextextended(?, 0))", params.ArchiveID.String())
+		if _, err := execSQL(ctx, tx, lockQ); err != nil {
 			return nil, nil, fmt.Errorf("jobs: enqueue batch dedup lock archive %s: %w", *params.ArchiveID, err)
 		}
 
 		var exists bool
-		if len(dedupJobTypes) > 0 {
-			err = tx.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1
-					FROM jobs
-					WHERE archive_id = $1
-					  AND status IN ('pending', 'blocked', 'running')
-					  AND job_type = ANY($2::text[])
-				)
-			`, *params.ArchiveID, dedupJobTypes).Scan(&exists)
-		} else {
-			err = tx.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1
-					FROM jobs
-					WHERE archive_id = $1
-					  AND status IN ('pending', 'blocked', 'running')
-				)
-			`, *params.ArchiveID).Scan(&exists)
-		}
-		if err != nil {
+		if err := queryRowSQL(ctx, tx, buildActiveArchiveJobsExistsQuery(*params.ArchiveID, dedupJobTypes)).Scan(&exists); err != nil {
 			return nil, nil, fmt.Errorf("jobs: enqueue batch dedup check archive %s: %w", *params.ArchiveID, err)
 		}
 		if exists {
@@ -173,39 +205,18 @@ func (r *PGRepo) EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchPar
 // or running jobs (optionally filtered to jobTypes when non-empty).
 func (r *PGRepo) HasActiveArchiveJobs(ctx context.Context, archiveID uuid.UUID, jobTypes ...string) (bool, error) {
 	var exists bool
-	var err error
-	if len(jobTypes) > 0 {
-		err = r.pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM jobs
-				WHERE archive_id = $1
-				  AND status IN ('pending', 'blocked', 'running')
-				  AND job_type = ANY($2::text[])
-			)
-		`, archiveID, jobTypes).Scan(&exists)
-	} else {
-		err = r.pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM jobs
-				WHERE archive_id = $1
-				  AND status IN ('pending', 'blocked', 'running')
-			)
-		`, archiveID).Scan(&exists)
-	}
-	if err != nil {
+	if err := queryRowSQL(ctx, r.pool, buildActiveArchiveJobsExistsQuery(archiveID, jobTypes)).Scan(&exists); err != nil {
 		return false, fmt.Errorf("jobs: check active jobs for archive %s: %w", archiveID, err)
 	}
 	return exists, nil
 }
 
 func insertBatchInTx(ctx context.Context, tx pgx.Tx, params *CreateBatchParams) (*JobBatch, []*Job, error) {
-	batch, err := scanBatch(tx.QueryRow(ctx, `
-		INSERT INTO job_batches (name, archive_id, created_by)
-		VALUES ($1, $2, $3)
-		RETURNING id, name, archive_id, created_by, created_at
-	`, params.Name, params.ArchiveID, params.CreatedBy))
+	batchQ := psql.Insert("job_batches").
+		Columns("name", "archive_id", "created_by").
+		Values(params.Name, params.ArchiveID, params.CreatedBy).
+		Suffix("RETURNING id, name, archive_id, created_by, created_at")
+	batch, err := scanBatch(queryRowSQL(ctx, tx, batchQ))
 	if err != nil {
 		return nil, nil, fmt.Errorf("jobs: insert job_batches: %w", err)
 	}
@@ -228,16 +239,17 @@ func insertBatchInTx(ctx context.Context, tx pgx.Tx, params *CreateBatchParams) 
 		}
 		maxRetries, timeoutSeconds, scheduledAt := normalizeJobDefaults(&jp.CreateJobParams)
 
-		j, err := scanJob(tx.QueryRow(ctx, `
-			INSERT INTO jobs (
-				batch_id, archive_id, job_type, label, payload, status,
-				priority, max_retries, timeout_seconds, scheduled_at
-			)
-			VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
-			RETURNING `+jobSelectColumns,
-			batch.ID, archiveID, jp.JobType, jp.Label, payloadBytes, status,
-			jp.Priority, maxRetries, timeoutSeconds, scheduledAt,
-		))
+		jobQ := psql.Insert("jobs").
+			Columns(
+				"batch_id", "archive_id", "job_type", "label", "payload", "status",
+				"priority", "max_retries", "timeout_seconds", "scheduled_at",
+			).
+			Values(
+				batch.ID, archiveID, jp.JobType, jp.Label, sq.Expr("?::jsonb", payloadBytes), status,
+				jp.Priority, maxRetries, timeoutSeconds, scheduledAt,
+			).
+			Suffix("RETURNING " + jobSelectColumns)
+		j, err := scanJob(queryRowSQL(ctx, tx, jobQ))
 		if err != nil {
 			return nil, nil, fmt.Errorf("jobs: insert batch job %d: %w", i, err)
 		}
@@ -255,10 +267,10 @@ func insertBatchInTx(ctx context.Context, tx pgx.Tx, params *CreateBatchParams) 
 			}
 			seen[depIdx] = struct{}{}
 			depID := created[depIdx].ID
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO job_dependencies (job_id, depends_on)
-				VALUES ($1, $2)
-			`, created[i].ID, depID); err != nil {
+			depQ := psql.Insert("job_dependencies").
+				Columns("job_id", "depends_on").
+				Values(created[i].ID, depID)
+			if _, err := execSQL(ctx, tx, depQ); err != nil {
 				return nil, nil, fmt.Errorf("jobs: insert dependency (%d -> %d): %w", i, depIdx, err)
 			}
 			created[i].DependsOn = append(created[i].DependsOn, depID)
@@ -279,16 +291,17 @@ func (r *PGRepo) CreateJob(ctx context.Context, p *CreateJobParams, batchID *uui
 	}
 	maxRetries, timeoutSeconds, scheduledAt := normalizeJobDefaults(p)
 
-	j, err := scanJob(r.pool.QueryRow(ctx, `
-		INSERT INTO jobs (
-			batch_id, archive_id, job_type, label, payload, status,
-			priority, max_retries, timeout_seconds, scheduled_at
-		)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
-		RETURNING `+jobSelectColumns,
-		batchID, p.ArchiveID, p.JobType, p.Label, payloadBytes, StatusPending,
-		p.Priority, maxRetries, timeoutSeconds, scheduledAt,
-	))
+	q := psql.Insert("jobs").
+		Columns(
+			"batch_id", "archive_id", "job_type", "label", "payload", "status",
+			"priority", "max_retries", "timeout_seconds", "scheduled_at",
+		).
+		Values(
+			batchID, p.ArchiveID, p.JobType, p.Label, sq.Expr("?::jsonb", payloadBytes), StatusPending,
+			p.Priority, maxRetries, timeoutSeconds, scheduledAt,
+		).
+		Suffix("RETURNING " + jobSelectColumns)
+	j, err := scanJob(queryRowSQL(ctx, r.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("jobs: create job: %w", err)
 	}
@@ -297,11 +310,8 @@ func (r *PGRepo) CreateJob(ctx context.Context, p *CreateJobParams, batchID *uui
 
 // GetJob fetches a single job by ID along with its dependency IDs.
 func (r *PGRepo) GetJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	j, err := scanJob(r.pool.QueryRow(ctx, `
-		SELECT `+jobSelectColumns+`
-		FROM jobs
-		WHERE id = $1
-	`, id))
+	q := psql.Select(jobSelectColumns).From("jobs").Where(sq.Eq{"id": id})
+	j, err := scanJob(queryRowSQL(ctx, r.pool, q))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrNotFound
@@ -317,8 +327,8 @@ func (r *PGRepo) GetJob(ctx context.Context, id uuid.UUID) (*Job, error) {
 // GetJobStatus returns only the current status string for a job.
 func (r *PGRepo) GetJobStatus(ctx context.Context, id uuid.UUID) (string, error) {
 	var status string
-	err := r.pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, id).Scan(&status)
-	if err != nil {
+	q := psql.Select("status").From("jobs").Where(sq.Eq{"id": id})
+	if err := queryRowSQL(ctx, r.pool, q).Scan(&status); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrNotFound
 		}
@@ -329,11 +339,10 @@ func (r *PGRepo) GetJobStatus(ctx context.Context, id uuid.UUID) (string, error)
 
 // GetBatch returns a single JobBatch by ID.
 func (r *PGRepo) GetBatch(ctx context.Context, id uuid.UUID) (*JobBatch, error) {
-	b, err := scanBatch(r.pool.QueryRow(ctx, `
-		SELECT id, name, archive_id, created_by, created_at
-		FROM job_batches
-		WHERE id = $1
-	`, id))
+	q := psql.Select("id", "name", "archive_id", "created_by", "created_at").
+		From("job_batches").
+		Where(sq.Eq{"id": id})
+	b, err := scanBatch(queryRowSQL(ctx, r.pool, q))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrNotFound
@@ -349,27 +358,30 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := r.pool.Query(ctx, `
-		WITH recent_batches AS (
-			SELECT id, name, archive_id, created_by, created_at
-			FROM job_batches
-			ORDER BY created_at DESC
-			LIMIT $1
-		)
-		SELECT
-			b.id, b.name, b.archive_id, b.created_by, b.created_at,
-			COUNT(j.id)::int AS total,
-			COUNT(*) FILTER (WHERE j.status = 'pending')::int AS pending,
-			COUNT(*) FILTER (WHERE j.status = 'blocked')::int AS blocked,
-			COUNT(*) FILTER (WHERE j.status = 'running')::int AS running,
-			COUNT(*) FILTER (WHERE j.status = 'completed')::int AS completed,
-			COUNT(*) FILTER (WHERE j.status = 'failed')::int AS failed,
-			COUNT(*) FILTER (WHERE j.status = 'cancelled')::int AS cancelled
-		FROM recent_batches b
-		LEFT JOIN jobs j ON j.batch_id = b.id
-		GROUP BY b.id, b.name, b.archive_id, b.created_by, b.created_at
-		ORDER BY b.created_at DESC
-	`, limit)
+	cteSQL, cteArgs, err := sq.Select("id", "name", "archive_id", "created_by", "created_at").
+		From("job_batches").
+		OrderBy("created_at DESC").
+		Limit(uint64(limit)).
+		ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("jobs: build batch summaries cte: %w", err)
+	}
+	q := psql.Select(
+		"b.id", "b.name", "b.archive_id", "b.created_by", "b.created_at",
+		"COUNT(j.id)::int AS total",
+		"COUNT(*) FILTER (WHERE j.status = 'pending')::int AS pending",
+		"COUNT(*) FILTER (WHERE j.status = 'blocked')::int AS blocked",
+		"COUNT(*) FILTER (WHERE j.status = 'running')::int AS running",
+		"COUNT(*) FILTER (WHERE j.status = 'completed')::int AS completed",
+		"COUNT(*) FILTER (WHERE j.status = 'failed')::int AS failed",
+		"COUNT(*) FILTER (WHERE j.status = 'cancelled')::int AS cancelled",
+	).Prefix("WITH recent_batches AS ("+cteSQL+")", cteArgs...).
+		From("recent_batches b").
+		LeftJoin("jobs j ON j.batch_id = b.id").
+		GroupBy("b.id", "b.name", "b.archive_id", "b.created_by", "b.created_at").
+		OrderBy("b.created_at DESC")
+
+	rows, err := querySQL(ctx, r.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list batch summaries: %w", err)
 	}
@@ -391,12 +403,11 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 
 // ListJobsByBatch returns all jobs belonging to batchID with their DependsOn edges populated.
 func (r *PGRepo) ListJobsByBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT `+jobSelectColumns+`
-		FROM jobs
-		WHERE batch_id = $1
-		ORDER BY created_at ASC, id ASC
-	`, batchID)
+	q := psql.Select(jobSelectColumns).
+		From("jobs").
+		Where(sq.Eq{"batch_id": batchID}).
+		OrderBy("created_at ASC", "id ASC")
+	rows, err := querySQL(ctx, r.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list jobs by batch %s: %w", batchID, err)
 	}
@@ -415,12 +426,11 @@ func (r *PGRepo) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error) 
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT `+jobSelectColumns+`
-		FROM jobs
-		ORDER BY created_at DESC, id DESC
-		LIMIT $1
-	`, limit)
+	q := psql.Select(jobSelectColumns).
+		From("jobs").
+		OrderBy("created_at DESC", "id DESC").
+		Limit(uint64(limit))
+	rows, err := querySQL(ctx, r.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list recent jobs: %w", err)
 	}
@@ -437,7 +447,8 @@ func (r *PGRepo) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error) 
 // CountRunning returns the current number of running jobs.
 func (r *PGRepo) CountRunning(ctx context.Context) (int, error) {
 	var count int
-	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'running'`).Scan(&count); err != nil {
+	q := psql.Select("COUNT(*)").From("jobs").Where(sq.Eq{"status": StatusRunning})
+	if err := queryRowSQL(ctx, r.pool, q).Scan(&count); err != nil {
 		return 0, fmt.Errorf("jobs: count running jobs: %w", err)
 	}
 	return count, nil

@@ -100,6 +100,7 @@ type ArchiveDB interface {
 	DeleteClip(ctx context.Context, id uuid.UUID) error
 	MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error
 	ListLinksFeed(ctx context.Context, filter db.LinkFilter) (*db.LinkListResult, error)
+	ListDistinctLinkChannels(ctx context.Context, limit int) ([]db.LinkChannelOption, error)
 	ListArchiveLinks(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveLink, error)
 	GetArchiveLinkByID(ctx context.Context, id uuid.UUID) (*db.ArchiveLink, error)
 	CreateArchiveLink(ctx context.Context, link db.ArchiveLink) (*db.ArchiveLink, error)

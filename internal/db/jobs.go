@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -17,20 +18,22 @@ const clipSelectColumns = `
 	error_message, created_at, updated_at, expires_at
 `
 
-const findReusableClipQuery = `
-	SELECT ` + clipSelectColumns + `
-	FROM clips
-	WHERE archive_id = $1
-	  AND start_ms = $2
-	  AND end_ms = $3
-	  AND format = $4
-	  AND (
-	      status IN ('queued', 'running')
-	      OR (status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour')
-	  )
-	ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, created_at DESC
-	LIMIT 1
-`
+func buildFindReusableClipQuery(archiveID uuid.UUID, startMS, endMS int64, format string) sq.SelectBuilder {
+	return psql.Select(clipSelectColumns).
+		From("clips").
+		Where(sq.Eq{
+			"archive_id": archiveID,
+			"start_ms":   startMS,
+			"end_ms":     endMS,
+			"format":     format,
+		}).
+		Where(sq.Or{
+			sq.Expr("status IN ('queued', 'running')"),
+			sq.Expr("(status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour')"),
+		}).
+		OrderBy("CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END", "created_at DESC").
+		Limit(1)
+}
 
 // CreateClipWithJobParams holds inputs for atomically inserting a clip row and
 // its backing DAG job in a single PostgreSQL transaction.
@@ -63,12 +66,12 @@ func scanClip(row pgx.Row) (*Clip, error) {
 
 // CountRunningJobs returns the number of currently running AV1 transcode and clip DAG jobs.
 func (s *Store) CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error) {
-	err = s.pool.QueryRow(ctx, `
-		SELECT
-			(SELECT COUNT(*)::int FROM jobs WHERE status = 'running' AND job_type = 'transcode_av1'),
-			(SELECT COUNT(*)::int FROM jobs WHERE status = 'running' AND job_type IN ('cut_clip_copy', 'cut_clip_h264'))
-	`).Scan(&transcodeRunning, &clipsRunning)
-	if err != nil {
+	transcodeSub := sq.Select("COUNT(*)::int").From("jobs").Where(sq.Eq{"status": "running", "job_type": "transcode_av1"})
+	clipsSub := sq.Select("COUNT(*)::int").From("jobs").Where(sq.Eq{"status": "running", "job_type": []string{"cut_clip_copy", "cut_clip_h264"}})
+	q := psql.Select().
+		Column(sq.Alias(transcodeSub, "transcode_running")).
+		Column(sq.Alias(clipsSub, "clips_running"))
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&transcodeRunning, &clipsRunning); err != nil {
 		return 0, 0, fmt.Errorf("db: count running jobs: %w", err)
 	}
 	return transcodeRunning, clipsRunning, nil
@@ -107,26 +110,20 @@ func (s *Store) CreateClipWithJob(ctx context.Context, p CreateClipWithJobParams
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	jobQ := psql.Insert("jobs").
+		Columns("archive_id", "job_type", "label", "payload", "status", "priority", "max_retries", "timeout_seconds", "scheduled_at").
+		Values(p.ArchiveID, p.JobType, p.JobLabel, sq.Expr("?::jsonb", payloadBytes), "pending", p.Priority, maxRetries, timeoutSec, sq.Expr("NOW()")).
+		Suffix("RETURNING id")
 	var jobID uuid.UUID
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO jobs (
-			archive_id, job_type, label, payload, status,
-			priority, max_retries, timeout_seconds, scheduled_at
-		)
-		VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, $6, $7, NOW())
-		RETURNING id
-	`, p.ArchiveID, p.JobType, p.JobLabel, payloadBytes, p.Priority, maxRetries, timeoutSec).Scan(&jobID); err != nil {
+	if err := queryRowSQL(ctx, tx, jobQ).Scan(&jobID); err != nil {
 		return nil, fmt.Errorf("db: insert clip dag job: %w", err)
 	}
 
-	clip, err := scanClip(tx.QueryRow(ctx, `
-		INSERT INTO clips (
-			id, archive_id, job_id, created_by, start_ms, end_ms, format, status, expires_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8)
-		RETURNING `+clipSelectColumns,
-		clipID, p.ArchiveID, jobID, strings.TrimSpace(p.CreatedBy), p.StartMS, p.EndMS, p.Format, p.ExpiresAt.UTC(),
-	))
+	clipQ := psql.Insert("clips").
+		Columns("id", "archive_id", "job_id", "created_by", "start_ms", "end_ms", "format", "status", "expires_at").
+		Values(clipID, p.ArchiveID, jobID, strings.TrimSpace(p.CreatedBy), p.StartMS, p.EndMS, p.Format, "queued", p.ExpiresAt.UTC()).
+		Suffix("RETURNING " + clipSelectColumns)
+	clip, err := scanClip(queryRowSQL(ctx, tx, clipQ))
 	if err != nil {
 		return nil, fmt.Errorf("db: insert clip: %w", err)
 	}
@@ -139,11 +136,8 @@ func (s *Store) CreateClipWithJob(ctx context.Context, p CreateClipWithJobParams
 
 // GetClip retrieves a clip by UUID.
 func (s *Store) GetClip(ctx context.Context, id uuid.UUID) (*Clip, error) {
-	c, err := scanClip(s.pool.QueryRow(ctx, `
-		SELECT `+clipSelectColumns+`
-		FROM clips
-		WHERE id = $1
-	`, id))
+	q := psql.Select(clipSelectColumns).From("clips").Where(sq.Eq{"id": id})
+	c, err := scanClip(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get clip %s: %w", id, err)
 	}
@@ -158,7 +152,7 @@ func (s *Store) FindReusableClip(ctx context.Context, archiveID uuid.UUID, start
 	if archiveID == uuid.Nil || startMS < 0 || endMS <= startMS || format == "" {
 		return nil, ErrNotFound
 	}
-	c, err := scanClip(s.pool.QueryRow(ctx, findReusableClipQuery, archiveID, startMS, endMS, format))
+	c, err := scanClip(queryRowSQL(ctx, s.pool, buildFindReusableClipQuery(archiveID, startMS, endMS, format)))
 	if err != nil {
 		return nil, fmt.Errorf("db: find reusable clip %s [%d,%d) %s: %w", archiveID, startMS, endMS, format, err)
 	}
@@ -167,13 +161,12 @@ func (s *Store) FindReusableClip(ctx context.Context, archiveID uuid.UUID, start
 
 // MarkClipRunning marks a clip as running and clears any prior error message.
 func (s *Store) MarkClipRunning(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE clips
-		SET status = 'running',
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id)
+	q := psql.Update("clips").
+		Set("status", "running").
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: mark clip running %s: %w", id, err)
 	}
@@ -185,17 +178,16 @@ func (s *Store) MarkClipRunning(ctx context.Context, id uuid.UUID) error {
 
 // CompleteClip marks a clip as ready with its output storage path, byte size, and optional snapped bounds.
 func (s *Store) CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, snappedEndMS *int64, filePath string, fileSizeBytes int64) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE clips
-		SET status = 'ready',
-		    snapped_start_ms = $2,
-		    snapped_end_ms = $3,
-		    file_path = $4,
-		    file_size_bytes = $5,
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, snappedStartMS, snappedEndMS, filePath, fileSizeBytes)
+	q := psql.Update("clips").
+		Set("status", "ready").
+		Set("snapped_start_ms", snappedStartMS).
+		Set("snapped_end_ms", snappedEndMS).
+		Set("file_path", filePath).
+		Set("file_size_bytes", fileSizeBytes).
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: complete clip %s: %w", id, err)
 	}
@@ -207,13 +199,12 @@ func (s *Store) CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, 
 
 // FailClip marks a clip as failed with an error message.
 func (s *Store) FailClip(ctx context.Context, id uuid.UUID, errMsg string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE clips
-		SET status = 'failed',
-		    error_message = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, errMsg)
+	q := psql.Update("clips").
+		Set("status", "failed").
+		Set("error_message", errMsg).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: fail clip %s: %w", id, err)
 	}
@@ -225,13 +216,12 @@ func (s *Store) FailClip(ctx context.Context, id uuid.UUID, errMsg string) error
 
 // ClearClipFilePath clears file_path and file_size_bytes on a clip row after removing its orphaned object.
 func (s *Store) ClearClipFilePath(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE clips
-		SET file_path = '',
-		    file_size_bytes = 0,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id)
+	q := psql.Update("clips").
+		Set("file_path", "").
+		Set("file_size_bytes", 0).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: clear clip file path %s: %w", id, err)
 	}
@@ -247,13 +237,12 @@ func (s *Store) ListRecentClips(ctx context.Context, limit int) ([]ClipWithArchi
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+prefixColumns("c", clipSelectColumns)+`, COALESCE(a.title, '')
-		FROM clips c
-		LEFT JOIN archives a ON a.id = c.archive_id
-		ORDER BY c.created_at DESC
-		LIMIT $1
-	`, limit)
+	q := psql.Select(prefixColumns("c", clipSelectColumns), "COALESCE(a.title, '')").
+		From("clips c").
+		LeftJoin("archives a ON a.id = c.archive_id").
+		OrderBy("c.created_at DESC").
+		Limit(uint64(limit))
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list recent clips: %w", err)
 	}
@@ -284,13 +273,12 @@ func (s *Store) ListClipsByArchive(ctx context.Context, archiveID uuid.UUID, lim
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+clipSelectColumns+`
-		FROM clips
-		WHERE archive_id = $1
-		ORDER BY created_at DESC
-		LIMIT $2
-	`, archiveID, limit)
+	q := psql.Select(clipSelectColumns).
+		From("clips").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("created_at DESC").
+		Limit(uint64(limit))
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list clips by archive %s: %w", archiveID, err)
 	}
@@ -316,13 +304,11 @@ func (s *Store) CountActiveClipsByUser(ctx context.Context, createdBy string) (i
 	if createdBy == "" {
 		return 0, nil
 	}
+	q := psql.Select("COUNT(*)::int").
+		From("clips").
+		Where(sq.Eq{"created_by": createdBy, "status": []string{"queued", "running"}})
 	var count int
-	if err := s.pool.QueryRow(ctx, `
-		SELECT COUNT(*)::int
-		FROM clips
-		WHERE created_by = $1
-		  AND status IN ('queued', 'running')
-	`, createdBy).Scan(&count); err != nil {
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&count); err != nil {
 		return 0, fmt.Errorf("db: count active clips for %q: %w", createdBy, err)
 	}
 	return count, nil
@@ -330,12 +316,11 @@ func (s *Store) CountActiveClipsByUser(ctx context.Context, createdBy string) (i
 
 // ListExpiredClips returns clips whose expires_at <= now.
 func (s *Store) ListExpiredClips(ctx context.Context, now time.Time) ([]Clip, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+clipSelectColumns+`
-		FROM clips
-		WHERE expires_at <= $1
-		ORDER BY expires_at ASC
-	`, now.UTC())
+	q := psql.Select(clipSelectColumns).
+		From("clips").
+		Where(sq.LtOrEq{"expires_at": now.UTC()}).
+		OrderBy("expires_at ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list expired clips: %w", err)
 	}
@@ -357,13 +342,12 @@ func (s *Store) ListExpiredClips(ctx context.Context, now time.Time) ([]Clip, er
 
 // ListFailedClipsWithFilePath returns failed clips that still reference a non-empty storage object key.
 func (s *Store) ListFailedClipsWithFilePath(ctx context.Context) ([]Clip, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+clipSelectColumns+`
-		FROM clips
-		WHERE status = 'failed'
-		  AND file_path <> ''
-		ORDER BY updated_at ASC
-	`)
+	q := psql.Select(clipSelectColumns).
+		From("clips").
+		Where(sq.Eq{"status": "failed"}).
+		Where(sq.NotEq{"file_path": ""}).
+		OrderBy("updated_at ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list failed clips with file path: %w", err)
 	}
@@ -385,12 +369,11 @@ func (s *Store) ListFailedClipsWithFilePath(ctx context.Context) ([]Clip, error)
 
 // ListReadyClipPaths returns the set of storage keys referenced by non-expired ready clips.
 func (s *Store) ListReadyClipPaths(ctx context.Context) (map[string]struct{}, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT file_path
-		FROM clips
-		WHERE status = 'ready'
-		  AND file_path <> ''
-	`)
+	q := psql.Select("file_path").
+		From("clips").
+		Where(sq.Eq{"status": "ready"}).
+		Where(sq.NotEq{"file_path": ""})
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list ready clip paths: %w", err)
 	}
@@ -412,8 +395,8 @@ func (s *Store) ListReadyClipPaths(ctx context.Context) (map[string]struct{}, er
 
 // DeleteClip deletes a clip row by UUID.
 func (s *Store) DeleteClip(ctx context.Context, id uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM clips WHERE id = $1`, id)
-	if err != nil {
+	q := psql.Delete("clips").Where(sq.Eq{"id": id})
+	if _, err := execSQL(ctx, s.pool, q); err != nil {
 		return fmt.Errorf("db: delete clip %s: %w", id, err)
 	}
 	return nil

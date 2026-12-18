@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	defaultLinksPerPage = 24
-	thumbCaptureTimeout = 30 * time.Second
+	defaultLinksPerPage     = 24
+	defaultLinkChannelLimit = 1000
+	thumbCaptureTimeout     = 30 * time.Second
 )
 
 var archiveOptionsTmpl = template.Must(template.New("archive_options").Funcs(templateFuncs()).Parse(
@@ -29,11 +31,184 @@ var archiveOptionsTmpl = template.Must(template.New("archive_options").Funcs(tem
 		`</option>{{end}}`,
 ))
 
+type linksFilterState struct {
+	Query      string
+	Channel    string
+	DateFrom   string
+	DateTo     string
+	Kind       string
+	Source     string
+	Duration   string
+	MinWatched int
+	Sort       string
+	Dir        string
+}
+
+func (f linksFilterState) HasFilters() bool {
+	return f.Query != "" ||
+		f.Channel != "" ||
+		f.DateFrom != "" ||
+		f.DateTo != "" ||
+		(f.Kind != "" && f.Kind != "all") ||
+		(f.Source != "" && f.Source != "all") ||
+		f.Duration != "" ||
+		f.MinWatched > 0
+}
+
+func (f linksFilterState) HasAnyCustom() bool {
+	return f.HasFilters() ||
+		(f.Sort != "" && f.Sort != db.LinkSortDate) ||
+		(f.Dir != "" && f.Dir != db.SortDirDesc)
+}
+
+func (f linksFilterState) PageURL(page int) string {
+	vals := url.Values{}
+	if f.Query != "" {
+		vals.Set("q", f.Query)
+	}
+	if f.Channel != "" {
+		vals.Set("channel", f.Channel)
+	}
+	if f.DateFrom != "" {
+		vals.Set("from", f.DateFrom)
+	}
+	if f.DateTo != "" {
+		vals.Set("to", f.DateTo)
+	}
+	if f.Kind != "" && f.Kind != "all" {
+		vals.Set("kind", f.Kind)
+	}
+	if f.Source != "" && f.Source != "all" {
+		vals.Set("source", f.Source)
+	}
+	if f.Duration != "" {
+		vals.Set("duration", f.Duration)
+	}
+	if f.MinWatched > 0 {
+		vals.Set("min_watched", strconv.Itoa(f.MinWatched))
+	}
+	if f.Sort != "" && f.Sort != db.LinkSortDate {
+		vals.Set("sort", f.Sort)
+	}
+	if f.Dir != "" && f.Dir != db.SortDirDesc {
+		vals.Set("dir", f.Dir)
+	}
+	if page > 1 {
+		vals.Set("page", strconv.Itoa(page))
+	}
+	enc := vals.Encode()
+	if enc == "" {
+		return "/links"
+	}
+	return "/links?" + enc
+}
+
+func (f linksFilterState) DurationLabel() string {
+	switch f.Duration {
+	case db.LinkDurationShort:
+		return "Short (< 5m)"
+	case db.LinkDurationMedium:
+		return "Medium (5–20m)"
+	case db.LinkDurationLong:
+		return "Long (20m+)"
+	default:
+		return ""
+	}
+}
+
+func (f linksFilterState) MinWatchedLabel() string {
+	if f.MinWatched <= 0 {
+		return ""
+	}
+	if f.MinWatched%60 == 0 {
+		return fmt.Sprintf("Watched %dm+", f.MinWatched/60)
+	}
+	return fmt.Sprintf("Watched %ds+", f.MinWatched)
+}
+
+func parseLinksFilter(q url.Values) (linksFilterState, db.LinkFilter) {
+	state := linksFilterState{
+		Query:   strings.TrimSpace(q.Get("q")),
+		Channel: strings.TrimSpace(q.Get("channel")),
+		Kind:    "all",
+		Source:  "all",
+		Sort:    db.LinkSortDate,
+		Dir:     db.SortDirDesc,
+	}
+
+	var dbFilter db.LinkFilter
+	dbFilter.Query = state.Query
+	dbFilter.Channel = state.Channel
+
+	switch kind := strings.ToLower(strings.TrimSpace(q.Get("kind"))); kind {
+	case db.LinkKindYouTube, db.LinkKindCustom:
+		state.Kind = kind
+		dbFilter.Kind = kind
+	}
+
+	switch src := strings.ToLower(strings.TrimSpace(q.Get("source"))); src {
+	case db.LinkSourceAuto, db.LinkSourceManual:
+		state.Source = src
+		dbFilter.Source = src
+	}
+
+	switch dur := strings.ToLower(strings.TrimSpace(q.Get("duration"))); dur {
+	case db.LinkDurationShort, db.LinkDurationMedium, db.LinkDurationLong:
+		state.Duration = dur
+		dbFilter.Duration = dur
+	}
+
+	if rawMW := strings.TrimSpace(q.Get("min_watched")); rawMW != "" {
+		if parsed, err := strconv.Atoi(rawMW); err == nil && parsed > 0 {
+			state.MinWatched = parsed
+			dbFilter.MinWatchedMS = int64(parsed) * 1000
+		}
+	}
+
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		if t, err := time.Parse("2006-01-02", rawFrom); err == nil {
+			utc := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+			state.DateFrom = utc.Format("2006-01-02")
+			dbFilter.DateFrom = &utc
+		}
+	}
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		if t, err := time.Parse("2006-01-02", rawTo); err == nil {
+			utc := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+			state.DateTo = utc.Format("2006-01-02")
+			nextDay := utc.AddDate(0, 0, 1)
+			dbFilter.DateTo = &nextDay
+		}
+	}
+
+	switch sortBy := strings.ToLower(strings.TrimSpace(q.Get("sort"))); sortBy {
+	case db.LinkSortDate, db.LinkSortViews, db.LinkSortWatched, db.LinkSortDuration, db.LinkSortTitle, db.LinkSortChannel:
+		state.Sort = sortBy
+	}
+	dbFilter.Sort = state.Sort
+
+	if strings.EqualFold(strings.TrimSpace(q.Get("dir")), db.SortDirAsc) {
+		state.Dir = db.SortDirAsc
+	}
+	dbFilter.Dir = state.Dir
+
+	page := 1
+	if pStr := strings.TrimSpace(q.Get("page")); pStr != "" {
+		if parsed, err := strconv.Atoi(pStr); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+	dbFilter.Page = page
+	dbFilter.PerPage = defaultLinksPerPage
+
+	return state, dbFilter
+}
+
 type linksViewData struct {
 	baseViewData
-	Result      *db.LinkListResult
-	FilterQuery string
-	FilterKind  string
+	Result   *db.LinkListResult
+	Filter   linksFilterState
+	Channels []db.LinkChannelOption
 }
 
 func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
@@ -42,29 +217,9 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
-	kindFilter := ""
-	switch kind {
-	case db.LinkKindYouTube, db.LinkKindCustom:
-		kindFilter = kind
-	default:
-		kind = "all"
-	}
+	filterState, dbFilter := parseLinksFilter(r.URL.Query())
 
-	page := 1
-	if pStr := strings.TrimSpace(r.URL.Query().Get("page")); pStr != "" {
-		if parsed, err := strconv.Atoi(pStr); err == nil && parsed > 0 {
-			page = parsed
-		}
-	}
-
-	res, err := s.db.ListLinksFeed(r.Context(), db.LinkFilter{
-		Query:   q,
-		Kind:    kindFilter,
-		Page:    page,
-		PerPage: defaultLinksPerPage,
-	})
+	res, err := s.db.ListLinksFeed(r.Context(), dbFilter)
 	if err != nil {
 		s.logger.Error("list links feed failed", "error", err)
 		s.renderError(w, r, http.StatusInternalServerError, "Internal Server Error", "Failed to load links feed.")
@@ -73,8 +228,20 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 	if res == nil {
 		res = &db.LinkListResult{
 			Items:   []db.ArchiveLinkWithVOD{},
-			Page:    page,
+			Page:    dbFilter.Page,
 			PerPage: defaultLinksPerPage,
+		}
+	}
+
+	isPartial := r.Header.Get("HX-Request") == "true" &&
+		r.Header.Get("HX-Target") != "main-content" &&
+		r.Header.Get("HX-History-Restore-Request") != "true"
+
+	var channels []db.LinkChannelOption
+	if !isPartial {
+		channels, err = s.db.ListDistinctLinkChannels(r.Context(), defaultLinkChannelLimit)
+		if err != nil {
+			s.logger.Warn("list distinct link channels failed", "error", err)
 		}
 	}
 
@@ -86,14 +253,12 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		Result:      res,
-		FilterQuery: q,
-		FilterKind:  kind,
+		Result:   res,
+		Filter:   filterState,
+		Channels: channels,
 	}
 
-	if r.Header.Get("HX-Request") == "true" &&
-		r.Header.Get("HX-Target") != "main-content" &&
-		r.Header.Get("HX-History-Restore-Request") != "true" {
+	if isPartial {
 		s.renderPartial(w, "links_grid", http.StatusOK, view)
 		return
 	}

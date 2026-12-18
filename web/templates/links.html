@@ -5,38 +5,138 @@
 {{define "content"}}
 <search class="filter-bar">
   <form id="links-filter-form"
-        class="filter-form"
+        class="links-filter-form"
         action="/links"
         method="GET"
         hx-get="/links"
         hx-target="#links-grid-partial"
         hx-swap="outerHTML"
         hx-push-url="true"
-        hx-trigger="submit, change from:select">
-    <div class="filter-field filter-search">
-      <label class="sr-only" for="filter-links-q">Search links, channels, tags, or streams</label>
-      <input id="filter-links-q"
-             class="input"
-             type="search"
-             name="q"
-             value="{{.FilterQuery}}"
-             placeholder="Search links, channels, tags, or streams..."
-             hx-get="/links"
-             hx-trigger="input changed delay:250ms, search"
-             hx-include="closest form"
-             hx-target="#links-grid-partial"
-             hx-swap="outerHTML"
-             hx-push-url="true">
+        hx-trigger="submit, change from:select, change from:input[type='date'], change from:input[type='radio']">
+    <div class="links-filter-row links-filter-primary">
+      <div class="filter-field filter-search">
+        <label class="sr-only" for="filter-links-q">Search links, channels, tags, or streams</label>
+        <input id="filter-links-q"
+               class="input"
+               type="search"
+               name="q"
+               value="{{.Filter.Query}}"
+               placeholder="Search links, channels, tags, or URLs..."
+               autocorrect="off"
+               autocapitalize="none"
+               spellcheck="false"
+               enterkeyhint="search"
+               hx-get="/links"
+               hx-trigger="input changed delay:250ms, search"
+               hx-include="closest form"
+               hx-target="#links-grid-partial"
+               hx-swap="outerHTML"
+               hx-push-url="true">
+      </div>
+
+      <div class="filter-field filter-channel">
+        <label class="sr-only" for="filter-channel">Filter by channel</label>
+        <input id="filter-channel"
+               class="input"
+               type="search"
+               name="channel"
+               list="filter-channel-list"
+               value="{{.Filter.Channel}}"
+               placeholder="Channel..."
+               autocorrect="off"
+               autocapitalize="none"
+               spellcheck="false"
+               enterkeyhint="search"
+               hx-get="/links"
+               hx-trigger="input changed delay:250ms, search, change"
+               hx-include="closest form"
+               hx-target="#links-grid-partial"
+               hx-swap="outerHTML"
+               hx-push-url="true">
+        <datalist id="filter-channel-list">
+          {{range .Channels}}
+          <option value="{{.ChannelName}}">{{.ChannelName}} ({{.LinkCount}})</option>
+          {{end}}
+        </datalist>
+      </div>
+
+      <div class="filter-field filter-sort">
+        <label class="sr-only" for="filter-sort">Sort by</label>
+        <select id="filter-sort" class="select" name="sort">
+          <option value="date"{{if eq .Filter.Sort "date"}} selected{{end}}>Date watched</option>
+          <option value="views"{{if eq .Filter.Sort "views"}} selected{{end}}>Views</option>
+          <option value="watched"{{if eq .Filter.Sort "watched"}} selected{{end}}>Time watched</option>
+          <option value="duration"{{if eq .Filter.Sort "duration"}} selected{{end}}>Video length</option>
+          <option value="title"{{if eq .Filter.Sort "title"}} selected{{end}}>Title</option>
+          <option value="channel"{{if eq .Filter.Sort "channel"}} selected{{end}}>Channel</option>
+        </select>
+      </div>
+
+      <fieldset class="sort-dir-group">
+        <legend class="sr-only">Sort direction</legend>
+        <label class="sort-dir-option">
+          <input class="sr-only" type="radio" name="dir" value="desc"{{if ne .Filter.Dir "asc"}} checked{{end}}>
+          <span aria-hidden="true">&darr;</span> Desc
+        </label>
+        <label class="sort-dir-option">
+          <input class="sr-only" type="radio" name="dir" value="asc"{{if eq .Filter.Dir "asc"}} checked{{end}}>
+          <span aria-hidden="true">&uarr;</span> Asc
+        </label>
+      </fieldset>
     </div>
 
-    <div class="filter-field filter-kind">
-      <label class="sr-only" for="filter-kind">Filter by type</label>
-      <select id="filter-kind" class="select" name="kind">
-        <option value="all"{{if or (eq .FilterKind "") (eq .FilterKind "all")}} selected{{end}}>All Types</option>
-        <option value="youtube"{{if eq .FilterKind "youtube"}} selected{{end}}>YouTube</option>
-        <option value="custom"{{if eq .FilterKind "custom"}} selected{{end}}>Custom</option>
-      </select>
+    <div class="links-filter-row links-filter-secondary">
+      <div class="filter-field filter-date">
+        <label class="filter-inline-label" for="filter-from">From</label>
+        <input id="filter-from" class="input input-date" type="date" name="from" value="{{.Filter.DateFrom}}">
+      </div>
+
+      <div class="filter-field filter-date">
+        <label class="filter-inline-label" for="filter-to">To</label>
+        <input id="filter-to" class="input input-date" type="date" name="to" value="{{.Filter.DateTo}}">
+      </div>
+
+      <div class="filter-field filter-kind">
+        <label class="sr-only" for="filter-kind">Filter by type</label>
+        <select id="filter-kind" class="select" name="kind">
+          <option value="all"{{if or (eq .Filter.Kind "") (eq .Filter.Kind "all")}} selected{{end}}>All Types</option>
+          <option value="youtube"{{if eq .Filter.Kind "youtube"}} selected{{end}}>YouTube</option>
+          <option value="custom"{{if eq .Filter.Kind "custom"}} selected{{end}}>Custom</option>
+        </select>
+      </div>
+
+      <div class="filter-field filter-source">
+        <label class="sr-only" for="filter-source">Filter by source</label>
+        <select id="filter-source" class="select" name="source">
+          <option value="all"{{if or (eq .Filter.Source "") (eq .Filter.Source "all")}} selected{{end}}>All Sources</option>
+          <option value="auto"{{if eq .Filter.Source "auto"}} selected{{end}}>Auto</option>
+          <option value="manual"{{if eq .Filter.Source "manual"}} selected{{end}}>Manual</option>
+        </select>
+      </div>
+
+      <div class="filter-field filter-duration">
+        <label class="sr-only" for="filter-duration">Filter by video length</label>
+        <select id="filter-duration" class="select" name="duration">
+          <option value=""{{if eq .Filter.Duration ""}} selected{{end}}>Any Length</option>
+          <option value="short"{{if eq .Filter.Duration "short"}} selected{{end}}>Short (&lt; 5m)</option>
+          <option value="medium"{{if eq .Filter.Duration "medium"}} selected{{end}}>Medium (5&ndash;20m)</option>
+          <option value="long"{{if eq .Filter.Duration "long"}} selected{{end}}>Long (20m+)</option>
+        </select>
+      </div>
+
+      <div class="filter-field filter-min-watched">
+        <label class="sr-only" for="filter-min-watched">Filter by minimum watched time</label>
+        <select id="filter-min-watched" class="select" name="min_watched">
+          <option value="0"{{if eq .Filter.MinWatched 0}} selected{{end}}>Any Watched</option>
+          <option value="30"{{if eq .Filter.MinWatched 30}} selected{{end}}>Watched 30s+</option>
+          <option value="120"{{if eq .Filter.MinWatched 120}} selected{{end}}>Watched 2m+</option>
+          <option value="300"{{if eq .Filter.MinWatched 300}} selected{{end}}>Watched 5m+</option>
+          <option value="600"{{if eq .Filter.MinWatched 600}} selected{{end}}>Watched 10m+</option>
+        </select>
+      </div>
     </div>
+
+    <button type="submit" class="sr-only">Apply filters</button>
   </form>
 </search>
 

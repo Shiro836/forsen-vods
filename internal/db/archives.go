@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -143,26 +144,22 @@ func (s *Store) CreateArchive(ctx context.Context, p CreateArchiveParams) (*Arch
 		return nil, err
 	}
 
-	query := `
-		INSERT INTO archives (
-			twitch_stream_id, twitch_vod_id, source, status, active_codec,
-			title, width, height, fps, started_at, ended_at,
-			duration_ms, source_size_bytes, hls_h264_key, segment_index_key,
-			muted_segments
-		) VALUES (
-			$1, $2, $3, $4, $5,
-			$6, $7, $8, $9, $10, $11,
-			$12, $13, $14, $15,
-			$16
-		)
-		RETURNING ` + archiveSelectColumns
+	q := psql.Insert("archives").
+		Columns(
+			"twitch_stream_id", "twitch_vod_id", "source", "status", "active_codec",
+			"title", "width", "height", "fps", "started_at", "ended_at",
+			"duration_ms", "source_size_bytes", "hls_h264_key", "segment_index_key",
+			"muted_segments",
+		).
+		Values(
+			p.TwitchStreamID, p.TwitchVODID, p.Source, p.Status, p.ActiveCodec,
+			p.Title, p.Width, p.Height, p.FPS, p.StartedAt.UTC(), p.EndedAt,
+			p.DurationMS, p.SourceSizeBytes, p.HLSH264Key, p.SegmentIndexKey,
+			mutedJSON,
+		).
+		Suffix("RETURNING " + archiveSelectColumns)
 
-	a, err := scanArchive(s.pool.QueryRow(ctx, query,
-		p.TwitchStreamID, p.TwitchVODID, p.Source, p.Status, p.ActiveCodec,
-		p.Title, p.Width, p.Height, p.FPS, p.StartedAt.UTC(), p.EndedAt,
-		p.DurationMS, p.SourceSizeBytes, p.HLSH264Key, p.SegmentIndexKey,
-		mutedJSON,
-	))
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: create archive: %w", err)
 	}
@@ -171,8 +168,8 @@ func (s *Store) CreateArchive(ctx context.Context, p CreateArchiveParams) (*Arch
 
 // GetArchiveByID fetches a single archive by UUID.
 func (s *Store) GetArchiveByID(ctx context.Context, id uuid.UUID) (*Archive, error) {
-	query := `SELECT ` + archiveSelectColumns + ` FROM archives WHERE id = $1`
-	a, err := scanArchive(s.pool.QueryRow(ctx, query, id))
+	q := psql.Select(archiveSelectColumns).From("archives").Where(sq.Eq{"id": id})
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get archive %s: %w", id, err)
 	}
@@ -181,8 +178,8 @@ func (s *Store) GetArchiveByID(ctx context.Context, id uuid.UUID) (*Archive, err
 
 // GetArchiveByStreamID fetches an archive by Twitch Helix stream ID.
 func (s *Store) GetArchiveByStreamID(ctx context.Context, streamID string) (*Archive, error) {
-	query := `SELECT ` + archiveSelectColumns + ` FROM archives WHERE twitch_stream_id = $1`
-	a, err := scanArchive(s.pool.QueryRow(ctx, query, streamID))
+	q := psql.Select(archiveSelectColumns).From("archives").Where(sq.Eq{"twitch_stream_id": streamID})
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get archive by stream_id %s: %w", streamID, err)
 	}
@@ -191,8 +188,8 @@ func (s *Store) GetArchiveByStreamID(ctx context.Context, streamID string) (*Arc
 
 // GetArchiveByVODID fetches an archive by Twitch Helix video/VOD ID.
 func (s *Store) GetArchiveByVODID(ctx context.Context, vodID string) (*Archive, error) {
-	query := `SELECT ` + archiveSelectColumns + ` FROM archives WHERE twitch_vod_id = $1`
-	a, err := scanArchive(s.pool.QueryRow(ctx, query, vodID))
+	q := psql.Select(archiveSelectColumns).From("archives").Where(sq.Eq{"twitch_vod_id": vodID})
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get archive by vod_id %s: %w", vodID, err)
 	}
@@ -201,8 +198,8 @@ func (s *Store) GetArchiveByVODID(ctx context.Context, vodID string) (*Archive, 
 
 // GetActiveRecording returns the currently recording archive, or ErrNotFound if idle.
 func (s *Store) GetActiveRecording(ctx context.Context) (*Archive, error) {
-	query := `SELECT ` + archiveSelectColumns + ` FROM archives WHERE status = 'recording' LIMIT 1`
-	a, err := scanArchive(s.pool.QueryRow(ctx, query))
+	q := psql.Select(archiveSelectColumns).From("archives").Where(sq.Eq{"status": "recording"}).Limit(1)
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
 		return nil, fmt.Errorf("db: get active recording: %w", err)
 	}
@@ -211,14 +208,13 @@ func (s *Store) GetActiveRecording(ctx context.Context) (*Archive, error) {
 
 // UpdateArchiveProgress updates live duration, source byte size, and chat chunk count.
 func (s *Store) UpdateArchiveProgress(ctx context.Context, id uuid.UUID, durationMS, sourceSizeBytes int64, chatChunkCount int) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET duration_ms = $2,
-		    source_size_bytes = $3,
-		    chat_chunk_count = GREATEST(chat_chunk_count, $4),
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, durationMS, sourceSizeBytes, chatChunkCount)
+	q := psql.Update("archives").
+		Set("duration_ms", durationMS).
+		Set("source_size_bytes", sourceSizeBytes).
+		Set("chat_chunk_count", sq.Expr("GREATEST(chat_chunk_count, ?)", chatChunkCount)).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive progress %s: %w", id, err)
 	}
@@ -230,13 +226,12 @@ func (s *Store) UpdateArchiveProgress(ctx context.Context, id uuid.UUID, duratio
 
 // UpdateArchiveHLSKeys updates the live H.264 playlist and segment index keys on an archive.
 func (s *Store) UpdateArchiveHLSKeys(ctx context.Context, id uuid.UUID, hlsH264Key, segmentIndexKey string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET hls_h264_key = $2,
-		    segment_index_key = $3,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, hlsH264Key, segmentIndexKey)
+	q := psql.Update("archives").
+		Set("hls_h264_key", hlsH264Key).
+		Set("segment_index_key", segmentIndexKey).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive hls keys %s: %w", id, err)
 	}
@@ -253,19 +248,18 @@ func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams
 		endedAt = time.Now().UTC()
 	}
 
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET status = 'recorded',
-		    ended_at = $2,
-		    duration_ms = $3,
-		    source_size_bytes = $4,
-		    hls_h264_key = $5,
-		    segment_index_key = $6,
-		    chat_chunk_count = GREATEST(chat_chunk_count, $7),
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, p.ArchiveID, endedAt, p.DurationMS, p.SourceSizeBytes, p.HLSH264Key, p.SegmentIndexKey, p.ChatChunkCount)
+	q := psql.Update("archives").
+		Set("status", "recorded").
+		Set("ended_at", endedAt).
+		Set("duration_ms", p.DurationMS).
+		Set("source_size_bytes", p.SourceSizeBytes).
+		Set("hls_h264_key", p.HLSH264Key).
+		Set("segment_index_key", p.SegmentIndexKey).
+		Set("chat_chunk_count", sq.Expr("GREATEST(chat_chunk_count, ?)", p.ChatChunkCount)).
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": p.ArchiveID})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: finalize archive %s: %w", p.ArchiveID, err)
 	}
@@ -277,18 +271,17 @@ func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams
 
 // PromoteAV1 switches an archive to AV1 and marks it 'ready'.
 func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET active_codec = 'av1',
-		    hls_av1_key = $2,
-		    segment_index_key = $3,
-		    archived_size_bytes = $4,
-		    status = 'ready',
-		    av1_promoted_at = NOW(),
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, p.ArchiveID, p.HLSAV1Key, p.SegmentIndexKey, p.ArchivedSizeBytes)
+	q := psql.Update("archives").
+		Set("active_codec", "av1").
+		Set("hls_av1_key", p.HLSAV1Key).
+		Set("segment_index_key", p.SegmentIndexKey).
+		Set("archived_size_bytes", p.ArchivedSizeBytes).
+		Set("status", "ready").
+		Set("av1_promoted_at", sq.Expr("NOW()")).
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": p.ArchiveID})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: promote av1 update archive %s: %w", p.ArchiveID, err)
 	}
@@ -300,12 +293,11 @@ func (s *Store) PromoteAV1(ctx context.Context, p PromoteAV1Params) error {
 
 // UpdateArchiveTitle updates the display title of an archive.
 func (s *Store) UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET title = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, strings.TrimSpace(title))
+	q := psql.Update("archives").
+		Set("title", strings.TrimSpace(title)).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive title %s: %w", id, err)
 	}
@@ -318,7 +310,7 @@ func (s *Store) UpdateArchiveTitle(ctx context.Context, id uuid.UUID, title stri
 // DeleteArchive permanently deletes an archive and cascades to its chapters,
 // viewer samples, links, and clips.
 func (s *Store) DeleteArchive(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM archives WHERE id = $1`, id)
+	tag, err := execSQL(ctx, s.pool, psql.Delete("archives").Where(sq.Eq{"id": id}))
 	if err != nil {
 		return fmt.Errorf("db: delete archive %s: %w", id, err)
 	}
@@ -330,11 +322,11 @@ func (s *Store) DeleteArchive(ctx context.Context, id uuid.UUID) error {
 
 // UpdateArchiveThumbs sets the WebVTT sprite manifest key for an archive.
 func (s *Store) UpdateArchiveThumbs(ctx context.Context, id uuid.UUID, thumbsVTTKey string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET thumbs_vtt_key = $2, updated_at = NOW()
-		WHERE id = $1
-	`, id, thumbsVTTKey)
+	q := psql.Update("archives").
+		Set("thumbs_vtt_key", thumbsVTTKey).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive thumbs %s: %w", id, err)
 	}
@@ -346,13 +338,12 @@ func (s *Store) UpdateArchiveThumbs(ctx context.Context, id uuid.UUID, thumbsVTT
 
 // UpdateArchiveEmoteManifest sets the archived chat manifest key (and optionally chunk count if > 0).
 func (s *Store) UpdateArchiveEmoteManifest(ctx context.Context, id uuid.UUID, emoteManifestKey string, chatChunkCount int) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET emote_manifest_key = $2,
-		    chat_chunk_count = GREATEST(chat_chunk_count, $3),
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, emoteManifestKey, chatChunkCount)
+	q := psql.Update("archives").
+		Set("emote_manifest_key", emoteManifestKey).
+		Set("chat_chunk_count", sq.Expr("GREATEST(chat_chunk_count, ?)", chatChunkCount)).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive emote manifest %s: %w", id, err)
 	}
@@ -368,13 +359,12 @@ func (s *Store) UpdateArchiveVODLink(ctx context.Context, id uuid.UUID, vodID st
 	if err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET twitch_vod_id = $2,
-		    muted_segments = $3,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, vodID, mutedJSON)
+	q := psql.Update("archives").
+		Set("twitch_vod_id", vodID).
+		Set("muted_segments", mutedJSON).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive vod link %s: %w", id, err)
 	}
@@ -392,20 +382,18 @@ func (s *Store) UpdateArchiveAfterStitch(ctx context.Context, p StitchArchiveUpd
 		return err
 	}
 
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET started_at = $2,
-		    ended_at = $3,
-		    duration_ms = $4,
-		    source_size_bytes = $5,
-		    chat_chunk_count = $6,
-		    muted_segments = $7,
-		    hls_h264_key = $8,
-		    segment_index_key = $9,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, p.ArchiveID, p.StartedAt.UTC(), p.EndedAt.UTC(), p.DurationMS, p.SourceSizeBytes,
-		p.ChatChunkCount, mutedJSON, p.HLSH264Key, p.SegmentIndexKey)
+	q := psql.Update("archives").
+		Set("started_at", p.StartedAt.UTC()).
+		Set("ended_at", p.EndedAt.UTC()).
+		Set("duration_ms", p.DurationMS).
+		Set("source_size_bytes", p.SourceSizeBytes).
+		Set("chat_chunk_count", p.ChatChunkCount).
+		Set("muted_segments", mutedJSON).
+		Set("hls_h264_key", p.HLSH264Key).
+		Set("segment_index_key", p.SegmentIndexKey).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": p.ArchiveID})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive after stitch %s: %w", p.ArchiveID, err)
 	}
@@ -417,11 +405,11 @@ func (s *Store) UpdateArchiveAfterStitch(ctx context.Context, p StitchArchiveUpd
 
 // SetArchiveAdWarning flags or clears the ad warning indicator on an archive.
 func (s *Store) SetArchiveAdWarning(ctx context.Context, id uuid.UUID, hasWarning bool) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET has_ad_warning = $2, updated_at = NOW()
-		WHERE id = $1
-	`, id, hasWarning)
+	q := psql.Update("archives").
+		Set("has_ad_warning", hasWarning).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: set archive ad warning %s: %w", id, err)
 	}
@@ -433,13 +421,12 @@ func (s *Store) SetArchiveAdWarning(ctx context.Context, id uuid.UUID, hasWarnin
 
 // MarkArchiveFailed marks an archive as failed with the given error message.
 func (s *Store) MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET status = 'failed',
-		    error_message = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id, errMsg)
+	q := psql.Update("archives").
+		Set("status", "failed").
+		Set("error_message", errMsg).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: mark archive failed %s: %w", id, err)
 	}
@@ -451,13 +438,12 @@ func (s *Store) MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg stri
 
 // MarkArchiveTranscoding transitions an archive to 'transcoding' and clears any prior error.
 func (s *Store) MarkArchiveTranscoding(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET status = 'transcoding',
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id)
+	q := psql.Update("archives").
+		Set("status", "transcoding").
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: mark archive transcoding %s: %w", id, err)
 	}
@@ -469,13 +455,12 @@ func (s *Store) MarkArchiveTranscoding(ctx context.Context, id uuid.UUID) error 
 
 // MarkArchiveRecordedForRetry resets a failed archive back to 'recorded' so it can be re-transcoded.
 func (s *Store) MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET status = 'recorded',
-		    error_message = '',
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id)
+	q := psql.Update("archives").
+		Set("status", "recorded").
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: mark archive recorded for retry %s: %w", id, err)
 	}
@@ -487,12 +472,11 @@ func (s *Store) MarkArchiveRecordedForRetry(ctx context.Context, id uuid.UUID) e
 
 // MarkH264Deleted records that raw H.264 source objects were deleted after AV1 promotion.
 func (s *Store) MarkH264Deleted(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET h264_deleted_at = NOW(),
-		    updated_at = NOW()
-		WHERE id = $1
-	`, id)
+	q := psql.Update("archives").
+		Set("h264_deleted_at", sq.Expr("NOW()")).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: mark h264 deleted %s: %w", id, err)
 	}
@@ -504,13 +488,12 @@ func (s *Store) MarkH264Deleted(ctx context.Context, id uuid.UUID) error {
 
 // UpdateArchiveLinksScanStatus updates the links extraction scan status and warning text on an archive.
 func (s *Store) UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE archives
-		SET links_scan_status = $2,
-		    links_scan_warning = $3,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, archiveID, status, warning)
+	q := psql.Update("archives").
+		Set("links_scan_status", status).
+		Set("links_scan_warning", warning).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": archiveID})
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return fmt.Errorf("db: update archive links scan status %s: %w", archiveID, err)
 	}
@@ -529,14 +512,12 @@ func (s *Store) ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]
 	if limit > 500 {
 		limit = 500
 	}
-	query := `
-		SELECT ` + archiveSelectColumns + `
-		FROM archives
-		WHERE links_scan_status IN ('warning', 'failed')
-		ORDER BY started_at DESC
-		LIMIT $1
-	`
-	rows, err := s.pool.Query(ctx, query, limit)
+	q := psql.Select(archiveSelectColumns).
+		From("archives").
+		Where(sq.Eq{"links_scan_status": []string{"warning", "failed"}}).
+		OrderBy("started_at DESC").
+		Limit(uint64(limit))
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list archives with link warnings: %w", err)
 	}
@@ -560,18 +541,15 @@ func (s *Store) ListArchivesWithLinkWarnings(ctx context.Context, limit int) ([]
 // has been retained past the given retention duration since AV1 promotion and not yet deleted.
 func (s *Store) ListH264EligibleForCleanup(ctx context.Context, retention time.Duration) ([]Archive, error) {
 	cutoff := time.Now().UTC().Add(-retention)
-	query := `
-		SELECT ` + archiveSelectColumns + `
-		FROM archives
-		WHERE active_codec = 'av1'
-		  AND status = 'ready'
-		  AND hls_h264_key <> ''
-		  AND h264_deleted_at IS NULL
-		  AND av1_promoted_at IS NOT NULL
-		  AND av1_promoted_at <= $1
-		ORDER BY av1_promoted_at ASC
-	`
-	rows, err := s.pool.Query(ctx, query, cutoff)
+	q := psql.Select(archiveSelectColumns).
+		From("archives").
+		Where(sq.Eq{"active_codec": "av1", "status": "ready"}).
+		Where(sq.NotEq{"hls_h264_key": ""}).
+		Where("h264_deleted_at IS NULL").
+		Where("av1_promoted_at IS NOT NULL").
+		Where(sq.LtOrEq{"av1_promoted_at": cutoff}).
+		OrderBy("av1_promoted_at ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list h264 eligible for cleanup: %w", err)
 	}
@@ -591,6 +569,29 @@ func (s *Store) ListH264EligibleForCleanup(ctx context.Context, retention time.D
 	return out, nil
 }
 
+func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuilder {
+	if q := strings.TrimSpace(filter.Query); q != "" {
+		pat := "%" + q + "%"
+		b = b.Where(
+			"(a.title ILIKE ? OR EXISTS (SELECT 1 FROM archive_chapters c WHERE c.archive_id = a.id AND (c.game_name ILIKE ? OR c.title ILIKE ?)))",
+			pat, pat, pat,
+		)
+	}
+	if g := strings.TrimSpace(filter.Game); g != "" {
+		b = b.Where(
+			"EXISTS (SELECT 1 FROM archive_chapters c WHERE c.archive_id = a.id AND (c.game_id = ? OR LOWER(c.game_name) = LOWER(?)))",
+			g, g,
+		)
+	}
+	if codec := strings.TrimSpace(filter.Codec); codec != "" {
+		b = b.Where(sq.Eq{"a.active_codec": codec})
+	}
+	if status := strings.TrimSpace(filter.Status); status != "" {
+		b = b.Where(sq.Eq{"a.status": status})
+	}
+	return b
+}
+
 // ListArchives returns paginated archives matching filter, batch-loading chapters
 // in a single second query to avoid N+1 queries.
 func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*ArchiveListResult, error) {
@@ -606,47 +607,9 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 		perPage = 100
 	}
 
-	var (
-		clauses []string
-		args    []any
-		argIdx  = 1
-	)
-
-	if q := strings.TrimSpace(filter.Query); q != "" {
-		clauses = append(clauses, fmt.Sprintf(
-			`(a.title ILIKE $%d OR EXISTS (SELECT 1 FROM archive_chapters c WHERE c.archive_id = a.id AND (c.game_name ILIKE $%d OR c.title ILIKE $%d)))`,
-			argIdx, argIdx, argIdx,
-		))
-		args = append(args, "%"+q+"%")
-		argIdx++
-	}
-	if g := strings.TrimSpace(filter.Game); g != "" {
-		clauses = append(clauses, fmt.Sprintf(
-			`EXISTS (SELECT 1 FROM archive_chapters c WHERE c.archive_id = a.id AND (c.game_id = $%d OR LOWER(c.game_name) = LOWER($%d)))`,
-			argIdx, argIdx,
-		))
-		args = append(args, g)
-		argIdx++
-	}
-	if codec := strings.TrimSpace(filter.Codec); codec != "" {
-		clauses = append(clauses, fmt.Sprintf(`a.active_codec = $%d`, argIdx))
-		args = append(args, codec)
-		argIdx++
-	}
-	if status := strings.TrimSpace(filter.Status); status != "" {
-		clauses = append(clauses, fmt.Sprintf(`a.status = $%d`, argIdx))
-		args = append(args, status)
-		argIdx++
-	}
-
-	whereSQL := ""
-	if len(clauses) > 0 {
-		whereSQL = "WHERE " + strings.Join(clauses, " AND ")
-	}
-
 	var totalCount int
-	countSQL := `SELECT COUNT(*) FROM archives a ` + whereSQL
-	if err := s.pool.QueryRow(ctx, countSQL, args...).Scan(&totalCount); err != nil {
+	countQ := applyArchiveFilter(psql.Select("COUNT(*)").From("archives a"), filter)
+	if err := queryRowSQL(ctx, s.pool, countQ).Scan(&totalCount); err != nil {
 		return nil, fmt.Errorf("db: count archives: %w", err)
 	}
 
@@ -656,13 +619,12 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 	}
 
 	offset := (page - 1) * perPage
-	listArgs := append(append([]any{}, args...), perPage, offset)
-	listSQL := fmt.Sprintf(
-		`SELECT %s FROM archives a %s ORDER BY a.started_at DESC LIMIT $%d OFFSET $%d`,
-		prefixColumns("a", archiveSelectColumns), whereSQL, argIdx, argIdx+1,
-	)
+	listQ := applyArchiveFilter(
+		psql.Select(prefixColumns("a", archiveSelectColumns)).From("archives a"),
+		filter,
+	).OrderBy("a.started_at DESC").Limit(uint64(perPage)).Offset(uint64(offset))
 
-	rows, err := s.pool.Query(ctx, listSQL, listArgs...)
+	rows, err := querySQL(ctx, s.pool, listQ)
 	if err != nil {
 		return nil, fmt.Errorf("db: list archives: %w", err)
 	}
@@ -684,12 +646,11 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 
 	chaptersByArchive := make(map[uuid.UUID][]ArchiveChapter, len(ids))
 	if len(ids) > 0 {
-		chRows, err := s.pool.Query(ctx, `
-			SELECT id, archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url, created_at
-			FROM archive_chapters
-			WHERE archive_id = ANY($1)
-			ORDER BY archive_id, offset_ms ASC
-		`, ids)
+		chQ := psql.Select("id", "archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url", "created_at").
+			From("archive_chapters").
+			Where(sq.Expr("archive_id = ANY(?)", ids)).
+			OrderBy("archive_id", "offset_ms ASC")
+		chRows, err := querySQL(ctx, s.pool, chQ)
 		if err != nil {
 			return nil, fmt.Errorf("db: batch load archive chapters: %w", err)
 		}
@@ -735,16 +696,15 @@ func (s *Store) ListArchives(ctx context.Context, filter ArchiveFilter) (*Archiv
 // ListDistinctGames returns all distinct games present in archive chapters,
 // ordered by number of archives descending, then alphabetically.
 func (s *Store) ListDistinctGames(ctx context.Context) ([]GameOption, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT
-			COALESCE(MAX(NULLIF(game_id, '')), '') AS game_id,
-			game_name,
-			COUNT(DISTINCT archive_id)::int AS archive_count
-		FROM archive_chapters
-		WHERE game_name <> ''
-		GROUP BY game_name
-		ORDER BY archive_count DESC, game_name ASC
-	`)
+	q := psql.Select(
+		"COALESCE(MAX(NULLIF(game_id, '')), '') AS game_id",
+		"game_name",
+		"COUNT(DISTINCT archive_id)::int AS archive_count",
+	).From("archive_chapters").
+		Where(sq.NotEq{"game_name": ""}).
+		GroupBy("game_name").
+		OrderBy("archive_count DESC", "game_name ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list distinct games: %w", err)
 	}

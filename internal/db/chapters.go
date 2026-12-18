@@ -5,22 +5,22 @@ import (
 	"errors"
 	"fmt"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 // UpsertGame inserts or updates a Twitch game metadata cache record.
 func (s *Store) UpsertGame(ctx context.Context, g Game) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO games (game_id, name, box_art_url, igdb_id, updated_at)
-		VALUES ($1, $2, $3, $4, NOW())
-		ON CONFLICT (game_id) DO UPDATE
+	q := psql.Insert("games").
+		Columns("game_id", "name", "box_art_url", "igdb_id", "updated_at").
+		Values(g.GameID, g.Name, g.BoxArtURL, g.IGDBID, sq.Expr("NOW()")).
+		Suffix(`ON CONFLICT (game_id) DO UPDATE
 		SET name = EXCLUDED.name,
 		    box_art_url = EXCLUDED.box_art_url,
 		    igdb_id = EXCLUDED.igdb_id,
-		    updated_at = NOW()
-	`, g.GameID, g.Name, g.BoxArtURL, g.IGDBID)
-	if err != nil {
+		    updated_at = NOW()`)
+	if _, err := execSQL(ctx, s.pool, q); err != nil {
 		return fmt.Errorf("db: upsert game %s: %w", g.GameID, err)
 	}
 	return nil
@@ -29,12 +29,10 @@ func (s *Store) UpsertGame(ctx context.Context, g Game) error {
 // GetGame retrieves a cached Twitch game by game_id.
 func (s *Store) GetGame(ctx context.Context, gameID string) (*Game, error) {
 	var g Game
-	err := s.pool.QueryRow(ctx, `
-		SELECT game_id, name, box_art_url, igdb_id, updated_at
-		FROM games
-		WHERE game_id = $1
-	`, gameID).Scan(&g.GameID, &g.Name, &g.BoxArtURL, &g.IGDBID, &g.UpdatedAt)
-	if err != nil {
+	q := psql.Select("game_id", "name", "box_art_url", "igdb_id", "updated_at").
+		From("games").
+		Where(sq.Eq{"game_id": gameID})
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&g.GameID, &g.Name, &g.BoxArtURL, &g.IGDBID, &g.UpdatedAt); err != nil {
 		return nil, fmt.Errorf("db: get game %s: %w", gameID, mapNotFound(err))
 	}
 	return &g, nil
@@ -51,14 +49,14 @@ func (s *Store) InsertChapterAndClosePrevious(ctx context.Context, ch ArchiveCha
 
 	var prevID int64
 	var prevOffsetMS int64
-	err = tx.QueryRow(ctx, `
-		SELECT id, offset_ms
-		FROM archive_chapters
-		WHERE archive_id = $1 AND offset_ms < $2
-		ORDER BY offset_ms DESC
-		LIMIT 1
-		FOR UPDATE
-	`, ch.ArchiveID, ch.OffsetMS).Scan(&prevID, &prevOffsetMS)
+	prevQ := psql.Select("id", "offset_ms").
+		From("archive_chapters").
+		Where(sq.Eq{"archive_id": ch.ArchiveID}).
+		Where(sq.Lt{"offset_ms": ch.OffsetMS}).
+		OrderBy("offset_ms DESC").
+		Limit(1).
+		Suffix("FOR UPDATE")
+	err = queryRowSQL(ctx, tx, prevQ).Scan(&prevID, &prevOffsetMS)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("db: find previous chapter for archive %s: %w", ch.ArchiveID, err)
 	}
@@ -67,31 +65,29 @@ func (s *Store) InsertChapterAndClosePrevious(ctx context.Context, ch ArchiveCha
 		if durMS < 0 {
 			durMS = 0
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_chapters
-			SET duration_ms = $2
-			WHERE id = $1
-		`, prevID, durMS); err != nil {
+		updPrevQ := psql.Update("archive_chapters").
+			Set("duration_ms", durMS).
+			Where(sq.Eq{"id": prevID})
+		if _, err := execSQL(ctx, tx, updPrevQ); err != nil {
 			return nil, fmt.Errorf("db: close previous chapter %d: %w", prevID, err)
 		}
 	}
 
 	var out ArchiveChapter
-	err = tx.QueryRow(ctx, `
-		INSERT INTO archive_chapters (archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (archive_id, offset_ms) DO UPDATE
+	insQ := psql.Insert("archive_chapters").
+		Columns("archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url").
+		Values(ch.ArchiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL).
+		Suffix(`ON CONFLICT (archive_id, offset_ms) DO UPDATE
 		SET duration_ms = EXCLUDED.duration_ms,
 		    game_id = EXCLUDED.game_id,
 		    game_name = EXCLUDED.game_name,
 		    title = EXCLUDED.title,
 		    box_art_url = EXCLUDED.box_art_url
-		RETURNING id, archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url, created_at
-	`, ch.ArchiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL).Scan(
+		RETURNING id, archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url, created_at`)
+	if err := queryRowSQL(ctx, tx, insQ).Scan(
 		&out.ID, &out.ArchiveID, &out.OffsetMS, &out.DurationMS,
 		&out.GameID, &out.GameName, &out.Title, &out.BoxArtURL, &out.CreatedAt,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, fmt.Errorf("db: insert chapter for archive %s: %w", ch.ArchiveID, err)
 	}
 
@@ -104,11 +100,11 @@ func (s *Store) InsertChapterAndClosePrevious(ctx context.Context, ch ArchiveCha
 // InsertChapterIfAbsent inserts a chapter if no chapter already exists at (archive_id, offset_ms).
 // Returns true if a new row was inserted, or false if a chapter at that offset already existed.
 func (s *Store) InsertChapterIfAbsent(ctx context.Context, ch ArchiveChapter) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO archive_chapters (archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (archive_id, offset_ms) DO NOTHING
-	`, ch.ArchiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL)
+	q := psql.Insert("archive_chapters").
+		Columns("archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url").
+		Values(ch.ArchiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL).
+		Suffix("ON CONFLICT (archive_id, offset_ms) DO NOTHING")
+	tag, err := execSQL(ctx, s.pool, q)
 	if err != nil {
 		return false, fmt.Errorf("db: insert chapter if absent for archive %s offset=%d: %w", ch.ArchiveID, ch.OffsetMS, err)
 	}
@@ -164,13 +160,11 @@ func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 1. Shift archive_chapters
-	chRows, err := tx.Query(ctx, `
-		SELECT id, offset_ms
-		FROM archive_chapters
-		WHERE archive_id = $1
-		ORDER BY offset_ms ASC
-		FOR UPDATE
-	`, archiveID)
+	chRows, err := querySQL(ctx, tx, psql.Select("id", "offset_ms").
+		From("archive_chapters").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("offset_ms ASC").
+		Suffix("FOR UPDATE"))
 	if err != nil {
 		return fmt.Errorf("db: lock archive chapters for shift %s: %w", archiveID, err)
 	}
@@ -197,31 +191,26 @@ func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.
 	}
 	if len(chIDs) > 0 {
 		chStage := maxChOffset + totalAbsDelta + 1
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_chapters
-			SET offset_ms = offset_ms + $2
-			WHERE archive_id = $1
-		`, archiveID, chStage); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Update("archive_chapters").
+			Set("offset_ms", sq.Expr("offset_ms + ?", chStage)).
+			Where(sq.Eq{"archive_id": archiveID})); err != nil {
 			return fmt.Errorf("db: stage chapter offset shift for archive %s: %w", archiveID, err)
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_chapters AS c
-			SET offset_ms = v.new_offset
-			FROM unnest($1::bigint[], $2::bigint[]) AS v(id, new_offset)
-			WHERE c.id = v.id
-		`, chIDs, chNewOffsets); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Update("archive_chapters AS c").
+			Prefix("WITH v(id, new_offset) AS (SELECT * FROM unnest(?::bigint[], ?::bigint[]))", chIDs, chNewOffsets).
+			Set("offset_ms", sq.Expr("v.new_offset")).
+			From("v").
+			Where("c.id = v.id")); err != nil {
 			return fmt.Errorf("db: apply chapter offset shift for archive %s: %w", archiveID, err)
 		}
 	}
 
 	// 2. Shift archive_viewer_samples
-	vsRows, err := tx.Query(ctx, `
-		SELECT offset_ms
-		FROM archive_viewer_samples
-		WHERE archive_id = $1
-		ORDER BY offset_ms ASC
-		FOR UPDATE
-	`, archiveID)
+	vsRows, err := querySQL(ctx, tx, psql.Select("offset_ms").
+		From("archive_viewer_samples").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("offset_ms ASC").
+		Suffix("FOR UPDATE"))
 	if err != nil {
 		return fmt.Errorf("db: lock viewer samples for shift %s: %w", archiveID, err)
 	}
@@ -252,31 +241,26 @@ func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.
 		for i, off := range vsOldOffsets {
 			stagedOffsets[i] = off + vsStage
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_viewer_samples
-			SET offset_ms = offset_ms + $2
-			WHERE archive_id = $1
-		`, archiveID, vsStage); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Update("archive_viewer_samples").
+			Set("offset_ms", sq.Expr("offset_ms + ?", vsStage)).
+			Where(sq.Eq{"archive_id": archiveID})); err != nil {
 			return fmt.Errorf("db: stage viewer sample offset shift for archive %s: %w", archiveID, err)
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_viewer_samples AS s
-			SET offset_ms = v.new_offset
-			FROM unnest($2::bigint[], $3::bigint[]) AS v(staged_offset, new_offset)
-			WHERE s.archive_id = $1
-			  AND s.offset_ms = v.staged_offset
-		`, archiveID, stagedOffsets, vsNewOffsets); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Update("archive_viewer_samples AS s").
+			Prefix("WITH v(staged_offset, new_offset) AS (SELECT * FROM unnest(?::bigint[], ?::bigint[]))", stagedOffsets, vsNewOffsets).
+			Set("offset_ms", sq.Expr("v.new_offset")).
+			From("v").
+			Where(sq.Eq{"s.archive_id": archiveID}).
+			Where("s.offset_ms = v.staged_offset")); err != nil {
 			return fmt.Errorf("db: apply viewer sample offset shift for archive %s: %w", archiveID, err)
 		}
 	}
 
 	// 3. Shift archive_links (both start_ms and end_ms)
-	linkRows, err := tx.Query(ctx, `
-		SELECT id, start_ms, end_ms
-		FROM archive_links
-		WHERE archive_id = $1
-		FOR UPDATE
-	`, archiveID)
+	linkRows, err := querySQL(ctx, tx, psql.Select("id", "start_ms", "end_ms").
+		From("archive_links").
+		Where(sq.Eq{"archive_id": archiveID}).
+		Suffix("FOR UPDATE"))
 	if err != nil {
 		return fmt.Errorf("db: lock archive links for shift %s: %w", archiveID, err)
 	}
@@ -287,8 +271,8 @@ func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.
 	)
 	for linkRows.Next() {
 		var (
-			id              uuid.UUID
-			startMS, endMS  int64
+			id             uuid.UUID
+			startMS, endMS int64
 		)
 		if err := linkRows.Scan(&id, &startMS, &endMS); err != nil {
 			linkRows.Close()
@@ -308,14 +292,13 @@ func (s *Store) ShiftArchiveTimelineOffsets(ctx context.Context, archiveID uuid.
 		return fmt.Errorf("db: iterate archive links for shift %s: %w", archiveID, err)
 	}
 	if len(linkIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE archive_links AS l
-			SET start_ms = v.new_start,
-			    end_ms = v.new_end,
-			    updated_at = NOW()
-			FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS v(id, new_start, new_end)
-			WHERE l.id = v.id
-		`, linkIDs, linkStarts, linkEnds); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Update("archive_links AS l").
+			Prefix("WITH v(id, new_start, new_end) AS (SELECT * FROM unnest(?::uuid[], ?::bigint[], ?::bigint[]))", linkIDs, linkStarts, linkEnds).
+			Set("start_ms", sq.Expr("v.new_start")).
+			Set("end_ms", sq.Expr("v.new_end")).
+			Set("updated_at", sq.Expr("NOW()")).
+			From("v").
+			Where("l.id = v.id")); err != nil {
 			return fmt.Errorf("db: apply archive link offset shift for archive %s: %w", archiveID, err)
 		}
 	}
@@ -334,21 +317,21 @@ func (s *Store) ReplaceArchiveChapters(ctx context.Context, archiveID uuid.UUID,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `DELETE FROM archive_chapters WHERE archive_id = $1`, archiveID); err != nil {
+	if _, err := execSQL(ctx, tx, psql.Delete("archive_chapters").Where(sq.Eq{"archive_id": archiveID})); err != nil {
 		return fmt.Errorf("db: delete existing chapters for archive %s: %w", archiveID, err)
 	}
 
 	for _, ch := range chapters {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO archive_chapters (archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (archive_id, offset_ms) DO UPDATE
+		q := psql.Insert("archive_chapters").
+			Columns("archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url").
+			Values(archiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL).
+			Suffix(`ON CONFLICT (archive_id, offset_ms) DO UPDATE
 			SET duration_ms = EXCLUDED.duration_ms,
 			    game_id = EXCLUDED.game_id,
 			    game_name = EXCLUDED.game_name,
 			    title = EXCLUDED.title,
-			    box_art_url = EXCLUDED.box_art_url
-		`, archiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL); err != nil {
+			    box_art_url = EXCLUDED.box_art_url`)
+		if _, err := execSQL(ctx, tx, q); err != nil {
 			return fmt.Errorf("db: insert backfill chapter offset=%d for archive %s: %w", ch.OffsetMS, archiveID, err)
 		}
 	}
@@ -361,12 +344,11 @@ func (s *Store) ReplaceArchiveChapters(ctx context.Context, archiveID uuid.UUID,
 
 // ListChapters returns all chapters for an archive ordered by offset_ms ascending.
 func (s *Store) ListChapters(ctx context.Context, archiveID uuid.UUID) ([]ArchiveChapter, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, archive_id, offset_ms, duration_ms, game_id, game_name, title, box_art_url, created_at
-		FROM archive_chapters
-		WHERE archive_id = $1
-		ORDER BY offset_ms ASC
-	`, archiveID)
+	q := psql.Select("id", "archive_id", "offset_ms", "duration_ms", "game_id", "game_name", "title", "box_art_url", "created_at").
+		From("archive_chapters").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("offset_ms ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list chapters for archive %s: %w", archiveID, err)
 	}
@@ -391,13 +373,12 @@ func (s *Store) ListChapters(ctx context.Context, archiveID uuid.UUID) ([]Archiv
 
 // InsertViewerSample upserts a viewer count sample at the given archive offset.
 func (s *Store) InsertViewerSample(ctx context.Context, sample ViewerSample) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO archive_viewer_samples (archive_id, offset_ms, viewer_count)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (archive_id, offset_ms) DO UPDATE
-		SET viewer_count = EXCLUDED.viewer_count
-	`, sample.ArchiveID, sample.OffsetMS, sample.ViewerCount)
-	if err != nil {
+	q := psql.Insert("archive_viewer_samples").
+		Columns("archive_id", "offset_ms", "viewer_count").
+		Values(sample.ArchiveID, sample.OffsetMS, sample.ViewerCount).
+		Suffix(`ON CONFLICT (archive_id, offset_ms) DO UPDATE
+		SET viewer_count = EXCLUDED.viewer_count`)
+	if _, err := execSQL(ctx, s.pool, q); err != nil {
 		return fmt.Errorf("db: insert viewer sample for archive %s: %w", sample.ArchiveID, err)
 	}
 	return nil
@@ -405,12 +386,11 @@ func (s *Store) InsertViewerSample(ctx context.Context, sample ViewerSample) err
 
 // ListViewerSamples returns time-series viewer samples for an archive ordered by offset_ms ascending.
 func (s *Store) ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]ViewerSample, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT archive_id, offset_ms, viewer_count
-		FROM archive_viewer_samples
-		WHERE archive_id = $1
-		ORDER BY offset_ms ASC
-	`, archiveID)
+	q := psql.Select("archive_id", "offset_ms", "viewer_count").
+		From("archive_viewer_samples").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("offset_ms ASC")
+	rows, err := querySQL(ctx, s.pool, q)
 	if err != nil {
 		return nil, fmt.Errorf("db: list viewer samples for archive %s: %w", archiveID, err)
 	}
@@ -432,13 +412,11 @@ func (s *Store) ListViewerSamples(ctx context.Context, archiveID uuid.UUID) ([]V
 
 // GetViewerSampleStats returns the peak and rounded average viewer counts for an archive.
 func (s *Store) GetViewerSampleStats(ctx context.Context, archiveID uuid.UUID) (peak int, avg int, err error) {
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(MAX(viewer_count), 0)::int,
-			COALESCE(ROUND(AVG(viewer_count)), 0)::int
-		FROM archive_viewer_samples
-		WHERE archive_id = $1
-	`, archiveID).Scan(&peak, &avg); err != nil {
+	q := psql.Select(
+		"COALESCE(MAX(viewer_count), 0)::int",
+		"COALESCE(ROUND(AVG(viewer_count)), 0)::int",
+	).From("archive_viewer_samples").Where(sq.Eq{"archive_id": archiveID})
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&peak, &avg); err != nil {
 		return 0, 0, fmt.Errorf("db: get viewer sample stats for archive %s: %w", archiveID, err)
 	}
 	return peak, avg, nil

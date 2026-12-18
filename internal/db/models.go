@@ -54,6 +54,20 @@ const (
 
 	LinkSourceAuto   = "auto"
 	LinkSourceManual = "manual"
+
+	LinkSortDate     = "date"
+	LinkSortViews    = "views"
+	LinkSortWatched  = "watched"
+	LinkSortDuration = "duration"
+	LinkSortTitle    = "title"
+	LinkSortChannel  = "channel"
+
+	SortDirDesc = "desc"
+	SortDirAsc  = "asc"
+
+	LinkDurationShort  = "short"
+	LinkDurationMedium = "medium"
+	LinkDurationLong   = "long"
 )
 
 // Archive links scan statuses.
@@ -278,6 +292,7 @@ type ArchiveLink struct {
 	WatchedMS    int64     `json:"watched_ms"`
 	YTDurationMS int64     `json:"yt_duration_ms"`
 	YTStartSec   int       `json:"yt_start_sec"`
+	YTViewCount  *int64    `json:"yt_view_count,omitempty"`
 	CreatedBy    string    `json:"created_by"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -291,13 +306,28 @@ type ArchiveLinkWithVOD struct {
 	ArchiveStatus    string    `json:"archive_status"`
 }
 
-// LinkFilter controls search, filtering, and pagination in ListLinksFeed.
+// LinkChannelOption represents a distinct channel entry for the links filter datalist.
+type LinkChannelOption struct {
+	ChannelName string `json:"channel_name"`
+	LinkCount   int    `json:"link_count"`
+}
+
+// LinkFilter controls search, filtering, sorting, and pagination in ListLinksFeed.
 type LinkFilter struct {
-	Query     string
-	Kind      string
-	ArchiveID *uuid.UUID
-	Page      int
-	PerPage   int
+	Query        string
+	Kind         string
+	Channel      string
+	Source       string
+	Tag          string
+	DateFrom     *time.Time
+	DateTo       *time.Time
+	Duration     string
+	MinWatchedMS int64
+	ArchiveID    *uuid.UUID
+	Sort         string
+	Dir          string
+	Page         int
+	PerPage      int
 }
 
 // LinkListResult holds a paginated list of archive links with parent VOD metadata.

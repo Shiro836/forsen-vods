@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -124,12 +125,11 @@ func (r *PGRepo) attachDependencies(ctx context.Context, list []*Job) error {
 		byID[j.ID] = j
 	}
 
-	rows, err := r.pool.Query(ctx, `
-		SELECT job_id, depends_on
-		FROM job_dependencies
-		WHERE job_id = ANY($1::uuid[])
-		ORDER BY job_id, depends_on
-	`, ids)
+	q := psql.Select("job_id", "depends_on").
+		From("job_dependencies").
+		Where(sq.Expr("job_id = ANY(?::uuid[])", ids)).
+		OrderBy("job_id", "depends_on")
+	rows, err := querySQL(ctx, r.pool, q)
 	if err != nil {
 		return fmt.Errorf("jobs: fetch dependencies: %w", err)
 	}

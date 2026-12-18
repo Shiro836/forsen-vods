@@ -9,16 +9,21 @@
   <input id="links-current-page" type="hidden" name="page" value="{{.Result.Page}}">
   <div class="results-bar">
     <div class="results-summary">
-      <p class="results-count tabular-nums">
+      <p class="results-count tabular-nums" role="status">
         {{if eq .Result.TotalCount 0}}
           No links
         {{else}}
           <strong>{{.Result.TotalCount}}</strong> link{{if ne .Result.TotalCount 1}}s{{end}}
         {{end}}
-        {{if .FilterQuery}} &middot; &ldquo;{{.FilterQuery}}&rdquo;{{end}}
-        {{if and .FilterKind (ne .FilterKind "all")}} &middot; {{if eq .FilterKind "youtube"}}YouTube{{else}}Custom{{end}}{{end}}
+        {{if .Filter.Query}} &middot; &ldquo;{{.Filter.Query}}&rdquo;{{end}}
+        {{if .Filter.Channel}} &middot; {{.Filter.Channel}}{{end}}
+        {{if and .Filter.DateFrom .Filter.DateTo}} &middot; {{.Filter.DateFrom}} &ndash; {{.Filter.DateTo}}{{else if .Filter.DateFrom}} &middot; From {{.Filter.DateFrom}}{{else if .Filter.DateTo}} &middot; Until {{.Filter.DateTo}}{{end}}
+        {{if and .Filter.Kind (ne .Filter.Kind "all")}} &middot; {{if eq .Filter.Kind "youtube"}}YouTube{{else}}Custom{{end}}{{end}}
+        {{if and .Filter.Source (ne .Filter.Source "all")}} &middot; {{if eq .Filter.Source "auto"}}Auto{{else}}Manual{{end}}{{end}}
+        {{if .Filter.DurationLabel}} &middot; {{.Filter.DurationLabel}}{{end}}
+        {{if .Filter.MinWatchedLabel}} &middot; {{.Filter.MinWatchedLabel}}{{end}}
       </p>
-      {{if or .FilterQuery (and .FilterKind (ne .FilterKind "all"))}}
+      {{if .Filter.HasAnyCustom}}
       <a class="results-reset" href="/links">Reset</a>
       {{end}}
     </div>
@@ -30,8 +35,8 @@
   {{if eq (len .Result.Items) 0}}
   <section class="empty-state" aria-label="No links">
     <h2 class="empty-title">No links or segments found</h2>
-    <p class="empty-copy">Try adjusting your search query or type filter.</p>
-    {{if or .FilterQuery (and .FilterKind (ne .FilterKind "all"))}}
+    <p class="empty-copy">Try adjusting your search or filters.</p>
+    {{if .Filter.HasAnyCustom}}
     <a class="btn btn-secondary" href="/links">Reset</a>
     {{end}}
   </section>
@@ -112,7 +117,13 @@
           {{- else if eq $item.Kind "custom" -}}
           <span class="link-tag-pill">Custom</span>
           {{- end -}}
+          {{- if $item.YTViewCount -}}
           {{- if or $item.ChannelName $item.Tag (eq $item.Kind "custom") -}}
+          <span aria-hidden="true">&middot;</span>
+          {{- end -}}
+          <span class="link-meta-views tabular-nums">{{formatViews (derefInt64 $item.YTViewCount)}} views</span>
+          {{- end -}}
+          {{- if or $item.ChannelName $item.Tag (eq $item.Kind "custom") $item.YTViewCount -}}
           <span aria-hidden="true">&middot;</span>
           {{- end -}}
           <time datetime="{{$item.ArchiveStartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="date">{{formatDate $item.ArchiveStartedAt}}</time>
@@ -135,8 +146,8 @@
   <nav class="pagination" aria-label="Links pages">
     {{if gt .Result.Page 1}}
     <a class="btn btn-secondary btn-sm"
-       href="{{linksPageURL .FilterQuery .FilterKind (sub .Result.Page 1)}}"
-       hx-get="{{linksPageURL .FilterQuery .FilterKind (sub .Result.Page 1)}}"
+       href="{{linksPageURL .Filter (sub .Result.Page 1)}}"
+       hx-get="{{linksPageURL .Filter (sub .Result.Page 1)}}"
        hx-target="#links-grid-partial"
        hx-swap="outerHTML"
        hx-push-url="true">&larr; Previous</a>
@@ -148,8 +159,8 @@
 
     {{if lt .Result.Page .Result.TotalPages}}
     <a class="btn btn-secondary btn-sm"
-       href="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
-       hx-get="{{linksPageURL .FilterQuery .FilterKind (add .Result.Page 1)}}"
+       href="{{linksPageURL .Filter (add .Result.Page 1)}}"
+       hx-get="{{linksPageURL .Filter (add .Result.Page 1)}}"
        hx-target="#links-grid-partial"
        hx-swap="outerHTML show:window:top"
        hx-push-url="true">Next &rarr;</a>

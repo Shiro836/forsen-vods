@@ -8,6 +8,8 @@ import (
 	"path"
 	"sort"
 	"strings"
+
+	sq "github.com/Masterminds/squirrel"
 )
 
 //go:embed migrations/*.sql
@@ -24,12 +26,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	defer conn.Release()
 
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockID); err != nil {
+	if _, err := execSQL(ctx, conn, psql.Select().Column("pg_advisory_lock(?)", migrationAdvisoryLockID)); err != nil {
 		return fmt.Errorf("db migrate: acquire advisory lock: %w", err)
 	}
 	defer func() {
 		// Use background context for unlock in case caller ctx was cancelled.
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockID)
+		_, _ = execSQL(context.Background(), conn, psql.Select().Column("pg_advisory_unlock(?)", migrationAdvisoryLockID))
 	}()
 
 	const createTrackingTable = `
@@ -58,8 +60,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	for _, name := range files {
 		var alreadyApplied bool
-		err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, name).Scan(&alreadyApplied)
-		if err != nil {
+		existsQ := sq.Select("1").From("schema_migrations").Where(sq.Eq{"version": name}).Prefix("SELECT EXISTS (").Suffix(")").PlaceholderFormat(sq.Dollar)
+		if err := queryRowSQL(ctx, conn, existsQ).Scan(&alreadyApplied); err != nil {
 			return fmt.Errorf("db migrate: check %s: %w", name, err)
 		}
 		if alreadyApplied {
@@ -80,7 +82,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("db migrate: execute %s: %w", name, err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); err != nil {
+		if _, err := execSQL(ctx, tx, psql.Insert("schema_migrations").Columns("version").Values(name)); err != nil {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("db migrate: record %s: %w", name, err)
 		}

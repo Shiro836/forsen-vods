@@ -223,6 +223,7 @@ func templateFuncs() template.FuncMap {
 		"urlQuery":     url.QueryEscape,
 		"pageURL":      buildVODPageURL,
 		"linksPageURL": buildLinksPageURL,
+		"formatViews":  formatViews,
 		"truncate":     truncateRunes,
 		"derefInt64": func(p *int64) int64 {
 			if p == nil {

@@ -337,6 +337,9 @@ func mergeUpgradedLink(prev, cur db.ArchiveLink) db.ArchiveLink {
 	if strings.TrimSpace(out.Title) == "" {
 		out.Title = prev.Title
 	}
+	if out.YTViewCount == nil {
+		out.YTViewCount = prev.YTViewCount
+	}
 	return out
 }
 
