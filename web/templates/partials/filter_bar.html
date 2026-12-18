@@ -147,6 +147,7 @@
       <button id="{{.ID}}"
               type="button"
               class="lfb-menu-item{{if .Active}} is-active{{end}}"
+              data-cat="{{.Group}}"
               aria-haspopup="menu"
               commandfor="{{.SubID}}"
               command="toggle-popover">
@@ -157,10 +158,16 @@
         {{- end -}}
         <svg class="lfb-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3l3 3-3 3"/></svg>
       </button>
+      {{- end -}}
+    </div>
+  </div>
 
+  <!-- Sub-Popovers (siblings of root menu so clicking an active chip opens them directly even when the root menu is closed) -->
+  {{- range .Categories -}}
       {{- if eq .Kind "picker" -}}
       <div id="{{.SubID}}"
            class="lfb-popover lfb-sub-popover lfb-channel-popover"
+           data-sub-cat="{{.Group}}"
            popover="auto"{{if not .PickerData}}
            hx-get="{{.PickerURL}}"
            hx-trigger="toggle once"
@@ -196,7 +203,7 @@
         </div>
       </div>
       {{- else if eq .Kind "date" -}}
-      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover lfb-date-popover" popover="auto">
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover lfb-date-popover" data-sub-cat="{{.Group}}" popover="auto">
         <div class="lfb-date-presets">
           {{- range .DatePresets -}}
           <a class="lfb-preset-btn"
@@ -239,7 +246,7 @@
         </form>
       </div>
       {{- else -}}
-      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover" popover="auto">
+      <div id="{{.SubID}}" class="lfb-popover lfb-sub-popover" data-sub-cat="{{.Group}}" popover="auto">
         <div class="lfb-menu lfb-radio-menu" focusgroup="menu nomemory" aria-labelledby="{{.ID}}">
           {{- range .Options -}}
           <a class="lfb-radio-item"
@@ -254,9 +261,7 @@
         </div>
       </div>
       {{- end -}}
-      {{- end -}}
-    </div>
-  </div>
+  {{- end -}}
 
   <!-- Sort Popover -->
   <div id="{{.Prefix}}-sort-menu" class="lfb-popover lfb-menu-popover lfb-sort-popover" popover="auto">

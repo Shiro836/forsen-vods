@@ -1688,7 +1688,11 @@
 
   .lfb-menu-item:hover,
   .lfb-radio-item:hover,
-  .lfb-menu-item:has(+ .lfb-sub-popover:popover-open) {
+  .lfb-wrap:has([data-sub-cat="channel"]:popover-open) [data-cat="channel"],
+  .lfb-wrap:has([data-sub-cat="game"]:popover-open) [data-cat="game"],
+  .lfb-wrap:has([data-sub-cat="date"]:popover-open) [data-cat="date"],
+  .lfb-wrap:has([data-sub-cat="duration"]:popover-open) [data-cat="duration"],
+  .lfb-wrap:has([data-sub-cat="min_watched"]:popover-open) [data-cat="min_watched"] {
     background: transparent;
     border-color: var(--accent);
     color: var(--text-primary);
@@ -1707,8 +1711,12 @@
     color: var(--text-muted);
   }
 
-  .lfb-menu-item:has(+ .lfb-sub-popover:popover-open) .lfb-item-icon,
-  .lfb-menu-item.is-active .lfb-item-icon {
+  .lfb-menu-item.is-active .lfb-item-icon,
+  .lfb-wrap:has([data-sub-cat="channel"]:popover-open) [data-cat="channel"] .lfb-item-icon,
+  .lfb-wrap:has([data-sub-cat="game"]:popover-open) [data-cat="game"] .lfb-item-icon,
+  .lfb-wrap:has([data-sub-cat="date"]:popover-open) [data-cat="date"] .lfb-item-icon,
+  .lfb-wrap:has([data-sub-cat="duration"]:popover-open) [data-cat="duration"] .lfb-item-icon,
+  .lfb-wrap:has([data-sub-cat="min_watched"]:popover-open) [data-cat="min_watched"] .lfb-item-icon {
     color: var(--accent);
   }
 
