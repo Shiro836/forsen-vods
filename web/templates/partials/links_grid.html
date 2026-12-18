@@ -98,7 +98,7 @@
         <div class="link-card-meta">
           {{- if $item.ChannelName -}}
           <a class="link-meta-channel"
-             href="/links?channel={{urlQuery $item.ChannelName}}"
+             href="/links?channel={{$item.ChannelName}}"
              hx-get="/links?channel={{urlQuery $item.ChannelName}}"
              hx-target="#links-catalog"
              hx-swap="outerHTML"

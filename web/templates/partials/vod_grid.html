@@ -96,7 +96,7 @@
           {{range $g := $item.GameNames}}
           <li>
             <a class="game-pill"
-               href="/vods?game={{urlQuery $g}}"
+               href="/vods?game={{$g}}"
                hx-get="/vods?game={{urlQuery $g}}"
                hx-target="#vods-catalog"
                hx-swap="outerHTML">{{$g}}</a>
