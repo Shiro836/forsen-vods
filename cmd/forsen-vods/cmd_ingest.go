@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
@@ -261,5 +263,174 @@ func runImportChat(args []string) error {
 		return err
 	}
 	logger.Info("import-chat complete", "archive_id", archive.ID, "manifest_key", manifestKey, "chunks", chunks)
+	return nil
+}
+
+func runIndexChatUsers(args []string) error {
+	fs := flag.NewFlagSet("index-chat-users", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Specific archive UUID to index (optional; indexes all archives if omitted)")
+	force := fs.Bool("force", false, "Rebuild users.idx.gz + users.dat even if already present")
+	backfillUIDs := fs.Bool("backfill-uids", false, "Enrich pre-uid chat chunks with Twitch user-ids from JustLog before indexing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "index-chat-users", cfg, false)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	dayCache := make(map[string]*chat.JustLogDayUserIDs)
+	getDayMaps := func(arch *db.Archive) ([]*chat.JustLogDayUserIDs, error) {
+		startUTC := arch.StartedAt.UTC().Add(-1 * time.Hour)
+		endUTC := arch.StartedAt.UTC().Add(time.Duration(arch.DurationMS)*time.Millisecond + time.Hour)
+		if arch.EndedAt != nil && arch.EndedAt.After(arch.StartedAt) {
+			endUTC = arch.EndedAt.UTC().Add(1 * time.Hour)
+		}
+		cur := time.Date(startUTC.Year(), startUTC.Month(), startUTC.Day(), 0, 0, 0, 0, time.UTC)
+		last := time.Date(endUTC.Year(), endUTC.Month(), endUTC.Day(), 0, 0, 0, 0, time.UTC)
+		var maps []*chat.JustLogDayUserIDs
+		for !cur.After(last) {
+			dayKey := cur.Format("2006-01-02")
+			dm, cached := dayCache[dayKey]
+			if !cached {
+				var fetchErr error
+				dm, fetchErr = chat.FetchJustLogDayUserIDs(ctx, httpClient, cfg.JustLogBaseURL, cfg.TwitchChannelLogin, cur)
+				if fetchErr != nil {
+					return nil, fetchErr
+				}
+				dayCache[dayKey] = dm
+				logger.Info("fetched justlog user-id map for day", "day", dayKey, "msg_ids", len(dm.ByMsgID), "users", len(dm.ByUser))
+			}
+			maps = append(maps, dm)
+			cur = cur.AddDate(0, 0, 1)
+		}
+		return maps, nil
+	}
+
+	indexOne := func(arch *db.Archive) (indexed bool, users int, msgs int, stamped int, missing int, err error) {
+		if arch == nil || arch.Status == db.StatusRecording || arch.ChatChunkCount <= 0 {
+			return false, 0, 0, 0, 0, nil
+		}
+		if !*force && !*backfillUIDs {
+			exists, exErr := minioClient.Exists(ctx, chat.UserIndexKey(arch.ID))
+			if exErr != nil {
+				return false, 0, 0, 0, 0, exErr
+			}
+			if exists {
+				return false, 0, 0, 0, 0, nil
+			}
+		}
+		if *backfillUIDs {
+			dayMaps, dmErr := getDayMaps(arch)
+			if dmErr != nil {
+				return false, 0, 0, 0, 0, dmErr
+			}
+			res, bfErr := chat.BackfillUserIDsAndBuildIndex(ctx, minioClient, arch.ID, arch.ChatChunkCount, dayMaps)
+			if bfErr != nil {
+				return false, 0, 0, 0, 0, bfErr
+			}
+			if res.ChunksRewritten > 0 {
+				if err := store.UpdateArchiveEmoteManifest(ctx, arch.ID, arch.EmoteManifestKey, arch.ChatChunkCount); err != nil {
+					logger.Warn("bump archive updated_at after uid backfill failed", "archive_id", arch.ID, "error", err)
+				}
+			}
+			return true, res.IndexedUsers, res.IndexedMessages, res.StampedUIDs, res.MissingUIDs, nil
+		}
+		u, m, buildErr := chat.BuildUserIndexFromChunks(ctx, minioClient, arch.ID, arch.ChatChunkCount)
+		if buildErr != nil {
+			return false, 0, 0, 0, 0, buildErr
+		}
+		return true, u, m, 0, 0, nil
+	}
+
+	started := time.Now()
+	if rawID := strings.TrimSpace(*archiveIDStr); rawID != "" {
+		archiveID, parseErr := uuid.Parse(rawID)
+		if parseErr != nil {
+			return fmt.Errorf("index-chat-users: invalid --archive-id: %w", parseErr)
+		}
+		arch, getErr := store.GetArchiveByID(ctx, archiveID)
+		if getErr != nil {
+			return fmt.Errorf("index-chat-users: load archive %s: %w", archiveID, getErr)
+		}
+		indexed, users, msgs, stamped, missing, idxErr := indexOne(arch)
+		if idxErr != nil {
+			return fmt.Errorf("index-chat-users: %s: %w", archiveID, idxErr)
+		}
+		logger.Info("index-chat-users complete",
+			"archive_id", arch.ID,
+			"indexed", indexed,
+			"users", users,
+			"messages", msgs,
+			"stamped_uids", stamped,
+			"missing_uids", missing,
+			"elapsed", time.Since(started).Round(time.Millisecond),
+		)
+		return nil
+	}
+
+	var built, skipped, failed, totalUsers, totalMsgs, totalStamped, totalMissing int
+	for page := 1; ; page++ {
+		res, listErr := store.ListArchives(ctx, db.ArchiveFilter{Page: page, PerPage: 100})
+		if listErr != nil {
+			return fmt.Errorf("index-chat-users: list archives page %d: %w", page, listErr)
+		}
+		for i := range res.Items {
+			arch := &res.Items[i].Archive
+			indexed, users, msgs, stamped, missing, idxErr := indexOne(arch)
+			if idxErr != nil {
+				failed++
+				logger.Error("index-chat-users failed for archive", "archive_id", arch.ID, "error", idxErr)
+				continue
+			}
+			if indexed {
+				built++
+				totalUsers += users
+				totalMsgs += msgs
+				totalStamped += stamped
+				totalMissing += missing
+				logger.Info("indexed archive chat users",
+					"archive_id", arch.ID,
+					"chunks", arch.ChatChunkCount,
+					"users", users,
+					"messages", msgs,
+					"stamped_uids", stamped,
+					"missing_uids", missing,
+				)
+			} else {
+				skipped++
+			}
+		}
+		if page >= res.TotalPages || len(res.Items) == 0 {
+			break
+		}
+	}
+
+	logger.Info("index-chat-users batch complete",
+		"built", built,
+		"skipped", skipped,
+		"failed", failed,
+		"total_users", totalUsers,
+		"total_messages", totalMsgs,
+		"total_stamped_uids", totalStamped,
+		"total_missing_uids", totalMissing,
+		"elapsed", time.Since(started).Round(time.Millisecond),
+	)
+	if failed > 0 {
+		return fmt.Errorf("index-chat-users: %d archive(s) failed", failed)
+	}
 	return nil
 }

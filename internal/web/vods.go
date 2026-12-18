@@ -274,8 +274,11 @@ type vodPlayerConfig struct {
 	MaxH264Sec      int                 `json:"maxH264Sec"`
 	Chapters        []db.ArchiveChapter `json:"chapters"`
 	MutedSegments   []db.MutedSegment   `json:"mutedSegments"`
-	Links           []db.ArchiveLink    `json:"links"`
-	ActiveLinkID    string              `json:"activeLinkId"`
+	Links          []db.ArchiveLink    `json:"links"`
+	ActiveLinkID   string              `json:"activeLinkId"`
+	CurrentUserID  string              `json:"currentUserId,omitempty"`
+	MyChatCount    int                 `json:"myChatCount,omitempty"`
+	MyChatIndexed  bool                `json:"myChatIndexed,omitempty"`
 }
 
 type vodViewData struct {
@@ -301,6 +304,8 @@ type vodViewData struct {
 	ActiveHLSURL     string
 	ThumbsVTTURL     string
 	ChatManifestURL  string
+	MyChatCount      int
+	MyChatIndexed    bool
 	MaxCopySec       int
 	MaxH264Sec       int
 	PlayerConfig     vodPlayerConfig
@@ -556,13 +561,20 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		posterURL = "/media/archives/" + archive.ID.String() + "/thumbs/poster.webp"
 	}
 
+	user := s.currentUser(r)
+	myChatCount, myChatIndexed := s.lookupUserChatSummary(ctx, archive, user)
+	var currentUserID string
+	if user != nil {
+		currentUserID = user.TwitchID
+	}
+
 	view := vodViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
 			ColorScheme:  themeColorScheme(r),
 			ActiveNav:    "vods",
 			Live:         s.ingest.LiveState(),
-			User:         s.currentUser(r),
+			User:         user,
 		},
 		Archive:          archive,
 		PrevArchive:      prevArchive,
@@ -585,28 +597,33 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		ActiveHLSURL:     activeHLSURL,
 		ThumbsVTTURL:     thumbsVTTURL,
 		ChatManifestURL:  chatManifestURL,
+		MyChatCount:      myChatCount,
+		MyChatIndexed:    myChatIndexed,
 		MaxCopySec:       maxCopySec,
 		MaxH264Sec:       maxH264Sec,
 		PlayerConfig: vodPlayerConfig{
-			ArchiveID:       archive.ID.String(),
-			Title:           archive.Title,
-			PosterURL:       posterURL,
-			HLSURL:          activeHLSURL,
-			ThumbsVTTURL:    thumbsVTTURL,
-			ChatManifestURL: chatManifestURL,
-			ChatVersion:     chatVersion,
-			ChatBucketMS:    bucketMS,
-			ChatChunkCount:  archive.ChatChunkCount,
-			DurationMS:      archive.DurationMS,
-			IsLive:          archive.Status == db.StatusRecording,
-			ActiveCodec:     archive.ActiveCodec,
-			HasSegmentIndex: archive.SegmentIndexKey != "",
-			MaxCopySec:      maxCopySec,
-			MaxH264Sec:      maxH264Sec,
-			Chapters:        chapters,
-			MutedSegments:   muted,
+			ArchiveID:              archive.ID.String(),
+			Title:                  archive.Title,
+			PosterURL:              posterURL,
+			HLSURL:                 activeHLSURL,
+			ThumbsVTTURL:           thumbsVTTURL,
+			ChatManifestURL:        chatManifestURL,
+			ChatVersion:            chatVersion,
+			ChatBucketMS:           bucketMS,
+			ChatChunkCount:         archive.ChatChunkCount,
+			DurationMS:             archive.DurationMS,
+			IsLive:                 archive.Status == db.StatusRecording,
+			ActiveCodec:            archive.ActiveCodec,
+			HasSegmentIndex:        archive.SegmentIndexKey != "",
+			MaxCopySec:             maxCopySec,
+			MaxH264Sec:             maxH264Sec,
+			Chapters:               chapters,
+			MutedSegments:          muted,
 			Links:           archiveLinks,
 			ActiveLinkID:    activeLinkID,
+			CurrentUserID:   currentUserID,
+			MyChatCount:     myChatCount,
+			MyChatIndexed:   myChatIndexed,
 		},
 	}
 

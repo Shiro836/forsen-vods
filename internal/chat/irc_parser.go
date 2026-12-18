@@ -236,6 +236,7 @@ func IRCMessageToChatMessage(irc *IRCMessage, offsetMS int64) (Message, bool) {
 		return Message{
 			ID:           irc.Tags["id"],
 			OffsetMS:     offsetMS,
+			UserID:       strings.TrimSpace(irc.Tags["user-id"]),
 			User:         user,
 			Color:        irc.Tags["color"],
 			Badges:       ParseBadgesTag(irc.Tags["badges"]),
@@ -259,6 +260,7 @@ func IRCMessageToChatMessage(irc *IRCMessage, offsetMS int64) (Message, bool) {
 		return Message{
 			ID:           irc.Tags["id"],
 			OffsetMS:     offsetMS,
+			UserID:       strings.TrimSpace(irc.Tags["user-id"]),
 			User:         user,
 			Color:        irc.Tags["color"],
 			Badges:       ParseBadgesTag(irc.Tags["badges"]),

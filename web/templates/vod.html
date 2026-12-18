@@ -552,11 +552,15 @@
       {{end}}
     </div>
 
+    {{$hasChat := or (gt .Archive.ChatChunkCount 0) (eq .Archive.Status "recording")}}
     <nav class="watch-mobile-tabs" role="tablist" aria-label="Watch panels">
       <button type="button" class="watch-mobile-tab" role="tab" data-tab="chat" aria-selected="true">Chat</button>
       <button type="button" class="watch-mobile-tab" role="tab" data-tab="links" aria-selected="false">Links{{if gt (len .Links) 0}} <span class="tab-count tabular-nums">({{len .Links}})</span>{{end}}</button>
       <button type="button" class="watch-mobile-tab" role="tab" data-tab="chapters" aria-selected="false">Chapters{{if gt (len .Chapters) 0}} <span class="tab-count tabular-nums">({{len .Chapters}})</span>{{end}}</button>
       <button type="button" class="watch-mobile-tab" role="tab" data-tab="cut" aria-selected="false">Cut</button>
+      {{if $hasChat}}
+      <button type="button" class="watch-mobile-tab" role="tab" data-tab="mychat" aria-selected="false">My Chat <span id="mobile-tab-mychat-count" class="tab-count tabular-nums"{{if not (and .User .MyChatIndexed (gt .MyChatCount 0))}} hidden{{end}}>({{.MyChatCount}})</span></button>
+      {{end}}
       <button type="button" class="watch-mobile-tab" role="tab" data-tab="info" aria-selected="false">Info</button>
     </nav>
 
@@ -573,6 +577,9 @@
         {{if $hasViewers}}
         <input id="wtab-viewers" class="wtab-radio" type="radio" name="vod-workspace-tab">
         {{end}}
+        {{if $hasChat}}
+        <input id="wtab-mychat" class="wtab-radio" type="radio" name="vod-workspace-tab">
+        {{end}}
 
         <div class="wtab-bar" role="tablist" aria-label="VOD sections">
           <label for="wtab-links" class="wtab-label" role="tab" data-wtab="links">
@@ -584,6 +591,11 @@
           {{if $hasViewers}}
           <label for="wtab-viewers" class="wtab-label" role="tab" data-wtab="viewers">
             Viewers
+          </label>
+          {{end}}
+          {{if $hasChat}}
+          <label for="wtab-mychat" class="wtab-label" role="tab" data-wtab="mychat">
+            My Chat <span id="wtab-mychat-count" class="tab-count tabular-nums"{{if not (and .User .MyChatIndexed)}} hidden{{end}}>{{.MyChatCount}}</span>
           </label>
           {{end}}
         </div>
@@ -681,6 +693,49 @@
               </svg>
               <script id="vod-viewers-data" type="application/json">{{toJSON .ViewerSamples}}</script>
             </div>
+          </section>
+          {{end}}
+
+          {{if $hasChat}}
+          <section id="vod-mychat-panel" class="wtab-panel wtab-panel-mychat" aria-labelledby="mychat-heading">
+            {{if .User}}
+            <div class="panel-head-row">
+              <div>
+                <h2 id="mychat-heading" class="panel-title">Your Chat Messages</h2>
+                <p id="mychat-status" class="panel-copy">
+                  {{- if and .MyChatIndexed (eq .MyChatCount 0) (ne .Archive.Status "recording") -}}
+                    No messages from your account in this VOD.
+                  {{- else -}}
+                    Click any timestamp to jump to that moment in the VOD.
+                  {{- end -}}
+                </p>
+              </div>
+              <div class="mychat-toolbar">
+                <input id="mychat-filter"
+                       class="input mychat-filter"
+                       type="search"
+                       placeholder="Filter your messages..."
+                       aria-label="Filter your chat messages"
+                       hidden>
+              </div>
+            </div>
+            <div id="mychat-loading" class="mychat-loading" hidden role="status" aria-live="polite">
+              <span class="spinner" aria-hidden="true"></span> Loading your messages&hellip;
+            </div>
+            <div id="vod-mychat-list" class="mychat-list" role="list" aria-label="Your chat messages"></div>
+            <div id="mychat-more-wrap" class="mychat-more-wrap" hidden>
+              <button id="btn-mychat-more" type="button" class="btn btn-sm">Show more</button>
+              <span id="mychat-more-meta" class="text-muted tabular-nums"></span>
+            </div>
+            {{else}}
+            <div class="panel-head-row">
+              <div>
+                <h2 id="mychat-heading" class="panel-title">Your Chat Messages</h2>
+                <p class="panel-copy">Sign in with Twitch to highlight your messages in chat and view every message you sent in this stream.</p>
+              </div>
+              <a class="btn btn-sm" href="/login?next={{urlQuery (printf "/vod/%s" .Archive.ID)}}">Login with Twitch</a>
+            </div>
+            {{end}}
           </section>
           {{end}}
         </div>

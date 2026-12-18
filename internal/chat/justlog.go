@@ -126,7 +126,9 @@ func (v *VODImporter) ImportFromJustLog(
 	// 3. Mirror any native Twitch emotes observed in logs.
 	mirrorTwitchEmotesMap(ctx, v.mirror, seenTwitchEmotes, manifest, v.logger)
 
-	// 4. Write all 5-minute gzipped chunks to MinIO (including empty gap chunks for O(1) seek).
+	// 4. Write all 5-minute gzipped chunks to MinIO (including empty gap chunks for O(1) seek)
+	// and collect per-user messages for O(1) user lookup.
+	userMsgs := make(map[string][]Message)
 	if maxChunkIdx >= 0 {
 		chunkCount = maxChunkIdx + 1
 		for idx := 0; idx < chunkCount; idx++ {
@@ -138,6 +140,11 @@ func (v *VODImporter) ImportFromJustLog(
 			}
 			if msgs == nil {
 				msgs = []Message{}
+			}
+			for _, m := range msgs {
+				if uid := NormalizeUserID(m.UserID); uid != "" {
+					userMsgs[uid] = append(userMsgs[uid], m)
+				}
 			}
 			chunk := Chunk{
 				ChunkIndex: idx,
@@ -155,6 +162,12 @@ func (v *VODImporter) ImportFromJustLog(
 					return "", 0, fmt.Errorf("chat: upload justlog chunk %s: %w", key, putErr)
 				}
 			}
+		}
+	}
+
+	if v.store != nil {
+		if _, _, idxErr := UploadUserIndexFromMap(ctx, v.store, archiveID, userMsgs); idxErr != nil {
+			return "", 0, fmt.Errorf("chat: upload justlog user index: %w", idxErr)
 		}
 	}
 

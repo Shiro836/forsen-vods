@@ -244,6 +244,11 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		}
 	}
 
+	// 4b. Upload packed per-user chat index so user message lookups stay O(1) after stitching.
+	if _, _, err := UploadUserIndexFromMessages(ctx, cfg.Store, cfg.ArchiveID, merged); err != nil {
+		return MergeChatResult{}, fmt.Errorf("chat: upload merged user index: %w", err)
+	}
+
 	// 5. Load/update manifest.json and mirror any newly observed emotes.
 	manifestKey := ManifestKey(cfg.ArchiveID)
 	manifest, manifestExisted, err := loadExistingManifest(ctx, cfg.Store, manifestKey, bucketMS)

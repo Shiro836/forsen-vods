@@ -273,6 +273,7 @@ function initChat(core) {
   syncOffsetUI();
 
   const twitchEmoteById = new Map();
+  const currentUserId = core.normalizeUserId(cfg.currentUserId);
   const timeline = core.createChatTimeline({
     bucketMs,
     isLive,
@@ -284,6 +285,224 @@ function initChat(core) {
     twitchEmoteById,
     listEl,
     viewport,
+    currentUserId,
+  });
+
+  // --- "My Chat" workspace tab (lazy-loaded by Twitch user-id, zero cost until opened) ---
+  const myChatRadio = document.getElementById('wtab-mychat');
+  const myChatListEl = document.getElementById('vod-mychat-list');
+  const myChatStatusEl = document.getElementById('mychat-status');
+  const myChatLoadingEl = document.getElementById('mychat-loading');
+  const myChatFilterEl = document.getElementById('mychat-filter');
+  const myChatMoreWrap = document.getElementById('mychat-more-wrap');
+  const myChatMoreBtn = document.getElementById('btn-mychat-more');
+  const myChatMoreMeta = document.getElementById('mychat-more-meta');
+  const myChatTabCountEl = document.getElementById('wtab-mychat-count');
+  const myChatMobileCountEl = document.getElementById('mobile-tab-mychat-count');
+
+  const MYCHAT_PAGE_SIZE = 100;
+  let myChatLoaded = false;
+  let myChatLoading = false;
+  let myChatMessages = [];
+  const myChatKeys = new Set();
+  let myChatFiltered = [];
+  let myChatRenderedCount = 0;
+
+  function syncMyChatBadges(count) {
+    if (myChatTabCountEl) {
+      myChatTabCountEl.textContent = String(count);
+      myChatTabCountEl.hidden = false;
+    }
+    if (myChatMobileCountEl) {
+      myChatMobileCountEl.textContent = `(${count})`;
+      myChatMobileCountEl.hidden = count <= 0;
+    }
+  }
+
+  function updateMyChatMoreUI() {
+    if (!myChatMoreWrap) return;
+    const remaining = myChatFiltered.length - myChatRenderedCount;
+    myChatMoreWrap.hidden = remaining <= 0;
+    if (remaining > 0 && myChatMoreMeta) {
+      myChatMoreMeta.textContent = `Showing ${myChatRenderedCount} of ${myChatFiltered.length}`;
+    }
+  }
+
+  function appendMyChatSlice(limit) {
+    if (!myChatListEl) return;
+    const end = Math.min(myChatFiltered.length, myChatRenderedCount + limit);
+    if (end <= myChatRenderedCount) {
+      updateMyChatMoreUI();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (let i = myChatRenderedCount; i < end; i += 1) {
+      const node = renderer.renderMessageNode(myChatFiltered[i], {
+        highlightOwn: false,
+        extraClass: 'mychat-row',
+      });
+      node.setAttribute('role', 'listitem');
+      frag.appendChild(node);
+    }
+    myChatListEl.appendChild(frag);
+    myChatRenderedCount = end;
+    updateMyChatMoreUI();
+  }
+
+  function renderMyChatList(preserveVisibleCount = false) {
+    if (!myChatListEl) return;
+    const query = myChatFilterEl ? myChatFilterEl.value : '';
+    myChatFiltered = core.filterChatMessages(myChatMessages, query);
+    const targetCount = preserveVisibleCount
+      ? Math.max(MYCHAT_PAGE_SIZE, myChatRenderedCount)
+      : MYCHAT_PAGE_SIZE;
+
+    myChatListEl.textContent = '';
+    myChatRenderedCount = 0;
+
+    if (myChatFilterEl) {
+      myChatFilterEl.hidden = myChatMessages.length <= 6;
+    }
+
+    if (myChatMessages.length === 0) {
+      if (myChatStatusEl) {
+        myChatStatusEl.textContent = isLive
+          ? 'None of your messages recorded in this live stream yet.'
+          : 'No messages from your account in this VOD.';
+      }
+      updateMyChatMoreUI();
+      return;
+    }
+
+    if (myChatFiltered.length === 0) {
+      if (myChatStatusEl) {
+        myChatStatusEl.textContent = `No messages matching "${query.trim()}".`;
+      }
+      updateMyChatMoreUI();
+      return;
+    }
+
+    if (myChatStatusEl) {
+      myChatStatusEl.textContent =
+        myChatFiltered.length === myChatMessages.length
+          ? `${myChatMessages.length} message${myChatMessages.length === 1 ? '' : 's'} · Click any timestamp to jump there.`
+          : `${myChatFiltered.length} of ${myChatMessages.length} messages match.`;
+    }
+    appendMyChatSlice(targetCount);
+  }
+
+  async function ensureMyChatLoaded() {
+    if (!currentUserId || !myChatListEl || myChatLoaded || myChatLoading) return;
+    if (!isLive && cfg.myChatIndexed && Number(cfg.myChatCount || 0) === 0) {
+      myChatLoaded = true;
+      renderMyChatList(false);
+      return;
+    }
+
+    myChatLoading = true;
+    if (myChatLoadingEl) myChatLoadingEl.hidden = false;
+    try {
+      let url = `/vod/${encodeURIComponent(cfg.archiveId)}/chat/mine`;
+      if (!isLive && cfg.chatVersion) {
+        url += `?v=${encodeURIComponent(String(cfg.chatVersion))}`;
+      }
+      const res = await fetch(url, {
+        cache: isLive ? 'no-store' : 'default',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        if (myChatStatusEl) {
+          myChatStatusEl.textContent =
+            res.status === 404
+              ? 'Chat history index is not ready for this VOD yet.'
+              : 'Could not load your chat messages right now.';
+        }
+        return;
+      }
+      const data = await res.json();
+      const incoming = Array.isArray(data) ? data : [];
+      for (const m of incoming) {
+        const key = core.messageKey(m);
+        if (!key || myChatKeys.has(key)) continue;
+        myChatKeys.add(key);
+        myChatMessages.push(m);
+      }
+      myChatMessages.sort((a, b) => core.messageOffsetMs(a) - core.messageOffsetMs(b));
+      myChatLoaded = true;
+      syncMyChatBadges(myChatMessages.length);
+      renderMyChatList(false);
+    } catch {
+      if (myChatStatusEl) {
+        myChatStatusEl.textContent = 'Could not load your chat messages right now.';
+      }
+    } finally {
+      myChatLoading = false;
+      if (myChatLoadingEl) myChatLoadingEl.hidden = true;
+    }
+  }
+
+  function ingestLiveOwnMessages(messages) {
+    if (!currentUserId || !Array.isArray(messages) || messages.length === 0) return;
+    let added = 0;
+    const newlyAdded = [];
+    for (const m of messages) {
+      if (!core.isOwnMessage(m, currentUserId)) continue;
+      const key = core.messageKey(m);
+      if (!key || myChatKeys.has(key)) continue;
+      myChatKeys.add(key);
+      myChatMessages.push(m);
+      newlyAdded.push(m);
+      added += 1;
+    }
+    if (added === 0) return;
+
+    if (myChatLoaded) {
+      syncMyChatBadges(myChatMessages.length);
+      const q = myChatFilterEl ? myChatFilterEl.value.trim() : '';
+      if (q) {
+        renderMyChatList(true);
+      } else if (myChatListEl) {
+        const atEnd = myChatRenderedCount >= myChatFiltered.length;
+        myChatFiltered = myChatMessages;
+        if (myChatFilterEl) myChatFilterEl.hidden = myChatMessages.length <= 6;
+        if (myChatStatusEl) {
+          myChatStatusEl.textContent = `${myChatMessages.length} message${myChatMessages.length === 1 ? '' : 's'} · Click any timestamp to jump there.`;
+        }
+        if (atEnd) {
+          appendMyChatSlice(newlyAdded.length);
+        } else {
+          updateMyChatMoreUI();
+        }
+      }
+    } else {
+      const currentShown = Number(myChatTabCountEl?.textContent || cfg.myChatCount || 0);
+      syncMyChatBadges((Number.isFinite(currentShown) ? currentShown : 0) + added);
+    }
+  }
+
+  myChatRadio?.addEventListener('change', () => {
+    if (myChatRadio.checked) ensureMyChatLoaded();
+  });
+  document.querySelector('.watch-mobile-tab[data-tab="mychat"]')?.addEventListener('click', () => {
+    ensureMyChatLoaded();
+  });
+  myChatMoreBtn?.addEventListener('click', () => {
+    appendMyChatSlice(MYCHAT_PAGE_SIZE);
+  });
+  myChatFilterEl?.addEventListener('input', () => {
+    renderMyChatList(false);
+  });
+  myChatListEl?.addEventListener('click', (evt) => {
+    if (evt.target instanceof Element && evt.target.closest('a')) return;
+    const sel = window.getSelection?.();
+    if (sel && sel.type === 'Range' && sel.toString().length > 0) return;
+    const row = evt.target instanceof Element ? evt.target.closest('.mychat-row') : null;
+    const btn = row ? row.querySelector('.chat-ts') : null;
+    if (!btn) return;
+    const seekMs = Number(btn.dataset.seekMs);
+    if (Number.isFinite(seekMs)) {
+      window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: seekMs } }));
+    }
   });
 
   const inFlight = new Map();
@@ -362,6 +581,9 @@ function initChat(core) {
       if (!res.ok) return;
       const data = await res.json();
       indexManifest(data);
+      if (myChatLoaded && myChatMessages.length > 0) {
+        renderMyChatList(true);
+      }
       scheduleRender();
     } catch {
       // Manifest may not exist yet for a newly started stream.
@@ -560,6 +782,7 @@ function initChat(core) {
 
       if (Array.isArray(payload.messages) && payload.messages.length > 0) {
         timeline.ingestLiveMessages(payload.messages);
+        ingestLiveOwnMessages(payload.messages);
         syncPlayheadFromVideo();
         scheduleRender();
       }

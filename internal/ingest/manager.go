@@ -190,6 +190,36 @@ func (m *Manager) LiveSnapshot() LiveSnapshot {
 	return snap
 }
 
+// LiveUserMessageCount returns the live in-memory chat message count for twitchUserID
+// if archiveID matches the currently active recording session.
+func (m *Manager) LiveUserMessageCount(archiveID uuid.UUID, twitchUserID string) (int, bool) {
+	if archiveID == uuid.Nil {
+		return 0, false
+	}
+	m.activeMu.Lock()
+	sess := m.active
+	m.activeMu.Unlock()
+	if sess == nil || sess.archiveID != archiveID || sess.chatRec == nil {
+		return 0, false
+	}
+	return sess.chatRec.UserMessageCount(twitchUserID), true
+}
+
+// LiveUserMessages returns all live in-memory chat messages authored by twitchUserID
+// if archiveID matches the currently active recording session.
+func (m *Manager) LiveUserMessages(archiveID uuid.UUID, twitchUserID string) ([]chat.Message, bool) {
+	if archiveID == uuid.Nil {
+		return nil, false
+	}
+	m.activeMu.Lock()
+	sess := m.active
+	m.activeMu.Unlock()
+	if sess == nil || sess.archiveID != archiveID || sess.chatRec == nil {
+		return nil, false
+	}
+	return sess.chatRec.UserMessages(twitchUserID), true
+}
+
 func (m *Manager) resolveBroadcasterID(ctx context.Context) (string, error) {
 	m.broadcasterMu.Lock()
 	cached := m.broadcasterID

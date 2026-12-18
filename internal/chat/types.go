@@ -158,6 +158,7 @@ func (p *TwitchEmotePos) UnmarshalJSON(data []byte) error {
 type Message struct {
 	ID           string           `json:"id"`
 	OffsetMS     int64            `json:"t"`
+	UserID       string           `json:"uid,omitempty"`
 	User         string           `json:"u"`
 	Color        string           `json:"c,omitempty"`
 	Badges       []string         `json:"b,omitempty"`

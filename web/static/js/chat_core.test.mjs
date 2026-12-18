@@ -13,10 +13,13 @@ import {
   computeAdjustedScrollTop,
   computeScrollTrimPlan,
   createChatTimeline,
+  filterChatMessages,
   formatChatTime,
+  isOwnMessage,
   mergeManifestEmotes,
   mergeSortedMessages,
   messageKey,
+  normalizeUserId,
   resolveManifestUrl,
   safeUserColor,
   splitTextWithLinks,
@@ -115,6 +118,35 @@ describe('chat_core helpers', () => {
     assert.equal(formatChatTime(0), '0:00');
     assert.equal(formatChatTime(65000), '1:05');
     assert.equal(formatChatTime(3661000), '1:01:01');
+  });
+
+  it('matches own chat messages strictly by immutable Twitch user-id, never by username string', () => {
+    assert.equal(normalizeUserId(' 42 '), '42');
+    assert.equal(normalizeUserId(42), '42');
+    assert.equal(normalizeUserId(''), '');
+
+    assert.equal(isOwnMessage({ uid: '42', u: 'OldName', m: 'hi' }, '42'), true);
+    assert.equal(isOwnMessage({ user_id: '42', u: 'OldName', m: 'hi' }, ' 42 '), true);
+    assert.equal(isOwnMessage({ uid: '99', u: 'Shiro836', m: 'hi' }, '42'), false);
+    assert.equal(isOwnMessage({ u: 'Shiro836', m: 'no uid' }, '42'), false);
+    assert.equal(isOwnMessage({ uid: '42', u: 'Shiro836', m: 'hi' }, ''), false);
+  });
+
+  it('filters chat messages by text and system message case-insensitively', () => {
+    const msgs = [
+      { id: '1', t: 1000, uid: '42', u: 'Shiro836', m: 'forsenE PogChamp' },
+      { id: '2', t: 2000, uid: '42', u: 'Shiro836', m: 'hello chat' },
+      { id: '3', t: 3000, uid: '42', u: 'Shiro836', m: '', sys: 'Shiro836 subscribed at Tier 1' },
+    ];
+    assert.equal(filterChatMessages(msgs, '').length, 3);
+    assert.deepEqual(
+      filterChatMessages(msgs, 'forsene').map((x) => x.id),
+      ['1'],
+    );
+    assert.deepEqual(
+      filterChatMessages(msgs, 'tier 1').map((x) => x.id),
+      ['3'],
+    );
   });
 });
 

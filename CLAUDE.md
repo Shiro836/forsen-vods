@@ -23,6 +23,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `backfill-link-views [--all]` — fetch and store YouTube view counts for existing archive links via YouTube Data API v3
   - `backfill-channel-avatars [--all]` — fetch and mirror YouTube channel avatars to MinIO (`assets/yt/ch/<id>.jpg`)
   - `import-chat --archive-id <uuid>` — import JustLog chat + mirror 7TV/BTTV/FFZ/Twitch emotes for an existing archive
+  - `index-chat-users [--archive-id <uuid>] [--force] [--backfill-uids]` — build packed Twitch `user-id` chat indexes (`users.idx.gz` + `users.dat`) and optionally backfill `uid` tags from JustLog
   - `transcode --archive-id <uuid>` — run WebP hover sprites + 1080p60 AV1 CMAF transcode
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`
   - `reap` — one-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources

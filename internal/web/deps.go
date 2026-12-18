@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
@@ -34,6 +35,8 @@ type LiveState struct {
 // IngestController decouples internal/web from internal/ingest.
 type IngestController interface {
 	LiveState() LiveState
+	LiveUserMessageCount(archiveID uuid.UUID, twitchUserID string) (int, bool)
+	LiveUserMessages(archiveID uuid.UUID, twitchUserID string) ([]chat.Message, bool)
 }
 
 // TranscodeController decouples internal/web from internal/transcode.
@@ -125,6 +128,8 @@ type ObjectStore interface {
 	EnsureBucket(ctx context.Context) error
 	PresignGetURI(ctx context.Context, key string, ttl time.Duration, downloadFilename string) (string, error)
 	GetStream(ctx context.Context, key string) (io.ReadCloser, storage.ObjectInfo, error)
+	GetStreamRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, storage.ObjectInfo, error)
+	GetBytes(ctx context.Context, key string) ([]byte, error)
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
 	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
 	DeleteObject(ctx context.Context, key string) error
@@ -180,6 +185,14 @@ type noopIngestController struct{}
 
 func (noopIngestController) LiveState() LiveState {
 	return LiveState{State: "idle"}
+}
+
+func (noopIngestController) LiveUserMessageCount(uuid.UUID, string) (int, bool) {
+	return 0, false
+}
+
+func (noopIngestController) LiveUserMessages(uuid.UUID, string) ([]chat.Message, bool) {
+	return nil, false
 }
 
 type noopTranscodeController struct{}

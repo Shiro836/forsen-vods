@@ -7,7 +7,9 @@ export function createChatRenderer({
   twitchEmoteById,
   listEl,
   viewport,
+  currentUserId = '',
 }) {
+  const ownUserId = core.normalizeUserId(currentUserId);
   function isLightTheme() {
     const meta = document.querySelector('meta[name="color-scheme"]');
     const content = meta ? meta.content : 'light dark';
@@ -103,10 +105,16 @@ export function createChatRenderer({
     }
   }
 
-  function renderMessageNode(msg) {
+  function renderMessageNode(msg, opts = {}) {
     const manifest = getManifest();
     const row = document.createElement('div');
-    row.className = msg.sys ? 'chat-msg is-system' : 'chat-msg';
+    let cls = 'chat-msg';
+    if (msg.sys) cls += ' is-system';
+    if (opts.highlightOwn !== false && ownUserId && core.isOwnMessage(msg, ownUserId)) {
+      cls += ' is-own';
+    }
+    if (opts.extraClass) cls += ` ${opts.extraClass}`;
+    row.className = cls;
 
     if (msg.sys) {
       const sysEl = document.createElement('span');
@@ -262,6 +270,7 @@ export function createChatRenderer({
 
   return {
     appendMessages,
+    renderMessageNode,
     trimToNormalCapAndPin,
   };
 }

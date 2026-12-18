@@ -740,6 +740,42 @@ func (f *fakeStore) GetStream(_ context.Context, key string) (io.ReadCloser, sto
 		}, nil
 }
 
+func (f *fakeStore) GetStreamRange(_ context.Context, key string, start, end int64) (io.ReadCloser, storage.ObjectInfo, error) {
+	f.mu.Lock()
+	data, ok := f.objects[key]
+	if ok {
+		f.getStreamCalls = append(f.getStreamCalls, fmt.Sprintf("%s[%d-%d]", key, start, end))
+	}
+	f.mu.Unlock()
+	if !ok {
+		return nil, storage.ObjectInfo{}, storage.ErrNotFound
+	}
+	if start < 0 || end < start || end >= int64(len(data)) {
+		return nil, storage.ObjectInfo{}, fmt.Errorf("invalid range [%d, %d] for len %d", start, end, len(data))
+	}
+	slice := data[start : end+1]
+	return io.NopCloser(bytes.NewReader(slice)), storage.ObjectInfo{
+		Key:         key,
+		Size:        int64(len(slice)),
+		ContentType: "application/octet-stream",
+	}, nil
+}
+
+func (f *fakeStore) GetBytes(_ context.Context, key string) ([]byte, error) {
+	f.mu.Lock()
+	data, ok := f.objects[key]
+	if ok {
+		f.getStreamCalls = append(f.getStreamCalls, key)
+	}
+	f.mu.Unlock()
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	return cp, nil
+}
+
 func (f *fakeStore) Head(_ context.Context, key string) (storage.ObjectInfo, error) {
 	f.mu.Lock()
 	data, ok := f.objects[key]
@@ -835,10 +871,26 @@ func (f *fakeCutter) DownloadFilename(archive *db.Archive, clip *db.Clip) string
 }
 
 type fakeIngest struct {
-	state LiveState
+	state           LiveState
+	liveArchiveID   uuid.UUID
+	liveUserMsgs    map[string][]chat.Message
 }
 
 func (f *fakeIngest) LiveState() LiveState { return f.state }
+
+func (f *fakeIngest) LiveUserMessageCount(archiveID uuid.UUID, twitchUserID string) (int, bool) {
+	if f.liveArchiveID == uuid.Nil || f.liveArchiveID != archiveID {
+		return 0, false
+	}
+	return len(f.liveUserMsgs[chat.NormalizeUserID(twitchUserID)]), true
+}
+
+func (f *fakeIngest) LiveUserMessages(archiveID uuid.UUID, twitchUserID string) ([]chat.Message, bool) {
+	if f.liveArchiveID == uuid.Nil || f.liveArchiveID != archiveID {
+		return nil, false
+	}
+	return chat.MergeSortedUserMessages(f.liveUserMsgs[chat.NormalizeUserID(twitchUserID)]), true
+}
 
 type fakeTranscode struct {
 	running int

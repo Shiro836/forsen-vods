@@ -145,6 +145,33 @@ export function messageOffsetMs(msg) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+export function normalizeUserId(id) {
+  if (typeof id === 'string') return id.trim();
+  if (typeof id === 'number' && Number.isFinite(id)) return String(id);
+  return '';
+}
+
+// Strict immutable Twitch user-id match (never matches username strings).
+export function isOwnMessage(msg, currentUserId) {
+  const target = normalizeUserId(currentUserId);
+  if (!target || !msg || typeof msg !== 'object') return false;
+  const msgUid = normalizeUserId(msg.uid !== undefined ? msg.uid : msg.user_id);
+  return msgUid !== '' && msgUid === target;
+}
+
+export function filterChatMessages(messages, query) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!q) return messages;
+  return messages.filter((msg) => {
+    if (!msg || typeof msg !== 'object') return false;
+    const text = typeof msg.m === 'string' ? msg.m.toLowerCase() : '';
+    if (text.includes(q)) return true;
+    const sys = typeof msg.sys === 'string' ? msg.sys.toLowerCase() : '';
+    return sys.includes(q);
+  });
+}
+
 export function messageKey(msg) {
   if (!msg || typeof msg !== 'object') return '';
   if (typeof msg.id === 'string') {
@@ -613,6 +640,9 @@ export const VodChatCore = Object.freeze({
   formatChatTime,
   safeUserColor,
   messageOffsetMs,
+  normalizeUserId,
+  isOwnMessage,
+  filterChatMessages,
   messageKey,
   upperBound,
   lowerBound,

@@ -84,6 +84,7 @@ func ConvertVODComment(c twitch.VODComment) (Message, []twitchEmoteRef) {
 	return Message{
 		ID:           id,
 		OffsetMS:     offsetMS,
+		UserID:       strings.TrimSpace(c.CommenterID),
 		User:         user,
 		Color:        c.UserColor,
 		Badges:       badges,

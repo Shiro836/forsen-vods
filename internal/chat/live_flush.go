@@ -79,6 +79,9 @@ func (r *LiveRecorder) recordMessage(ctx context.Context, msg Message) {
 
 	r.activeMessages = append(r.activeMessages, msg)
 	r.activeDirty = true
+	if uid := NormalizeUserID(msg.UserID); uid != "" {
+		r.userMsgs[uid] = append(r.userMsgs[uid], msg)
+	}
 
 	// Collect any unseen native Twitch emotes to mirror asynchronously.
 	var toMirror []twitchEmoteRef
@@ -344,6 +347,7 @@ func (r *LiveRecorder) sealFinal(ctx context.Context) error {
 		hasFinalChunk bool
 		finalChunk    Chunk
 		chunkCount    int
+		userMsgsSnap  map[string][]Message
 	)
 
 	r.mu.Lock()
@@ -366,11 +370,25 @@ func (r *LiveRecorder) sealFinal(ctx context.Context) error {
 		}
 	}
 	chunkCount = r.chunkCount
+	if len(r.userMsgs) > 0 {
+		userMsgsSnap = make(map[string][]Message, len(r.userMsgs))
+		for k, v := range r.userMsgs {
+			cp := make([]Message, len(v))
+			copy(cp, v)
+			userMsgsSnap[k] = cp
+		}
+	}
 	r.mu.Unlock()
 
 	if hasFinalChunk {
 		if err := r.uploadChunk(ctx, finalChunk); err != nil {
 			return fmt.Errorf("chat: seal final chunk %d: %w", finalChunk.ChunkIndex, err)
+		}
+	}
+
+	if r.store != nil && (len(userMsgsSnap) > 0 || chunkCount > 0) {
+		if _, _, err := UploadUserIndexFromMap(ctx, r.store, r.archiveID, userMsgsSnap); err != nil {
+			return fmt.Errorf("chat: seal final user index: %w", err)
 		}
 	}
 

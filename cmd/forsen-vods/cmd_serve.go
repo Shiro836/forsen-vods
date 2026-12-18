@@ -87,6 +87,14 @@ func (a *ingestWebAdapter) LiveState() web.LiveState {
 	}
 }
 
+func (a *ingestWebAdapter) LiveUserMessageCount(archiveID uuid.UUID, twitchUserID string) (int, bool) {
+	return a.mgr.LiveUserMessageCount(archiveID, twitchUserID)
+}
+
+func (a *ingestWebAdapter) LiveUserMessages(archiveID uuid.UUID, twitchUserID string) ([]chat.Message, bool) {
+	return a.mgr.LiveUserMessages(archiveID, twitchUserID)
+}
+
 func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
 	if a.isClosed() {
 		return nil, errors.New("daemon is shutting down")

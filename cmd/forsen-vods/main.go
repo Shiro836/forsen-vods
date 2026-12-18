@@ -39,6 +39,8 @@ func run(args []string) int {
 		return exitOnErr(runExtractLinks(args[1:]))
 	case "import-chat":
 		return exitOnErr(runImportChat(args[1:]))
+	case "index-chat-users":
+		return exitOnErr(runIndexChatUsers(args[1:]))
 	case "transcode":
 		return exitOnErr(runTranscode(args[1:]))
 	case "backfill-posters":
@@ -88,6 +90,7 @@ Commands:
   stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
   extract-links    Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
   import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
+  index-chat-users Build packed per-user chat indexes (users.idx.gz + users.dat) for existing archives
   transcode        Manually run sprite generation and AV1 transcode for one archive
   backfill-posters    Generate missing 640x360 poster.webp thumbnails for existing archives
   backfill-link-views      Fetch and store YouTube view counts for archive links (--all to refresh)

@@ -120,6 +120,7 @@ type LiveRecorder struct {
 	manifestDirty      bool
 	manifestUploaded   bool
 	queuedTwitchEmotes map[string]struct{}
+	userMsgs           map[string][]Message
 
 	livePublishMu   sync.Mutex
 	liveMu          sync.Mutex
@@ -201,6 +202,7 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 		sealedUpTo:         -1,
 		manifest:           NewManifest(bucketMS),
 		queuedTwitchEmotes: make(map[string]struct{}),
+		userMsgs:           make(map[string][]Message),
 		liveNotifyCh:       make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
@@ -247,6 +249,37 @@ func (r *LiveRecorder) ChunkCount() int {
 	return r.chunkCount
 }
 
+// UserMessageCount returns the total number of live-recorded messages authored by
+// the given Twitch user ID.
+func (r *LiveRecorder) UserMessageCount(userID string) int {
+	uid := NormalizeUserID(userID)
+	if uid == "" {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.userMsgs[uid])
+}
+
+// UserMessages returns a chronological copy of all live-recorded messages authored by
+// the given Twitch user ID.
+func (r *LiveRecorder) UserMessages(userID string) []Message {
+	uid := NormalizeUserID(userID)
+	if uid == "" {
+		return []Message{}
+	}
+	r.mu.Lock()
+	msgs := r.userMsgs[uid]
+	if len(msgs) == 0 {
+		r.mu.Unlock()
+		return []Message{}
+	}
+	cp := make([]Message, len(msgs))
+	copy(cp, msgs)
+	r.mu.Unlock()
+	return MergeSortedUserMessages(cp)
+}
+
 // Run starts the live chat recorder and blocks until ctx is cancelled or Stop is called.
 // Before returning, it seals any active chunk, uploads the final manifest.json, and updates PostgreSQL.
 func (r *LiveRecorder) Run(ctx context.Context) error {
@@ -272,7 +305,7 @@ func (r *LiveRecorder) Run(ctx context.Context) error {
 
 	// Restore any previously recorded manifest and active chunk state before
 	// refreshing emotes or joining IRC so restarts never clobber prior chunks.
-	r.resumeExistingState(runCtx)
+	resumePriorChunks := r.resumeExistingState(runCtx)
 
 	// Initial emote & badge snapshot so live DVR viewers have manifest.json immediately.
 	r.refreshEmotes(runCtx, true)
@@ -291,6 +324,13 @@ func (r *LiveRecorder) Run(ctx context.Context) error {
 
 	// Start periodic tail flush, emote refresh, and real-time SSE micro-batch loops.
 	var bgWG sync.WaitGroup
+	if resumePriorChunks > 0 && r.store != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			r.backfillResumedUserMsgs(runCtx, resumePriorChunks)
+		}()
+	}
 	bgWG.Add(3)
 	go func() {
 		defer bgWG.Done()
@@ -364,9 +404,9 @@ func (r *LiveRecorder) finalizeOnce(ctx context.Context) error {
 	return err
 }
 
-func (r *LiveRecorder) resumeExistingState(ctx context.Context) {
+func (r *LiveRecorder) resumeExistingState(ctx context.Context) int {
 	if r.store == nil {
-		return
+		return 0
 	}
 
 	var (
@@ -471,6 +511,11 @@ func (r *LiveRecorder) resumeExistingState(ctx context.Context) {
 		r.sealedUpTo = resumeChunkIdx - 1
 		r.activeChunkIdx = resumeChunkIdx
 		r.activeMessages = restoredMsgs
+		for _, m := range restoredMsgs {
+			if uid := NormalizeUserID(m.UserID); uid != "" {
+				r.userMsgs[uid] = append(r.userMsgs[uid], m)
+			}
+		}
 		r.activeDirty = false
 		if resumeChunkIdx+1 > r.chunkCount {
 			r.chunkCount = resumeChunkIdx + 1
@@ -496,7 +541,7 @@ func (r *LiveRecorder) resumeExistingState(ctx context.Context) {
 		restoredManifestCount = r.chunkCount
 		r.mu.Unlock()
 	} else {
-		return
+		return 0
 	}
 
 	r.logger.Info("chat: resumed live recording state from storage",
@@ -505,6 +550,97 @@ func (r *LiveRecorder) resumeExistingState(ctx context.Context) {
 		"chunk_count", restoredManifestCount,
 		"restored_active_messages", restoredActiveMsgs,
 		"restored_emotes", restoredEmotes,
+	)
+	return resumeChunkIdx
+}
+
+func (r *LiveRecorder) backfillResumedUserMsgs(ctx context.Context, priorChunkCount int) {
+	if priorChunkCount <= 0 || r.store == nil {
+		return
+	}
+
+	chunkMsgs := make([][]Message, priorChunkCount)
+	workers := 4
+	if priorChunkCount < workers {
+		workers = priorChunkCount
+	}
+	jobs := make(chan int, priorChunkCount)
+	for i := 0; i < priorChunkCount; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				key := ChunkKey(r.archiveID, idx)
+				raw, err := r.store.GetBytes(ctx, key)
+				if err != nil {
+					if !storage.IsNotFound(err) && ctx.Err() == nil {
+						r.logger.Warn("chat: load prior chunk for live user index failed",
+							"archive_id", r.archiveID,
+							"chunk_index", idx,
+							"err", err,
+						)
+					}
+					continue
+				}
+				decoded, decErr := DecodeChunkGzip(raw)
+				if decErr != nil {
+					r.logger.Warn("chat: decode prior chunk for live user index failed",
+						"archive_id", r.archiveID,
+						"chunk_index", idx,
+						"err", decErr,
+					)
+					continue
+				}
+				chunkMsgs[idx] = decoded.Messages
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	priorByUser := make(map[string][]Message)
+	totalRestored := 0
+	for _, msgs := range chunkMsgs {
+		for _, m := range msgs {
+			uid := NormalizeUserID(m.UserID)
+			if uid == "" {
+				continue
+			}
+			priorByUser[uid] = append(priorByUser[uid], m)
+			totalRestored++
+		}
+	}
+	if totalRestored == 0 {
+		return
+	}
+
+	r.mu.Lock()
+	for userKey, prior := range priorByUser {
+		if existing := r.userMsgs[userKey]; len(existing) > 0 {
+			r.userMsgs[userKey] = MergeSortedUserMessages(prior, existing)
+		} else {
+			r.userMsgs[userKey] = prior
+		}
+	}
+	r.mu.Unlock()
+
+	r.logger.Info("chat: backfilled resumed live user message index",
+		"archive_id", r.archiveID,
+		"prior_chunks", priorChunkCount,
+		"users", len(priorByUser),
+		"messages", totalRestored,
 	)
 }
 

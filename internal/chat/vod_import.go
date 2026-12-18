@@ -112,6 +112,7 @@ func (v *VODImporter) ImportVODChat(
 
 	// 2. Paginate GQL VOD comments and group into 5-minute buckets.
 	chunks := make(map[int][]Message)
+	userMsgs := make(map[string][]Message)
 	seenTwitchEmotes := make(map[string]string) // emoteID -> emote text token
 	flushedUpTo := -1
 	maxChunkIdx := -1
@@ -141,6 +142,9 @@ func (v *VODImporter) ImportVODChat(
 				idx = flushedUpTo + 1
 			}
 			chunks[idx] = append(chunks[idx], msg)
+			if uid := NormalizeUserID(msg.UserID); uid != "" {
+				userMsgs[uid] = append(userMsgs[uid], msg)
+			}
 			if idx > maxChunkIdx {
 				maxChunkIdx = idx
 			}
@@ -203,6 +207,12 @@ func (v *VODImporter) ImportVODChat(
 				return "", 0, err
 			}
 			delete(chunks, k)
+		}
+	}
+
+	if v.store != nil {
+		if _, _, err := UploadUserIndexFromMap(ctx, v.store, archiveID, userMsgs); err != nil {
+			return "", 0, fmt.Errorf("chat: upload vod user index: %w", err)
 		}
 	}
 

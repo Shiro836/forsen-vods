@@ -57,6 +57,8 @@ type Server struct {
 	healthMu       sync.Mutex
 	healthCached   healthCacheEntry
 
+	userChatCache *userChatIndexCache
+
 	// Optional overrides for Twitch OAuth endpoints & HTTP client (used in unit tests).
 	oauthAuthURL string
 	oauthTokURL  string
@@ -139,6 +141,7 @@ func NewServer(deps Deps) (*Server, error) {
 		fullVODSem:      make(chan struct{}, maxFullVODDownloads),
 		bundleUploadSem: make(chan struct{}, maxRemoteBundleUploads),
 		healthCacheTTL: defaultHealthCacheTTL,
+		userChatCache:  newUserChatIndexCache(deps.Store, maxUserIndexCacheEntries),
 	}
 	s.cspHeader = s.buildCSPHeader()
 	s.handler = s.buildHandler()
@@ -189,6 +192,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /clips/{id}/download", s.handleClipDownload)
 	mux.HandleFunc("GET /partials/live-banner", s.handleLiveBanner)
 	mux.HandleFunc("GET /media/{key...}", s.handleMedia)
+	mux.HandleFunc("GET /vod/{id}/chat/mine", s.handleVODMyChat)
 	mux.HandleFunc("GET /vod/{id}/chat/{chunk}", s.handleVODChatChunk)
 
 	// Server-Sent Events (public for live/archives/links/clips/chat/metrics; admin-only for jobs/permissions)
