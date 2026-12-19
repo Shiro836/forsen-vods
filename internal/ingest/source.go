@@ -65,6 +65,7 @@ type VODCandidate struct {
 	Title         string    `json:"title,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
 	DurationMS    int64     `json:"duration_ms,omitempty"`
+	SizeBytes     int64     `json:"size_bytes,omitempty"`
 	SourceURL     string    `json:"source_url,omitempty"`
 }
 

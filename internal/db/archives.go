@@ -247,8 +247,9 @@ func (s *Store) GetArchiveByExternalID(ctx context.Context, externalID string) (
 	return a, nil
 }
 
-// FindArchiveNearStart returns the closest archive whose started_at is within +/-window of startedAt.
-// Non-failed archives are preferred over failed rows so completed broadcasts always win deduplication.
+// FindArchiveNearStart returns the closest archive whose started_at is within +/-window of startedAt,
+// or whose [started_at, ended_at] broadcast interval contains startedAt (catching mid-stream recorder
+// reconnect splits from external archives). Non-failed archives are preferred over failed rows.
 func (s *Store) FindArchiveNearStart(ctx context.Context, startedAt time.Time, window time.Duration) (*Archive, error) {
 	if startedAt.IsZero() || window <= 0 {
 		return nil, ErrNotFound
@@ -258,8 +259,13 @@ func (s *Store) FindArchiveNearStart(ctx context.Context, startedAt time.Time, w
 	high := startUTC.Add(window)
 	q := psql.Select(archiveSelectColumns).
 		From("archives").
-		Where(sq.GtOrEq{"started_at": low}).
-		Where(sq.LtOrEq{"started_at": high}).
+		Where(sq.Or{
+			sq.And{
+				sq.GtOrEq{"started_at": low},
+				sq.LtOrEq{"started_at": high},
+			},
+			sq.Expr("started_at <= ?::timestamptz AND COALESCE(ended_at, started_at + (duration_ms * INTERVAL '1 millisecond')) >= ?::timestamptz", startUTC, startUTC),
+		}).
 		OrderByClause(sq.Expr("CASE WHEN status = 'failed' THEN 1 ELSE 0 END ASC, ABS(EXTRACT(EPOCH FROM (started_at - ?::timestamptz))) ASC", startUTC)).
 		Limit(1)
 	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))

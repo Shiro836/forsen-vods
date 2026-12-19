@@ -171,6 +171,7 @@ func (s *ArchiveOrgHLSSource) List(ctx context.Context, q SourceListQuery) ([]VO
 				TwitchVODID:   extractTwitchVODIDFromIdentifier(id),
 				Title:         title,
 				StartedAt:     startedAt,
+				SizeBytes:     doc.ItemSize,
 				SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
 			})
 		}

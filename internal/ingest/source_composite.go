@@ -79,6 +79,8 @@ func (c *CompositeSource) List(ctx context.Context, q SourceListQuery) ([]VODCan
 		if err != nil {
 			return nil, fmt.Errorf("ingest: composite source %q list %q: %w", c.name, src.Name(), err)
 		}
+		higherPriority := merged
+		var acceptedFromChild []VODCandidate
 		for _, item := range items {
 			if item.SourceName == "" {
 				item.SourceName = src.Name()
@@ -93,7 +95,7 @@ func (c *CompositeSource) List(ctx context.Context, q SourceListQuery) ([]VODCan
 					continue
 				}
 			}
-			if isDuplicateByStart(merged, item, c.dedupWindow) {
+			if isCoveredByHigherPriority(higherPriority, item, c.dedupWindow) {
 				continue
 			}
 			if item.TwitchVODID != "" {
@@ -102,8 +104,9 @@ func (c *CompositeSource) List(ctx context.Context, q SourceListQuery) ([]VODCan
 			if key := item.CanonicalExternalID(); key != "" {
 				seenExtIDs[key] = struct{}{}
 			}
-			merged = append(merged, item)
+			acceptedFromChild = append(acceptedFromChild, item)
 		}
+		merged = append(merged, acceptedFromChild...)
 	}
 
 	sortCandidates(merged, q.SortAsc)
@@ -132,11 +135,13 @@ func (c *CompositeSource) Resolve(ctx context.Context, cand VODCandidate) (*Reso
 	return nil, fmt.Errorf("%w: no child source in %q handled %q", ErrSourceNotFound, c.name, cand.ExternalID)
 }
 
-func isDuplicateByStart(existing []VODCandidate, cand VODCandidate, window time.Duration) bool {
+const estimatedTwitchH264BytesPerHour = int64(3100 * 1024 * 1024) // ~6.9 Mbps raw 1080p60 Twitch stream
+
+func isCoveredByHigherPriority(higher []VODCandidate, cand VODCandidate, window time.Duration) bool {
 	if cand.StartedAt.IsZero() || window <= 0 {
 		return false
 	}
-	for _, e := range existing {
+	for _, e := range higher {
 		if e.StartedAt.IsZero() {
 			continue
 		}
@@ -147,6 +152,29 @@ func isDuplicateByStart(existing []VODCandidate, cand VODCandidate, window time.
 		if diff <= window {
 			return true
 		}
+		// Also suppress mid-stream reconnect splits from lower-priority recorders that begin
+		// inside a higher-priority source's broadcast interval.
+		if cand.StartedAt.After(e.StartedAt) {
+			dur := estimateCandidateDuration(e)
+			if dur > 0 && cand.StartedAt.Before(e.StartedAt.Add(dur)) {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+func estimateCandidateDuration(c VODCandidate) time.Duration {
+	if c.DurationMS > 0 {
+		return time.Duration(c.DurationMS) * time.Millisecond
+	}
+	if c.SizeBytes > 0 {
+		hrs := float64(c.SizeBytes) / float64(estimatedTwitchH264BytesPerHour)
+		dur := time.Duration(hrs * float64(time.Hour))
+		if dur > 12*time.Hour {
+			dur = 12 * time.Hour
+		}
+		return dur
+	}
+	return 0
 }

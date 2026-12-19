@@ -101,14 +101,15 @@ func (f *fakeVODSource) Resolve(_ context.Context, c VODCandidate) (*ResolvedVOD
 func TestCompositeSourcePriorityAndDedup(t *testing.T) {
 	tJan10 := time.Date(2026, 1, 10, 15, 2, 0, 0, time.UTC)
 	tFeb12A := time.Date(2026, 2, 12, 15, 0, 15, 0, time.UTC)
-	tFeb12ADup := time.Date(2026, 2, 12, 15, 0, 22, 0, time.UTC) // 7s drift: same stream
-	tFeb12B := time.Date(2026, 2, 12, 16, 48, 36, 0, time.UTC)   // 1h48m later: distinct 2nd stream
+	tFeb12ADup := time.Date(2026, 2, 12, 15, 0, 22, 0, time.UTC)    // 7s drift: same stream
+	tFeb12B := time.Date(2026, 2, 12, 16, 48, 36, 0, time.UTC)      // 1h48m later: distinct 2nd stream in same source
+	tFeb12BReconn := time.Date(2026, 2, 12, 19, 30, 0, 0, time.UTC) // mid-stream reconnect tail from lower-priority TS
 
 	hlsSrc := &fakeVODSource{
 		name: ArchiveOrgHLSSourceName,
 		candidates: []VODCandidate{
-			{SourceName: ArchiveOrgHLSSourceName, ExternalID: "forsen-20260212-150015", StartedAt: tFeb12A},
-			{SourceName: ArchiveOrgHLSSourceName, ExternalID: "forsen-20260212-164836", StartedAt: tFeb12B},
+			{SourceName: ArchiveOrgHLSSourceName, ExternalID: "forsen-20260212-150015", StartedAt: tFeb12A, SizeBytes: 5_300_000_000},
+			{SourceName: ArchiveOrgHLSSourceName, ExternalID: "forsen-20260212-164836", StartedAt: tFeb12B, SizeBytes: 18_500_000_000},
 		},
 		resolved: map[string]*ResolvedVOD{
 			"forsen-20260212-150015": {Kind: MediaKindHLS, Width: 1920, Height: 1080},
@@ -117,8 +118,9 @@ func TestCompositeSourcePriorityAndDedup(t *testing.T) {
 	tsSrc := &fakeVODSource{
 		name: ArchiveOrgTSSourceName,
 		candidates: []VODCandidate{
-			{SourceName: ArchiveOrgTSSourceName, ExternalID: "Jan10_2026_15_02_00", StartedAt: tJan10},
-			{SourceName: ArchiveOrgTSSourceName, ExternalID: "Feb12_2026_15_00_22", StartedAt: tFeb12ADup},
+			{SourceName: ArchiveOrgTSSourceName, ExternalID: "Jan10_2026_15_02_00", StartedAt: tJan10, SizeBytes: 17_000_000_000},
+			{SourceName: ArchiveOrgTSSourceName, ExternalID: "Feb12_2026_15_00_22", StartedAt: tFeb12ADup, SizeBytes: 5_000_000_000},
+			{SourceName: ArchiveOrgTSSourceName, ExternalID: "Feb12_2026_19_30_00", StartedAt: tFeb12BReconn, SizeBytes: 3_000_000_000},
 		},
 		resolved: map[string]*ResolvedVOD{
 			"Jan10_2026_15_02_00": {Kind: MediaKindSingleFile, FileURL: "https://example.invalid/jan10.ts"},
