@@ -15,17 +15,52 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
+func parseBackfillDateFlag(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid date %q (expected YYYY-MM-DD or RFC3339)", raw)
+}
+
 func runBackfill(args []string) error {
 	fs := flag.NewFlagSet("backfill", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	vodID := fs.String("vod-id", "", "Specific Twitch VOD ID to backfill (optional)")
-	limit := fs.Int("limit", 20, "Maximum number of recent archive VODs to scan when --vod-id is empty")
+	source := fs.String("source", ingest.TwitchSourceName, "VOD source name (twitch, archive_org, archive_org_hls, archive_org_ts)")
+	vodID := fs.String("vod-id", "", "Specific VOD ID or external source ID to backfill (alias for --id)")
+	idFlag := fs.String("id", "", "Specific external source ID or Twitch VOD ID to backfill (optional)")
+	fromStr := fs.String("from", "", "Inclusive UTC start date filter (YYYY-MM-DD or RFC3339)")
+	toStr := fs.String("to", "", "Exclusive UTC end date filter (YYYY-MM-DD or RFC3339)")
+	limit := fs.Int("limit", 20, "Maximum number of new VODs to import when --id/--vod-id is empty")
+	oldestFirst := fs.Bool("oldest-first", false, "Process candidates chronologically oldest-first instead of newest-first")
+	dryRun := fs.Bool("dry-run", false, "Discover, enrich, and deduplicate candidates without writing to DB or MinIO")
+	enqueue := fs.Bool("enqueue", false, "Enqueue generate_sprites -> transcode_av1 and extract_links DAG batches for imported archives")
+	maxPendingH264 := fs.Int("max-pending-h264", 0, "Stop importing once pending H.264 archives reach this cap (0 = disabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	targetID := strings.TrimSpace(*idFlag)
+	if targetID == "" {
+		targetID = strings.TrimSpace(*vodID)
+	}
+	fromTime, err := parseBackfillDateFlag(*fromStr)
+	if err != nil {
+		return fmt.Errorf("backfill: --from: %w", err)
+	}
+	toTime, err := parseBackfillDateFlag(*toStr)
+	if err != nil {
+		return fmt.Errorf("backfill: --to: %w", err)
 	}
 
 	cfg, err := config.LoadForMode(config.ModeBackfill)
@@ -37,7 +72,7 @@ func runBackfill(args []string) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	store, minioClient, err := openDBAndStorage(ctx, "backfill", cfg, true)
+	store, minioClient, err := openDBAndStorage(ctx, "backfill", cfg, !*dryRun)
 	if err != nil {
 		return err
 	}
@@ -48,19 +83,61 @@ func runBackfill(args []string) error {
 		return err
 	}
 
+	var quota *storage.QuotaGuard
+	if !*dryRun {
+		quota, err = storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+		if err != nil {
+			return fmt.Errorf("backfill: init scratch quota guard: %w", err)
+		}
+	}
+
+	var jobSvc *jobs.Service
+	if *enqueue && !*dryRun {
+		jobSvc = jobs.NewService(jobs.NewPGRepo(store.Pool()), nil)
+	}
+
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
 		Config:      cfg,
 		DB:          store,
 		Store:       minioClient,
+		Quota:       quota,
 		Helix:       helixClient,
 		GQL:         gqlClient,
 		EmoteMirror: emoteMirror,
 		HTTPClient:  twitchHTTP,
+		JobService:  jobSvc,
 		Logger:      logger,
 	})
 
-	report, err := ingestMgr.Backfill(ctx, *vodID, *limit)
+	report, err := ingestMgr.BackfillSource(ctx, ingest.BackfillOptions{
+		Source:         *source,
+		ID:             targetID,
+		From:           fromTime,
+		To:             toTime,
+		Limit:          *limit,
+		SortAsc:        *oldestFirst,
+		DryRun:         *dryRun,
+		MaxPendingH264: *maxPendingH264,
+	}, func(cur, total int, msg string) {
+		if total <= 1 || cur == 0 || cur == total || cur%200 == 0 {
+			logger.Info("backfill progress", "current", cur, "total", total, "message", msg)
+		}
+	})
+
+	if *enqueue && !*dryRun && jobSvc != nil && len(report.ImportedIDs) > 0 && ctx.Err() == nil {
+		for _, archiveID := range report.ImportedIDs {
+			batch, bErr := ingestMgr.EnqueueBackfillPostProcessBatch(ctx, archiveID, "cli")
+			if bErr != nil {
+				logger.Error("backfill: failed to enqueue post-process DAG batch", "archive_id", archiveID, "err", bErr)
+				continue
+			}
+			if batch != nil {
+				logger.Info("backfill: enqueued post-process DAG batch", "archive_id", archiveID, "batch_id", batch.ID)
+			}
+		}
+	}
+
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	if encErr := enc.Encode(report); encErr != nil {
@@ -68,6 +145,8 @@ func runBackfill(args []string) error {
 	}
 
 	logger.Info("backfill finished",
+		"source", report.Source,
+		"dry_run", report.DryRun,
 		"checked", report.Checked,
 		"imported", report.Imported,
 		"skipped", report.Skipped,

@@ -84,7 +84,7 @@ Usage:
 Commands:
   serve            Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
   migrate          Apply pending embedded PostgreSQL migrations and exit
-  backfill         Import past Twitch archive VODs (1080p source, chapters, chat replay)
+  backfill         Import past VODs from pluggable sources (twitch, archive_org, archive_org_hls, archive_org_ts)
   prepare-remote   Resolve VOD playlists + chat into signed remote-transcode job manifests
   remote-transcode Standalone worker: download .ts, encode AV1 + sprites, upload tar bundle
   stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat

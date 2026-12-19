@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -47,9 +48,14 @@ type StitchGapsPayload struct {
 
 // BackfillVODPayload is the JSON payload for backfill_vod jobs.
 type BackfillVODPayload struct {
-	VODID     string `json:"vod_id,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	CreatedBy string `json:"created_by,omitempty"`
+	Source         string     `json:"source,omitempty"`
+	VODID          string     `json:"vod_id,omitempty"`
+	From           *time.Time `json:"from,omitempty"`
+	To             *time.Time `json:"to,omitempty"`
+	Limit          int        `json:"limit,omitempty"`
+	SortAsc        bool       `json:"sort_asc,omitempty"`
+	MaxPendingH264 int        `json:"max_pending_h264,omitempty"`
+	CreatedBy      string     `json:"created_by,omitempty"`
 }
 
 // EnqueuePostStreamBatch enqueues the post-stream DAG pipeline for a finalized live recording:

@@ -14,7 +14,8 @@ import (
 )
 
 const archiveSelectColumns = `
-	id, twitch_stream_id, twitch_vod_id, source, status, active_codec,
+	id, twitch_stream_id, twitch_vod_id, external_source, external_id, external_url,
+	source, status, active_codec,
 	title, width, height, fps::double precision, started_at, ended_at,
 	duration_ms, source_size_bytes, archived_size_bytes,
 	hls_h264_key, hls_av1_key, segment_index_key, thumbs_vtt_key,
@@ -27,6 +28,9 @@ const archiveSelectColumns = `
 type CreateArchiveParams struct {
 	TwitchStreamID  *string
 	TwitchVODID     *string
+	ExternalSource  string
+	ExternalID      *string
+	ExternalURL     string
 	Source          string
 	Status          string
 	ActiveCodec     string
@@ -82,6 +86,9 @@ func scanArchive(row pgx.Row) (*Archive, error) {
 		&a.ID,
 		&a.TwitchStreamID,
 		&a.TwitchVODID,
+		&a.ExternalSource,
+		&a.ExternalID,
+		&a.ExternalURL,
 		&a.Source,
 		&a.Status,
 		&a.ActiveCodec,
@@ -147,13 +154,15 @@ func (s *Store) CreateArchive(ctx context.Context, p CreateArchiveParams) (*Arch
 
 	q := psql.Insert("archives").
 		Columns(
-			"twitch_stream_id", "twitch_vod_id", "source", "status", "active_codec",
+			"twitch_stream_id", "twitch_vod_id", "external_source", "external_id", "external_url",
+			"source", "status", "active_codec",
 			"title", "width", "height", "fps", "started_at", "ended_at",
 			"duration_ms", "source_size_bytes", "hls_h264_key", "segment_index_key",
 			"muted_segments",
 		).
 		Values(
-			p.TwitchStreamID, p.TwitchVODID, p.Source, p.Status, p.ActiveCodec,
+			p.TwitchStreamID, p.TwitchVODID, p.ExternalSource, p.ExternalID, p.ExternalURL,
+			p.Source, p.Status, p.ActiveCodec,
 			p.Title, p.Width, p.Height, p.FPS, p.StartedAt.UTC(), p.EndedAt,
 			p.DurationMS, p.SourceSizeBytes, p.HLSH264Key, p.SegmentIndexKey,
 			mutedJSON,
@@ -226,6 +235,88 @@ func (s *Store) GetArchiveByVODID(ctx context.Context, vodID string) (*Archive, 
 		return nil, fmt.Errorf("db: get archive by vod_id %s: %w", vodID, err)
 	}
 	return a, nil
+}
+
+// GetArchiveByExternalID fetches an archive by its unique external source identifier.
+func (s *Store) GetArchiveByExternalID(ctx context.Context, externalID string) (*Archive, error) {
+	q := psql.Select(archiveSelectColumns).From("archives").Where(sq.Eq{"external_id": externalID})
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
+	if err != nil {
+		return nil, fmt.Errorf("db: get archive by external_id %s: %w", externalID, err)
+	}
+	return a, nil
+}
+
+// FindArchiveNearStart returns the closest archive whose started_at is within +/-window of startedAt.
+// Non-failed archives are preferred over failed rows so completed broadcasts always win deduplication.
+func (s *Store) FindArchiveNearStart(ctx context.Context, startedAt time.Time, window time.Duration) (*Archive, error) {
+	if startedAt.IsZero() || window <= 0 {
+		return nil, ErrNotFound
+	}
+	startUTC := startedAt.UTC()
+	low := startUTC.Add(-window)
+	high := startUTC.Add(window)
+	q := psql.Select(archiveSelectColumns).
+		From("archives").
+		Where(sq.GtOrEq{"started_at": low}).
+		Where(sq.LtOrEq{"started_at": high}).
+		OrderByClause(sq.Expr("CASE WHEN status = 'failed' THEN 1 ELSE 0 END ASC, ABS(EXTRACT(EPOCH FROM (started_at - ?::timestamptz))) ASC", startUTC)).
+		Limit(1)
+	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
+	if err != nil {
+		return nil, fmt.Errorf("db: find archive near %s: %w", startUTC.Format(time.RFC3339), err)
+	}
+	return a, nil
+}
+
+// UpdateArchiveMetadata updates mutable ingest metadata (title, external provenance, resolution,
+// start time, muted ranges, and optional Twitch VOD ID) on an archive row before/during retry.
+func (s *Store) UpdateArchiveMetadata(ctx context.Context, id uuid.UUID, title, externalSource string, externalID *string, externalURL string, width, height int, fps float64, startedAt time.Time, muted []MutedSegment) error {
+	mutedJSON, err := marshalMutedSegments(muted)
+	if err != nil {
+		return err
+	}
+	ub := psql.Update("archives").
+		Set("title", title).
+		Set("width", width).
+		Set("height", height).
+		Set("fps", fps).
+		Set("started_at", startedAt.UTC()).
+		Set("muted_segments", mutedJSON).
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	if externalSource != "" {
+		ub = ub.Set("external_source", externalSource)
+	}
+	if externalID != nil && *externalID != "" {
+		ub = ub.Set("external_id", *externalID)
+	}
+	if externalURL != "" {
+		ub = ub.Set("external_url", externalURL)
+	}
+	tag, err := execSQL(ctx, s.pool, ub)
+	if err != nil {
+		return fmt.Errorf("db: update archive metadata %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: update archive metadata %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// CountPendingH264Archives returns the number of archives holding raw H.264 segments
+// that have not yet been promoted to AV1 or cleaned up.
+func (s *Store) CountPendingH264Archives(ctx context.Context) (int, error) {
+	q := psql.Select("COUNT(*)::int").
+		From("archives").
+		Where(sq.NotEq{"hls_h264_key": ""}).
+		Where(sq.Eq{"h264_deleted_at": nil}).
+		Where(sq.Eq{"status": []string{StatusRecorded, StatusTranscoding}})
+	var n int
+	if err := queryRowSQL(ctx, s.pool, q).Scan(&n); err != nil {
+		return 0, fmt.Errorf("db: count pending h264 archives: %w", err)
+	}
+	return n, nil
 }
 
 // GetActiveRecording returns the currently recording archive, or ErrNotFound if idle.

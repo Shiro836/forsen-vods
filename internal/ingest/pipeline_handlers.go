@@ -261,8 +261,25 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 		return jobs.NewPermanentError(err)
 	}
 
+	opts := BackfillOptions{
+		Source:         strings.TrimSpace(payload.Source),
+		ID:             strings.TrimSpace(payload.VODID),
+		Limit:          payload.Limit,
+		SortAsc:        payload.SortAsc,
+		MaxPendingH264: payload.MaxPendingH264,
+	}
+	if opts.Source == "" {
+		opts.Source = TwitchSourceName
+	}
+	if payload.From != nil {
+		opts.From = payload.From.UTC()
+	}
+	if payload.To != nil {
+		opts.To = payload.To.UTC()
+	}
+
 	hbProgress := makeHeartbeatProgressFunc(ctx)
-	report, err := m.BackfillWithProgress(ctx, payload.VODID, payload.Limit, hbProgress)
+	report, err := m.BackfillSource(ctx, opts, hbProgress)
 
 	// Enqueue follow-up processing batches (sprites -> AV1 and/or extract_links) for every imported archive.
 	if (m.cfg.TranscodeEnabled || m.cfg.LinksExtractEnabled) && m.jobSvc != nil && len(report.ImportedIDs) > 0 && ctx.Err() == nil {
@@ -284,7 +301,11 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 		if errors.Is(err, ErrBackfillInProgress) {
 			return jobs.NewTransientError(err)
 		}
-		if errors.Is(err, twitch.ErrNotFound) || errors.Is(err, twitch.ErrNo1080pSource) {
+		if errors.Is(err, twitch.ErrNotFound) ||
+			errors.Is(err, twitch.ErrNo1080pSource) ||
+			errors.Is(err, ErrUnknownSource) ||
+			errors.Is(err, ErrSourceNotFound) ||
+			errors.Is(err, ErrResolutionTooSmall) {
 			return jobs.NewPermanentError(err)
 		}
 		return err
@@ -295,7 +316,7 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 			Current: report.Imported,
 			Total:   max(report.Checked, 1),
 			Pct:     100,
-			Message: fmt.Sprintf("Backfill complete (imported=%d, skipped=%d, failed=%d)", report.Imported, report.Skipped, report.Failed),
+			Message: fmt.Sprintf("Backfill complete (source=%s, imported=%d, skipped=%d, failed=%d)", opts.Source, report.Imported, report.Skipped, report.Failed),
 		})
 	}
 	return nil

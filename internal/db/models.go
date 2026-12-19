@@ -9,8 +9,9 @@ import (
 
 // Archive sources.
 const (
-	SourceLive        = "live"
-	SourceVODBackfill = "vod_backfill"
+	SourceLive           = "live"
+	SourceVODBackfill    = "vod_backfill"
+	SourceExternalImport = "external_import"
 )
 
 // Archive lifecycle statuses.
@@ -142,6 +143,9 @@ type Archive struct {
 	ID                uuid.UUID      `json:"id"`
 	TwitchStreamID    *string        `json:"twitch_stream_id,omitempty"`
 	TwitchVODID       *string        `json:"twitch_vod_id,omitempty"`
+	ExternalSource    string         `json:"external_source,omitempty"`
+	ExternalID        *string        `json:"external_id,omitempty"`
+	ExternalURL       string         `json:"external_url,omitempty"`
 	Source            string         `json:"source"`
 	Status            string         `json:"status"`
 	ActiveCodec       string         `json:"active_codec"`

@@ -22,7 +22,7 @@ const (
 	defaultScratchMaxAge = 30 * time.Minute
 )
 
-var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench"}
+var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench", "ingest"}
 
 // ReapStats summarizes objects and scratch directories cleaned during one ReapOnce pass.
 type ReapStats struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -24,42 +25,93 @@ const (
 	defaultBackfillConcurrency = 8
 	backfillSegmentTimeout     = 30 * time.Second
 	maxBackfillErrLen          = 1000
+	dbBroadcastDedupWindow     = 90 * time.Minute
 )
+
+// BackfillOptions configures a modular VOD backfill run against any registered VODSource.
+type BackfillOptions struct {
+	Source         string    // Registered source name (default "twitch")
+	ID             string    // Optional specific VOD ID or external source identifier
+	From           time.Time // Optional inclusive UTC lower bound on broadcast StartedAt
+	To             time.Time // Optional exclusive UTC upper bound on broadcast StartedAt
+	Limit          int       // Max NEW imports per run (default 20 when ID is empty)
+	SortAsc        bool      // Process oldest-first instead of newest-first
+	DryRun         bool      // Plan & deduplicate only without writing DB or MinIO
+	MaxPendingH264 int       // Stop importing once pending H.264 archives >= cap (0 = disabled)
+}
+
+// BackfillPlanItem records the outcome or planned action for a single discovered VOD candidate.
+type BackfillPlanItem struct {
+	SourceName  string    `json:"source_name"`
+	ExternalID  string    `json:"external_id"`
+	TwitchVODID string    `json:"twitch_vod_id,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	StartedAt   time.Time `json:"started_at"`
+	Action      string    `json:"action"` // "import", "retry", "skip", "failed", "planned"
+	Reason      string    `json:"reason,omitempty"`
+	ArchiveID   uuid.UUID `json:"archive_id,omitempty"`
+	Chapters    int       `json:"chapters,omitempty"`
+}
 
 // BackfillReport summarizes the outcome of a VOD backfill run.
 type BackfillReport struct {
-	Checked     int         `json:"checked"`
-	Imported    int         `json:"imported"`
-	Skipped     int         `json:"skipped"`
-	Failed      int         `json:"failed"`
-	ImportedIDs []uuid.UUID `json:"imported_ids"`
+	Source      string             `json:"source,omitempty"`
+	DryRun      bool               `json:"dry_run,omitempty"`
+	Checked     int                `json:"checked"`
+	Imported    int                `json:"imported"`
+	Skipped     int                `json:"skipped"`
+	Failed      int                `json:"failed"`
+	ImportedIDs []uuid.UUID        `json:"imported_ids"`
+	Items       []BackfillPlanItem `json:"items,omitempty"`
 }
 
 // Backfill imports past Twitch archive VODs (1080p source MPEG-TS segments, merged muted ranges,
-// chapters, and historical VOD chat replay) into MinIO and PostgreSQL, enqueueing post-stream
-// AV1 transcoding when enabled.
-//
-// If vodID is non-empty, only that specific Twitch VOD is checked/imported; otherwise up to limit
-// recent archive VODs (default 20) for the configured channel are scanned.
+// chapters, and historical VOD chat replay) into MinIO and PostgreSQL.
 func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (BackfillReport, error) {
 	return m.BackfillWithProgress(ctx, vodID, limit, nil)
 }
 
-// BackfillWithProgress runs Backfill while reporting incremental download, chapter,
-// and JustLog chat import progress via progressFn.
+// BackfillWithProgress runs a native Twitch backfill while reporting incremental progress.
 func (m *Manager) BackfillWithProgress(
 	ctx context.Context,
 	vodID string,
 	limit int,
 	progressFn func(current, total int, msg string),
 ) (BackfillReport, error) {
-	if !m.backfillRunning.CompareAndSwap(false, true) {
-		return BackfillReport{}, ErrBackfillInProgress
-	}
-	defer m.backfillRunning.Store(false)
+	return m.BackfillSource(ctx, BackfillOptions{
+		Source: TwitchSourceName,
+		ID:     vodID,
+		Limit:  limit,
+	}, progressFn)
+}
 
-	if m.db == nil || m.store == nil || m.helix == nil || m.gql == nil {
-		return BackfillReport{}, errors.New("ingest: Manager requires non-nil db, store, helix, and gql clients")
+// BackfillSource discovers, deduplicates, enriches, and imports VODs from any registered VODSource.
+func (m *Manager) BackfillSource(
+	ctx context.Context,
+	opts BackfillOptions,
+	progressFn func(current, total int, msg string),
+) (BackfillReport, error) {
+	if !opts.DryRun {
+		if !m.backfillRunning.CompareAndSwap(false, true) {
+			return BackfillReport{}, ErrBackfillInProgress
+		}
+		defer m.backfillRunning.Store(false)
+	}
+
+	if m.db == nil {
+		return BackfillReport{}, errors.New("ingest: Manager requires non-nil db store")
+	}
+	if !opts.DryRun && m.store == nil {
+		return BackfillReport{}, errors.New("ingest: Manager requires non-nil storage client")
+	}
+
+	sourceName := strings.ToLower(strings.TrimSpace(opts.Source))
+	if sourceName == "" {
+		sourceName = TwitchSourceName
+	}
+	src, ok := m.sources.Get(sourceName)
+	if !ok {
+		return BackfillReport{}, fmt.Errorf("%w: %q (available: %s)", ErrUnknownSource, sourceName, strings.Join(m.SourceNames(), ", "))
 	}
 
 	reportProgress := func(current, total int, msg string) {
@@ -68,124 +120,197 @@ func (m *Manager) BackfillWithProgress(
 		}
 	}
 
-	reportProgress(0, 1, "Resolving Twitch channel metadata")
-	broadcasterID, err := m.resolveBroadcasterID(ctx)
+	maxImports := opts.Limit
+	if strings.TrimSpace(opts.ID) != "" {
+		maxImports = 1
+	} else if maxImports <= 0 {
+		maxImports = defaultBackfillLimit
+	}
+
+	reportProgress(0, 1, fmt.Sprintf("Listing VODs from source %q", sourceName))
+	candidates, err := src.List(ctx, SourceListQuery{
+		ID:      strings.TrimSpace(opts.ID),
+		From:    opts.From,
+		To:      opts.To,
+		Limit:   0, // scan full window so skipping already-imported rows still imports up to maxImports NEW VODs
+		SortAsc: opts.SortAsc,
+	})
 	if err != nil {
 		return BackfillReport{}, err
 	}
 
-	vodID = strings.TrimSpace(vodID)
-	maxImports := limit
-	var videos []twitch.Video
-	if vodID != "" {
-		maxImports = 1
-		v, err := m.helix.GetVideoByID(ctx, vodID)
-		if err != nil {
-			return BackfillReport{}, fmt.Errorf("ingest: fetch twitch video %q: %w", vodID, err)
+	broadcasterID := strings.TrimSpace(m.cfg.TwitchBroadcasterID)
+	if !opts.DryRun && broadcasterID == "" && m.helix != nil {
+		if id, rErr := m.resolveBroadcasterID(ctx); rErr == nil {
+			broadcasterID = id
+		} else if sourceName == TwitchSourceName {
+			return BackfillReport{}, rErr
 		}
-		videos = []twitch.Video{*v}
-	} else {
-		if maxImports <= 0 {
-			maxImports = defaultBackfillLimit
-		}
-		// Fetch full recent Twitch archive list (Partner VODs are retained ~60 days)
-		// so skipping already-imported VODs still imports up to maxImports NEW VODs.
-		fetchLimit := 100
-		if maxImports*2 > fetchLimit {
-			fetchLimit = maxImports * 2
-		}
-		fetched, err := m.helix.GetArchiveVideos(ctx, broadcasterID, fetchLimit)
-		if err != nil {
-			return BackfillReport{}, fmt.Errorf("ingest: list archive videos: %w", err)
-		}
-		videos = fetched
 	}
 
 	report := BackfillReport{
+		Source:      sourceName,
+		DryRun:      opts.DryRun,
 		ImportedIDs: []uuid.UUID{},
+		Items:       make([]BackfillPlanItem, 0, len(candidates)),
 	}
 
-	for _, video := range videos {
+	for _, cand := range candidates {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
 
 		report.Checked++
 
-		var retryArchive *db.Archive
-		existing, err := m.db.GetArchiveByVODID(ctx, video.ID)
-		if err == nil && existing != nil {
-			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" {
-				m.logger.Info("backfill: skipping VOD already present in archives",
-					"twitch_vod_id", video.ID,
-					"archive_id", existing.ID,
-					"status", existing.Status,
-				)
-				report.Skipped++
-				continue
+		// Hydrate title, Twitch VOD ID, and game chapters for external sources before deduping.
+		var enriched *EnrichedMetadata
+		if cand.SourceName != TwitchSourceName {
+			enriched = m.enrichCandidate(ctx, cand)
+			if enriched != nil {
+				if cand.TwitchVODID == "" && enriched.TwitchVODID != "" {
+					cand.TwitchVODID = enriched.TwitchVODID
+				}
+				if enriched.Title != "" && (cand.Title == "" || cand.Title == cand.ExternalID) {
+					cand.Title = enriched.Title
+				}
+				if cand.StartedAt.IsZero() && !enriched.StartedAt.IsZero() {
+					cand.StartedAt = enriched.StartedAt
+				}
+				if cand.DurationMS <= 0 && enriched.DurationMS > 0 {
+					cand.DurationMS = enriched.DurationMS
+				}
 			}
-			// Previously failed incomplete backfill (no uploaded playlist): safely retry under same archive row.
-			retryArchive = existing
-		} else if err != nil && !errors.Is(err, db.ErrNotFound) {
-			m.logger.Error("backfill: lookup archive by vod_id failed",
-				"twitch_vod_id", video.ID,
-				"err", err,
+		}
+
+		retryArchive, skipReason, existingID, dedupErr := m.checkExistingArchive(ctx, cand)
+		if dedupErr != nil {
+			m.logger.Error("backfill: archive deduplication lookup failed",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"twitch_vod_id", cand.TwitchVODID,
+				"err", dedupErr,
 			)
 			report.Failed++
+			report.Items = append(report.Items, BackfillPlanItem{
+				SourceName:  cand.SourceName,
+				ExternalID:  cand.ExternalID,
+				TwitchVODID: cand.TwitchVODID,
+				Title:       cand.Title,
+				StartedAt:   cand.StartedAt,
+				Action:      "failed",
+				Reason:      dedupErr.Error(),
+			})
+			continue
+		}
+		if skipReason != "" {
+			m.logger.Info("backfill: skipping candidate already present in archives",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"twitch_vod_id", cand.TwitchVODID,
+				"archive_id", existingID,
+				"reason", skipReason,
+			)
+			report.Skipped++
+			report.Items = append(report.Items, BackfillPlanItem{
+				SourceName:  cand.SourceName,
+				ExternalID:  cand.ExternalID,
+				TwitchVODID: cand.TwitchVODID,
+				Title:       cand.Title,
+				StartedAt:   cand.StartedAt,
+				Action:      "skip",
+				Reason:      skipReason,
+				ArchiveID:   existingID,
+			})
 			continue
 		}
 
-		// Avoid duplicating a stream that was already captured live (even if VOD link reconciler hasn't run yet).
-		if retryArchive == nil && video.StreamID != "" {
-			byStream, sErr := m.db.GetArchiveByStreamID(ctx, video.StreamID)
-			if sErr == nil && byStream != nil {
-				if byStream.TwitchVODID == nil || *byStream.TwitchVODID == "" {
-					if linkErr := m.db.UpdateArchiveVODLink(ctx, byStream.ID, video.ID, helixMutedToDB(video.MutedSegments)); linkErr != nil {
-						m.logger.Warn("backfill: failed to link twitch_vod_id onto existing live archive",
-							"archive_id", byStream.ID,
-							"twitch_vod_id", video.ID,
-							"err", linkErr,
-						)
-					}
-				}
-				m.logger.Info("backfill: skipping VOD already captured live",
-					"twitch_vod_id", video.ID,
-					"stream_id", video.StreamID,
-					"archive_id", byStream.ID,
+		chapterCount := 0
+		if enriched != nil {
+			chapterCount = len(enriched.Chapters)
+		}
+
+		if opts.DryRun {
+			action := "planned"
+			if retryArchive != nil {
+				action = "retry"
+			}
+			report.Imported++
+			report.Items = append(report.Items, BackfillPlanItem{
+				SourceName:  cand.SourceName,
+				ExternalID:  cand.ExternalID,
+				TwitchVODID: cand.TwitchVODID,
+				Title:       cand.Title,
+				StartedAt:   cand.StartedAt,
+				Action:      action,
+				ArchiveID:   existingID,
+				Chapters:    chapterCount,
+			})
+			if report.Imported >= maxImports {
+				break
+			}
+			continue
+		}
+
+		if opts.MaxPendingH264 > 0 {
+			pending, pErr := m.db.CountPendingH264Archives(ctx)
+			if pErr != nil {
+				return report, fmt.Errorf("ingest: check pending h264 archive cap: %w", pErr)
+			}
+			if pending >= opts.MaxPendingH264 {
+				m.logger.Info("backfill: pausing run at max pending H.264 archive cap",
+					"pending_h264", pending,
+					"cap", opts.MaxPendingH264,
+					"imported_so_far", report.Imported,
 				)
-				report.Skipped++
-				continue
-			} else if sErr != nil && !errors.Is(sErr, db.ErrNotFound) {
-				m.logger.Warn("backfill: lookup archive by stream_id failed",
-					"twitch_vod_id", video.ID,
-					"stream_id", video.StreamID,
-					"err", sErr,
-				)
+				break
 			}
 		}
 
-		archiveID, importErr := m.backfillOneVOD(ctx, broadcasterID, video, retryArchive, progressFn)
+		archiveID, importErr := m.importOneCandidate(ctx, src, broadcasterID, cand, enriched, retryArchive, progressFn)
 		if importErr != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
-			m.logger.Error("backfill: failed to import VOD",
-				"twitch_vod_id", video.ID,
-				"title", video.Title,
+			m.logger.Error("backfill: failed to import candidate",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"twitch_vod_id", cand.TwitchVODID,
+				"title", cand.Title,
 				"err", importErr,
 			)
 			report.Failed++
+			report.Items = append(report.Items, BackfillPlanItem{
+				SourceName:  cand.SourceName,
+				ExternalID:  cand.ExternalID,
+				TwitchVODID: cand.TwitchVODID,
+				Title:       cand.Title,
+				StartedAt:   cand.StartedAt,
+				Action:      "failed",
+				Reason:      importErr.Error(),
+			})
 			continue
 		}
 
 		report.Imported++
 		report.ImportedIDs = append(report.ImportedIDs, archiveID)
+		report.Items = append(report.Items, BackfillPlanItem{
+			SourceName:  cand.SourceName,
+			ExternalID:  cand.ExternalID,
+			TwitchVODID: cand.TwitchVODID,
+			Title:       cand.Title,
+			StartedAt:   cand.StartedAt,
+			Action:      "import",
+			ArchiveID:   archiveID,
+			Chapters:    chapterCount,
+		})
 		if report.Imported >= maxImports {
 			break
 		}
 	}
 
 	m.logger.Info("backfill run complete",
+		"source", sourceName,
+		"dry_run", opts.DryRun,
 		"checked", report.Checked,
 		"imported", report.Imported,
 		"skipped", report.Skipped,
@@ -194,10 +319,126 @@ func (m *Manager) BackfillWithProgress(
 	return report, nil
 }
 
-func (m *Manager) backfillOneVOD(
+func (m *Manager) enrichCandidate(ctx context.Context, cand VODCandidate) *EnrichedMetadata {
+	var merged *EnrichedMetadata
+	for _, enricher := range m.enrichers {
+		if enricher == nil {
+			continue
+		}
+		meta, err := enricher.Enrich(ctx, cand)
+		if err != nil {
+			if ctx.Err() != nil {
+				return merged
+			}
+			m.logger.Warn("backfill: metadata enricher failed; continuing",
+				"enricher", enricher.Name(),
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"err", err,
+			)
+			continue
+		}
+		if meta == nil {
+			continue
+		}
+		if merged == nil {
+			cp := *meta
+			merged = &cp
+			continue
+		}
+		if merged.TwitchVODID == "" && meta.TwitchVODID != "" {
+			merged.TwitchVODID = meta.TwitchVODID
+		}
+		if merged.Title == "" && meta.Title != "" {
+			merged.Title = meta.Title
+		}
+		if merged.StartedAt.IsZero() && !meta.StartedAt.IsZero() {
+			merged.StartedAt = meta.StartedAt
+		}
+		if merged.DurationMS <= 0 && meta.DurationMS > 0 {
+			merged.DurationMS = meta.DurationMS
+		}
+		if len(merged.Chapters) == 0 && len(meta.Chapters) > 0 {
+			merged.Chapters = meta.Chapters
+		}
+	}
+	return merged
+}
+
+func (m *Manager) checkExistingArchive(ctx context.Context, cand VODCandidate) (retry *db.Archive, skipReason string, existingID uuid.UUID, err error) {
+	// 1. Exact external_id match (e.g. archive_org_hls:forsen-20261031-150024).
+	if extID := cand.CanonicalExternalID(); extID != "" {
+		existing, lookupErr := m.db.GetArchiveByExternalID(ctx, extID)
+		if lookupErr == nil && existing != nil {
+			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
+				return nil, fmt.Sprintf("already imported (%s)", existing.Status), existing.ID, nil
+			}
+			return existing, "", existing.ID, nil
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
+			return nil, "", uuid.Nil, lookupErr
+		}
+	}
+
+	// 2. Exact Twitch VOD ID match.
+	if vodID := strings.TrimSpace(cand.TwitchVODID); vodID != "" {
+		existing, lookupErr := m.db.GetArchiveByVODID(ctx, vodID)
+		if lookupErr == nil && existing != nil {
+			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
+				return nil, fmt.Sprintf("already present by twitch_vod_id (%s)", existing.Status), existing.ID, nil
+			}
+			return existing, "", existing.ID, nil
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
+			return nil, "", uuid.Nil, lookupErr
+		}
+	}
+
+	// 3. Exact Twitch stream ID match (live capture not yet linked to VOD ID).
+	if streamID := strings.TrimSpace(cand.StreamID); streamID != "" {
+		byStream, sErr := m.db.GetArchiveByStreamID(ctx, streamID)
+		if sErr == nil && byStream != nil {
+			if cand.TwitchVODID != "" && (byStream.TwitchVODID == nil || *byStream.TwitchVODID == "") {
+				if linkErr := m.db.UpdateArchiveVODLink(ctx, byStream.ID, cand.TwitchVODID, nil); linkErr != nil {
+					m.logger.Warn("backfill: failed to link twitch_vod_id onto existing live archive",
+						"archive_id", byStream.ID,
+						"twitch_vod_id", cand.TwitchVODID,
+						"err", linkErr,
+					)
+				}
+			}
+			return nil, "already captured live (stream_id match)", byStream.ID, nil
+		}
+		if sErr != nil && !errors.Is(sErr, db.ErrNotFound) {
+			m.logger.Warn("backfill: lookup archive by stream_id failed",
+				"stream_id", streamID,
+				"err", sErr,
+			)
+		}
+	}
+
+	// 4. Cross-source broadcast proximity deduplication (±90m around StartedAt) so imports from
+	// Archive.org / Twitch / live captures never duplicate the same broadcast.
+	if cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() {
+		near, nErr := m.db.FindArchiveNearStart(ctx, cand.StartedAt, dbBroadcastDedupWindow)
+		if nErr == nil && near != nil {
+			if near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "" {
+				return nil, fmt.Sprintf("already present within 90m (%s at %s)", near.Status, near.StartedAt.UTC().Format("2006-01-02 15:04Z")), near.ID, nil
+			}
+		} else if nErr != nil && !errors.Is(nErr, db.ErrNotFound) {
+			return nil, "", uuid.Nil, nErr
+		}
+	}
+
+	return nil, "", uuid.Nil, nil
+}
+
+func (m *Manager) importOneCandidate(
 	ctx context.Context,
+	src VODSource,
 	broadcasterID string,
-	video twitch.Video,
+	cand VODCandidate,
+	enriched *EnrichedMetadata,
 	retryArchive *db.Archive,
 	progressFn func(current, total int, msg string),
 ) (uuid.UUID, error) {
@@ -207,59 +448,122 @@ func (m *Manager) backfillOneVOD(
 		}
 	}
 
-	m.logger.Info("backfill: starting VOD import",
-		"twitch_vod_id", video.ID,
-		"title", video.Title,
-		"duration", video.Duration,
-	)
-	reportProgress(0, 1, fmt.Sprintf("Fetching 1080p60 playlist for VOD %s", video.ID))
+	label := cand.ExternalID
+	if label == "" {
+		label = cand.TwitchVODID
+	}
 
-	// 1. Acquire VOD playback token, Usher master playlist, and >=1080p source media segments.
-	vodSrc, err := fetchVOD1080pSegments(ctx, m.gql, m.httpClient, m.cfg.TwitchMinSourceHeight, &video)
+	m.logger.Info("backfill: starting candidate import",
+		"source", cand.SourceName,
+		"external_id", cand.ExternalID,
+		"twitch_vod_id", cand.TwitchVODID,
+		"title", cand.Title,
+		"started_at", cand.StartedAt,
+	)
+	reportProgress(0, 1, fmt.Sprintf("Resolving %s (%s)", label, cand.SourceName))
+
+	resolved, err := src.Resolve(ctx, cand)
 	if err != nil {
-		if errors.Is(err, twitch.ErrNo1080pSource) {
-			m.logger.Error("backfill: REFUSING VOD without >=1080p chunked source variant",
-				"twitch_vod_id", video.ID,
+		if errors.Is(err, twitch.ErrNo1080pSource) || errors.Is(err, ErrResolutionTooSmall) {
+			m.logger.Error("backfill: REFUSING source below >=1080p archival invariant",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
 				"err", err,
 			)
 		}
 		return uuid.Nil, err
 	}
-	variant := vodSrc.Variant
-	segments := vodSrc.Segments
 
-	// 2. Reconcile Helix muted_segments with playlist -muted.ts detection.
-	mergedMuted := mergeMutedSegments(video.MutedSegments, segments)
+	// Merge canonical metadata across candidate, resolved payload, and enricher.
+	title := strings.TrimSpace(resolved.Title)
+	if enriched != nil && strings.TrimSpace(enriched.Title) != "" && (title == "" || title == cand.ExternalID) {
+		title = strings.TrimSpace(enriched.Title)
+	}
+	if title == "" {
+		title = strings.TrimSpace(cand.Title)
+	}
+	if title == "" {
+		title = label
+	}
 
-	// 3. Allocate/reuse archive row WITHOUT using status='recording' so idx_archives_single_active_recording
-	// never conflicts even if a live stream starts during backfill.
-	fps := sanitizeFPS(variant.FrameRate)
-	startedAt := video.CreatedAt.UTC()
+	twitchVODID := strings.TrimSpace(resolved.TwitchVODID)
+	if twitchVODID == "" {
+		twitchVODID = strings.TrimSpace(cand.TwitchVODID)
+	}
+	if twitchVODID == "" && enriched != nil {
+		twitchVODID = strings.TrimSpace(enriched.TwitchVODID)
+	}
+
+	startedAt := resolved.StartedAt.UTC()
+	if startedAt.IsZero() {
+		startedAt = cand.StartedAt.UTC()
+	}
+	if startedAt.IsZero() && enriched != nil && !enriched.StartedAt.IsZero() {
+		startedAt = enriched.StartedAt.UTC()
+	}
 	if startedAt.IsZero() {
 		startedAt = time.Now().UTC()
+	}
+
+	chapters := resolved.Chapters
+	if len(chapters) == 0 && enriched != nil && len(enriched.Chapters) > 0 {
+		chapters = enriched.Chapters
+	}
+
+	archiveSource := cand.ArchiveSource
+	if archiveSource == "" {
+		if cand.SourceName == TwitchSourceName {
+			archiveSource = db.SourceVODBackfill
+		} else {
+			archiveSource = db.SourceExternalImport
+		}
+	}
+
+	initWidth := resolved.Width
+	initHeight := resolved.Height
+	if initWidth < minSourceWidth {
+		initWidth = 1920
+	}
+	if initHeight < 1080 {
+		initHeight = 1080
+	}
+	initFPS := sanitizeFPS(resolved.FPS)
+
+	var extIDPtr *string
+	if canon := cand.CanonicalExternalID(); canon != "" {
+		extIDPtr = &canon
+	}
+	var vodIDPtr *string
+	if twitchVODID != "" {
+		vodIDPtr = &twitchVODID
 	}
 
 	var archive *db.Archive
 	if retryArchive != nil {
 		archive = retryArchive
-		_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, video.ID, mergedMuted)
+		if twitchVODID != "" {
+			_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, twitchVODID, resolved.MutedSegments)
+		}
+		_ = m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, initWidth, initHeight, initFPS, startedAt, resolved.MutedSegments)
 		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "vod backfill in progress")
 	} else {
-		vodIDCopy := video.ID
-		created, err := m.db.CreateArchive(ctx, db.CreateArchiveParams{
-			TwitchVODID:   &vodIDCopy,
-			Source:        db.SourceVODBackfill,
-			Status:        db.StatusFailed,
-			ActiveCodec:   db.CodecH264,
-			Title:         video.Title,
-			Width:         variant.Width,
-			Height:        variant.Height,
-			FPS:           fps,
-			StartedAt:     startedAt,
-			MutedSegments: mergedMuted,
+		created, cErr := m.db.CreateArchive(ctx, db.CreateArchiveParams{
+			TwitchVODID:    vodIDPtr,
+			ExternalSource: cand.SourceName,
+			ExternalID:     extIDPtr,
+			ExternalURL:    cand.SourceURL,
+			Source:         archiveSource,
+			Status:         db.StatusFailed,
+			ActiveCodec:    db.CodecH264,
+			Title:          title,
+			Width:          initWidth,
+			Height:         initHeight,
+			FPS:            initFPS,
+			StartedAt:      startedAt,
+			MutedSegments:  resolved.MutedSegments,
 		})
-		if err != nil {
-			return uuid.Nil, fmt.Errorf("ingest: create backfill archive row for VOD %s: %w", video.ID, err)
+		if cErr != nil {
+			return uuid.Nil, fmt.Errorf("ingest: create archive row for %s: %w", label, cErr)
 		}
 		archive = created
 		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "vod backfill in progress")
@@ -276,41 +580,72 @@ func (m *Manager) backfillOneVOD(
 		return uuid.Nil, cause
 	}
 
-	// 4. Download all .ts segments concurrently via bounded worker pool directly to MinIO (zero disk staging).
-	reportProgress(0, len(segments), fmt.Sprintf("Downloading VOD %s segments (0/%d)", video.ID, len(segments)))
-	segBytes, err := m.downloadVODSegmentsToMinIO(ctx, archive.ID, segments, func(done, total int) {
-		reportProgress(done, total, fmt.Sprintf("Downloading VOD %s segments (%d/%d)", video.ID, done, total))
-	})
-	if err != nil {
-		return failArchive(fmt.Errorf("ingest: download VOD %s segments: %w", video.ID, err))
-	}
+	var (
+		entries    []storage.SegmentEntry
+		cursorMS   int64
+		totalBytes int64
+		width      = initWidth
+		height     = initHeight
+		fps        = initFPS
+	)
 
-	// 5. Build SegmentIndex, upload finalized VOD playlist.m3u8 and segments.json.
-	entries := make([]storage.SegmentEntry, len(segments))
-	var cursorMS int64
-	var totalBytes int64
-	for i, seg := range segments {
-		durMS := seg.DurationMS
-		if durMS < 0 {
-			durMS = 0
+	switch resolved.Kind {
+	case MediaKindHLS:
+		if len(resolved.Segments) == 0 {
+			return failArchive(fmt.Errorf("ingest: resolved HLS VOD %s has 0 segments", label))
 		}
-		pdtStr := ""
-		if !seg.ProgramDate.IsZero() {
-			pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
+		segClient := resolved.HTTPClient
+		if segClient == nil {
+			segClient = m.httpClient
 		}
-		muted := seg.Muted || overlapsMutedRange(cursorMS, cursorMS+durMS, mergedMuted)
-		entries[i] = storage.SegmentEntry{
-			Seq:           i,
-			Key:           h264SegmentKey(archive.ID, i),
-			StartMS:       cursorMS,
-			DurationMS:    durMS,
-			Bytes:         segBytes[i],
-			Discontinuity: seg.Discontinuity,
-			Muted:         muted,
-			PDT:           pdtStr,
+		reportProgress(0, len(resolved.Segments), fmt.Sprintf("Downloading %s segments (0/%d)", label, len(resolved.Segments)))
+		segBytes, dlErr := m.downloadSegmentsToMinIO(ctx, archive.ID, segClient, resolved.Segments, func(done, total int) {
+			reportProgress(done, total, fmt.Sprintf("Downloading %s segments (%d/%d)", label, done, total))
+		})
+		if dlErr != nil {
+			return failArchive(fmt.Errorf("ingest: download %s segments: %w", label, dlErr))
 		}
-		cursorMS += durMS
-		totalBytes += segBytes[i]
+
+		entries = make([]storage.SegmentEntry, len(resolved.Segments))
+		for i, seg := range resolved.Segments {
+			durMS := max(int64(0), seg.DurationMS)
+			pdtStr := ""
+			if !seg.ProgramDate.IsZero() {
+				pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
+			}
+			muted := seg.Muted || overlapsMutedRange(cursorMS, cursorMS+durMS, resolved.MutedSegments)
+			entries[i] = storage.SegmentEntry{
+				Seq:           i,
+				Key:           h264SegmentKey(archive.ID, i),
+				StartMS:       cursorMS,
+				DurationMS:    durMS,
+				Bytes:         segBytes[i],
+				Discontinuity: seg.Discontinuity,
+				Muted:         muted,
+				PDT:           pdtStr,
+			}
+			cursorMS += durMS
+			totalBytes += segBytes[i]
+		}
+
+	case MediaKindSingleFile:
+		sfRes, sfErr := m.ingestSingleFileToMinIO(ctx, archive.ID, resolved, startedAt, reportProgress)
+		if sfErr != nil {
+			return failArchive(sfErr)
+		}
+		entries = sfRes.Entries
+		cursorMS = sfRes.TotalDurationMS
+		totalBytes = sfRes.TotalBytes
+		width = sfRes.Width
+		height = sfRes.Height
+		fps = sfRes.FPS
+		// Update archive row with real ffprobe-verified dimensions & FPS.
+		if err := m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, width, height, fps, startedAt, resolved.MutedSegments); err != nil {
+			return failArchive(fmt.Errorf("ingest: update probed metadata for %s: %w", archive.ID, err))
+		}
+
+	default:
+		return failArchive(fmt.Errorf("%w: %q", ErrUnsupportedMedia, resolved.Kind))
 	}
 
 	segIdx := &storage.SegmentIndex{
@@ -318,8 +653,8 @@ func (m *Manager) backfillOneVOD(
 		ArchiveID:       archive.ID.String(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
-		Width:           variant.Width,
-		Height:          variant.Height,
+		Width:           width,
+		Height:          height,
 		FPS:             fps,
 		TotalDurationMS: cursorMS,
 		Segments:        entries,
@@ -330,27 +665,25 @@ func (m *Manager) backfillOneVOD(
 
 	m3u8 := RenderHLSPlaylist(segIdx, true)
 	if err := m.store.PutBytes(ctx, hlsKey, []byte(m3u8), "application/vnd.apple.mpegurl", ""); err != nil {
-		return failArchive(fmt.Errorf("ingest: upload VOD %s playlist: %w", video.ID, err))
+		return failArchive(fmt.Errorf("ingest: upload %s playlist: %w", label, err))
 	}
 	if err := m.store.PutSegmentIndex(ctx, segIdxKey, segIdx); err != nil {
-		return failArchive(fmt.Errorf("ingest: upload VOD %s segments.json: %w", video.ID, err))
+		return failArchive(fmt.Errorf("ingest: upload %s segments.json: %w", label, err))
 	}
 
-	// 6. Fetch chapters via GQL, cache game metadata, and persist archive_chapters.
-	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing chapters for VOD %s", video.ID))
-	if err := m.importVODChapters(ctx, archive.ID, video, cursorMS); err != nil {
+	reportProgress(len(entries), len(entries), fmt.Sprintf("Persisting chapters for %s", label))
+	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS); err != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
 		}
-		m.logger.Warn("backfill: chapter import failed; continuing",
+		m.logger.Warn("backfill: chapter persistence failed; continuing",
 			"archive_id", archive.ID,
-			"twitch_vod_id", video.ID,
+			"external_id", cand.ExternalID,
 			"err", err,
 		)
 	}
 
-	// 7. Import historical VOD chat replay via JustLog (raw IRCv3 logs with full tags).
-	reportProgress(len(segments), len(segments), fmt.Sprintf("Importing JustLog chat for VOD %s", video.ID))
+	reportProgress(len(entries), len(entries), fmt.Sprintf("Importing JustLog chat for %s", label))
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	chatChunks := 0
 	importer := m.chatImporter
@@ -363,7 +696,7 @@ func (m *Manager) backfillOneVOD(
 		}
 		m.logger.Warn("backfill: JustLog VOD chat import failed; finalizing video without chat replay",
 			"archive_id", archive.ID,
-			"twitch_vod_id", video.ID,
+			"external_id", cand.ExternalID,
 			"justlog_url", m.cfg.JustLogBaseURL,
 			"err", chatErr,
 		)
@@ -371,7 +704,6 @@ func (m *Manager) backfillOneVOD(
 		chatChunks = chunks
 	}
 
-	// 8. Transition archive to status='recorded' (downstream DAG jobs handle sprites/links/AV1).
 	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
 		EndedAt:         endedAt,
@@ -384,32 +716,39 @@ func (m *Manager) backfillOneVOD(
 		return failArchive(fmt.Errorf("ingest: finalize backfilled archive %s: %w", archive.ID, err))
 	}
 
-	m.logger.Info("backfill: completed VOD import",
+	m.logger.Info("backfill: completed candidate import",
 		"archive_id", archive.ID,
-		"twitch_vod_id", video.ID,
+		"source", cand.SourceName,
+		"external_id", cand.ExternalID,
+		"twitch_vod_id", twitchVODID,
 		"segments", len(entries),
 		"duration_ms", cursorMS,
 		"source_size_bytes", totalBytes,
 		"chat_chunks", chatChunks,
-		"muted_ranges", len(mergedMuted),
+		"chapters", len(chapters),
 	)
 
 	m.publishArchiveUpdated(archive.ID, map[string]any{
-		"status":        db.StatusRecorded,
-		"twitch_vod_id": video.ID,
-		"duration_ms":   cursorMS,
-		"reason":        "vod_backfilled",
+		"status":          db.StatusRecorded,
+		"twitch_vod_id":   twitchVODID,
+		"external_source": cand.SourceName,
+		"duration_ms":     cursorMS,
+		"reason":          "vod_backfilled",
 	})
 
 	return archive.ID, nil
 }
 
-func (m *Manager) downloadVODSegmentsToMinIO(
+func (m *Manager) downloadSegmentsToMinIO(
 	ctx context.Context,
 	archiveID uuid.UUID,
-	segments []twitch.Segment,
+	client *http.Client,
+	segments []MediaSegment,
 	onProgress func(done, total int),
 ) ([]int64, error) {
+	if client == nil {
+		client = m.httpClient
+	}
 	concurrency := m.cfg.BackfillConcurrency
 	if concurrency <= 0 {
 		concurrency = defaultBackfillConcurrency
@@ -453,7 +792,7 @@ func (m *Manager) downloadVODSegmentsToMinIO(
 
 				segCtx, cancelSeg := context.WithTimeout(workCtx, backfillSegmentTimeout)
 				dlStart := time.Now()
-				data, err := downloadSegmentWithRetry(segCtx, m.httpClient, job.url, maxSegmentBytes, segmentDownloadAttempts)
+				data, err := downloadSegmentWithRetry(segCtx, client, job.url, maxSegmentBytes, segmentDownloadAttempts)
 				metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("backfill").Observe(time.Since(dlStart).Seconds())
 				if err != nil {
 					cancelSeg()
@@ -503,40 +842,70 @@ enqueueLoop:
 }
 
 func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, video twitch.Video, totalDurationMS int64) error {
-	vodChapters, err := m.gql.GetVODChapters(ctx, video.ID)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	var specs []ChapterSpec
+	if m.gql != nil {
+		vodChapters, err := m.gql.GetVODChapters(ctx, video.ID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			m.logger.Warn("backfill: GQL GetVODChapters failed; using single fallback chapter",
+				"archive_id", archiveID,
+				"twitch_vod_id", video.ID,
+				"err", err,
+			)
+		} else {
+			specs = make([]ChapterSpec, 0, len(vodChapters))
+			for _, ch := range vodChapters {
+				specs = append(specs, ChapterSpec{
+					OffsetMS:   ch.OffsetMS,
+					DurationMS: ch.DurationMS,
+					GameID:     strings.TrimSpace(ch.GameID),
+					GameName:   strings.TrimSpace(ch.GameName),
+					Title:      strings.TrimSpace(ch.Description),
+					BoxArtURL:  strings.TrimSpace(ch.BoxArtURL),
+				})
+			}
 		}
-		m.logger.Warn("backfill: GQL GetVODChapters failed; using single fallback chapter",
-			"archive_id", archiveID,
-			"twitch_vod_id", video.ID,
-			"err", err,
-		)
-		vodChapters = nil
 	}
+	return m.importChapterSpecs(ctx, archiveID, video.Title, specs, totalDurationMS)
+}
 
-	if len(vodChapters) == 0 {
+func (m *Manager) importChapterSpecs(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	defaultTitle string,
+	specs []ChapterSpec,
+	totalDurationMS int64,
+) error {
+	if len(specs) == 0 {
 		fallback := []db.ArchiveChapter{
 			{
 				ArchiveID:  archiveID,
 				OffsetMS:   0,
 				DurationMS: totalDurationMS,
-				Title:      video.Title,
+				Title:      defaultTitle,
 			},
 		}
 		return m.db.ReplaceArchiveChapters(ctx, archiveID, fallback)
 	}
 
-	// Cache all referenced games in PostgreSQL via Helix GetGames.
-	gameIDs := make([]string, 0, len(vodChapters))
-	for _, ch := range vodChapters {
-		if id := strings.TrimSpace(ch.GameID); id != "" {
-			gameIDs = append(gameIDs, id)
+	// Cache all referenced games in PostgreSQL via Helix GetGames when available.
+	gameIDs := make([]string, 0, len(specs))
+	seenGameID := make(map[string]struct{}, len(specs))
+	for _, ch := range specs {
+		id := strings.TrimSpace(ch.GameID)
+		if id == "" {
+			continue
 		}
+		if _, dup := seenGameID[id]; dup {
+			continue
+		}
+		seenGameID[id] = struct{}{}
+		gameIDs = append(gameIDs, id)
 	}
 	gameMap := make(map[string]twitch.Game)
-	if len(gameIDs) > 0 {
+	if len(gameIDs) > 0 && m.helix != nil {
 		if games, gErr := m.helix.GetGames(ctx, gameIDs); gErr == nil {
 			for _, g := range games {
 				gameMap[g.ID] = g
@@ -555,38 +924,42 @@ func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, vi
 		}
 	}
 
-	sort.SliceStable(vodChapters, func(i, j int) bool {
-		return vodChapters[i].OffsetMS < vodChapters[j].OffsetMS
+	sortedSpecs := make([]ChapterSpec, len(specs))
+	copy(sortedSpecs, specs)
+	sort.SliceStable(sortedSpecs, func(i, j int) bool {
+		return sortedSpecs[i].OffsetMS < sortedSpecs[j].OffsetMS
 	})
 
-	chapters := make([]db.ArchiveChapter, 0, len(vodChapters))
-	for _, ch := range vodChapters {
-		offsetMS := ch.OffsetMS
-		if offsetMS < 0 {
-			offsetMS = 0
-		}
+	chapters := make([]db.ArchiveChapter, 0, len(sortedSpecs))
+	for _, ch := range sortedSpecs {
+		offsetMS := max(int64(0), ch.OffsetMS)
+		gameID := strings.TrimSpace(ch.GameID)
 		gameName := strings.TrimSpace(ch.GameName)
 		boxArt := strings.TrimSpace(ch.BoxArtURL)
-		if g, ok := gameMap[ch.GameID]; ok {
+		if g, ok := gameMap[gameID]; ok {
 			if gameName == "" {
 				gameName = g.Name
 			}
-			if boxArt == "" {
+			if g.BoxArtURL != "" {
 				boxArt = g.BoxArtURL
 			}
-		}
-		title := strings.TrimSpace(ch.Description)
-		if title == "" {
-			title = video.Title
-		}
-		durMS := ch.DurationMS
-		if durMS < 0 {
-			durMS = 0
+		} else if gameID != "" && gameName != "" {
+			// Persist game metadata directly from external chapter metadata when Helix wasn't queried.
+			_ = m.db.UpsertGame(ctx, db.Game{
+				GameID:    gameID,
+				Name:      gameName,
+				BoxArtURL: boxArt,
+			})
 		}
 
-		// Deduplicate chapters sharing the exact same offset_ms (DB UNIQUE constraint).
+		title := strings.TrimSpace(ch.Title)
+		if title == "" {
+			title = defaultTitle
+		}
+		durMS := max(int64(0), ch.DurationMS)
+
 		if n := len(chapters); n > 0 && chapters[n-1].OffsetMS == offsetMS {
-			chapters[n-1].GameID = ch.GameID
+			chapters[n-1].GameID = gameID
 			chapters[n-1].GameName = gameName
 			chapters[n-1].Title = title
 			chapters[n-1].BoxArtURL = boxArt
@@ -600,14 +973,13 @@ func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, vi
 			ArchiveID:  archiveID,
 			OffsetMS:   offsetMS,
 			DurationMS: durMS,
-			GameID:     ch.GameID,
+			GameID:     gameID,
 			GameName:   gameName,
 			Title:      title,
 			BoxArtURL:  boxArt,
 		})
 	}
 
-	// Fill any zero durations using the next chapter's offset or total VOD duration.
 	for i := range chapters {
 		if chapters[i].DurationMS > 0 {
 			continue

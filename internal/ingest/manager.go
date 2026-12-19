@@ -62,6 +62,9 @@ type ManagerDeps struct {
 	GQL              *twitch.GQLClient
 	EmoteMirror      *chat.EmoteMirror
 	HTTPClient       *http.Client
+	DirectHTTPClient *http.Client
+	Sources          *SourceRegistry
+	Enrichers        []MetadataEnricher
 	EventBus         *events.Bus
 	JobService       *jobs.Service
 	LiveLinkObserver LiveLinkObserver
@@ -81,6 +84,9 @@ type Manager struct {
 	gql           *twitch.GQLClient
 	emoteMirror   *chat.EmoteMirror
 	httpClient    *http.Client
+	directHTTP    *http.Client
+	sources       *SourceRegistry
+	enrichers     []MetadataEnricher
 	eventBus      *events.Bus
 	jobSvc        *jobs.Service
 	liveLinkObs   LiveLinkObserver
@@ -110,6 +116,10 @@ func NewManager(deps ManagerDeps) *Manager {
 	if httpClient == nil {
 		httpClient = newIngestHTTPClient()
 	}
+	directHTTP := deps.DirectHTTPClient
+	if directHTTP == nil {
+		directHTTP = newDirectExternalHTTPClient()
+	}
 	chatImporter := deps.ChatImporter
 	if chatImporter == nil && deps.DB != nil && deps.Store != nil {
 		chatImporter = chat.NewVODImporter(deps.Config, deps.DB, deps.Store, deps.EmoteMirror, logger.With("component", "chat"))
@@ -124,6 +134,9 @@ func NewManager(deps ManagerDeps) *Manager {
 		gql:           deps.GQL,
 		emoteMirror:   deps.EmoteMirror,
 		httpClient:    httpClient,
+		directHTTP:    directHTTP,
+		sources:       deps.Sources,
+		enrichers:     deps.Enrichers,
 		eventBus:      deps.EventBus,
 		jobSvc:        deps.JobService,
 		liveLinkObs:   deps.LiveLinkObserver,
@@ -137,7 +150,62 @@ func NewManager(deps ManagerDeps) *Manager {
 	if deps.DB != nil {
 		m.archiveReader = deps.DB
 	}
+	if m.sources == nil {
+		m.sources = m.defaultSourceRegistry()
+	}
+	if deps.Enrichers == nil {
+		m.enrichers = []MetadataEnricher{
+			NewArchiveOrgChatHeaderEnricher(ArchiveOrgChatHeaderEnricherConfig{
+				HTTPClient: directHTTP,
+			}),
+		}
+	}
 	return m
+}
+
+func (m *Manager) defaultSourceRegistry() *SourceRegistry {
+	reg := NewSourceRegistry()
+	if m.helix != nil && m.gql != nil {
+		reg.Register(NewTwitchSource(TwitchSourceConfig{
+			BroadcasterID:   m.resolveBroadcasterID,
+			Helix:           m.helix,
+			GQL:             m.gql,
+			HTTPClient:      m.httpClient,
+			MinSourceHeight: m.cfg.TwitchMinSourceHeight,
+		}))
+	}
+	iaHLS := NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
+		HTTPClient:      m.directHTTP,
+		FFprobeBin:      m.cfg.FFprobeBin,
+		MinSourceHeight: m.cfg.TwitchMinSourceHeight,
+	})
+	iaTS := NewArchiveOrgTSSource(ArchiveOrgTSSourceConfig{
+		HTTPClient: m.directHTTP,
+	})
+	reg.Register(iaHLS)
+	reg.Register(iaTS)
+	reg.Register(NewCompositeSource("archive_org", defaultCompositeDedupWindow, iaHLS, iaTS))
+	return reg
+}
+
+// RegisterSource registers or replaces a pluggable VODSource on this Manager.
+func (m *Manager) RegisterSource(src VODSource) {
+	if m.sources == nil {
+		m.sources = NewSourceRegistry()
+	}
+	m.sources.Register(src)
+}
+
+// RegisterEnricher appends a MetadataEnricher to this Manager.
+func (m *Manager) RegisterEnricher(e MetadataEnricher) {
+	if e != nil {
+		m.enrichers = append(m.enrichers, e)
+	}
+}
+
+// SourceNames returns all registered VOD source names in sorted order.
+func (m *Manager) SourceNames() []string {
+	return m.sources.Names()
 }
 
 func (m *Manager) publishLiveEvent(eventType string, snap LiveSnapshot) {
