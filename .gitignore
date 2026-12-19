@@ -12,7 +12,8 @@
 *.pem
 *.key
 
-# Local scratch / media / caches / ops scripts
+# Local scratch / media / caches / ops scripts / agent notes
+/STATE.md
 /deploy.sh
 /tmp/
 /data/
