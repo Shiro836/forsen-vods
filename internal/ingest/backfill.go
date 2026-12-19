@@ -36,8 +36,9 @@ type BackfillOptions struct {
 	To             time.Time // Optional exclusive UTC upper bound on broadcast StartedAt
 	Limit          int       // Max NEW imports per run (default 20 when ID is empty)
 	SortAsc        bool      // Process oldest-first instead of newest-first
-	DryRun         bool      // Plan & deduplicate only without writing DB or MinIO
-	MaxPendingH264 int       // Stop importing once pending H.264 archives >= cap (0 = disabled)
+	DryRun         bool                                      // Plan & deduplicate only without writing DB or MinIO
+	MaxPendingH264 int                                       // Stop importing once pending H.264 archives >= cap (0 = disabled)
+	OnImported     func(ctx context.Context, id uuid.UUID)   // Optional hook invoked immediately after each archive imports
 }
 
 // BackfillPlanItem records the outcome or planned action for a single discovered VOD candidate.
@@ -293,6 +294,9 @@ func (m *Manager) BackfillSource(
 
 		report.Imported++
 		report.ImportedIDs = append(report.ImportedIDs, archiveID)
+		if opts.OnImported != nil && ctx.Err() == nil {
+			opts.OnImported(ctx, archiveID)
+		}
 		report.Items = append(report.Items, BackfillPlanItem{
 			SourceName:  cand.SourceName,
 			ExternalID:  cand.ExternalID,
@@ -779,8 +783,9 @@ func (m *Manager) downloadSegmentsToMinIO(
 	}
 
 	type segJob struct {
-		index int
-		url   string
+		index       int
+		url         string
+		fallbackURL string
 	}
 
 	workCtx, cancel := context.WithCancel(ctx)
@@ -827,7 +832,11 @@ func (m *Manager) downloadSegmentsToMinIO(
 				}
 
 				dlStart := time.Now()
-				data, err := downloadSegmentWithAttemptTimeout(workCtx, client, job.url, maxSegmentBytes, maxAttempts, attemptTimeout)
+				urls := []string{job.url}
+				if job.fallbackURL != "" {
+					urls = append(urls, job.fallbackURL)
+				}
+				data, err := downloadSegmentFromMirrors(workCtx, client, urls, maxSegmentBytes, maxAttempts, attemptTimeout)
 				metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("backfill").Observe(time.Since(dlStart).Seconds())
 				if err != nil {
 					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "download_error").Inc()
@@ -860,7 +869,7 @@ enqueueLoop:
 		select {
 		case <-workCtx.Done():
 			break enqueueLoop
-		case jobsCh <- segJob{index: i, url: seg.URL}:
+		case jobsCh <- segJob{index: i, url: seg.URL, fallbackURL: seg.FallbackURL}:
 		}
 	}
 	close(jobsCh)

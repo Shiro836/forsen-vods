@@ -24,6 +24,9 @@ const (
 	singleFileDownloadMaxAttempts = 6
 	singleFileSegmentTimeSec      = 10
 	singleFileCopyBufSize         = 256 * 1024
+	singleFileParallelMinBytes    = 32 * 1024 * 1024 // Enable parallel Range chunks for files >= 32 MiB
+	singleFileParallelChunkBytes  = 16 * 1024 * 1024 // 16 MiB Range chunks across mirrors
+	singleFileChunkAttemptTimeout = 180 * time.Second
 )
 
 type singleFileIngestResult struct {
@@ -72,8 +75,9 @@ func (m *Manager) ingestSingleFileToMinIO(
 		client = m.directHTTP
 	}
 
+	urls := append([]string{resolved.FileURL}, resolved.FileFallbackURLs...)
 	report(0, 100, fmt.Sprintf("Downloading source media (%s)", ext))
-	if err := downloadFileWithResume(ctx, client, resolved.FileURL, srcPath, func(got, total int64) {
+	if err := downloadFileParallelWithMirrors(ctx, client, urls, srcPath, resolved.DownloadConcurrency, singleFileParallelMinBytes, singleFileParallelChunkBytes, func(got, total int64) {
 		if total > 0 {
 			pct := int((got * 45) / total)
 			report(pct, 100, fmt.Sprintf("Downloading source media (%.1f / %.1f GiB)", float64(got)/(1024*1024*1024), float64(total)/(1024*1024*1024)))
@@ -307,6 +311,254 @@ enqueueLoop:
 		return nil, err
 	}
 	return segBytes, nil
+}
+
+// probeParallelRangeSupport inspects mirrors via HEAD to see whether the remote file
+// supports HTTP byte ranges and has a known Content-Length.
+func probeParallelRangeSupport(ctx context.Context, client *http.Client, urls []string) (int64, bool) {
+	for _, u := range urls {
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, u, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("User-Agent", archiveOrgUserAgent)
+		resp, err := client.Do(req)
+		cancel()
+		if err != nil {
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 &&
+			strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
+			return resp.ContentLength, true
+		}
+	}
+	return 0, false
+}
+
+// downloadFileParallelWithMirrors downloads a file using concurrent HTTP Range chunks striped
+// across mirror URLs when the server supports byte ranges and the file exceeds minParallelBytes;
+// otherwise it falls back cleanly to single-stream downloadFileWithResume.
+func downloadFileParallelWithMirrors(
+	ctx context.Context,
+	client *http.Client,
+	rawURLs []string,
+	dstPath string,
+	concurrency int,
+	minParallelBytes int64,
+	chunkBytes int64,
+	onProgress func(got, total int64),
+) error {
+	var mirrors []string
+	for _, u := range rawURLs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			mirrors = append(mirrors, trimmed)
+		}
+	}
+	if len(mirrors) == 0 {
+		return fmt.Errorf("ingest: empty download URL list")
+	}
+	if client == nil {
+		client = newDirectExternalHTTPClient()
+	}
+	if concurrency <= 1 {
+		return downloadFileWithResume(ctx, client, mirrors[0], dstPath, onProgress)
+	}
+
+	totalSize, ok := probeParallelRangeSupport(ctx, client, mirrors)
+	if !ok || totalSize < minParallelBytes {
+		return downloadFileWithResume(ctx, client, mirrors[0], dstPath, onProgress)
+	}
+	if chunkBytes <= 0 {
+		chunkBytes = singleFileParallelChunkBytes
+	}
+
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(totalSize); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	type rangeChunk struct {
+		index int
+		start int64
+		end   int64 // inclusive
+	}
+	var chunks []rangeChunk
+	for off, idx := int64(0), 0; off < totalSize; off, idx = off+chunkBytes, idx+1 {
+		end := off + chunkBytes - 1
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		chunks = append(chunks, rangeChunk{index: idx, start: off, end: end})
+	}
+	workers := min(concurrency, len(chunks))
+
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobsCh := make(chan rangeChunk, workers*2)
+	var (
+		errOnce    sync.Once
+		firstErr   error
+		wg         sync.WaitGroup
+		gotBytes   atomic.Int64
+		reportMu   sync.Mutex
+		lastReport = time.Now()
+	)
+	recordErr := func(e error) {
+		errOnce.Do(func() {
+			firstErr = e
+			cancel()
+		})
+	}
+
+	downloadRangeChunk := func(ch rangeChunk) error {
+		expected := ch.end - ch.start + 1
+		var lastErr error
+		buf := make([]byte, singleFileCopyBufSize)
+		for attempt := 0; attempt < singleFileDownloadMaxAttempts; attempt++ {
+			if workCtx.Err() != nil {
+				return workCtx.Err()
+			}
+			targetURL := mirrors[(ch.index+attempt)%len(mirrors)]
+			reqCtx, cancelReq := context.WithTimeout(workCtx, singleFileChunkAttemptTimeout)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				cancelReq()
+				return err
+			}
+			req.Header.Set("User-Agent", archiveOrgUserAgent)
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", ch.start, ch.end))
+
+			resp, err := client.Do(req)
+			if err != nil {
+				cancelReq()
+				lastErr = err
+				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+					return workCtx.Err()
+				}
+				continue
+			}
+			if resp.StatusCode != http.StatusPartialContent {
+				_ = resp.Body.Close()
+				cancelReq()
+				statusErr := &httpStatusError{URL: targetURL, StatusCode: resp.StatusCode, Status: resp.Status}
+				if !isArchiveOrgRetryableStatus(statusErr) {
+					return statusErr
+				}
+				lastErr = statusErr
+				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+					return workCtx.Err()
+				}
+				continue
+			}
+
+			var written int64
+			var readErr error
+			for {
+				n, rErr := resp.Body.Read(buf)
+				if n > 0 {
+					if written+int64(n) > expected {
+						n = int(expected - written)
+					}
+					if n > 0 {
+						if _, wErr := f.WriteAt(buf[:n], ch.start+written); wErr != nil {
+							readErr = wErr
+							break
+						}
+						written += int64(n)
+						cur := gotBytes.Add(int64(n))
+						if onProgress != nil {
+							reportMu.Lock()
+							if time.Since(lastReport) >= 2*time.Second {
+								lastReport = time.Now()
+								reportMu.Unlock()
+								onProgress(cur, totalSize)
+							} else {
+								reportMu.Unlock()
+							}
+						}
+					}
+				}
+				if rErr != nil {
+					if rErr != io.EOF {
+						readErr = rErr
+					}
+					break
+				}
+				if written >= expected {
+					break
+				}
+			}
+			_ = resp.Body.Close()
+			cancelReq()
+
+			if readErr == nil && written == expected {
+				return nil
+			}
+			// Subtract any partial progress before retrying this chunk.
+			if written > 0 {
+				gotBytes.Add(-written)
+			}
+			if readErr != nil {
+				lastErr = readErr
+			} else {
+				lastErr = fmt.Errorf("short range chunk %d (%d-%d): got %d of %d bytes", ch.index, ch.start, ch.end, written, expected)
+			}
+			if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+				return workCtx.Err()
+			}
+		}
+		return fmt.Errorf("chunk %d (%d-%d) failed after %d attempts: %w", ch.index, ch.start, ch.end, singleFileDownloadMaxAttempts, lastErr)
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ch := range jobsCh {
+				if workCtx.Err() != nil {
+					return
+				}
+				if err := downloadRangeChunk(ch); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+
+enqueueChunks:
+	for _, ch := range chunks {
+		select {
+		case <-workCtx.Done():
+			break enqueueChunks
+		case jobsCh <- ch:
+		}
+	}
+	close(jobsCh)
+	wg.Wait()
+
+	closeErr := f.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if onProgress != nil {
+		onProgress(totalSize, totalSize)
+	}
+	return nil
 }
 
 // downloadFileWithResume streams url into dstPath, resuming via HTTP Range headers on transient failures.

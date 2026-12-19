@@ -83,6 +83,7 @@ func (c VODCandidate) CanonicalExternalID() string {
 // MediaSegment is a single downloadable MPEG-TS segment in a MediaKindHLS stream.
 type MediaSegment struct {
 	URL           string
+	FallbackURL   string // Optional secondary storage mirror URL used on retry failover
 	DurationMS    int64
 	Discontinuity bool
 	Muted         bool
@@ -111,6 +112,7 @@ type ResolvedVOD struct {
 	TwitchVODID   string
 	Segments            []MediaSegment
 	FileURL             string
+	FileFallbackURLs    []string // Optional secondary storage mirror URLs for parallel/failover single-file fetch
 	FileExt             string
 	HTTPClient          *http.Client
 	DownloadConcurrency int           // Optional per-source segment download concurrency override (<=0 uses config default)

@@ -188,14 +188,22 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 		ext = ".ts"
 	}
 
+	fileURLs := archiveOrgDirectFileURLs(s.baseURL, meta, id, file.Name)
+	concurrency := 6 * len(fileURLs)
+	if concurrency < 6 {
+		concurrency = 6
+	}
+
 	return &ResolvedVOD{
-		Kind:        MediaKindSingleFile,
-		StartedAt:   startedAt,
-		DurationMS:  file.durationMS(),
-		TwitchVODID: extractTwitchVODIDFromIdentifier(id),
-		FileURL:     archiveOrgDirectFileURL(s.baseURL, meta, id, file.Name),
-		FileExt:     ext,
-		HTTPClient:  s.httpClient,
+		Kind:                MediaKindSingleFile,
+		StartedAt:           startedAt,
+		DurationMS:          file.durationMS(),
+		TwitchVODID:         extractTwitchVODIDFromIdentifier(id),
+		FileURL:             fileURLs[0],
+		FileFallbackURLs:    fileURLs[1:],
+		FileExt:             ext,
+		HTTPClient:          s.httpClient,
+		DownloadConcurrency: concurrency,
 	}, nil
 }
 

@@ -48,6 +48,7 @@ type ArchiveOrgChatHeaderEnricher struct {
 
 	mu        sync.Mutex
 	dayFiles  map[int]map[string][]string // year -> "YYYY-MM-DD" -> []filename
+	itemMeta  map[string]*archiveOrgMetadata
 	metaCache map[string]*EnrichedMetadata
 }
 
@@ -76,6 +77,7 @@ func NewArchiveOrgChatHeaderEnricher(cfg ArchiveOrgChatHeaderEnricherConfig) *Ar
 		yearItems:  items,
 		httpClient: client,
 		dayFiles:   make(map[int]map[string][]string),
+		itemMeta:   make(map[string]*archiveOrgMetadata),
 		metaCache:  make(map[string]*EnrichedMetadata),
 	}
 }
@@ -167,6 +169,7 @@ func (e *ArchiveOrgChatHeaderEnricher) loadYearDayFiles(ctx context.Context, yea
 
 	e.mu.Lock()
 	e.dayFiles[year] = byDay
+	e.itemMeta[itemID] = meta
 	e.mu.Unlock()
 	return byDay, nil
 }
@@ -193,9 +196,10 @@ func (e *ArchiveOrgChatHeaderEnricher) fetchChatHeader(ctx context.Context, item
 		e.mu.Unlock()
 		return cached, nil
 	}
+	imeta := e.itemMeta[itemID]
 	e.mu.Unlock()
 
-	dlURL := archiveOrgDownloadURL(e.baseURL, itemID, fileName)
+	dlURL := archiveOrgDirectFileURL(e.baseURL, imeta, itemID, fileName)
 	for _, maxBytes := range []int{chatHeaderInitialRangeBytes, chatHeaderMaxRangeBytes} {
 		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)

@@ -202,16 +202,28 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 	if playlistFile == "" {
 		return nil, fmt.Errorf("%w: archive.org item %q has no HLS .m3u8 playlist", ErrSourceNotFound, id)
 	}
-	playlistURL := archiveOrgDirectFileURL(s.baseURL, meta, id, playlistFile)
+	playlistURLs := archiveOrgDirectFileURLs(s.baseURL, meta, id, playlistFile)
+	playlistURL := playlistURLs[0]
 
-	plCtx, cancel := context.WithTimeout(ctx, playlistFetchTimeout)
-	body, statusCode, err := fetchPlaylist(plCtx, s.httpClient, playlistURL)
-	cancel()
-	if err != nil {
-		return nil, fmt.Errorf("ingest: fetch archive.org playlist %s: %w", playlistURL, err)
-	}
-	if statusCode != http.StatusOK {
-		return nil, &httpStatusError{URL: playlistURL, StatusCode: statusCode, Status: http.StatusText(statusCode)}
+	var (
+		body       string
+		statusCode int
+	)
+	for i, candidateURL := range playlistURLs {
+		plCtx, cancel := context.WithTimeout(ctx, playlistFetchTimeout)
+		body, statusCode, err = fetchPlaylist(plCtx, s.httpClient, candidateURL)
+		cancel()
+		if err == nil && statusCode == http.StatusOK {
+			playlistURL = candidateURL
+			break
+		}
+		if i+1 < len(playlistURLs) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ingest: fetch archive.org playlist %s: %w", candidateURL, err)
+		}
+		return nil, &httpStatusError{URL: candidateURL, StatusCode: statusCode, Status: http.StatusText(statusCode)}
 	}
 
 	pl, err := twitch.ParseMediaPlaylist(body, playlistURL)
@@ -219,10 +231,23 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, fmt.Errorf("ingest: parse archive.org playlist %s: %w", playlistURL, err)
 	}
 
+	// Build secondary mirror playlist segment URLs when Archive.org exposes both d1 and d2 so
+	// downloads stripe evenly across both storage nodes and fail over cleanly on retry.
+	var mirrorPlaylists []*twitch.MediaPlaylist
+	for _, mURL := range playlistURLs {
+		if mURL == playlistURL {
+			mirrorPlaylists = append(mirrorPlaylists, pl)
+			continue
+		}
+		if mpl, mErr := twitch.ParseMediaPlaylist(body, mURL); mErr == nil && len(mpl.Segments) == len(pl.Segments) {
+			mirrorPlaylists = append(mirrorPlaylists, mpl)
+		}
+	}
+
 	segs := make([]MediaSegment, 0, len(pl.Segments))
 	var totalMS int64
 	startedAt := c.StartedAt.UTC()
-	for _, seg := range pl.Segments {
+	for segIdx, seg := range pl.Segments {
 		if seg.IsAd {
 			continue
 		}
@@ -233,8 +258,17 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 			// Prefer exact millisecond PDT from segment 0 over coarse filename timestamp.
 			startedAt = seg.ProgramDate.UTC()
 		}
+		primaryURL := seg.URL
+		fallbackURL := ""
+		if len(mirrorPlaylists) > 1 {
+			mPrimary := len(segs) % len(mirrorPlaylists)
+			mFallback := (mPrimary + 1) % len(mirrorPlaylists)
+			primaryURL = mirrorPlaylists[mPrimary].Segments[segIdx].URL
+			fallbackURL = mirrorPlaylists[mFallback].Segments[segIdx].URL
+		}
 		segs = append(segs, MediaSegment{
-			URL:           seg.URL,
+			URL:           primaryURL,
+			FallbackURL:   fallbackURL,
 			DurationMS:    durMS,
 			Discontinuity: seg.Discontinuity,
 			Muted:         seg.Muted,
@@ -256,6 +290,12 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, err
 	}
 
+	// Stripe 6 workers per Archive.org storage node (12 across d1+d2, 6 on single mirror).
+	concurrency := 6 * len(mirrorPlaylists)
+	if concurrency < 6 {
+		concurrency = 6
+	}
+
 	return &ResolvedVOD{
 		Kind:                MediaKindHLS,
 		Width:               width,
@@ -266,7 +306,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		TwitchVODID:         extractTwitchVODIDFromIdentifier(id),
 		Segments:            segs,
 		HTTPClient:          s.httpClient,
-		DownloadConcurrency: 4,
+		DownloadConcurrency: concurrency,
 		SegmentTimeout:      90 * time.Second,
 	}, nil
 }

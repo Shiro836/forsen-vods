@@ -76,17 +76,31 @@ func downloadSegmentWithRetry(ctx context.Context, client *http.Client, segURL s
 }
 
 func downloadSegmentWithAttemptTimeout(ctx context.Context, client *http.Client, segURL string, maxBytes int64, maxAttempts int, attemptTimeout time.Duration) ([]byte, error) {
+	return downloadSegmentFromMirrors(ctx, client, []string{segURL}, maxBytes, maxAttempts, attemptTimeout)
+}
+
+func downloadSegmentFromMirrors(ctx context.Context, client *http.Client, urls []string, maxBytes int64, maxAttempts int, attemptTimeout time.Duration) ([]byte, error) {
+	var mirrors []string
+	for _, u := range urls {
+		if u != "" {
+			mirrors = append(mirrors, u)
+		}
+	}
+	if len(mirrors) == 0 {
+		return nil, errors.New("ingest: empty segment URL list")
+	}
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		targetURL := mirrors[attempt%len(mirrors)]
 		attemptCtx := ctx
 		var cancel context.CancelFunc
 		if attemptTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
 		}
-		data, err := downloadSegmentOnce(attemptCtx, client, segURL, maxBytes)
+		data, err := downloadSegmentOnce(attemptCtx, client, targetURL, maxBytes)
 		if cancel != nil {
 			cancel()
 		}

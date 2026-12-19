@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -110,6 +111,20 @@ func runBackfill(args []string) error {
 		Logger:      logger,
 	})
 
+	var onImported func(ctx context.Context, archiveID uuid.UUID)
+	if *enqueue && !*dryRun && jobSvc != nil {
+		onImported = func(cbCtx context.Context, archiveID uuid.UUID) {
+			batch, bErr := ingestMgr.EnqueueBackfillPostProcessBatch(cbCtx, archiveID, "cli")
+			if bErr != nil {
+				logger.Error("backfill: failed to enqueue post-process DAG batch", "archive_id", archiveID, "err", bErr)
+				return
+			}
+			if batch != nil {
+				logger.Info("backfill: enqueued post-process DAG batch", "archive_id", archiveID, "batch_id", batch.ID)
+			}
+		}
+	}
+
 	report, err := ingestMgr.BackfillSource(ctx, ingest.BackfillOptions{
 		Source:         *source,
 		ID:             targetID,
@@ -119,24 +134,12 @@ func runBackfill(args []string) error {
 		SortAsc:        *oldestFirst,
 		DryRun:         *dryRun,
 		MaxPendingH264: *maxPendingH264,
+		OnImported:     onImported,
 	}, func(cur, total int, msg string) {
-		if total <= 1 || cur == 0 || cur == total || cur%200 == 0 {
+		if total <= 1 || cur == 0 || cur == total || cur%100 == 0 {
 			logger.Info("backfill progress", "current", cur, "total", total, "message", msg)
 		}
 	})
-
-	if *enqueue && !*dryRun && jobSvc != nil && len(report.ImportedIDs) > 0 && ctx.Err() == nil {
-		for _, archiveID := range report.ImportedIDs {
-			batch, bErr := ingestMgr.EnqueueBackfillPostProcessBatch(ctx, archiveID, "cli")
-			if bErr != nil {
-				logger.Error("backfill: failed to enqueue post-process DAG batch", "archive_id", archiveID, "err", bErr)
-				continue
-			}
-			if batch != nil {
-				logger.Info("backfill: enqueued post-process DAG batch", "archive_id", archiveID, "batch_id", batch.ID)
-			}
-		}
-	}
 
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

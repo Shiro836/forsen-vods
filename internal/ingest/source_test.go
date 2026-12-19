@@ -419,3 +419,132 @@ func TestDownloadFileWithResume(t *testing.T) {
 		t.Errorf("expected exactly 2 HTTP requests (initial + resume), got %d", calls.Load())
 	}
 }
+
+func TestArchiveOrgDirectFileURLs(t *testing.T) {
+	meta := &archiveOrgMetadata{
+		D1:  "ia600803.us.archive.org",
+		D2:  "ia800803.us.archive.org",
+		Dir: "/21/items/forsen-20261031-150024",
+	}
+	urls := archiveOrgDirectFileURLs(defaultArchiveOrgBaseURL, meta, "forsen-20261031-150024", "twitch-chunked/0.ts")
+	if len(urls) != 2 {
+		t.Fatalf("expected 2 mirror URLs, got %d (%v)", len(urls), urls)
+	}
+	if urls[0] != "https://ia600803.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("unexpected d1 URL: %s", urls[0])
+	}
+	if urls[1] != "https://ia800803.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("unexpected d2 URL: %s", urls[1])
+	}
+
+	// Custom test baseURL should preserve local /download/ path.
+	localURLs := archiveOrgDirectFileURLs("http://127.0.0.1:9999", meta, "forsen-20261031-150024", "twitch-chunked/0.ts")
+	if len(localURLs) != 1 || localURLs[0] != "http://127.0.0.1:9999/download/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("unexpected custom base URLs: %v", localURLs)
+	}
+}
+
+func TestDownloadSegmentFromMirrorsFailover(t *testing.T) {
+	want := []byte("mpegts-segment-payload-ok")
+	var m1Calls, m2Calls atomic.Int32
+
+	m1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m1Calls.Add(1)
+		http.Error(w, "storage node busy", http.StatusServiceUnavailable)
+	}))
+	defer m1.Close()
+
+	m2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m2Calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(want)
+	}))
+	defer m2.Close()
+
+	got, err := downloadSegmentFromMirrors(context.Background(), m1.Client(), []string{m1.URL + "/0.ts", m2.URL + "/0.ts"}, 1024, 3, 5*time.Second)
+	if err != nil {
+		t.Fatalf("downloadSegmentFromMirrors failed: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("got %q, want %q", string(got), string(want))
+	}
+	if m1Calls.Load() != 1 || m2Calls.Load() != 1 {
+		t.Errorf("expected 1 call to mirror 1 and 1 failover call to mirror 2, got m1=%d m2=%d", m1Calls.Load(), m2Calls.Load())
+	}
+}
+
+func TestDownloadFileParallelWithMirrors(t *testing.T) {
+	payload := make([]byte, 256*1024) // 256 KiB
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) % 251)
+	}
+
+	var m1Hits, m2Hits atomic.Int32
+	serveRange := func(w http.ResponseWriter, r *http.Request, failChunk0 bool) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var start, end int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			http.Error(w, "missing range", http.StatusBadRequest)
+			return
+		}
+		if failChunk0 && start == 0 {
+			http.Error(w, "mirror 1 transient error", http.StatusServiceUnavailable)
+			return
+		}
+		slice := payload[start : end+1]
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(slice)
+	}
+
+	m1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			m1Hits.Add(1)
+		}
+		serveRange(w, r, true)
+	}))
+	defer m1.Close()
+
+	m2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			m2Hits.Add(1)
+		}
+		serveRange(w, r, false)
+	}))
+	defer m2.Close()
+
+	dst := filepath.Join(t.TempDir(), "parallel.ts")
+	err := downloadFileParallelWithMirrors(
+		context.Background(),
+		m1.Client(),
+		[]string{m1.URL + "/vod.ts", m2.URL + "/vod.ts"},
+		dst,
+		4,
+		64*1024, // minParallelBytes
+		32*1024, // 8 chunks of 32 KiB
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("downloadFileParallelWithMirrors failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read parallel dst: %v", err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("length mismatch: got %d, want %d", len(got), len(payload))
+	}
+	for i := range payload {
+		if got[i] != payload[i] {
+			t.Fatalf("byte mismatch at offset %d: got %d, want %d", i, got[i], payload[i])
+		}
+	}
+	if m1Hits.Load() == 0 || m2Hits.Load() == 0 {
+		t.Errorf("expected chunks striped across both mirrors, got m1=%d m2=%d", m1Hits.Load(), m2Hits.Load())
+	}
+}
