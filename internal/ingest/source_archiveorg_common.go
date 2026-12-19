@@ -21,6 +21,9 @@ const (
 )
 
 type archiveOrgMetadata struct {
+	D1       string `json:"d1"`
+	D2       string `json:"d2"`
+	Dir      string `json:"dir"`
 	Metadata struct {
 		Identifier  string `json:"identifier"`
 		Title       string `json:"title"`
@@ -78,6 +81,31 @@ func archiveOrgDownloadURL(baseURL, identifier, filePath string) string {
 		parts[i] = url.PathEscape(p)
 	}
 	return fmt.Sprintf("%s/download/%s/%s", base, url.PathEscape(identifier), strings.Join(parts, "/"))
+}
+
+// archiveOrgDirectFileURL resolves a file directly on the Archive.org storage node
+// (d1 + dir from /metadata/<id>) when using production archive.org, eliminating thousands
+// of 302 redirect hops per VOD. Falls back to /download/<id>/<path> for custom/test base URLs.
+func archiveOrgDirectFileURL(baseURL string, meta *archiveOrgMetadata, identifier, filePath string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = defaultArchiveOrgBaseURL
+	}
+	if meta != nil && strings.EqualFold(base, defaultArchiveOrgBaseURL) {
+		host := strings.TrimSpace(meta.D1)
+		if host == "" {
+			host = strings.TrimSpace(meta.D2)
+		}
+		dir := strings.Trim(strings.TrimSpace(meta.Dir), "/")
+		if host != "" && dir != "" {
+			parts := strings.Split(strings.TrimLeft(filePath, "/"), "/")
+			for i, p := range parts {
+				parts[i] = url.PathEscape(p)
+			}
+			return fmt.Sprintf("https://%s/%s/%s", host, dir, strings.Join(parts, "/"))
+		}
+	}
+	return archiveOrgDownloadURL(base, identifier, filePath)
 }
 
 func archiveOrgDetailsURL(baseURL, identifier string) string {

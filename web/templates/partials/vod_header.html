@@ -9,6 +9,8 @@
       <h1 class="vod-title">{{if .Archive.Title}}{{.Archive.Title}}{{else}}Untitled Broadcast{{end}}</h1>
       {{- if eq .Archive.Status "recording" -}}
       <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span> LIVE</span>
+      {{- else if eq .Archive.Status "importing" -}}
+      <span class="badge badge-info">Importing</span>
       {{- else if eq .Archive.Status "transcoding" -}}
       <span class="badge badge-info">Transcoding</span>
       {{- else if eq .Archive.Status "failed" -}}

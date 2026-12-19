@@ -17,6 +17,7 @@ const (
 // Archive lifecycle statuses.
 const (
 	StatusRecording   = "recording"
+	StatusImporting   = "importing"
 	StatusRecorded    = "recorded"
 	StatusTranscoding = "transcoding"
 	StatusReady       = "ready"

@@ -545,7 +545,7 @@ func (m *Manager) importOneCandidate(
 			_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, twitchVODID, resolved.MutedSegments)
 		}
 		_ = m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, initWidth, initHeight, initFPS, startedAt, resolved.MutedSegments)
-		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "vod backfill in progress")
+		_ = m.db.MarkArchiveImporting(ctx, archive.ID)
 	} else {
 		created, cErr := m.db.CreateArchive(ctx, db.CreateArchiveParams{
 			TwitchVODID:    vodIDPtr,
@@ -553,7 +553,7 @@ func (m *Manager) importOneCandidate(
 			ExternalID:     extIDPtr,
 			ExternalURL:    cand.SourceURL,
 			Source:         archiveSource,
-			Status:         db.StatusFailed,
+			Status:         db.StatusImporting,
 			ActiveCodec:    db.CodecH264,
 			Title:          title,
 			Width:          initWidth,
@@ -566,7 +566,6 @@ func (m *Manager) importOneCandidate(
 			return uuid.Nil, fmt.Errorf("ingest: create archive row for %s: %w", label, cErr)
 		}
 		archive = created
-		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "vod backfill in progress")
 	}
 
 	failArchive := func(cause error) (uuid.UUID, error) {
@@ -599,9 +598,18 @@ func (m *Manager) importOneCandidate(
 			segClient = m.httpClient
 		}
 		reportProgress(0, len(resolved.Segments), fmt.Sprintf("Downloading %s segments (0/%d)", label, len(resolved.Segments)))
-		segBytes, dlErr := m.downloadSegmentsToMinIO(ctx, archive.ID, segClient, resolved.Segments, func(done, total int) {
-			reportProgress(done, total, fmt.Sprintf("Downloading %s segments (%d/%d)", label, done, total))
-		})
+		segBytes, dlErr := m.downloadSegmentsToMinIO(
+			ctx,
+			archive.ID,
+			segClient,
+			resolved.Segments,
+			resolved.DownloadConcurrency,
+			resolved.SegmentTimeout,
+			retryArchive != nil,
+			func(done, total int) {
+				reportProgress(done, total, fmt.Sprintf("Downloading %s segments (%d/%d)", label, done, total))
+			},
+		)
 		if dlErr != nil {
 			return failArchive(fmt.Errorf("ingest: download %s segments: %w", label, dlErr))
 		}
@@ -744,17 +752,30 @@ func (m *Manager) downloadSegmentsToMinIO(
 	archiveID uuid.UUID,
 	client *http.Client,
 	segments []MediaSegment,
+	concurrencyOverride int,
+	attemptTimeout time.Duration,
+	resumeExisting bool,
 	onProgress func(done, total int),
 ) ([]int64, error) {
 	if client == nil {
 		client = m.httpClient
 	}
-	concurrency := m.cfg.BackfillConcurrency
+	concurrency := concurrencyOverride
+	if concurrency <= 0 {
+		concurrency = m.cfg.BackfillConcurrency
+	}
 	if concurrency <= 0 {
 		concurrency = defaultBackfillConcurrency
 	}
 	if concurrency > len(segments) {
 		concurrency = len(segments)
+	}
+	if attemptTimeout <= 0 {
+		attemptTimeout = backfillSegmentTimeout
+	}
+	maxAttempts := segmentDownloadAttempts
+	if attemptTimeout > backfillSegmentTimeout {
+		maxAttempts = 5
 	}
 
 	type segJob struct {
@@ -790,25 +811,38 @@ func (m *Manager) downloadSegmentsToMinIO(
 					return
 				}
 
-				segCtx, cancelSeg := context.WithTimeout(workCtx, backfillSegmentTimeout)
+				key := h264SegmentKey(archiveID, job.index)
+				if resumeExisting {
+					headCtx, cancelHead := context.WithTimeout(workCtx, 10*time.Second)
+					info, headErr := m.store.Head(headCtx, key)
+					cancelHead()
+					if headErr == nil && info.Size > 0 {
+						segBytes[job.index] = info.Size
+						done := int(doneCnt.Add(1))
+						if onProgress != nil {
+							onProgress(done, len(segments))
+						}
+						continue
+					}
+				}
+
 				dlStart := time.Now()
-				data, err := downloadSegmentWithRetry(segCtx, client, job.url, maxSegmentBytes, segmentDownloadAttempts)
+				data, err := downloadSegmentWithAttemptTimeout(workCtx, client, job.url, maxSegmentBytes, maxAttempts, attemptTimeout)
 				metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("backfill").Observe(time.Since(dlStart).Seconds())
 				if err != nil {
-					cancelSeg()
 					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "download_error").Inc()
 					recordErr(fmt.Errorf("segment %d (%s): %w", job.index, job.url, err))
 					return
 				}
 
-				key := h264SegmentKey(archiveID, job.index)
-				if err := putBytesWithRetry(segCtx, m.store, key, data, "video/mp2t"); err != nil {
-					cancelSeg()
+				upCtx, cancelUp := context.WithTimeout(workCtx, backfillSegmentTimeout)
+				err = putBytesWithRetry(upCtx, m.store, key, data, "video/mp2t")
+				cancelUp()
+				if err != nil {
 					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "upload_error").Inc()
 					recordErr(fmt.Errorf("upload segment %d (%s): %w", job.index, key, err))
 					return
 				}
-				cancelSeg()
 				metrics.IngestSegmentsTotal.WithLabelValues("backfill", "ok").Inc()
 				metrics.IngestBytesTotal.WithLabelValues("backfill").Add(float64(len(data)))
 

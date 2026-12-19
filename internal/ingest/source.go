@@ -109,12 +109,14 @@ type ResolvedVOD struct {
 	DurationMS    int64
 	Title         string
 	TwitchVODID   string
-	Segments      []MediaSegment
-	FileURL       string
-	FileExt       string
-	HTTPClient    *http.Client
-	MutedSegments []db.MutedSegment
-	Chapters      []ChapterSpec
+	Segments            []MediaSegment
+	FileURL             string
+	FileExt             string
+	HTTPClient          *http.Client
+	DownloadConcurrency int           // Optional per-source segment download concurrency override (<=0 uses config default)
+	SegmentTimeout      time.Duration // Optional per-attempt segment download timeout (<=0 uses default)
+	MutedSegments       []db.MutedSegment
+	Chapters            []ChapterSpec
 }
 
 // EnrichedMetadata holds optional metadata (title, Twitch VOD ID, game chapters)

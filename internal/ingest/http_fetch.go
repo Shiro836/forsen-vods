@@ -72,12 +72,24 @@ func fetchPlaylist(ctx context.Context, client *http.Client, targetURL string) (
 }
 
 func downloadSegmentWithRetry(ctx context.Context, client *http.Client, segURL string, maxBytes int64, maxAttempts int) ([]byte, error) {
+	return downloadSegmentWithAttemptTimeout(ctx, client, segURL, maxBytes, maxAttempts, 0)
+}
+
+func downloadSegmentWithAttemptTimeout(ctx context.Context, client *http.Client, segURL string, maxBytes int64, maxAttempts int, attemptTimeout time.Duration) ([]byte, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		data, err := downloadSegmentOnce(ctx, client, segURL, maxBytes)
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if attemptTimeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		data, err := downloadSegmentOnce(attemptCtx, client, segURL, maxBytes)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			return data, nil
 		}
@@ -90,7 +102,7 @@ func downloadSegmentWithRetry(ctx context.Context, client *http.Client, segURL s
 			return nil, err
 		}
 		if attempt+1 < maxAttempts {
-			wait := segmentRetryBaseWait << attempt
+			wait := segmentRetryBaseWait << min(attempt, 4)
 			if !sleepContext(ctx, wait) {
 				return nil, ctx.Err()
 			}

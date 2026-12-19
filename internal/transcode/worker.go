@@ -213,8 +213,8 @@ func (w *Worker) RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) er
 		reportHB(1, 1, 100, "Already promoted to AV1")
 		return nil
 	}
-	if archive.Status == db.StatusRecording {
-		return jobs.NewTransientError(fmt.Errorf("transcode: archive %s is currently recording; wait until finalized", archiveID))
+	if archive.Status == db.StatusRecording || archive.Status == db.StatusImporting {
+		return jobs.NewTransientError(fmt.Errorf("transcode: archive %s is currently %s; wait until finalized", archiveID, archive.Status))
 	}
 	if archive.H264DeletedAt != nil {
 		return jobs.NewPermanentError(fmt.Errorf("transcode: archive %s H.264 source segments were deleted", archiveID))

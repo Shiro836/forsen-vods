@@ -100,7 +100,7 @@ func (m *Manager) PrepareRemoteBackfill(ctx context.Context, opts PrepareRemoteO
 		var retryArchive *db.Archive
 		existing, err := m.db.GetArchiveByVODID(ctx, video.ID)
 		if err == nil && existing != nil {
-			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
+			if (existing.Status != db.StatusFailed && existing.Status != db.StatusImporting) || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
 				report.Skipped++
 				continue
 			}
@@ -187,13 +187,13 @@ func (m *Manager) prepareOneRemoteVOD(
 		archive = retryArchive
 		_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, video.ID, mergedMuted)
 		_ = m.db.UpdateArchiveProgress(ctx, archive.ID, cursorMS, 0, archive.ChatChunkCount)
-		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "remote AV1 transcode pending")
+		_ = m.db.MarkArchiveImporting(ctx, archive.ID)
 	} else {
 		vodIDCopy := video.ID
 		created, err := m.db.CreateArchive(ctx, db.CreateArchiveParams{
 			TwitchVODID:   &vodIDCopy,
 			Source:        db.SourceVODBackfill,
-			Status:        db.StatusFailed,
+			Status:        db.StatusImporting,
 			ActiveCodec:   db.CodecH264,
 			Title:         video.Title,
 			Width:         variant.Width,
@@ -208,7 +208,6 @@ func (m *Manager) prepareOneRemoteVOD(
 			return nil, fmt.Errorf("ingest: create remote archive row for VOD %s: %w", video.ID, err)
 		}
 		archive = created
-		_ = m.db.MarkArchiveFailed(ctx, archive.ID, "remote AV1 transcode pending")
 	}
 
 	if err := m.importVODChapters(ctx, archive.ID, video, cursorMS); err != nil && ctx.Err() == nil {

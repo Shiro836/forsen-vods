@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
@@ -201,7 +202,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 	if playlistFile == "" {
 		return nil, fmt.Errorf("%w: archive.org item %q has no HLS .m3u8 playlist", ErrSourceNotFound, id)
 	}
-	playlistURL := archiveOrgDownloadURL(s.baseURL, id, playlistFile)
+	playlistURL := archiveOrgDirectFileURL(s.baseURL, meta, id, playlistFile)
 
 	plCtx, cancel := context.WithTimeout(ctx, playlistFetchTimeout)
 	body, statusCode, err := fetchPlaylist(plCtx, s.httpClient, playlistURL)
@@ -256,15 +257,17 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 	}
 
 	return &ResolvedVOD{
-		Kind:        MediaKindHLS,
-		Width:       width,
-		Height:      height,
-		FPS:         sanitizeFPS(fps),
-		StartedAt:   startedAt,
-		DurationMS:  totalMS,
-		TwitchVODID: extractTwitchVODIDFromIdentifier(id),
-		Segments:    segs,
-		HTTPClient:  s.httpClient,
+		Kind:                MediaKindHLS,
+		Width:               width,
+		Height:              height,
+		FPS:                 sanitizeFPS(fps),
+		StartedAt:           startedAt,
+		DurationMS:          totalMS,
+		TwitchVODID:         extractTwitchVODIDFromIdentifier(id),
+		Segments:            segs,
+		HTTPClient:          s.httpClient,
+		DownloadConcurrency: 4,
+		SegmentTimeout:      90 * time.Second,
 	}, nil
 }
 

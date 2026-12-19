@@ -400,7 +400,7 @@ func runIndexChatUsers(args []string) error {
 	}
 
 	indexOne := func(arch *db.Archive) (indexed bool, users int, msgs int, stamped int, missing int, err error) {
-		if arch == nil || arch.Status == db.StatusRecording || arch.ChatChunkCount <= 0 {
+		if arch == nil || arch.Status == db.StatusRecording || arch.Status == db.StatusImporting || arch.ChatChunkCount <= 0 {
 			return false, 0, 0, 0, 0, nil
 		}
 		if !*force && !*backfillUIDs {

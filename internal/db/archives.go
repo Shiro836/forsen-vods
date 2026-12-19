@@ -186,11 +186,11 @@ func (s *Store) GetArchiveByID(ctx context.Context, id uuid.UUID) (*Archive, err
 	return a, nil
 }
 
-// GetAdjacentArchives fetches the immediately older (prev) and newer (next) non-failed archives.
+// GetAdjacentArchives fetches the immediately older (prev) and newer (next) playable archives.
 func (s *Store) GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt time.Time) (prev *AdjacentArchive, next *AdjacentArchive, err error) {
 	prevQ := psql.Select("id", "title", "started_at").
 		From("archives").
-		Where(sq.NotEq{"status": StatusFailed}).
+		Where(sq.NotEq{"status": []string{StatusFailed, StatusImporting}}).
 		Where(sq.Expr("(started_at, id) < (?, ?)", startedAt, id)).
 		OrderBy("started_at DESC", "id DESC").
 		Limit(1)
@@ -203,7 +203,7 @@ func (s *Store) GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt
 
 	nextQ := psql.Select("id", "title", "started_at").
 		From("archives").
-		Where(sq.NotEq{"status": StatusFailed}).
+		Where(sq.NotEq{"status": []string{StatusFailed, StatusImporting}}).
 		Where(sq.Expr("(started_at, id) > (?, ?)", startedAt, id)).
 		OrderBy("started_at ASC", "id ASC").
 		Limit(1)
@@ -266,7 +266,7 @@ func (s *Store) FindArchiveNearStart(ctx context.Context, startedAt time.Time, w
 			},
 			sq.Expr("started_at <= ?::timestamptz AND COALESCE(ended_at, started_at + (duration_ms * INTERVAL '1 millisecond')) >= ?::timestamptz", startUTC, startUTC),
 		}).
-		OrderByClause(sq.Expr("CASE WHEN status = 'failed' THEN 1 ELSE 0 END ASC, ABS(EXTRACT(EPOCH FROM (started_at - ?::timestamptz))) ASC", startUTC)).
+		OrderByClause(sq.Expr("CASE WHEN status = 'failed' THEN 2 WHEN status = 'importing' THEN 1 ELSE 0 END ASC, ABS(EXTRACT(EPOCH FROM (started_at - ?::timestamptz))) ASC", startUTC)).
 		Limit(1)
 	a, err := scanArchive(queryRowSQL(ctx, s.pool, q))
 	if err != nil {
@@ -565,6 +565,23 @@ func (s *Store) MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg stri
 	return nil
 }
 
+// MarkArchiveImporting transitions an archive to 'importing' and clears any prior error.
+func (s *Store) MarkArchiveImporting(ctx context.Context, id uuid.UUID) error {
+	q := psql.Update("archives").
+		Set("status", StatusImporting).
+		Set("error_message", "").
+		Set("updated_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"id": id})
+	tag, err := execSQL(ctx, s.pool, q)
+	if err != nil {
+		return fmt.Errorf("db: mark archive importing %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("db: mark archive importing %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
 // MarkArchiveTranscoding transitions an archive to 'transcoding' and clears any prior error.
 func (s *Store) MarkArchiveTranscoding(ctx context.Context, id uuid.UUID) error {
 	q := psql.Update("archives").
@@ -717,6 +734,9 @@ func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuild
 	}
 	if status := strings.TrimSpace(filter.Status); status != "" {
 		b = b.Where(sq.Eq{"a.status": status})
+	} else {
+		// Hide unplayable in-progress backfills/imports from default public catalog listings.
+		b = b.Where(sq.NotEq{"a.status": StatusImporting})
 	}
 	if filter.DateFrom != nil && !filter.DateFrom.IsZero() {
 		b = b.Where(sq.GtOrEq{"a.started_at": filter.DateFrom.UTC()})

@@ -193,7 +193,7 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 		StartedAt:   startedAt,
 		DurationMS:  file.durationMS(),
 		TwitchVODID: extractTwitchVODIDFromIdentifier(id),
-		FileURL:     archiveOrgDownloadURL(s.baseURL, id, file.Name),
+		FileURL:     archiveOrgDirectFileURL(s.baseURL, meta, id, file.Name),
 		FileExt:     ext,
 		HTTPClient:  s.httpClient,
 	}, nil

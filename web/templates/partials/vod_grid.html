@@ -66,6 +66,8 @@
           <div class="vod-badges-top">
             {{- if eq $item.Status "recording" -}}
             <span class="badge badge-live"><span class="live-dot" aria-hidden="true"></span>LIVE</span>
+            {{- else if eq $item.Status "importing" -}}
+            <span class="badge badge-info">IMPORTING</span>
             {{- else if eq $item.Status "transcoding" -}}
             <span class="badge badge-info">PROCESSING</span>
             {{- else if eq $item.Status "failed" -}}

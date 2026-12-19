@@ -74,6 +74,10 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Stream is still live; full VOD download is available after the stream ends.", http.StatusConflict)
 		return
 	}
+	if archive.Status == db.StatusImporting {
+		http.Error(w, "Archive is still importing; full VOD download is available after import finishes.", http.StatusConflict)
+		return
+	}
 	if archive.SegmentIndexKey == "" {
 		http.Error(w, "Archive media is not indexed yet.", http.StatusNotFound)
 		return
