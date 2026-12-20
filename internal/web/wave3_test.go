@@ -517,6 +517,7 @@ func TestSSETopicScopeLimiterAndLiveAdminRevocation(t *testing.T) {
 		EventBus:  bus,
 		TwitchUsers: &fakeTwitchUserResolver{users: map[string]*twitch.User{
 			"coadmin": {ID: testTwitchIDFor("coadmin"), Login: "coadmin"},
+			"jobsmod": {ID: testTwitchIDFor("jobsmod"), Login: "jobsmod"},
 		}},
 	})
 
@@ -592,6 +593,53 @@ func TestSSETopicScopeLimiterAndLiveAdminRevocation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("revoked admin SSE connection did not close promptly")
+	}
+
+	// 2b. Mod connected to /sse?topic=live,jobs&batch_id=batch-1 receives events AND closes immediately on mod revoke!
+	mustGrantRole(t, fdb, "jobsmod", db.RoleMod)
+	modCookie := mustSessionCookie(t, srv, "jobsmod")
+	modCtx, modCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer modCancel()
+	modReq, _ := http.NewRequestWithContext(modCtx, http.MethodGet, ts.URL+"/sse?topic=live,jobs&batch_id=batch-1", nil)
+	modReq.AddCookie(modCookie)
+	modResp, err := ts.Client().Do(modReq)
+	if err != nil {
+		t.Fatalf("connect mod SSE: %v", err)
+	}
+	defer modResp.Body.Close()
+	if modResp.StatusCode != http.StatusOK {
+		t.Fatalf("mod SSE status = %d, want 200", modResp.StatusCode)
+	}
+	modReader := bufio.NewReader(modResp.Body)
+	if line, err := modReader.ReadString('\n'); err != nil || strings.TrimSpace(line) != ": connected" {
+		t.Fatalf("mod SSE expected : connected, got %q err=%v", line, err)
+	}
+	modEOFCh := make(chan error, 1)
+	go func() {
+		_, readErr := io.Copy(io.Discard, modReader)
+		modEOFCh <- readErr
+	}()
+
+	modRevokeForm := url.Values{
+		"twitch_user_id": {testTwitchIDFor("jobsmod")},
+		"role":           {db.RoleMod},
+	}
+	modRevReq := httptest.NewRequest(http.MethodPost, "/admin/permissions/revoke", strings.NewReader(modRevokeForm.Encode()))
+	modRevReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	modRevReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	modRevReq.AddCookie(bossCookie)
+	modRevRec := httptest.NewRecorder()
+	srv.ServeHTTP(modRevRec, modRevReq)
+	if modRevRec.Code != http.StatusOK {
+		t.Fatalf("revoke jobsmod failed: status=%d body=%s", modRevRec.Code, modRevRec.Body.String())
+	}
+	select {
+	case err := <-modEOFCh:
+		if err != nil {
+			t.Fatalf("expected clean EOF after mod revoke, got err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked mod SSE connection did not close promptly")
 	}
 
 	// 3. SSE connection limiter caps per-IP unauthenticated connections with 429 + Retry-After.

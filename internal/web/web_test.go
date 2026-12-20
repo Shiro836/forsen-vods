@@ -2182,23 +2182,29 @@ func TestSSEAuthScopeAndStreaming(t *testing.T) {
 		t.Fatalf("invalid topic GET /sse = %d, want 400", rec.Code)
 	}
 
-	// 3. Non-admin (viewer and mod) on topic=jobs and topic=permissions -> 403
-	for _, tc := range []struct {
-		name   string
-		cookie *http.Cookie
-	}{
-		{"viewer", userCookie},
-		{"mod", modCookie},
-	} {
-		for _, topic := range []string{"jobs", "permissions"} {
-			req = httptest.NewRequest(http.MethodGet, "/sse?topic="+topic, nil)
-			req.AddCookie(tc.cookie)
-			rec = httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("%s GET /sse?topic=%s = %d, want 403", tc.name, topic, rec.Code)
-			}
+	// 3. Viewer on topic=jobs and topic=permissions -> 403; mod on topic=permissions -> 403, mod on topic=jobs -> allowed (503 with nil bus)
+	for _, topic := range []string{"jobs", "permissions"} {
+		req = httptest.NewRequest(http.MethodGet, "/sse?topic="+topic, nil)
+		req.AddCookie(userCookie)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("viewer GET /sse?topic=%s = %d, want 403", topic, rec.Code)
 		}
+	}
+	req = httptest.NewRequest(http.MethodGet, "/sse?topic=permissions", nil)
+	req.AddCookie(modCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mod GET /sse?topic=permissions = %d, want 403", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil)
+	req.AddCookie(modCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("mod GET /sse?topic=jobs (nil bus) = %d, want 503", rec.Code)
 	}
 
 	// 4. Nil eventBus -> 503
@@ -2620,6 +2626,77 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/jobs/batch/"+batchID.String()+"/retry", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"retried":1`) {
 		t.Fatalf("POST /jobs/batch/{id}/retry JSON failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Mod read-only access to /jobs & /api/batches, no action controls in HTML, 403 on all mutations; viewer gets 403 on all.
+	fjc.jobs[jobChildID].Status = jobs.StatusRunning
+	fjc.jobs[jobFailedID].Status = jobs.StatusFailed
+	mustGrantRole(t, fdb, "jobsmod", db.RoleMod)
+	modCookie := mustSessionCookie(t, srv, "jobsmod")
+	viewerCookie := mustSessionCookie(t, srv, "jobsviewer")
+	asCookie := func(c *http.Cookie, method, target string) *http.Request {
+		r := httptest.NewRequest(method, target, nil)
+		if method != http.MethodGet && method != http.MethodHead {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		r.AddCookie(c)
+		return r
+	}
+
+	for _, path := range []string{
+		"/jobs",
+		"/jobs/partials/batches",
+		"/jobs/batch/" + batchID.String(),
+		"/jobs/batch/" + batchID.String() + "/partials/jobs",
+		"/api/batches",
+		"/api/batches/" + batchID.String() + "/jobs",
+	} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, asCookie(modCookie, http.MethodGet, path))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("mod GET %s = %d, want 200 (body: %s)", path, rec.Code, rec.Body.String())
+		}
+		if path == "/jobs" {
+			body := rec.Body.String()
+			if !strings.Contains(body, `href="/jobs"`) || strings.Contains(body, "Admin Page") {
+				t.Errorf("mod GET /jobs sidebar mismatch (has /jobs=%v has Admin Page=%v)", strings.Contains(body, `href="/jobs"`), strings.Contains(body, "Admin Page"))
+			}
+		}
+		if path == "/jobs/batch/"+batchID.String() || path == "/jobs/batch/"+batchID.String()+"/partials/jobs" {
+			body := rec.Body.String()
+			if !strings.Contains(body, `data-job-row="`+jobFailedID.String()+`"`) {
+				t.Errorf("mod GET %s missing job rows", path)
+			}
+			for _, forbidden := range []string{`jobs-summary-actions`, "Retry Failed", "Cancel All", `/retry"`, `/cancel"`} {
+				if strings.Contains(body, forbidden) {
+					t.Errorf("mod GET %s must not render action control %q", path, forbidden)
+				}
+			}
+		}
+
+		// Viewer gets 403 on all read-only jobs routes too.
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, asCookie(viewerCookie, http.MethodGet, path))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("viewer GET %s = %d, want 403", path, rec.Code)
+		}
+	}
+
+	prevRetriedJobs, prevCancelledJobs, prevCancelledBatch := len(fjc.retriedJobs), len(fjc.cancelledJobs), len(fjc.cancelledBatch)
+	for _, actionPath := range []string{
+		"/jobs/batch/" + batchID.String() + "/retry",
+		"/jobs/batch/" + batchID.String() + "/cancel",
+		"/jobs/" + jobFailedID.String() + "/retry",
+		"/jobs/" + jobChildID.String() + "/cancel",
+	} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, asCookie(modCookie, http.MethodPost, actionPath))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("mod POST %s = %d, want 403", actionPath, rec.Code)
+		}
+	}
+	if len(fjc.retriedJobs) != prevRetriedJobs || len(fjc.cancelledJobs) != prevCancelledJobs || len(fjc.cancelledBatch) != prevCancelledBatch {
+		t.Errorf("mod POST requests mutated job controller state")
 	}
 }
 
@@ -3393,19 +3470,34 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 		t.Fatalf("POST /admin/permissions/grant mod failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Immediately without re-login / cookie refresh: helpermod can access /mod (200) and still gets 403 on /admin & /sse?topic=jobs.
+	// 3. Immediately without re-login / cookie refresh: helpermod can access /mod & /jobs (200) and /sse?topic=jobs (503 nil bus), and still gets 403 on /admin & /sse?topic=permissions.
 	req = httptest.NewRequest(http.MethodGet, "/mod", nil)
 	req.AddCookie(helperCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Mod Page") {
-		t.Fatalf("after grant GET /mod with same cookie = %d, want 200", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Mod Page") || !strings.Contains(rec.Body.String(), `href="/jobs"`) {
+		t.Fatalf("after grant GET /mod with same cookie = %d, want 200 with Mod Page and Jobs sidebar links", rec.Code)
 	}
 	if strings.Contains(rec.Body.String(), "Admin Page") {
 		t.Errorf("mod user sidebar must not display Admin Page")
 	}
 
-	for _, forbiddenPath := range []string{"/admin", "/admin/partials/permissions", "/sse?topic=jobs"} {
+	req = httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	req.AddCookie(helperCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("mod GET /jobs = %d, want 200", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/sse?topic=jobs", nil)
+	req.AddCookie(helperCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("mod GET /sse?topic=jobs (nil bus) = %d, want 503", rec.Code)
+	}
+
+	for _, forbiddenPath := range []string{"/admin", "/admin/partials/permissions", "/sse?topic=permissions"} {
 		req = httptest.NewRequest(http.MethodGet, forbiddenPath, nil)
 		req.AddCookie(helperCookie)
 		rec = httptest.NewRecorder()

@@ -16,6 +16,7 @@
         {{- if gt .Summary.Cancelled 0 -}}<span class="job-stat is-cancelled">{{.Summary.Cancelled}} cancelled</span>{{- end -}}
       </div>
 
+      {{- if .CanManage -}}
       <div class="jobs-summary-actions">
         {{- if .HasRetryable -}}
         <button type="button"
@@ -37,6 +38,7 @@
         </button>
         {{- end -}}
       </div>
+      {{- end -}}
     </div>
 
     <div class="batch-progress-bar" role="img" aria-label="{{.Summary.Completed}} of {{.Summary.Total}} jobs completed">
@@ -90,6 +92,7 @@
           {{- if gt .Attempts 0 -}}<span class="job-row-attempts">({{.Attempts}}/{{.MaxRetries}})</span>{{- end -}}
         </span>
 
+        {{- if $.CanManage -}}
         {{- if or (eq .Status "pending") (eq .Status "blocked") (eq .Status "running") -}}
         <button type="button"
                 class="btn btn-danger-ghost btn-xs"
@@ -106,6 +109,7 @@
                 hx-swap="outerHTML">
           Retry
         </button>
+        {{- end -}}
         {{- end -}}
       </div>
     </li>

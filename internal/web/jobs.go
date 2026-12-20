@@ -42,6 +42,7 @@ type jobsBatchViewData struct {
 	Jobs           []*jobs.Job
 	HasCancellable bool
 	HasRetryable   bool
+	CanManage      bool
 	ArchiveTitle   string
 }
 
@@ -114,7 +115,7 @@ func (s *Server) buildJobsBatchesView(ctx context.Context, filter string, limit 
 	}
 }
 
-func (s *Server) buildJobsBatchView(ctx context.Context, batchID uuid.UUID) (*jobsBatchViewData, error) {
+func (s *Server) buildJobsBatchView(ctx context.Context, batchID uuid.UUID, canManage bool) (*jobsBatchViewData, error) {
 	if s.jobs == nil {
 		return nil, errJobControllerUnavailable
 	}
@@ -144,6 +145,7 @@ func (s *Server) buildJobsBatchView(ctx context.Context, batchID uuid.UUID) (*jo
 		Jobs:           list,
 		HasCancellable: summary.IsActive(),
 		HasRetryable:   summary.HasFailed(),
+		CanManage:      canManage,
 		ArchiveTitle:   archiveTitle,
 	}, nil
 }
@@ -208,7 +210,8 @@ func (s *Server) handleJobsBatchDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
+	user := s.currentUser(r)
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID, user != nil && user.HasAdmin())
 	if err != nil {
 		s.writeBatchLookupError(w, batchID, "jobs batch detail failed", err)
 		return
@@ -219,7 +222,7 @@ func (s *Server) handleJobsBatchDetail(w http.ResponseWriter, r *http.Request) {
 			ColorScheme: themeColorScheme(r),
 			ActiveNav:   "jobs",
 			Live:         s.ingest.LiveState(),
-			User:         s.currentUser(r),
+			User:         user,
 		},
 		jobsBatchViewData: *batchView,
 	}
@@ -233,7 +236,8 @@ func (s *Server) handleJobsBatchJobsPartial(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
+	user := s.currentUser(r)
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID, user != nil && user.HasAdmin())
 	if err != nil {
 		s.writeBatchLookupError(w, batchID, "jobs batch partial failed", err)
 		return
@@ -315,7 +319,7 @@ func (s *Server) handleJobsBatchCancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Header.Get("HX-Target") == "batch-jobs-panel" {
-		if view, bErr := s.buildJobsBatchView(r.Context(), batchID); bErr == nil {
+		if view, bErr := s.buildJobsBatchView(r.Context(), batchID, true); bErr == nil {
 			s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 			return
 		}
@@ -352,7 +356,7 @@ func (s *Server) handleJobsBatchRetry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Header.Get("HX-Target") == "batch-jobs-panel" {
-		if view, bErr := s.buildJobsBatchView(r.Context(), batchID); bErr == nil {
+		if view, bErr := s.buildJobsBatchView(r.Context(), batchID, true); bErr == nil {
 			s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 			return
 		}
@@ -399,7 +403,7 @@ func (s *Server) handleJobsJobCancel(w http.ResponseWriter, r *http.Request) {
 
 	if r.Header.Get("HX-Request") == "true" {
 		if r.Header.Get("HX-Target") == "batch-jobs-panel" && batchID != nil {
-			if view, bErr := s.buildJobsBatchView(r.Context(), *batchID); bErr == nil {
+			if view, bErr := s.buildJobsBatchView(r.Context(), *batchID, true); bErr == nil {
 				s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 				return
 			}
@@ -439,7 +443,7 @@ func (s *Server) handleJobsJobRetry(w http.ResponseWriter, r *http.Request) {
 
 	if r.Header.Get("HX-Request") == "true" {
 		if r.Header.Get("HX-Target") == "batch-jobs-panel" && job != nil && job.BatchID != nil {
-			if view, bErr := s.buildJobsBatchView(r.Context(), *job.BatchID); bErr == nil {
+			if view, bErr := s.buildJobsBatchView(r.Context(), *job.BatchID, true); bErr == nil {
 				s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 				return
 			}
@@ -496,7 +500,7 @@ func (s *Server) handleAPIBatchJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID, false)
 	if err != nil {
 		s.writeBatchLookupError(w, batchID, "api batch jobs failed", err)
 		return

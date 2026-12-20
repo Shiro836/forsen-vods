@@ -112,7 +112,11 @@ func isValidSSETopic(topic string) bool {
 }
 
 func isAdminSSETopic(topic string) bool {
-	return topic == events.TopicJobs || topic == events.TopicPermissions
+	return topic == events.TopicPermissions
+}
+
+func isModSSETopic(topic string) bool {
+	return topic == events.TopicJobs
 }
 
 // parseSSETopics parses a comma-separated list of valid, deduplicated SSE topics.
@@ -166,10 +170,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasAdminTopic := false
+	hasModTopic := false
 	subscribedPermissions := false
 	for _, t := range topics {
 		if isAdminSSETopic(t) {
 			hasAdminTopic = true
+		}
+		if isModSSETopic(t) {
+			hasModTopic = true
 		}
 		if t == events.TopicPermissions {
 			subscribedPermissions = true
@@ -177,17 +185,22 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var user *SessionUser
-	if hasAdminTopic {
-		// Admin topics hydrate live roles from PostgreSQL.
+	if hasAdminTopic || hasModTopic {
+		// Privileged topics hydrate live roles from PostgreSQL.
 		user = s.currentUser(r)
 		if user == nil {
 			metrics.SSEConnectionsTotal.WithLabelValues("rejected_auth").Inc()
 			http.Error(w, "Twitch sign-in required", http.StatusUnauthorized)
 			return
 		}
-		if !user.HasAdmin() {
+		if hasAdminTopic && !user.HasAdmin() {
 			metrics.SSEConnectionsTotal.WithLabelValues("rejected_auth").Inc()
 			http.Error(w, "Forbidden: admin access required for requested stream", http.StatusForbidden)
+			return
+		}
+		if hasModTopic && !user.HasMod() {
+			metrics.SSEConnectionsTotal.WithLabelValues("rejected_auth").Inc()
+			http.Error(w, "Forbidden: moderator access required for requested stream", http.StatusForbidden)
 			return
 		}
 	} else {
@@ -243,7 +256,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	subTopics := topics
-	if hasAdminTopic && !subscribedPermissions {
+	if (hasAdminTopic || hasModTopic) && !subscribedPermissions {
 		subTopics = append(append([]string(nil), topics...), events.TopicPermissions)
 	}
 	ch := subscribeTopics(ctx, bus, subTopics)
@@ -287,8 +300,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			evt := msg.evt
 
-			if hasAdminTopic && msg.topic == events.TopicPermissions {
-				if s.shouldDisconnectAdminOnPermissionChange(ctx, user, evt) {
+			if (hasAdminTopic || hasModTopic) && msg.topic == events.TopicPermissions {
+				if s.shouldDisconnectOnPermissionChange(ctx, user, evt, hasAdminTopic, hasModTopic) {
 					return
 				}
 				if !subscribedPermissions {
@@ -319,7 +332,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) shouldDisconnectAdminOnPermissionChange(ctx context.Context, user *SessionUser, evt events.Event) bool {
+func (s *Server) shouldDisconnectOnPermissionChange(ctx context.Context, user *SessionUser, evt events.Event, requireAdmin, requireMod bool) bool {
 	if user == nil || s.db == nil {
 		return false
 	}
@@ -330,12 +343,18 @@ func (s *Server) shouldDisconnectAdminOnPermissionChange(ctx context.Context, us
 	if targetID != "" && targetID != user.TwitchID {
 		return false
 	}
-	_, isAdmin, err := s.db.GetUserRoles(ctx, user.TwitchID)
+	isMod, isAdmin, err := s.db.GetUserRoles(ctx, user.TwitchID)
 	if err != nil {
-		s.logger.Warn("sse re-verify admin role failed", "twitch_id", user.TwitchID, "error", err)
-		return false
+		s.logger.Warn("sse re-verify roles failed", "twitch_id", user.TwitchID, "error", err)
+		return true
 	}
-	return !isAdmin
+	if requireAdmin && !isAdmin {
+		return true
+	}
+	if requireMod && !(isMod || isAdmin) {
+		return true
+	}
+	return false
 }
 
 func subscribeTopics(ctx context.Context, bus *events.Bus, topics []string) <-chan sseDelivery {

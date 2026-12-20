@@ -228,16 +228,17 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/archives/{id}/extract-links", s.requireAdminAuth(http.HandlerFunc(s.handleAdminExtractLinks)))
 
 	// Admin Jobs UI & controls
-	mux.Handle("GET /jobs", s.requireAdminAuth(http.HandlerFunc(s.handleJobsPage)))
-	mux.Handle("GET /jobs/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchesPartial)))
-	mux.Handle("GET /jobs/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchDetail)))
-	mux.Handle("GET /jobs/batch/{id}/partials/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchJobsPartial)))
+	// Jobs pages & API: read-only visibility for mods & admins; mutating actions strictly admin-only.
+	mux.Handle("GET /jobs", s.requireModAuth(http.HandlerFunc(s.handleJobsPage)))
+	mux.Handle("GET /jobs/partials/batches", s.requireModAuth(http.HandlerFunc(s.handleJobsBatchesPartial)))
+	mux.Handle("GET /jobs/batch/{id}", s.requireModAuth(http.HandlerFunc(s.handleJobsBatchDetail)))
+	mux.Handle("GET /jobs/batch/{id}/partials/jobs", s.requireModAuth(http.HandlerFunc(s.handleJobsBatchJobsPartial)))
 	mux.Handle("POST /jobs/batch/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchRetry)))
 	mux.Handle("POST /jobs/batch/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchCancel)))
 	mux.Handle("POST /jobs/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleJobsJobRetry)))
 	mux.Handle("POST /jobs/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleJobsJobCancel)))
-	mux.Handle("GET /api/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatches)))
-	mux.Handle("GET /api/batches/{id}/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
+	mux.Handle("GET /api/batches", s.requireModAuth(http.HandlerFunc(s.handleAPIBatches)))
+	mux.Handle("GET /api/batches/{id}/jobs", s.requireModAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
 
 	// Pre-compressed (Brotli + Gzip) embedded static assets with per-file ETags
 	staticSrv := staticAssetsHandler(prebuiltStaticAssets())
