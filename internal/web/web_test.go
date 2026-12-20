@@ -3055,6 +3055,22 @@ func TestPublicMetricsPage(t *testing.T) {
 		t.Error("GET /metrics must not render duplicated UI telemetry strip")
 	}
 
+	lightReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	lightReq.AddCookie(&http.Cookie{Name: "theme", Value: "light"})
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, lightReq)
+	if !strings.Contains(rec.Body.String(), `src="https://forsen.fun/grafana/public-dashboards/baj-vods-uid?theme=light"`) {
+		t.Errorf("GET /metrics with theme=light cookie should pass theme=light to Grafana iframe")
+	}
+
+	darkReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	darkReq.AddCookie(&http.Cookie{Name: "theme", Value: "dark"})
+	rec = httptest.NewRecorder()
+	srvWithGrafana.ServeHTTP(rec, darkReq)
+	if !strings.Contains(rec.Body.String(), `src="https://forsen.fun/grafana/public-dashboards/baj-vods-uid?theme=dark"`) {
+		t.Errorf("GET /metrics with theme=dark cookie should pass theme=dark to Grafana iframe")
+	}
+
 	// 3. Authenticated GET /metrics -> 200 OK with normal sidebar layout; Metrics nav link appears for Mod/Admin (hidden for regular viewers).
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	req.AddCookie(mustSessionCookie(t, srvWithGrafana, "viewer1"))

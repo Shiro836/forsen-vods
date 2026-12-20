@@ -82,7 +82,7 @@ func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 			User:         s.currentUser(r),
 		},
 		SelectedArchiveID:   strings.TrimSpace(r.URL.Query().Get("archive_id")),
-		GrafanaDashboardURL: s.safeGrafanaDashboardURL(),
+		GrafanaDashboardURL: s.themedGrafanaDashboardURL(r),
 		HasPipeline:         s.pipeline != nil,
 	}
 

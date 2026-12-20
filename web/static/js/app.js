@@ -42,6 +42,37 @@
     }
   }
 
+  function syncGrafanaTheme(scheme, root) {
+    if (scheme !== 'light' && scheme !== 'dark') return;
+    var scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    var frames = scope.querySelectorAll('iframe#grafana-metrics-frame, iframe[src*="/grafana/public-dashboards/"]');
+    for (var i = 0; i < frames.length; i += 1) {
+      var frame = frames[i];
+      var rawSrc = frame.getAttribute('src');
+      if (!rawSrc) continue;
+      try {
+        var u = new URL(rawSrc, window.location.href);
+        if ((u.searchParams.get('theme') || 'dark') !== scheme) {
+          u.searchParams.set('theme', scheme);
+          frame.src = u.toString();
+        }
+      } catch (_err) {}
+    }
+    var links = scope.querySelectorAll('a[href*="/grafana/public-dashboards/"]');
+    for (var j = 0; j < links.length; j += 1) {
+      var link = links[j];
+      var rawHref = link.getAttribute('href');
+      if (!rawHref) continue;
+      try {
+        var lu = new URL(rawHref, window.location.href);
+        if ((lu.searchParams.get('theme') || 'dark') !== scheme) {
+          lu.searchParams.set('theme', scheme);
+          link.href = lu.toString();
+        }
+      } catch (_err) {}
+    }
+  }
+
   function toggleTheme() {
     var rendered = getRenderedScheme();
     var target = rendered === 'dark' ? 'light' : 'dark';
@@ -53,6 +84,16 @@
       setThemeCookie(target);
       applyScheme(target, true);
     }
+    syncGrafanaTheme(target, document);
+  }
+
+  var systemSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+  if (typeof systemSchemeMedia.addEventListener === 'function') {
+    systemSchemeMedia.addEventListener('change', function () {
+      if (!metaColorScheme || metaColorScheme.content === 'light dark') {
+        syncGrafanaTheme(getRenderedScheme(), document);
+      }
+    });
   }
 
   function bindThemeToggle() {
@@ -167,6 +208,7 @@
 
   function hydrate(root) {
     bindThemeToggle();
+    syncGrafanaTheme(getRenderedScheme(), root);
     formatLocalTimes(root);
     scanBrokenPosters(root);
   }

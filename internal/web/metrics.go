@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -18,6 +19,25 @@ func (s *Server) safeGrafanaDashboardURL() string {
 	return grafanaURL
 }
 
+func (s *Server) themedGrafanaDashboardURL(r *http.Request) string {
+	base := s.safeGrafanaDashboardURL()
+	if base == "" {
+		return ""
+	}
+	scheme := themeColorScheme(r)
+	if scheme != "light" && scheme != "dark" {
+		return base
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+	q := u.Query()
+	q.Set("theme", scheme)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "metrics", http.StatusOK, metricsViewData{
 		baseViewData: baseViewData{
@@ -26,6 +46,6 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		GrafanaDashboardURL: s.safeGrafanaDashboardURL(),
+		GrafanaDashboardURL: s.themedGrafanaDashboardURL(r),
 	})
 }
