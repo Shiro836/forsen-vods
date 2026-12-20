@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 )
@@ -19,6 +20,7 @@ const ArchiveOrgTSSourceName = "archive_org_ts"
 type ArchiveOrgTSSourceConfig struct {
 	BaseURL    string
 	Account    string // Archive.org account screenname, e.g. "@forsenarchive"
+	Uploader   string // Archive.org uploader email for fast date-windowed search, e.g. "forsenarchival@gmail.com"
 	HTTPClient *http.Client
 }
 
@@ -27,6 +29,7 @@ type ArchiveOrgTSSourceConfig struct {
 type ArchiveOrgTSSource struct {
 	baseURL    string
 	account    string
+	uploader   string
 	httpClient *http.Client
 }
 
@@ -43,6 +46,10 @@ func NewArchiveOrgTSSource(cfg ArchiveOrgTSSourceConfig) *ArchiveOrgTSSource {
 	if !strings.HasPrefix(account, "@") {
 		account = "@" + account
 	}
+	uploader := strings.TrimSpace(cfg.Uploader)
+	if uploader == "" && strings.EqualFold(account, "@forsenarchive") {
+		uploader = "forsenarchival@gmail.com"
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = newDirectExternalHTTPClient()
@@ -50,6 +57,7 @@ func NewArchiveOrgTSSource(cfg ArchiveOrgTSSourceConfig) *ArchiveOrgTSSource {
 	return &ArchiveOrgTSSource{
 		baseURL:    base,
 		account:    account,
+		uploader:   uploader,
 		httpClient: client,
 	}
 }
@@ -205,6 +213,108 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 		HTTPClient:          s.httpClient,
 		DownloadConcurrency: concurrency,
 	}, nil
+}
+
+// ArchiveOrgTSItem describes a resolved monolithic .ts/.mp4 recording from ArchiveOrgTSSource.
+type ArchiveOrgTSItem struct {
+	Identifier string
+	StartedAt  time.Time
+	DurationMS int64
+	SizeBytes  int64
+	FileExt    string
+	FileURLs   []string
+	SourceURL  string
+}
+
+// FindMatchingItems discovers all monolithic recordings from this account that overlap
+// the broadcast [startedAt, startedAt+durationMS] (including mid-stream reconnect splits).
+func (s *ArchiveOrgTSSource) FindMatchingItems(ctx context.Context, startedAt time.Time, durationMS int64) ([]ArchiveOrgTSItem, error) {
+	if startedAt.IsZero() {
+		return nil, nil
+	}
+	winDur := time.Duration(durationMS) * time.Millisecond
+	if winDur <= 0 {
+		winDur = 6 * time.Hour
+	}
+	winStart := startedAt.UTC().Add(-90 * time.Minute)
+	winEnd := startedAt.UTC().Add(winDur + 30*time.Minute)
+
+	var cands []VODCandidate
+	if s.uploader != "" {
+		fromDate := startedAt.UTC().AddDate(0, 0, -1).Format("2006-01-02")
+		toDate := startedAt.UTC().AddDate(0, 0, 2).Format("2006-01-02")
+		params := url.Values{}
+		params.Set("q", fmt.Sprintf(`uploader:%q AND publicdate:[%s TO %s]`, s.uploader, fromDate, toDate))
+		params.Add("fl[]", "identifier")
+		params.Add("fl[]", "title")
+		params.Add("fl[]", "date")
+		params.Add("fl[]", "publicdate")
+		params.Add("fl[]", "item_size")
+		params.Set("rows", "50")
+		params.Set("output", "json")
+
+		searchURL := fmt.Sprintf("%s/advancedsearch.php?%s", s.baseURL, params.Encode())
+		var resp archiveOrgAdvancedSearchResp
+		if _, err := fetchArchiveOrgJSON(ctx, s.httpClient, searchURL, &resp); err == nil {
+			for _, doc := range resp.Response.Docs {
+				id := strings.TrimSpace(doc.Identifier)
+				if id == "" || doc.ItemSize < archiveOrgMinVideoBytes {
+					continue
+				}
+				ts := parseArchiveOrgTimestamp(id, doc.Date, doc.PublicDate)
+				if ts.IsZero() || ts.Before(winStart) || ts.After(winEnd) {
+					continue
+				}
+				cands = append(cands, VODCandidate{
+					SourceName:    ArchiveOrgTSSourceName,
+					ArchiveSource: db.SourceExternalImport,
+					ExternalID:    id,
+					StartedAt:     ts,
+					SizeBytes:     doc.ItemSize,
+					SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
+				})
+			}
+		} else {
+			// Fallback to List when test server or custom account lacks advancedsearch.php.
+			cands, err = s.List(ctx, SourceListQuery{From: winStart, To: winEnd, SortAsc: true})
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		var err error
+		cands, err = s.List(ctx, SourceListQuery{From: winStart, To: winEnd, SortAsc: true})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sortCandidates(cands, true)
+	out := make([]ArchiveOrgTSItem, 0, len(cands))
+	for _, c := range cands {
+		meta, err := fetchArchiveOrgItemMetadata(ctx, s.httpClient, s.baseURL, c.ExternalID)
+		if err != nil {
+			continue
+		}
+		file := findArchiveOrgPrimaryMediaFile(meta.Files)
+		if file == nil {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(file.Name))
+		if ext == "" {
+			ext = ".ts"
+		}
+		out = append(out, ArchiveOrgTSItem{
+			Identifier: c.ExternalID,
+			StartedAt:  c.StartedAt.UTC(),
+			DurationMS: file.durationMS(),
+			SizeBytes:  file.sizeBytes(),
+			FileExt:    ext,
+			FileURLs:   archiveOrgDirectFileURLs(s.baseURL, meta, c.ExternalID, file.Name),
+			SourceURL:  c.SourceURL,
+		})
+	}
+	return out, nil
 }
 
 func findArchiveOrgPrimaryMediaFile(files []archiveOrgFile) *archiveOrgFile {

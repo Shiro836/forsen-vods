@@ -521,16 +521,18 @@ func runUnmuteFromArchive(args []string) error {
 		FFprobeBin:      cfg.FFprobeBin,
 		MinSourceHeight: cfg.TwitchMinSourceHeight,
 	})
+	aoTSSource := ingest.NewArchiveOrgTSSource(ingest.ArchiveOrgTSSourceConfig{})
 
 	unmuter, err := ingest.NewUnmuter(ingest.UnmuteDeps{
-		DB:         store,
-		Store:      minioClient,
-		Quota:      quota,
-		ArchiveOrg: aoSource,
-		FFmpegBin:  cfg.FFmpegBin,
-		FFprobeBin: cfg.FFprobeBin,
-		MinFreeGiB: cfg.TmpMinFreeGiB,
-		Logger:     logger,
+		DB:           store,
+		Store:        minioClient,
+		Quota:        quota,
+		ArchiveOrg:   aoSource,
+		ArchiveOrgTS: aoTSSource,
+		FFmpegBin:    cfg.FFmpegBin,
+		FFprobeBin:   cfg.FFprobeBin,
+		MinFreeGiB:   cfg.TmpMinFreeGiB,
+		Logger:       logger,
 	})
 	if err != nil {
 		return err

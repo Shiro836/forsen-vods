@@ -455,3 +455,16 @@ func detectMPEGTSStreamSignature(path string) string {
 func parseMPEGTSStreamSignature(buf []byte) string {
 	return parseMPEGTSInfo(buf).Signature
 }
+
+// ParseMPEGTSFirstPTSSec scans raw MPEG-TS bytes (finding 0x47 sync automatically)
+// and returns the first audio/video PES PTS in seconds (90 kHz clock).
+func ParseMPEGTSFirstPTSSec(buf []byte) (float64, bool) {
+	info := parseMPEGTSInfo(buf)
+	if info.HasAudioPTS {
+		return float64(info.FirstAudioPTS) / float64(ptsClockHz), true
+	}
+	if info.HasVideoPTS {
+		return float64(info.FirstVideoPTS) / float64(ptsClockHz), true
+	}
+	return 0, false
+}

@@ -1,8 +1,10 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -387,5 +389,243 @@ func runUnmuteTestFFmpeg(t *testing.T, args ...string) {
 	cmd := exec.Command("ffmpeg", full...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ffmpeg %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+type fakeTSMatcher struct {
+	items []ArchiveOrgTSItem
+}
+
+func (f *fakeTSMatcher) FindMatchingItems(_ context.Context, _ time.Time, _ int64) ([]ArchiveOrgTSItem, error) {
+	return f.items, nil
+}
+
+func TestUnmuterTSFallbackEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	encCheck, err := exec.Command("ffmpeg", "-hide_banner", "-encoders").CombinedOutput()
+	if err != nil || !strings.Contains(string(encCheck), "libsvtav1") {
+		t.Skip("libsvtav1 not available in test environment")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	unmutedTSPath := filepath.Join(dir, "Dec11_2026_15_02_49.ts")
+	runUnmuteTestFFmpeg(t,
+		"-f", "lavfi", "-i", "color=c=0x112233:s=1920x1080:r=30:d=12",
+		"-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*(300+40*t)*t)|0.4*sin(2*PI*(300+40*t)*t):s=48000:d=12",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "120", "-keyint_min", "120", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "128k",
+		"-f", "mpegts", unmutedTSPath,
+	)
+
+	mutedAV1MP4 := filepath.Join(dir, "muted_av1.mp4")
+	runUnmuteTestFFmpeg(t,
+		"-i", unmutedTSPath,
+		"-c:v", "libsvtav1", "-preset", "12", "-crf", "50", "-pix_fmt", "yuv420p",
+		"-svtav1-params", "keyint=120:irefresh-type=2:scd=0:lp=2",
+		"-af", "volume=enable='between(t,3.9,8.1)':volume=0",
+		"-c:a", "aac", "-b:a", "128k",
+		mutedAV1MP4,
+	)
+
+	cmafDir := filepath.Join(dir, "cmaf")
+	if err := os.MkdirAll(cmafDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	plPath := filepath.Join(cmafDir, "playlist.m3u8")
+	runUnmuteTestFFmpeg(t,
+		"-i", mutedAV1MP4,
+		"-c", "copy",
+		"-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+		"-hls_flags", "independent_segments",
+		"-hls_segment_filename", filepath.Join(cmafDir, "seg_%06d.m4s"),
+		plPath,
+	)
+
+	archID := uuid.New()
+	plBytes, err := os.ReadFile(plPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segIdx, err := transcode.ParsePackagedPlaylist(plBytes, archID.String(), 1920, 1080, 30, func(fn string) (int64, error) {
+		st, stErr := os.Stat(filepath.Join(cmafDir, fn))
+		if stErr != nil {
+			return 0, stErr
+		}
+		return st.Size(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeStore := &fakeUnmuteStorage{objects: make(map[string][]byte)}
+	initBytes, _ := os.ReadFile(filepath.Join(cmafDir, "init.mp4"))
+	fakeStore.objects[segIdx.InitKey] = initBytes
+	for _, seg := range segIdx.Segments {
+		b, _ := os.ReadFile(filepath.Join(cmafDir, filepath.Base(seg.Key)))
+		fakeStore.objects[seg.Key] = b
+	}
+	av1Prefix := fmt.Sprintf("archives/%s/av1", archID)
+	fakeStore.objects[av1Prefix+"/playlist.m3u8"] = plBytes
+	if err := fakeStore.PutSegmentIndex(ctx, av1Prefix+"/segments.json", segIdx); err != nil {
+		t.Fatal(err)
+	}
+
+	unmutedTSBytes, err := os.ReadFile(unmutedTSPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/Dec11_2026_15_02_49.ts" {
+			http.ServeContent(w, r, "Dec11_2026_15_02_49.ts", time.Time{}, bytes.NewReader(unmutedTSBytes))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tsSrv.Close()
+
+	startedAt := time.Date(2026, 12, 11, 15, 2, 52, 0, time.UTC)
+	fakeDB := &fakeUnmuteDB{
+		archives: map[uuid.UUID]db.Archive{
+			archID: {
+				ID:              archID,
+				Source:          db.SourceVODBackfill,
+				Status:          db.StatusReady,
+				ActiveCodec:     db.CodecAV1,
+				Width:           1920,
+				Height:          1080,
+				FPS:             30,
+				StartedAt:       startedAt,
+				DurationMS:      segIdx.TotalDurationMS,
+				HLSAV1Key:       av1Prefix + "/playlist.m3u8",
+				SegmentIndexKey: av1Prefix + "/segments.json",
+				MutedSegments:   []db.MutedSegment{{OffsetMS: 4_000, DurationMS: 4_000}},
+			},
+		},
+		aoMatches: map[uuid.UUID]string{
+			archID: "forsen-20261211-150247",
+		},
+	}
+
+	quota, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unmuter, err := NewUnmuter(UnmuteDeps{
+		DB:    fakeDB,
+		Store: fakeStore,
+		Quota: quota,
+		// HLS plan reports the window as unrecoverable (Muted: true) -> triggers archive_org_ts fallback!
+		ArchiveOrg: &fakePlanResolver{
+			plan: &ArchiveOrgHLSPlan{
+				Identifier:      "forsen-20261211-150247",
+				TotalDurationMS: segIdx.TotalDurationMS,
+				Segments: []ArchiveOrgHLSSegment{
+					{Index: 0, StartMS: 0, DurationMS: 4_000, Muted: false},
+					{Index: 1, StartMS: 4_000, DurationMS: 4_000, RawMuted: true, Muted: true},
+					{Index: 2, StartMS: 8_000, DurationMS: segIdx.TotalDurationMS - 8_000, Muted: false},
+				},
+			},
+		},
+		ArchiveOrgTS: &fakeTSMatcher{
+			items: []ArchiveOrgTSItem{
+				{
+					Identifier: "Dec11_2026_15_02_49",
+					StartedAt:  startedAt.Add(-3 * time.Second),
+					DurationMS: segIdx.TotalDurationMS,
+					SizeBytes:  int64(len(unmutedTSBytes)),
+					FileExt:    ".ts",
+					FileURLs:   []string{tsSrv.URL + "/Dec11_2026_15_02_49.ts"},
+				},
+			},
+		},
+		HTTPClient: tsSrv.Client(),
+		MinFreeGiB: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := unmuter.Run(ctx, UnmuteOptions{ArchiveID: archID})
+	if err != nil {
+		t.Fatalf("TS fallback Unmuter.Run failed: %v (report=%+v)", err, report)
+	}
+	if report.Patched != 1 || report.SegmentsPatched != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(fakeDB.updatedMuted[archID]) != 0 {
+		t.Fatalf("expected DB muted_segments cleared via TS fallback, got %+v", fakeDB.updatedMuted[archID])
+	}
+}
+
+type fakeTSSourceWithMatcher struct {
+	*fakeVODSource
+	items []ArchiveOrgTSItem
+}
+
+func (f *fakeTSSourceWithMatcher) FindMatchingItems(_ context.Context, _ time.Time, _ int64) ([]ArchiveOrgTSItem, error) {
+	return f.items, nil
+}
+
+func TestBackfillMaybeUpgradeMutedCandidate(t *testing.T) {
+	start := time.Date(2026, 12, 11, 15, 2, 52, 0, time.UTC)
+	fullDur := int64(20_000_000)
+
+	reg := NewSourceRegistry()
+	tsFake := &fakeTSSourceWithMatcher{
+		fakeVODSource: &fakeVODSource{
+			name: ArchiveOrgTSSourceName,
+			resolved: map[string]*ResolvedVOD{
+				"Dec11_2026_15_02_49": {
+					Kind:       MediaKindSingleFile,
+					StartedAt:  start.Add(-3 * time.Second),
+					DurationMS: fullDur,
+					FileURL:    "https://example.invalid/Dec11_2026_15_02_49.ts",
+				},
+			},
+		},
+		items: []ArchiveOrgTSItem{
+			// Short reconnect fragment (<90% duration) must be ignored.
+			{Identifier: "Dec11_2026_15_02_49_short", StartedAt: start, DurationMS: 3_000_000},
+			// Full matching unmuted TS must be chosen.
+			{Identifier: "Dec11_2026_15_02_49", StartedAt: start.Add(-3 * time.Second), DurationMS: fullDur, SourceURL: "https://archive.org/details/Dec11_2026_15_02_49"},
+		},
+	}
+	reg.Register(tsFake)
+
+	mgr := &Manager{
+		sources: reg,
+		logger:  slog.Default(),
+	}
+
+	origCand := VODCandidate{
+		SourceName:  ArchiveOrgHLSSourceName,
+		ExternalID:  "forsen-20261211-150247",
+		TwitchVODID: "2955657315",
+		Title:       "Games and shit!",
+		StartedAt:   start,
+		DurationMS:  fullDur,
+	}
+	origRes := &ResolvedVOD{
+		Kind:          MediaKindHLS,
+		Title:         "Games and shit!",
+		TwitchVODID:   "2955657315",
+		StartedAt:     start,
+		DurationMS:    fullDur,
+		MutedSegments: []db.MutedSegment{{OffsetMS: 11_880_000, DurationMS: 180_000}},
+		Chapters:      []ChapterSpec{{GameName: "Just Chatting"}},
+	}
+
+	gotCand, gotRes := mgr.maybeUpgradeMutedCandidate(context.Background(), origCand, origRes)
+	if gotCand.SourceName != ArchiveOrgTSSourceName || gotCand.ExternalID != "Dec11_2026_15_02_49" {
+		t.Fatalf("expected upgrade to archive_org_ts Dec11_2026_15_02_49, got %+v", gotCand)
+	}
+	if len(gotRes.MutedSegments) != 0 || gotRes.Title != "Games and shit!" || gotRes.TwitchVODID != "2955657315" || len(gotRes.Chapters) != 1 {
+		t.Fatalf("upgraded resolved VOD lost metadata or remained muted: %+v", gotRes)
 	}
 }

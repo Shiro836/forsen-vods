@@ -55,17 +55,19 @@ type unmutePlanResolver interface {
 	ResolvePlan(ctx context.Context, identifier string, hintStartedAt time.Time) (*ArchiveOrgHLSPlan, error)
 }
 
-// UnmuteDeps wires dependencies for targeted AV1 CMAF audio unmuting from Archive.org HLS.
+// UnmuteDeps wires dependencies for targeted AV1 CMAF audio unmuting from Archive.org HLS
+// with optional Archive.org TS (@forsenarchive) HTTP byte-range fallback.
 type UnmuteDeps struct {
-	DB         unmuteDB
-	Store      unmuteStorage
-	Quota      *storage.QuotaGuard
-	ArchiveOrg unmutePlanResolver
-	HTTPClient *http.Client
-	FFmpegBin  string
-	FFprobeBin string
-	MinFreeGiB int
-	Logger     *slog.Logger
+	DB           unmuteDB
+	Store        unmuteStorage
+	Quota        *storage.QuotaGuard
+	ArchiveOrg   unmutePlanResolver
+	ArchiveOrgTS unmuteTSMatcher
+	HTTPClient   *http.Client
+	FFmpegBin    string
+	FFprobeBin   string
+	MinFreeGiB   int
+	Logger       *slog.Logger
 }
 
 // UnmuteOptions configures a targeted unmute-from-archive run.
@@ -107,15 +109,16 @@ type UnmuteReport struct {
 // Unmuter performs lossless, zero-re-encode CMAF Track-2 audio replacement for muted AV1 VOD
 // segments using unmuted Archive.org HLS .ts counterparts.
 type Unmuter struct {
-	db         unmuteDB
-	store      unmuteStorage
-	quota      *storage.QuotaGuard
-	archiveOrg unmutePlanResolver
-	httpClient *http.Client
-	ffmpegBin  string
-	ffprobeBin string
-	minFreeGiB int
-	logger     *slog.Logger
+	db           unmuteDB
+	store        unmuteStorage
+	quota        *storage.QuotaGuard
+	archiveOrg   unmutePlanResolver
+	archiveOrgTS unmuteTSMatcher
+	httpClient   *http.Client
+	ffmpegBin    string
+	ffprobeBin   string
+	minFreeGiB   int
+	logger       *slog.Logger
 }
 
 // NewUnmuter constructs an Unmuter with explicit dependencies.
@@ -153,15 +156,16 @@ func NewUnmuter(deps UnmuteDeps) (*Unmuter, error) {
 		logger = slog.Default()
 	}
 	return &Unmuter{
-		db:         deps.DB,
-		store:      deps.Store,
-		quota:      deps.Quota,
-		archiveOrg: deps.ArchiveOrg,
-		httpClient: client,
-		ffmpegBin:  ffmpegBin,
-		ffprobeBin: ffprobeBin,
-		minFreeGiB: minFree,
-		logger:     logger,
+		db:           deps.DB,
+		store:        deps.Store,
+		quota:        deps.Quota,
+		archiveOrg:   deps.ArchiveOrg,
+		archiveOrgTS: deps.ArchiveOrgTS,
+		httpClient:   client,
+		ffmpegBin:    ffmpegBin,
+		ffprobeBin:   ffprobeBin,
+		minFreeGiB:   minFree,
+		logger:       logger,
 	}, nil
 }
 
@@ -240,48 +244,69 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 		return res
 	}
 	res.ArchiveOrgID = aoID
-	if aoID == "" {
-		res.Status = "skipped"
-		res.RemainingMutedWins = len(arch.MutedSegments)
-		u.logger.Info("unmute: no archive_org_hls match; skipping", "archive_id", arch.ID, "date", res.Date)
-		return res
+
+	var (
+		plan          *ArchiveOrgHLSPlan
+		recoverable   []unmuteSubWindow
+		unrecoverable []db.MutedSegment
+	)
+
+	if aoID != "" {
+		plan, err = u.archiveOrg.ResolvePlan(ctx, aoID, arch.StartedAt)
+		if err != nil {
+			res.Status = "failed"
+			res.Error = fmt.Sprintf("resolve archive.org %s: %v", aoID, err)
+			return res
+		}
+		durDiff := arch.DurationMS - plan.TotalDurationMS
+		if durDiff < 0 {
+			durDiff = -durDiff
+		}
+		if durDiff > unmuteMaxDurationDiffMS {
+			res.Status = "failed"
+			res.Error = fmt.Sprintf("duration mismatch: archive=%dms archive.org=%dms (diff=%dms > %dms)",
+				arch.DurationMS, plan.TotalDurationMS, durDiff, unmuteMaxDurationDiffMS)
+			return res
+		}
+		candidateWindows := mergeMutedWindowSets(arch.MutedSegments, plan.RawMutedSegments)
+		if len(candidateWindows) == 0 {
+			res.Status = "skipped"
+			return res
+		}
+		for _, sw := range partitionWindowsByAOAvailability(candidateWindows, plan.Segments) {
+			if sw.Recoverable {
+				recoverable = append(recoverable, sw)
+			} else {
+				unrecoverable = append(unrecoverable, db.MutedSegment{
+					OffsetMS:   sw.StartMS,
+					DurationMS: sw.EndMS - sw.StartMS,
+				})
+			}
+		}
+	} else {
+		if len(arch.MutedSegments) == 0 {
+			res.Status = "skipped"
+			return res
+		}
+		unrecoverable = append(unrecoverable, arch.MutedSegments...)
 	}
 
-	plan, err := u.archiveOrg.ResolvePlan(ctx, aoID, arch.StartedAt)
-	if err != nil {
-		res.Status = "failed"
-		res.Error = fmt.Sprintf("resolve archive.org %s: %v", aoID, err)
-		return res
-	}
-
-	durDiff := arch.DurationMS - plan.TotalDurationMS
-	if durDiff < 0 {
-		durDiff = -durDiff
-	}
-	if durDiff > unmuteMaxDurationDiffMS {
-		res.Status = "failed"
-		res.Error = fmt.Sprintf("duration mismatch: archive=%dms archive.org=%dms (diff=%dms > %dms)",
-			arch.DurationMS, plan.TotalDurationMS, durDiff, unmuteMaxDurationDiffMS)
-		return res
-	}
-
-	candidateWindows := mergeMutedWindowSets(arch.MutedSegments, plan.RawMutedSegments)
-	if len(candidateWindows) == 0 {
-		res.Status = "skipped"
-		return res
-	}
-
-	subWindows := partitionWindowsByAOAvailability(candidateWindows, plan.Segments)
-	var recoverable []unmuteSubWindow
-	var unrecoverable []db.MutedSegment
-	for _, sw := range subWindows {
-		if sw.Recoverable {
-			recoverable = append(recoverable, sw)
-		} else {
-			unrecoverable = append(unrecoverable, db.MutedSegment{
-				OffsetMS:   sw.StartMS,
-				DurationMS: sw.EndMS - sw.StartMS,
-			})
+	// Lazily look up @forsenarchive (archive_org_ts) monolithic .ts fallback whenever any
+	// muted windows remain unrecoverable via archive_org_hls (or archive_org_hls had no match).
+	var tsItems []ArchiveOrgTSItem
+	if len(unrecoverable) > 0 && u.archiveOrgTS != nil {
+		matchedTS, tsErr := u.archiveOrgTS.FindMatchingItems(ctx, arch.StartedAt, arch.DurationMS)
+		if tsErr != nil {
+			u.logger.Warn("unmute: archive_org_ts lookup failed (continuing with HLS only)",
+				"archive_id", arch.ID,
+				"date", res.Date,
+				"err", tsErr,
+			)
+		} else if len(matchedTS) > 0 {
+			tsItems = matchedTS
+			if res.ArchiveOrgID == "" {
+				res.ArchiveOrgID = "archive_org_ts:" + tsItems[0].Identifier
+			}
 		}
 	}
 	res.WindowsUnrecover = len(unrecoverable)
@@ -293,18 +318,34 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 		for _, sw := range recoverable {
 			res.RecoveredSeconds += float64(sw.EndMS-sw.StartMS) / 1000.0
 		}
+		if len(tsItems) > 0 {
+			res.WindowsPatched += len(unrecoverable)
+			res.RemainingMutedWins = 0
+			for _, uw := range unrecoverable {
+				res.RecoveredSeconds += float64(uw.DurationMS) / 1000.0
+			}
+		}
 		u.logger.Info("unmute dry-run plan",
 			"archive_id", arch.ID,
 			"date", res.Date,
-			"ao_id", aoID,
-			"recoverable_windows", len(recoverable),
-			"unrecoverable_windows", len(unrecoverable),
+			"ao_id", res.ArchiveOrgID,
+			"hls_windows", len(recoverable),
+			"ts_fallback_windows", func() int {
+				if len(tsItems) > 0 {
+					return len(unrecoverable)
+				}
+				return 0
+			}(),
+			"unrecoverable_windows", res.RemainingMutedWins,
 			"recoverable_sec", math.Round(res.RecoveredSeconds),
 		)
 		return res
 	}
 
-	if len(recoverable) == 0 {
+	if len(recoverable) == 0 && len(tsItems) == 0 {
+		if aoID == "" {
+			u.logger.Info("unmute: no archive.org HLS or TS match; skipping", "archive_id", arch.ID, "date", res.Date)
+		}
 		// Nothing to patch in MinIO, but sync DB muted_segments if inaccurate (e.g. external_import).
 		if !mutedSegmentsEqual(arch.MutedSegments, unrecoverable) {
 			if err := u.db.UpdateArchiveMutedAndSize(ctx, arch.ID, unrecoverable, 0); err != nil {
@@ -392,7 +433,6 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 	}
 	var uploads []patchedUpload
 	var remainingMuted []db.MutedSegment
-	remainingMuted = append(remainingMuted, unrecoverable...)
 
 	for winIdx, sw := range recoverable {
 		winDir := filepath.Join(workDir, fmt.Sprintf("win_%02d", winIdx))
@@ -413,6 +453,49 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 		}
 		res.WindowsPatched++
 		res.RecoveredSeconds += float64(sw.EndMS-sw.StartMS) / 1000.0
+		for _, pf := range patchedFiles {
+			uploads = append(uploads, patchedUpload{
+				segIdxPos: pf.segIdxPos,
+				oldKey:    pf.oldKey,
+				newKey:    pf.newKey,
+				localPath: pf.localPath,
+				oldBytes:  pf.oldBytes,
+				newBytes:  pf.newBytes,
+			})
+		}
+	}
+
+	// Attempt archive_org_ts (@forsenarchive) byte-range recovery for windows not available in HLS.
+	for tsIdx, uw := range unrecoverable {
+		if len(tsItems) == 0 {
+			remainingMuted = append(remainingMuted, uw)
+			continue
+		}
+		winDir := filepath.Join(workDir, fmt.Sprintf("ts_win_%02d", tsIdx))
+		if err := os.MkdirAll(winDir, 0o750); err != nil {
+			res.Status = "failed"
+			res.Error = fmt.Sprintf("mkdir ts_win_%02d: %v", tsIdx, err)
+			return res
+		}
+		patchedFiles, alreadyOK, tsID, tsErr := u.patchWindowFromArchiveOrgTS(ctx, arch, segIdx, initPath, initMeta, tsItems, uw, winDir)
+		if tsErr != nil {
+			u.logger.Warn("unmute: archive_org_ts fallback could not recover window; keeping muted",
+				"archive_id", arch.ID,
+				"date", res.Date,
+				"ts_item", tsID,
+				"window_sec", fmt.Sprintf("%d..%d", uw.OffsetMS/1000, (uw.OffsetMS+uw.DurationMS)/1000),
+				"err", tsErr,
+			)
+			remainingMuted = append(remainingMuted, uw)
+			continue
+		}
+		if alreadyOK {
+			res.WindowsAlreadyOK++
+			continue
+		}
+		res.WindowsPatched++
+		res.WindowsUnrecover = max(0, res.WindowsUnrecover-1)
+		res.RecoveredSeconds += float64(uw.DurationMS) / 1000.0
 		for _, pf := range patchedFiles {
 			uploads = append(uploads, patchedUpload{
 				segIdxPos: pf.segIdxPos,
