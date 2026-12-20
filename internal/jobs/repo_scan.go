@@ -9,24 +9,27 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
+
+	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
-const jobSelectColumns = `
-	id, batch_id, archive_id, job_type, label, payload, status,
-	error_class, priority, progress, worker_id, attempts, max_retries,
-	timeout_seconds, scheduled_at, claimed_at, lease_expires_at, completed_at, error,
-	created_at, updated_at
-`
+var (
+	jobColumns = []string{
+		"id", "batch_id", "archive_id", "job_type", "label", "payload", "status",
+		"error_class", "priority", "progress", "worker_id", "attempts", "max_retries",
+		"timeout_seconds", "scheduled_at", "claimed_at", "lease_expires_at", "completed_at", "error",
+		"created_at", "updated_at",
+	}
+	jobInsertColumns = []string{
+		"batch_id", "archive_id", "job_type", "label", "payload", "status",
+		"priority", "max_retries", "timeout_seconds", "scheduled_at",
+	}
+	batchColumns = []string{
+		"id", "name", "archive_id", "created_by", "created_at",
+	}
+)
 
-const jobsTableSelectColumns = `
-	jobs.id, jobs.batch_id, jobs.archive_id, jobs.job_type, jobs.label, jobs.payload, jobs.status,
-	jobs.error_class, jobs.priority, jobs.progress, jobs.worker_id, jobs.attempts, jobs.max_retries,
-	jobs.timeout_seconds, jobs.scheduled_at, jobs.claimed_at, jobs.lease_expires_at, jobs.completed_at, jobs.error,
-	jobs.created_at, jobs.updated_at
-`
-
-func scanJob(row pgx.Row) (*Job, error) {
+func scanJob(row db.Row) (*Job, error) {
 	var (
 		j           Job
 		payloadRaw  []byte
@@ -39,7 +42,7 @@ func scanJob(row pgx.Row) (*Job, error) {
 		&j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, db.ErrNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -59,26 +62,10 @@ func scanJob(row pgx.Row) (*Job, error) {
 	return &j, nil
 }
 
-func scanJobs(rows pgx.Rows, scanLabel, iterLabel string) ([]*Job, error) {
-	defer rows.Close()
-	var result []*Job
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("jobs: %s: %w", scanLabel, err)
-		}
-		result = append(result, j)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("jobs: %s: %w", iterLabel, err)
-	}
-	return result, nil
-}
-
-func scanBatch(row pgx.Row) (*JobBatch, error) {
+func scanBatch(row db.Row) (*JobBatch, error) {
 	var b JobBatch
 	if err := row.Scan(&b.ID, &b.Name, &b.ArchiveID, &b.CreatedBy, &b.CreatedAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, db.ErrNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -86,7 +73,7 @@ func scanBatch(row pgx.Row) (*JobBatch, error) {
 	return &b, nil
 }
 
-func scanBatchSummary(row pgx.Row) (*BatchSummary, error) {
+func scanBatchSummary(row db.Row) (*BatchSummary, error) {
 	var s BatchSummary
 	if err := row.Scan(
 		&s.ID, &s.Name, &s.ArchiveID, &s.CreatedBy, &s.CreatedAt,
@@ -125,27 +112,26 @@ func (r *PGRepo) attachDependencies(ctx context.Context, list []*Job) error {
 		byID[j.ID] = j
 	}
 
-	q := psql.Select("job_id", "depends_on").
+	type depEdge struct {
+		jobID uuid.UUID
+		depID uuid.UUID
+	}
+	q := db.Psql.Select("job_id", "depends_on").
 		From("job_dependencies").
 		Where(sq.Expr("job_id = ANY(?::uuid[])", ids)).
 		OrderBy("job_id", "depends_on")
-	rows, err := querySQL(ctx, r.pool, q)
+	edges, err := db.CollectRows(ctx, r.store, q, func(row db.Row) (depEdge, error) {
+		var e depEdge
+		err := row.Scan(&e.jobID, &e.depID)
+		return e, err
+	})
 	if err != nil {
 		return fmt.Errorf("jobs: fetch dependencies: %w", err)
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var jobID, depID uuid.UUID
-		if err := rows.Scan(&jobID, &depID); err != nil {
-			return fmt.Errorf("jobs: scan dependency: %w", err)
+	for _, e := range edges {
+		if j, ok := byID[e.jobID]; ok {
+			j.DependsOn = append(j.DependsOn, e.depID)
 		}
-		if j, ok := byID[jobID]; ok {
-			j.DependsOn = append(j.DependsOn, depID)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("jobs: iterate dependencies: %w", err)
 	}
 	return nil
 }

@@ -3,9 +3,10 @@ package metrics
 import (
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
 var (
@@ -424,9 +425,12 @@ func ClassifyMediaKey(key string) (kind, codec string) {
 	return "other", "none"
 }
 
-// dbPoolCollector exports live pgxpool.Stat() gauges and counters on every Prometheus scrape.
+type DBPoolStatsProvider interface {
+	PoolStats() db.PoolStats
+}
+
 type dbPoolCollector struct {
-	pool *pgxpool.Pool
+	provider DBPoolStatsProvider
 
 	connsDesc         *prometheus.Desc
 	acquireCountDesc  *prometheus.Desc
@@ -438,10 +442,9 @@ type dbPoolCollector struct {
 	maxIdleClosedDesc *prometheus.Desc
 }
 
-// NewDBPoolCollector returns a prometheus.Collector that exports pgxpool statistics.
-func NewDBPoolCollector(pool *pgxpool.Pool) prometheus.Collector {
+func NewDBPoolCollector(provider DBPoolStatsProvider) prometheus.Collector {
 	return &dbPoolCollector{
-		pool: pool,
+		provider: provider,
 		connsDesc: prometheus.NewDesc(
 			"baj_vods_db_pool_connections",
 			"Current PostgreSQL connection pool counts by state (acquired, idle, constructing, total, max).",
@@ -497,29 +500,27 @@ func (c *dbPoolCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *dbPoolCollector) Collect(ch chan<- prometheus.Metric) {
-	if c == nil || c.pool == nil {
+	if c == nil || c.provider == nil {
 		return
 	}
-	st := c.pool.Stat()
-	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.AcquiredConns()), "acquired")
-	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.IdleConns()), "idle")
-	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.ConstructingConns()), "constructing")
-	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.TotalConns()), "total")
-	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.MaxConns()), "max")
-	ch <- prometheus.MustNewConstMetric(c.acquireCountDesc, prometheus.CounterValue, float64(st.AcquireCount()))
-	ch <- prometheus.MustNewConstMetric(c.acquireDurDesc, prometheus.CounterValue, st.AcquireDuration().Seconds())
-	ch <- prometheus.MustNewConstMetric(c.emptyAcquireDesc, prometheus.CounterValue, float64(st.EmptyAcquireCount()))
-	ch <- prometheus.MustNewConstMetric(c.canceledAcqDesc, prometheus.CounterValue, float64(st.CanceledAcquireCount()))
-	ch <- prometheus.MustNewConstMetric(c.newConnsDesc, prometheus.CounterValue, float64(st.NewConnsCount()))
-	ch <- prometheus.MustNewConstMetric(c.maxLifetimeDesc, prometheus.CounterValue, float64(st.MaxLifetimeDestroyCount()))
-	ch <- prometheus.MustNewConstMetric(c.maxIdleClosedDesc, prometheus.CounterValue, float64(st.MaxIdleDestroyCount()))
+	st := c.provider.PoolStats()
+	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.AcquiredConns), "acquired")
+	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.IdleConns), "idle")
+	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.ConstructingConns), "constructing")
+	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.TotalConns), "total")
+	ch <- prometheus.MustNewConstMetric(c.connsDesc, prometheus.GaugeValue, float64(st.MaxConns), "max")
+	ch <- prometheus.MustNewConstMetric(c.acquireCountDesc, prometheus.CounterValue, float64(st.AcquireCount))
+	ch <- prometheus.MustNewConstMetric(c.acquireDurDesc, prometheus.CounterValue, st.AcquireDuration.Seconds())
+	ch <- prometheus.MustNewConstMetric(c.emptyAcquireDesc, prometheus.CounterValue, float64(st.EmptyAcquireCount))
+	ch <- prometheus.MustNewConstMetric(c.canceledAcqDesc, prometheus.CounterValue, float64(st.CanceledAcquireCount))
+	ch <- prometheus.MustNewConstMetric(c.newConnsDesc, prometheus.CounterValue, float64(st.NewConnsCount))
+	ch <- prometheus.MustNewConstMetric(c.maxLifetimeDesc, prometheus.CounterValue, float64(st.MaxLifetimeDestroyCount))
+	ch <- prometheus.MustNewConstMetric(c.maxIdleClosedDesc, prometheus.CounterValue, float64(st.MaxIdleDestroyCount))
 }
 
-// RegisterDBPoolCollector registers a pgxpool.Pool collector on the default Prometheus registry.
-// Calling it with a nil pool is a safe no-op; re-registration errors are ignored.
-func RegisterDBPoolCollector(pool *pgxpool.Pool) {
-	if pool == nil {
+func RegisterDBPoolCollector(provider DBPoolStatsProvider) {
+	if provider == nil {
 		return
 	}
-	_ = prometheus.Register(NewDBPoolCollector(pool))
+	_ = prometheus.Register(NewDBPoolCollector(provider))
 }

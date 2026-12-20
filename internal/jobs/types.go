@@ -29,6 +29,7 @@ const (
 const (
 	TypeReconcileVOD    = "reconcile_vod"
 	TypeStitchGaps      = "stitch_gaps"
+	TypeDownloadVOD     = "download_vod"
 	TypeBackfillVOD     = "backfill_vod"
 	TypeSyncVODCatalog  = "sync_vod_catalog"
 	TypeImportChat      = "import_chat"

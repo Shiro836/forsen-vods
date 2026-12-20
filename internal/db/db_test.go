@@ -230,14 +230,18 @@ func TestClipAndLinkValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildFindReusableClipQuery.ToSql: %v", err)
 	}
-	if len(reusableArgs) != 4 {
-		t.Errorf("buildFindReusableClipQuery args = %d, want 4", len(reusableArgs))
+	if len(reusableArgs) != 8 {
+		t.Errorf("buildFindReusableClipQuery args = %d, want 8", len(reusableArgs))
+	}
+	if strings.Contains(reusableSQL, "?") {
+		t.Errorf("unexpected '?' placeholder in reusableSQL: %s", reusableSQL)
 	}
 	for _, needle := range []string{
-		"status IN ('queued', 'running')",
-		"status = 'ready' AND file_path <> '' AND expires_at > NOW() + interval '1 hour'",
+		"status IN (",
+		"file_path <>",
+		"expires_at > NOW() + interval '1 hour'",
 		"ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, created_at DESC",
-		"$1", "$2", "$3", "$4",
+		"$1", "$8",
 	} {
 		if !strings.Contains(reusableSQL, needle) {
 			t.Errorf("reusableSQL missing clause %q in %s", needle, reusableSQL)
@@ -385,5 +389,92 @@ func TestArchiveHelpers(t *testing.T) {
 	}
 	if _, ok := summary.FirstChapterOffsetSec("  "); ok {
 		t.Errorf("FirstChapterOffsetSec(empty) = true, want false")
+	}
+}
+
+func TestSQLHelpersAndBuilders(t *testing.T) {
+	if got := PrefixColumns("a", []string{"id", "fps::double precision"}); len(got) != 2 || got[0] != "a.id" || got[1] != "a.fps::double precision" {
+		t.Fatalf("PrefixColumns = %v", got)
+	}
+	if got := Returning("id", "title"); got != "RETURNING id, title" {
+		t.Fatalf("Returning = %q", got)
+	}
+	if got := OnConflictDoNothing("a", "b"); got != "ON CONFLICT (a, b) DO NOTHING" {
+		t.Fatalf("OnConflictDoNothing = %q", got)
+	}
+	if got := OnConflictDoUpdate([]string{"id"}, "a = 1", "b = 2"); got != "ON CONFLICT (id) DO UPDATE SET a = 1, b = 2" {
+		t.Fatalf("OnConflictDoUpdate = %q", got)
+	}
+
+	page, perPage, offset := Paginate(0, 0, 24, 100)
+	if page != 1 || perPage != 24 || offset != 0 {
+		t.Fatalf("Paginate defaults = (%d, %d, %d)", page, perPage, offset)
+	}
+	page, perPage, offset = Paginate(3, 500, 24, 100)
+	if page != 3 || perPage != 100 || offset != 200 {
+		t.Fatalf("Paginate clamp = (%d, %d, %d)", page, perPage, offset)
+	}
+	if got := CalcTotalPages(0, 24); got != 0 {
+		t.Fatalf("CalcTotalPages(0) = %d", got)
+	}
+	if got := CalcTotalPages(25, 24); got != 2 {
+		t.Fatalf("CalcTotalPages(25, 24) = %d", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"jobs_wakeup", true},
+		{"_chan1", true},
+		{"", false},
+		{"1bad", false},
+		{"bad; DROP TABLE jobs", false},
+		{"bad-name", false},
+	} {
+		if got := isValidPGIdentifier(tc.name); got != tc.ok {
+			t.Errorf("isValidPGIdentifier(%q) = %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+
+	// Verify buildListArchivesQueries converts all nested EXISTS & ORDER BY subqueries to $N cleanly.
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	countQ, listQ := buildListArchivesQueries(ArchiveFilter{
+		Query:    "minecraft",
+		Game:     "Minecraft",
+		Codec:    CodecAV1,
+		Duration: ArchiveDurationNormal,
+		DateFrom: &from,
+		DateTo:   &to,
+		Sort:     ArchiveSortLinks,
+		Dir:      SortDirAsc,
+	}, 24, 24)
+	countSQL, countArgs, err := countQ.ToSql()
+	if err != nil {
+		t.Fatalf("countQ.ToSql: %v", err)
+	}
+	listSQL, listArgs, err := listQ.ToSql()
+	if err != nil {
+		t.Fatalf("listQ.ToSql: %v", err)
+	}
+	if len(countArgs) != len(listArgs) {
+		t.Fatalf("countArgs (%d) != listArgs (%d)", len(countArgs), len(listArgs))
+	}
+	if strings.Contains(countSQL, "?") || strings.Contains(listSQL, "?") {
+		t.Fatalf("unexpected '?' in SQL:\ncount=%s\nlist=%s", countSQL, listSQL)
+	}
+	for _, needle := range []string{
+		"EXISTS (SELECT 1 FROM archive_chapters c",
+		"(SELECT COUNT(*) FROM archive_links l WHERE l.archive_id = a.id) ASC",
+		"LIMIT 24 OFFSET 24",
+	} {
+		if !strings.Contains(listSQL, needle) {
+			t.Errorf("listSQL missing %q:\n%s", needle, listSQL)
+		}
+	}
+
+	if _, _, err := UnnestCTE("v").ToSql(); err == nil {
+		t.Error("UnnestCTE with 0 columns expected error")
 	}
 }

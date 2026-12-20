@@ -1225,6 +1225,12 @@
     font-size: 0.82rem;
   }
 
+  .btn-xs {
+    padding: 0.2rem 0.52rem;
+    font-size: 0.76rem;
+    border-width: 1px;
+  }
+
   .btn-primary,
   .btn-secondary {
     background: transparent;
@@ -5313,114 +5319,194 @@
     }
   }
 
-  .batches-panel {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 420px;
-  }
-
-  .batch-list {
+  /* Jobs & Batches — Flat BAJ VODS hairline layout */
+  .jobs-batches-panel,
+  .jobs-batch-panel {
     display: flex;
     flex-direction: column;
-    gap: 0.8rem;
+    gap: 1rem;
   }
 
-  .batch-card {
-    background: var(--bg-panel);
-    border: 1px solid var(--border-ui);
-    border-radius: 6px;
-    padding: 0.95rem 1.05rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
-    transition: border-color 140ms ease;
-  }
-
-  .batch-card:hover {
-    border-color: var(--accent);
-  }
-
-  .batch-card.is-active {
-    border-color: var(--color-accent-border);
-  }
-
-  .batch-card.is-failed {
-    border-color: var(--color-danger);
-  }
-
-  .batch-card-head,
-  .batch-summary-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-  }
-
-  .batch-card-title-group {
-    min-inline-size: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 0.18rem;
-  }
-
-  .batch-card-link {
-    font-weight: 700;
-    font-size: 0.96rem;
-    color: var(--text-primary);
-  }
-
-  .batch-card-link:hover {
-    color: var(--color-accent);
-    text-decoration: none;
-  }
-
-  .batch-card-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.78rem;
-    color: var(--text-muted);
-  }
-
-  .batch-card-actions {
+  .jobs-filter-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.45rem;
   }
 
-  .batch-summary-panel {
-    margin-block-end: 1.2rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
+  .jobs-filter-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.34rem 0.72rem;
+    border-radius: var(--radius-btn);
+    border: 2px solid var(--border-btn);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 0.84rem;
+    font-weight: 700;
+    text-decoration: none;
+    transition: border-color 140ms ease, color 140ms ease;
   }
 
-  .batch-summary-stats {
+  .jobs-filter-btn:hover,
+  .jobs-filter-btn.is-active {
+    border-color: var(--accent);
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .jobs-filter-count {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .jobs-empty {
+    margin: 0;
+    padding: 1.5rem 0;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+
+  .batch-list {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
+    flex-direction: column;
     gap: 0.65rem;
   }
 
-  .batch-summary-pct {
-    font-size: 1.35rem;
-    font-weight: 800;
+  .batch-card {
+    position: relative;
+    background: transparent;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    padding: 0.8rem 0.95rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    transition: border-color 140ms ease;
   }
 
-  /* Stacked Batch Progress Bar */
+  .batch-card.is-failed {
+    border-color: color-mix(in srgb, var(--color-danger) 55%, var(--border-ui));
+  }
+
+  .batch-card:has(a.batch-card-link:hover),
+  .batch-card:has(a.batch-card-link:focus-visible) {
+    border-color: var(--accent);
+    outline: 1px solid var(--accent);
+    outline-offset: 0;
+  }
+
+  .batch-card-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .batch-card-title {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: 0.94rem;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+
+  .batch-card-link {
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .batch-card-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  .batch-card-link:hover,
+  .batch-card-link:focus-visible {
+    color: var(--text-primary);
+    text-decoration: none;
+    outline: none;
+  }
+
+  .batch-card-total {
+    flex: 0 0 auto;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .batch-card-bottom {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem 0.75rem;
+    font-size: 0.78rem;
+  }
+
+  .batch-card-time {
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .batch-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 0.7rem;
+    font-size: 0.8rem;
+  }
+
+  .job-stat {
+    font-weight: 600;
+  }
+
+  .job-stat.is-completed,
+  .job-row-status.is-completed,
+  .status-dot.is-completed {
+    color: var(--color-success);
+  }
+
+  .job-stat.is-running,
+  .job-row-status.is-running,
+  .status-dot.is-running {
+    color: var(--color-accent);
+  }
+
+  .job-stat.is-pending,
+  .job-row-status.is-pending,
+  .status-dot.is-pending {
+    color: var(--color-info);
+  }
+
+  .job-stat.is-blocked,
+  .job-row-status.is-blocked,
+  .status-dot.is-blocked {
+    color: var(--color-warning);
+  }
+
+  .job-stat.is-failed,
+  .job-row-status.is-failed,
+  .status-dot.is-failed {
+    color: var(--color-danger);
+  }
+
+  .job-stat.is-cancelled,
+  .job-row-status.is-cancelled,
+  .status-dot.is-cancelled {
+    color: var(--text-muted);
+  }
+
+  /* Thin 6px stacked batch progress bar */
   .batch-progress-bar {
     display: flex;
     inline-size: 100%;
-    block-size: 0.52rem;
+    block-size: 0.375rem;
     border-radius: var(--radius-pill);
     background: var(--bg-track);
     overflow: clip;
-  }
-
-  .batch-progress-bar.is-lg {
-    block-size: 0.68rem;
   }
 
   .batch-seg {
@@ -5452,274 +5538,238 @@
     background: var(--border-strong);
   }
 
-  .batch-counts {
+  /* Batch Detail Header & Summary */
+  .jobs-batch-head {
+    margin-block-end: 0.9rem;
+  }
+
+  .jobs-batch-head-main {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .jobs-back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    align-self: flex-start;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-decoration: none;
+  }
+
+  .jobs-back-link:hover {
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .jobs-batch-vod-link {
+    margin: 0;
+    font-size: 0.84rem;
+  }
+
+  .jobs-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-block-end: 0.85rem;
+    border-block-end: 1px solid var(--border-ui);
+  }
+
+  .jobs-summary-top {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     gap: 0.5rem 0.75rem;
-    font-size: 0.8rem;
   }
 
-  .batch-pct {
-    font-weight: 700;
+  .jobs-summary-pct {
+    font-size: 1rem;
+    font-weight: 800;
     color: var(--text-primary);
   }
 
-  /* Status Dots & Pills */
-  .status-pill {
-    display: inline-flex;
+  .jobs-summary-count {
+    color: var(--text-muted);
+  }
+
+  .jobs-summary-actions {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.35rem;
-    color: var(--text-secondary);
+    gap: 0.45rem;
+  }
+
+  /* Compact hairline-divided Job Rows */
+  .job-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .job-row {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    min-block-size: 3.15rem;
+    padding: 0.55rem 0.25rem;
+    border-block-end: 1px solid var(--border-ui);
+  }
+
+  .job-row.is-cancelled {
+    opacity: 0.65;
   }
 
   .status-dot {
-    inline-size: 0.46rem;
-    block-size: 0.46rem;
+    inline-size: 0.5rem;
+    block-size: 0.5rem;
     border-radius: 50%;
     background: currentColor;
     flex: 0 0 auto;
   }
 
-  .status-pill.is-completed,
-  .status-dot.is-completed {
-    color: var(--color-success);
-  }
-
-  .status-pill.is-running,
   .status-dot.is-running {
-    color: var(--color-accent);
+    animation: job-dot-pulse 1.5s ease-in-out infinite;
   }
 
-  .status-pill.is-pending,
-  .status-dot.is-pending {
-    color: var(--color-info);
+  @keyframes job-dot-pulse {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
   }
 
-  .status-pill.is-blocked,
-  .status-dot.is-blocked {
-    color: var(--color-warning);
-  }
-
-  .status-pill.is-failed,
-  .status-dot.is-failed {
-    color: var(--color-danger);
-  }
-
-  .status-pill.is-cancelled,
-  .status-dot.is-cancelled {
-    color: var(--text-muted);
-  }
-
-  /* DAG Job Cards */
-  .job-dag-list {
+  .job-row-main {
+    min-inline-size: 0;
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.15rem;
   }
 
-  .job-dag-card {
-    background: var(--bg-panel);
-    border: 1px solid var(--border-ui);
-    border-inline-start-width: 4px;
-    border-radius: 6px;
-    padding: 0.9rem 1rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.55rem;
-  }
-
-  .job-dag-card.is-completed {
-    border-inline-start-color: var(--color-success);
-  }
-
-  .job-dag-card.is-running {
-    border-inline-start-color: var(--color-accent);
-  }
-
-  .job-dag-card.is-pending {
-    border-inline-start-color: var(--color-info);
-  }
-
-  .job-dag-card.is-blocked {
-    border-inline-start-color: var(--color-warning);
-  }
-
-  .job-dag-card.is-failed {
-    border-inline-start-color: var(--color-danger);
-  }
-
-  .job-dag-card.is-cancelled {
-    border-inline-start-color: var(--border-strong);
-    opacity: 0.8;
-  }
-
-  .job-dag-head {
+  .job-row-title {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.65rem;
-  }
-
-  .job-dag-identity {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem;
+    align-items: baseline;
+    gap: 0.35rem;
+    font-size: 0.88rem;
+    line-height: 1.3;
     min-inline-size: 0;
   }
 
-  .job-step-num {
-    display: inline-grid;
-    place-items: center;
-    inline-size: 1.45rem;
-    block-size: 1.45rem;
-    border-radius: 50%;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    font-size: 0.74rem;
+  .job-row-type {
     font-weight: 700;
-    color: var(--text-secondary);
-  }
-
-  .job-dag-label {
-    font-size: 0.92rem;
-    font-weight: 600;
     color: var(--text-primary);
+    white-space: nowrap;
   }
 
-  .job-dag-actions {
+  .job-row-sep {
+    color: var(--text-muted);
+  }
+
+  .job-row-label {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
+  .job-row-msg {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .job-row-error {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--color-danger);
+    word-break: break-word;
+  }
+
+  .job-row-right {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+  }
+
+  .job-row-progress-wrap {
     display: flex;
     align-items: center;
     gap: 0.4rem;
   }
 
-  .job-deps {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-
-  .dep-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.1rem 0.48rem;
-    border-radius: var(--radius-btn);
-    background: var(--bg-elevated);
-    font-size: 0.74rem;
-    color: var(--text-muted);
-  }
-
-  .job-progress-row {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-  }
-
-  .job-progress-pct {
-    min-inline-size: 5.5rem;
-    text-align: end;
-    font-size: 0.8rem;
+  .job-row-pct {
+    font-size: 0.76rem;
     font-weight: 600;
     color: var(--text-secondary);
+    min-inline-size: 2.3rem;
+    text-align: end;
   }
 
-  .job-dag-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.4rem 0.85rem;
+  .job-row-status {
     font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .job-row-attempts {
+    font-weight: 500;
     color: var(--text-muted);
-  }
-
-  .job-progress-msg {
-    color: var(--text-primary);
-  }
-
-  .job-dag-error {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.5rem 0.7rem;
-    border-radius: var(--radius-md);
-    background: var(--color-danger-soft);
-    border: 1px solid var(--color-danger);
-    color: var(--color-danger-text);
-    font-size: 0.82rem;
-    word-break: break-word;
-  }
-
-  .progress-cell {
-    display: flex;
-    align-items: center;
-    gap: 0.55rem;
-    min-inline-size: 10rem;
+    margin-inline-start: 0.2rem;
   }
 
   /* Styled native <progress> strictly following Modern Web Guidance */
-  progress.job-progress {
+  progress.job-row-progress {
     appearance: none;
     border: 0 solid;
     overflow: clip;
     container-type: inline-size;
-    inline-size: 100%;
-    min-inline-size: 6rem;
-    block-size: 0.52rem;
+    inline-size: 5.5rem;
+    block-size: 0.375rem;
     --progress-bar-radius: 1e5px;
     --progress-bar-track: var(--bg-track);
     --progress-bar-fill: var(--color-accent);
-    --progress-bar-indeterminate-size: 30%;
+    --progress-bar-indeterminate-size: 35%;
     --progress-bar-indeterminate-animation-duration: 1.5s;
     border-radius: var(--progress-bar-radius);
     background: var(--progress-bar-track);
   }
 
-  .progress-cell progress.job-progress {
-    inline-size: 6.5rem;
-  }
-
-  progress.job-progress.is-completed {
-    --progress-bar-fill: var(--color-success);
-  }
-
-  progress.job-progress.is-failed {
-    --progress-bar-fill: var(--color-danger);
-  }
-
-  progress.job-progress.is-blocked {
-    --progress-bar-fill: var(--color-warning);
-  }
-
-  progress.job-progress.is-cancelled {
-    --progress-bar-fill: var(--border-strong);
-  }
-
-  progress.job-progress:indeterminate {
+  progress.job-row-progress:indeterminate {
     --progress-bar-animation: var(
       --progress-bar-indeterminate-animation,
       progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
     );
   }
 
-  progress.job-progress:dir(rtl) {
+  progress.job-row-progress:dir(rtl) {
     --progress-bar-indeterminate-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
   }
 
-  progress.job-progress::-webkit-progress-bar {
+  progress.job-row-progress::-webkit-progress-bar {
     background: transparent;
   }
 
-  progress.job-progress::-webkit-progress-value {
+  progress.job-row-progress::-webkit-progress-value {
     background: var(--progress-bar-fill);
     border-radius: var(--progress-bar-radius);
     transition: inline-size 0.3s;
     animation: var(--progress-bar-animation, revert-rule);
   }
 
-  progress.job-progress::-moz-progress-bar {
+  progress.job-row-progress::-moz-progress-bar {
     background: var(--progress-bar-fill);
     border-radius: var(--progress-bar-radius);
     transition: inline-size 0.3s;
@@ -5736,6 +5786,18 @@
     }
     to {
       translate: 100cqi;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .job-row {
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .job-row-right {
+      inline-size: 100%;
+      padding-inline-start: 1.2rem;
+      justify-content: flex-end;
     }
   }
 
@@ -6890,12 +6952,13 @@
   @media (prefers-reduced-motion: reduce) {
     #main-content,
     .live-dot,
+    .status-dot.is-running,
     .spinner {
       animation: none;
     }
 
     /* Slow down indeterminate progress instead of animation: none (which collapses Chromium fill). */
-    progress.job-progress {
+    progress.job-row-progress {
       --progress-bar-indeterminate-animation-duration: 10s;
     }
 

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 //go:embed migrations/*.sql
@@ -17,8 +19,8 @@ var migrationsFS embed.FS
 
 const migrationAdvisoryLockID int64 = 836202601
 
-// Migrate applies all pending embedded SQL migrations in lexical order.
-// It uses a PostgreSQL session advisory lock so concurrent startups are safe.
+// Migrate applies pending embedded SQL migrations in lexical order under a
+// PostgreSQL session advisory lock so concurrent startups serialize safely.
 func (s *Store) Migrate(ctx context.Context) error {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -26,12 +28,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	defer conn.Release()
 
-	if _, err := execSQL(ctx, conn, psql.Select().Column("pg_advisory_lock(?)", migrationAdvisoryLockID)); err != nil {
+	if _, err := execWith(ctx, conn, Psql.Select().Column("pg_advisory_lock(?)", migrationAdvisoryLockID)); err != nil {
 		return fmt.Errorf("db migrate: acquire advisory lock: %w", err)
 	}
 	defer func() {
-		// Use background context for unlock in case caller ctx was cancelled.
-		_, _ = execSQL(context.Background(), conn, psql.Select().Column("pg_advisory_unlock(?)", migrationAdvisoryLockID))
+		_, _ = execWith(context.Background(), conn, Psql.Select().Column("pg_advisory_unlock(?)", migrationAdvisoryLockID))
 	}()
 
 	const createTrackingTable = `
@@ -44,12 +45,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("db migrate: ensure schema_migrations: %w", err)
 	}
 
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	files, err := listMigrationFiles()
 	if err != nil {
-		return fmt.Errorf("db migrate: read embedded migrations: %w", err)
+		return err
 	}
 
-	var files []string
+	for _, name := range files {
+		if err := applyMigration(ctx, conn, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listMigrationFiles() ([]string, error) {
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("db migrate: read embedded migrations: %w", err)
+	}
+
+	files := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
@@ -57,39 +72,48 @@ func (s *Store) Migrate(ctx context.Context) error {
 		files = append(files, entry.Name())
 	}
 	sort.Strings(files)
+	return files, nil
+}
 
-	for _, name := range files {
-		var alreadyApplied bool
-		existsQ := sq.Select("1").From("schema_migrations").Where(sq.Eq{"version": name}).Prefix("SELECT EXISTS (").Suffix(")").PlaceholderFormat(sq.Dollar)
-		if err := queryRowSQL(ctx, conn, existsQ).Scan(&alreadyApplied); err != nil {
-			return fmt.Errorf("db migrate: check %s: %w", name, err)
-		}
-		if alreadyApplied {
-			continue
-		}
-
-		sqlBytes, err := fs.ReadFile(migrationsFS, path.Join("migrations", name))
-		if err != nil {
-			return fmt.Errorf("db migrate: read %s: %w", name, err)
-		}
-
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			return fmt.Errorf("db migrate: begin tx for %s: %w", name, err)
-		}
-
-		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("db migrate: execute %s: %w", name, err)
-		}
-		if _, err := execSQL(ctx, tx, psql.Insert("schema_migrations").Columns("version").Values(name)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("db migrate: record %s: %w", name, err)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("db migrate: commit %s: %w", name, err)
-		}
+func applyMigration(ctx context.Context, conn *pgxpool.Conn, name string) (err error) {
+	var alreadyApplied bool
+	existsQ := ExistsQuery(sq.Select("1").From("schema_migrations").Where(sq.Eq{"version": name}))
+	if err := queryRowWith(ctx, conn, existsQ).Scan(&alreadyApplied); err != nil {
+		return fmt.Errorf("db migrate: check %s: %w", name, err)
+	}
+	if alreadyApplied {
+		return nil
 	}
 
+	sqlBytes, err := fs.ReadFile(migrationsFS, path.Join("migrations", name))
+	if err != nil {
+		return fmt.Errorf("db migrate: read %s: %w", name, err)
+	}
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db migrate: begin tx for %s: %w", name, err)
+	}
+
+	completed := false
+	defer func() {
+		if !completed || err != nil {
+			if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+			return
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			err = fmt.Errorf("db migrate: commit %s: %w", name, commitErr)
+		}
+	}()
+
+	if _, err = tx.Exec(ctx, string(sqlBytes)); err != nil {
+		return fmt.Errorf("db migrate: execute %s: %w", name, err)
+	}
+	if _, err = execWith(ctx, tx, Psql.Insert("schema_migrations").Columns("version").Values(name)); err != nil {
+		return fmt.Errorf("db migrate: record %s: %w", name, err)
+	}
+	completed = true
 	return nil
 }

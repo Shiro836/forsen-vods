@@ -30,7 +30,7 @@ func (m *Manager) RegisterJobHandlers(
 
 	pool.Handle(jobs.TypeReconcileVOD, m.handleReconcileVODJob)
 	pool.Handle(jobs.TypeStitchGaps, m.handleStitchGapsJob)
-	pool.Handle(jobs.TypeBackfillVOD, m.handleBackfillVODJob)
+	pool.Handle(jobs.TypeDownloadVOD, m.handleDownloadVODJob)
 	pool.Handle(jobs.TypeSyncVODCatalog, m.handleSyncVODCatalogJob)
 	pool.Handle(jobs.TypeImportChat, m.handleImportChatJob)
 
@@ -256,53 +256,85 @@ func (m *Manager) handleStitchGapsJob(ctx context.Context, job *jobs.Job) error 
 	return nil
 }
 
-func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error {
-	var payload BackfillVODPayload
+func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error {
+	var payload DownloadVODPayload
 	if err := job.DecodePayload(&payload); err != nil {
 		return jobs.NewPermanentError(err)
 	}
-
-	opts := BackfillOptions{
-		Source:         strings.TrimSpace(payload.Source),
-		ID:             strings.TrimSpace(payload.VODID),
-		Limit:          payload.Limit,
-		SortAsc:        payload.SortAsc,
-		MaxPendingH264: payload.MaxPendingH264,
-	}
-	if opts.Source == "" {
-		opts.Source = TwitchSourceName
-	}
-	if payload.From != nil {
-		opts.From = payload.From.UTC()
-	}
-	if payload.To != nil {
-		opts.To = payload.To.UTC()
+	if m.db == nil || m.store == nil {
+		return jobs.NewPermanentError(errors.New("ingest: download_vod requires db and storage"))
 	}
 
-	// Enqueue follow-up processing batches (sprites -> AV1 and/or extract_links) immediately
-	// as each archive imports so GPU transcoding overlaps with subsequent Archive.org downloads.
-	if (m.cfg.TranscodeEnabled || m.cfg.LinksExtractEnabled) && m.jobSvc != nil {
-		createdBy := strings.TrimSpace(payload.CreatedBy)
-		if createdBy == "" {
-			createdBy = "system"
+	sourceName := strings.ToLower(strings.TrimSpace(payload.Source))
+	if sourceName == "" {
+		sourceName = TwitchSourceName
+	}
+	src, ok := m.sources.Get(sourceName)
+	if !ok {
+		return jobs.NewPermanentError(fmt.Errorf("%w: %q", ErrUnknownSource, sourceName))
+	}
+
+	// Enforce H.264 pending cap cleanly without silently dropping remaining batch VODs.
+	if payload.MaxPendingH264 > 0 {
+		if err := m.waitForPendingH264Slot(ctx, payload.MaxPendingH264); err != nil {
+			return err
 		}
-		opts.OnImported = func(cbCtx context.Context, archiveID uuid.UUID) {
-			if _, bErr := m.EnqueueBackfillPostProcessBatch(cbCtx, archiveID, createdBy); bErr != nil {
-				m.logger.Error("backfill DAG job failed to enqueue follow-up batch",
-					"archive_id", archiveID,
-					"err", bErr,
-				)
+	}
+
+	archiveSource := db.SourceExternalImport
+	if sourceName == TwitchSourceName {
+		archiveSource = db.SourceVODBackfill
+	}
+	cand := VODCandidate{
+		SourceName:    sourceName,
+		ExternalID:    strings.TrimSpace(payload.ExternalID),
+		TwitchVODID:   strings.TrimSpace(payload.TwitchVODID),
+		StreamID:      strings.TrimSpace(payload.StreamID),
+		Title:         strings.TrimSpace(payload.Title),
+		SourceURL:     strings.TrimSpace(payload.SourceURL),
+		StartedAt:     payload.StartedAt.UTC(),
+		DurationMS:    payload.DurationMS,
+		ArchiveSource: archiveSource,
+	}
+
+	var enriched *EnrichedMetadata
+	if cand.SourceName != TwitchSourceName {
+		enriched = m.enrichCandidate(ctx, cand)
+		if enriched != nil {
+			if cand.TwitchVODID == "" && enriched.TwitchVODID != "" {
+				cand.TwitchVODID = enriched.TwitchVODID
+			}
+			if enriched.Title != "" && (cand.Title == "" || cand.Title == cand.ExternalID) {
+				cand.Title = enriched.Title
+			}
+			if cand.StartedAt.IsZero() && !enriched.StartedAt.IsZero() {
+				cand.StartedAt = enriched.StartedAt
+			}
+			if cand.DurationMS <= 0 && enriched.DurationMS > 0 {
+				cand.DurationMS = enriched.DurationMS
 			}
 		}
 	}
 
-	hbProgress := makeHeartbeatProgressFunc(ctx)
-	report, err := m.BackfillSource(ctx, opts, hbProgress)
-
-	if err != nil {
-		if errors.Is(err, ErrBackfillInProgress) {
-			return jobs.NewTransientError(err)
+	var existing *db.Archive
+	if payload.ArchiveID != uuid.Nil {
+		arch, err := m.db.GetArchiveByID(ctx, payload.ArchiveID)
+		if err == nil && arch != nil {
+			if arch.Status == db.StatusReady || arch.Status == db.StatusRecorded || arch.Status == db.StatusTranscoding {
+				if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+					_ = hb(&jobs.JobProgress{Current: 1, Total: 1, Pct: 100, Message: "Already downloaded"})
+				}
+				return nil
+			}
+			existing = arch
+		} else if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return err
 		}
+	}
+
+	hbProgress := makeHeartbeatProgressFunc(ctx)
+	_, err := m.importCandidate(ctx, src, "", cand, enriched, existing, payload.ArchiveID, false, hbProgress)
+	if err != nil {
 		if errors.Is(err, twitch.ErrNotFound) ||
 			errors.Is(err, twitch.ErrNo1080pSource) ||
 			errors.Is(err, ErrUnknownSource) ||
@@ -315,13 +347,40 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 
 	if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
 		_ = hb(&jobs.JobProgress{
-			Current: report.Imported,
-			Total:   max(report.Checked, 1),
+			Current: 1,
+			Total:   1,
 			Pct:     100,
-			Message: fmt.Sprintf("Backfill complete (source=%s, imported=%d, skipped=%d, failed=%d)", opts.Source, report.Imported, report.Skipped, report.Failed),
+			Message: "Download complete",
 		})
 	}
 	return nil
+}
+
+func (m *Manager) waitForPendingH264Slot(ctx context.Context, cap int) error {
+	for {
+		pending, err := m.db.CountPendingH264Archives(ctx)
+		if err != nil {
+			return fmt.Errorf("ingest: check pending h264 cap: %w", err)
+		}
+		if pending < cap {
+			return nil
+		}
+		if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+			_ = hb(&jobs.JobProgress{
+				Current: 0,
+				Total:   1,
+				Pct:     0,
+				Message: fmt.Sprintf("Waiting for H.264 slot (%d/%d pending)", pending, cap),
+			})
+		}
+		timer := time.NewTimer(h264CapWaitInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (m *Manager) handleSyncVODCatalogJob(ctx context.Context, job *jobs.Job) error {

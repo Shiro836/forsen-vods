@@ -30,8 +30,6 @@ type adminViewData struct {
 	baseViewData
 	Permissions    permissionsViewData
 	VODCatalog     adminVODCatalogViewData
-	BatchesView    adminBatchesViewData
-	Batches        []*jobs.BatchSummary
 	RecentArchives []db.ArchiveSummary
 	FailedArchives []db.ArchiveSummary
 	ManageArchive  adminManageArchiveViewData
@@ -47,6 +45,8 @@ func pipelineUserError(err error, fallback string) string {
 	switch {
 	case errors.Is(err, jobs.ErrBatchAlreadyActive):
 		return "A matching batch is already active for this archive."
+	case errors.Is(err, ErrNoBackfillCandidates):
+		return "No missing VODs match the selected filters."
 	case errors.Is(err, db.ErrNotFound):
 		return "Archive not found."
 	default:
@@ -57,8 +57,6 @@ func pipelineUserError(err error, fallback string) string {
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := s.currentUser(r)
-
-	batchesView := s.buildAdminBatchesView(ctx, defaultAdminBatchesLimit)
 
 	view := adminViewData{
 		baseViewData: baseViewData{
@@ -74,8 +72,6 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			Page:    1,
 			PerPage: defaultVODCatalogPerPage,
 		}, "desc"),
-		BatchesView: batchesView,
-		Batches:     batchesView.Batches,
 		HasPipeline: s.pipeline != nil,
 	}
 

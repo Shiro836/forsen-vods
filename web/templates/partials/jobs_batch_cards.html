@@ -1,0 +1,84 @@
+{{define "jobs_batch_cards"}}
+<div id="jobs-batches-panel"
+     class="jobs-batches-panel"
+     hx-get="/jobs/partials/batches{{if ne .Filter "all"}}?filter={{.Filter}}{{end}}"
+     hx-trigger="sse:batch.created delay:250ms, sse:batch.updated delay:250ms, sse:job.status_changed delay:250ms"
+     hx-swap="outerHTML">
+  <nav class="jobs-filter-bar" aria-label="Filter job batches">
+    <a class="jobs-filter-btn{{if eq .Filter "all"}} is-active{{end}}"
+       href="/jobs"
+       hx-get="/jobs/partials/batches?filter=all"
+       hx-target="#jobs-batches-panel"
+       hx-swap="outerHTML"
+       hx-push-url="/jobs"
+       {{- if eq .Filter "all"}} aria-current="page"{{end}}>
+      All <span class="jobs-filter-count tabular-nums">{{.AllCount}}</span>
+    </a>
+    <a class="jobs-filter-btn{{if eq .Filter "active"}} is-active{{end}}"
+       href="/jobs?filter=active"
+       hx-get="/jobs/partials/batches?filter=active"
+       hx-target="#jobs-batches-panel"
+       hx-swap="outerHTML"
+       hx-push-url="/jobs?filter=active"
+       {{- if eq .Filter "active"}} aria-current="page"{{end}}>
+      Active <span class="jobs-filter-count tabular-nums">{{.ActiveCount}}</span>
+    </a>
+    <a class="jobs-filter-btn{{if eq .Filter "failed"}} is-active{{end}}"
+       href="/jobs?filter=failed"
+       hx-get="/jobs/partials/batches?filter=failed"
+       hx-target="#jobs-batches-panel"
+       hx-swap="outerHTML"
+       hx-push-url="/jobs?filter=failed"
+       {{- if eq .Filter "failed"}} aria-current="page"{{end}}>
+      Failed <span class="jobs-filter-count tabular-nums">{{.FailedCount}}</span>
+    </a>
+  </nav>
+
+  {{- if .Error -}}
+  <div class="admin-notice is-error" role="alert">{{.Error}}</div>
+  {{- else if not .HasJobController -}}
+  <p class="jobs-empty">Job queue is unavailable.</p>
+  {{- else if eq (len .Batches) 0 -}}
+  <p class="jobs-empty">
+    {{- if eq .Filter "active" -}}No active batches.
+    {{- else if eq .Filter "failed" -}}No failed batches.
+    {{- else -}}No batches queued yet.
+    {{- end -}}
+  </p>
+  {{- else -}}
+  <div class="batch-list">
+    {{range .Batches}}
+    <article class="batch-card{{if .IsActive}} is-active{{else if .HasFailed}} is-failed{{end}}">
+      <header class="batch-card-top">
+        <h2 class="batch-card-title">
+          <a class="batch-card-link" href="/jobs/batch/{{.ID}}">{{if .Name}}{{.Name}}{{else}}Batch {{shortID .ID}}{{end}}</a>
+        </h2>
+        <span class="batch-card-total tabular-nums">{{.Total}} {{if eq .Total 1}}job{{else}}jobs{{end}}</span>
+      </header>
+
+      <div class="batch-progress-bar" role="img" aria-label="{{.Completed}} of {{.Total}} jobs completed">
+        {{- if gt .Completed 0 -}}<span class="batch-seg is-completed" style="width: {{pctFloat .Completed .Total}}"></span>{{- end -}}
+        {{- if gt .Running 0 -}}<span class="batch-seg is-running" style="width: {{pctFloat .Running .Total}}"></span>{{- end -}}
+        {{- if gt .Pending 0 -}}<span class="batch-seg is-pending" style="width: {{pctFloat .Pending .Total}}"></span>{{- end -}}
+        {{- if gt .Blocked 0 -}}<span class="batch-seg is-blocked" style="width: {{pctFloat .Blocked .Total}}"></span>{{- end -}}
+        {{- if gt .Failed 0 -}}<span class="batch-seg is-failed" style="width: {{pctFloat .Failed .Total}}"></span>{{- end -}}
+        {{- if gt .Cancelled 0 -}}<span class="batch-seg is-cancelled" style="width: {{pctFloat .Cancelled .Total}}"></span>{{- end -}}
+      </div>
+
+      <div class="batch-card-bottom tabular-nums">
+        <div class="batch-stats">
+          {{- if gt .Running 0 -}}<span class="job-stat is-running">{{.Running}} running</span>{{- end -}}
+          {{- if gt .Pending 0 -}}<span class="job-stat is-pending">{{.Pending}} pending</span>{{- end -}}
+          {{- if gt .Blocked 0 -}}<span class="job-stat is-blocked">{{.Blocked}} blocked</span>{{- end -}}
+          {{- if gt .Completed 0 -}}<span class="job-stat is-completed">{{.Completed}} done</span>{{- end -}}
+          {{- if gt .Failed 0 -}}<span class="job-stat is-failed">{{.Failed}} failed</span>{{- end -}}
+          {{- if gt .Cancelled 0 -}}<span class="job-stat is-cancelled">{{.Cancelled}} cancelled</span>{{- end -}}
+        </div>
+        <time class="batch-card-time" datetime="{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{formatRelativeTime .CreatedAt}}</time>
+      </div>
+    </article>
+    {{end}}
+  </div>
+  {{- end -}}
+</div>
+{{end}}

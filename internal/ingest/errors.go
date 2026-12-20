@@ -33,4 +33,7 @@ var (
 
 	// ErrArchiveNotFound indicates the requested archive does not exist.
 	ErrArchiveNotFound = errors.New("ingest: archive not found")
+
+	// ErrNoBackfillCandidates indicates no missing VODs matched the backfill query.
+	ErrNoBackfillCandidates = errors.New("ingest: no missing VODs match the selected filters")
 )

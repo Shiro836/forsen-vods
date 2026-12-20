@@ -99,7 +99,7 @@ func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, req web.Bac
 	if a.isClosed() {
 		return nil, errors.New("daemon is shutting down")
 	}
-	return a.mgr.EnqueueBackfillSourceBatch(ctx, ingest.BackfillVODPayload{
+	batch, err := a.mgr.EnqueueBackfillSourceBatch(ctx, ingest.BackfillVODPayload{
 		Source:         req.Source,
 		VODID:          req.VODID,
 		From:           req.From,
@@ -109,6 +109,10 @@ func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, req web.Bac
 		MaxPendingH264: req.MaxPendingH264,
 		CreatedBy:      req.CreatedBy,
 	})
+	if errors.Is(err, ingest.ErrNoBackfillCandidates) {
+		return nil, web.ErrNoBackfillCandidates
+	}
+	return batch, err
 }
 
 func (a *ingestWebAdapter) TriggerSyncVODCatalogBatch(ctx context.Context, req web.SyncVODCatalogRequest) (*jobs.JobBatch, error) {
@@ -222,7 +226,7 @@ func runServe(args []string) error {
 		workerPrefix = strings.TrimSpace(host)
 	}
 
-	jobRepo := jobs.NewPGRepo(store.Pool())
+	jobRepo := jobs.NewPGRepo(store)
 	jobSvc := jobs.NewService(jobRepo, eventBus)
 	if dagReset, err := jobSvc.ResetOrphanedJobs(startupCtx, workerPrefix); err != nil {
 		return fmt.Errorf("serve: reset orphaned DAG jobs: %w", err)
@@ -231,10 +235,11 @@ func runServe(args []string) error {
 	}
 
 	jobPool := jobs.NewPool(jobRepo, eventBus, logger.With("component", "jobs"), jobs.PoolConfig{
-		WorkerPrefix: workerPrefix,
-		NotifyPool:   store.Pool(),
+		WorkerPrefix:   workerPrefix,
+		WakeupListener: store,
 	})
-	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeBackfillVOD, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeExtractLinks)
+	jobPool.AddLane("vod_download", 1, jobs.TypeDownloadVOD)
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeExtractLinks)
 	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
 	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
 	jobPool.AddLane("clip_copy", cfg.CutMaxConcurrentCopy, jobs.TypeCutClipCopy)
@@ -277,6 +282,7 @@ func runServe(args []string) error {
 	})
 	ingestMgr.RegisterJobHandlers(jobPool, transcodeWorker)
 	ingestMgr.RegisterLinkExtractorHandler(jobPool, linkExtractor)
+	jobSvc.SetCancelHook(ingestMgr.CleanupCancelledDownloadJobs)
 
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	defer cancelDaemon()
@@ -361,7 +367,7 @@ func runServe(args []string) error {
 	})
 	startWorker("reaper", reaper.Run)
 	startWorker("metrics", func(ctx context.Context) error {
-		metrics.RegisterDBPoolCollector(store.Pool())
+		metrics.RegisterDBPoolCollector(store)
 		freeGiB := func() (float64, error) {
 			freeBytes, totalBytes, err := quota.SpaceBytes()
 			if err != nil {

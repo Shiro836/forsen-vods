@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"reflect"
@@ -84,6 +85,9 @@ type SyncVODCatalogRequest struct {
 	To        *time.Time
 	CreatedBy string
 }
+
+// ErrNoBackfillCandidates signals that no missing VODs matched a backfill request.
+var ErrNoBackfillCandidates = errors.New("web: no missing VODs match the selected filters")
 
 // PipelineController decouples internal/web from the pipeline DAG orchestrator.
 type PipelineController interface {

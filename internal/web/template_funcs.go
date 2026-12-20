@@ -215,22 +215,52 @@ func jobDepLabels(job *jobs.Job, jobMap map[uuid.UUID]*jobs.Job) []string {
 
 func formatJobType(jobType string) string {
 	switch jobType {
+	case jobs.TypeDownloadVOD:
+		return "Download VOD"
+	case jobs.TypeBackfillVOD:
+		return "Backfill VOD"
+	case jobs.TypeSyncVODCatalog:
+		return "Sync Catalog"
 	case jobs.TypeReconcileVOD:
 		return "Reconcile VOD"
 	case jobs.TypeStitchGaps:
 		return "Stitch Gaps"
-	case jobs.TypeBackfillVOD:
-		return "Backfill VOD"
 	case jobs.TypeImportChat:
 		return "Import Chat"
 	case jobs.TypeGenerateSprites:
-		return "Generate Sprites"
+		return "Sprites"
 	case jobs.TypeTranscodeAV1:
 		return "AV1 Transcode"
 	case jobs.TypeExtractLinks:
 		return "Extract Links"
+	case jobs.TypeCutClipCopy:
+		return "Clip (Copy)"
+	case jobs.TypeCutClipH264:
+		return "Clip (H.264)"
 	default:
 		return jobType
+	}
+}
+
+func formatRelativeTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.UTC().Format("Jan 2")
 	}
 }
 

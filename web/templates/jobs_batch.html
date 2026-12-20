@@ -1,0 +1,24 @@
+{{define "title"}}{{if .Batch.Name}}{{.Batch.Name}}{{else}}Batch {{shortID .Batch.ID}}{{end}} &middot; Jobs &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-jobs page-jobs-batch{{end}}
+{{define "sse_url"}}/sse?topic=live,jobs&amp;batch_id={{.Batch.ID}}{{end}}
+
+{{define "content"}}
+<div class="jobs-batch-head">
+  <div class="jobs-batch-head-main">
+    <a class="jobs-back-link" href="/jobs">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M10.5 3.5L6 8l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Jobs</span>
+    </a>
+    <h1 class="page-title">{{if .Batch.Name}}{{.Batch.Name}}{{else}}Batch {{shortID .Batch.ID}}{{end}}</h1>
+    {{- if .Batch.ArchiveID -}}
+    <p class="jobs-batch-vod-link">
+      <a href="/vod/{{.Batch.ArchiveID}}">{{if .ArchiveTitle}}{{.ArchiveTitle}}{{else}}Open VOD{{end}}</a>
+    </p>
+    {{- end -}}
+  </div>
+</div>
+
+{{template "jobs_batch_list" .}}
+{{end}}

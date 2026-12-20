@@ -213,9 +213,6 @@ func (s *Server) buildHandler() http.Handler {
 
 	// Admin endpoints (DB-backed admin role ONLY)
 	mux.Handle("GET /admin", s.requireAdminAuth(http.HandlerFunc(s.handleAdmin)))
-	mux.Handle("GET /admin/batches/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchDetail)))
-	mux.Handle("GET /admin/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchesPartial)))
-	mux.Handle("GET /admin/partials/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchJobsPartial)))
 	mux.Handle("GET /admin/partials/failed-archives", s.requireAdminAuth(http.HandlerFunc(s.handleAdminFailedArchivesPartial)))
 	mux.Handle("GET /admin/partials/manage-archive", s.requireAdminAuth(http.HandlerFunc(s.handleAdminManageArchivePartial)))
 	mux.Handle("GET /admin/partials/archive-options", s.requireAdminAuth(http.HandlerFunc(s.handleAdminArchiveOptionsPartial)))
@@ -233,10 +230,16 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/archives/{id}/import-chat", s.requireAdminAuth(http.HandlerFunc(s.handleAdminImportChat)))
 	mux.Handle("POST /admin/archives/{id}/extract-links", s.requireAdminAuth(http.HandlerFunc(s.handleAdminExtractLinks)))
 	mux.Handle("POST /admin/clips/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteClip)))
-	mux.Handle("POST /admin/batches/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchCancel)))
-	mux.Handle("POST /admin/batches/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminBatchRetry)))
-	mux.Handle("POST /admin/jobs/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobCancel)))
-	mux.Handle("POST /admin/jobs/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleAdminJobRetry)))
+
+	// Admin Jobs UI & controls
+	mux.Handle("GET /jobs", s.requireAdminAuth(http.HandlerFunc(s.handleJobsPage)))
+	mux.Handle("GET /jobs/partials/batches", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchesPartial)))
+	mux.Handle("GET /jobs/batch/{id}", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchDetail)))
+	mux.Handle("GET /jobs/batch/{id}/partials/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchJobsPartial)))
+	mux.Handle("POST /jobs/batch/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchRetry)))
+	mux.Handle("POST /jobs/batch/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleJobsBatchCancel)))
+	mux.Handle("POST /jobs/{id}/retry", s.requireAdminAuth(http.HandlerFunc(s.handleJobsJobRetry)))
+	mux.Handle("POST /jobs/{id}/cancel", s.requireAdminAuth(http.HandlerFunc(s.handleJobsJobCancel)))
 	mux.Handle("GET /api/batches", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatches)))
 	mux.Handle("GET /api/batches/{id}/jobs", s.requireAdminAuth(http.HandlerFunc(s.handleAPIBatchJobs)))
 

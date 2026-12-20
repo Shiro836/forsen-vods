@@ -673,46 +673,162 @@ func TestEnqueueTranscodeBatch(t *testing.T) {
 
 func TestEnqueueBackfillBatch(t *testing.T) {
 	ctx := context.Background()
-	mgr, repo, bus := newTestPipelineManager(true)
-	defer bus.Close()
 
-	batch, err := mgr.EnqueueBackfillBatch(ctx, "2345678901", 1, "streamer")
-	if err != nil {
-		t.Fatalf("EnqueueBackfillBatch failed: %v", err)
-	}
-	if batch.Name != "Backfill Twitch VOD 2345678901" {
-		t.Fatalf("batch name = %q, want %q", batch.Name, "Backfill Twitch VOD 2345678901")
-	}
-	if batch.CreatedBy != "streamer" {
-		t.Fatalf("created_by = %q, want streamer", batch.CreatedBy)
+	t.Run("single explicit VOD builds cohesive per-VOD DAG", func(t *testing.T) {
+		mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{
+			TranscodeEnabled:    true,
+			LinksExtractEnabled: true,
+		})
+		defer bus.Close()
+
+		batch, err := mgr.EnqueueBackfillBatch(ctx, "2345678901", 1, "streamer")
+		if err != nil {
+			t.Fatalf("EnqueueBackfillBatch failed: %v", err)
+		}
+		if batch.Name != "Backfill: 2345678901" {
+			t.Fatalf("batch name = %q, want %q", batch.Name, "Backfill: 2345678901")
+		}
+		if batch.CreatedBy != "streamer" {
+			t.Fatalf("created_by = %q, want streamer", batch.CreatedBy)
+		}
+		if batch.ArchiveID == nil || *batch.ArchiveID == uuid.Nil {
+			t.Fatalf("single-VOD batch should set batch.ArchiveID")
+		}
+
+		batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch failed: %v", err)
+		}
+		if len(batchJobs) != 5 {
+			t.Fatalf("expected 5 jobs (download, chat, sprites, av1, links), got %d", len(batchJobs))
+		}
+
+		jDL := batchJobs[0]
+		jChat := batchJobs[1]
+		jSprites := batchJobs[2]
+		jAV1 := batchJobs[3]
+		jLinks := batchJobs[4]
+
+		if jDL.JobType != jobs.TypeDownloadVOD || jDL.Status != jobs.StatusPending {
+			t.Fatalf("job[0] = (%s, %s), want (download_vod, pending)", jDL.JobType, jDL.Status)
+		}
+		var dlPayload DownloadVODPayload
+		if err := jDL.DecodePayload(&dlPayload); err != nil {
+			t.Fatalf("decode download_vod payload: %v", err)
+		}
+		if dlPayload.TwitchVODID != "2345678901" || dlPayload.Source != TwitchSourceName || dlPayload.ArchiveID != *batch.ArchiveID {
+			t.Fatalf("unexpected download_vod payload: %+v", dlPayload)
+		}
+
+		if jChat.JobType != jobs.TypeImportChat || jChat.Status != jobs.StatusBlocked || len(jChat.DependsOn) != 1 || jChat.DependsOn[0] != jDL.ID {
+			t.Fatalf("job[1] = (%s, %s, deps=%v), want import_chat after download_vod", jChat.JobType, jChat.Status, jChat.DependsOn)
+		}
+		if jSprites.JobType != jobs.TypeGenerateSprites || jSprites.Status != jobs.StatusBlocked || len(jSprites.DependsOn) != 1 || jSprites.DependsOn[0] != jDL.ID {
+			t.Fatalf("job[2] = (%s, %s, deps=%v), want generate_sprites after download_vod", jSprites.JobType, jSprites.Status, jSprites.DependsOn)
+		}
+		if jAV1.JobType != jobs.TypeTranscodeAV1 || jAV1.Status != jobs.StatusBlocked || len(jAV1.DependsOn) != 1 || jAV1.DependsOn[0] != jSprites.ID {
+			t.Fatalf("job[3] = (%s, %s, deps=%v), want transcode_av1 after generate_sprites", jAV1.JobType, jAV1.Status, jAV1.DependsOn)
+		}
+		if jLinks.JobType != jobs.TypeExtractLinks || jLinks.Status != jobs.StatusBlocked || len(jLinks.DependsOn) != 1 || jLinks.DependsOn[0] != jDL.ID {
+			t.Fatalf("job[4] = (%s, %s, deps=%v), want extract_links after download_vod", jLinks.JobType, jLinks.Status, jLinks.DependsOn)
+		}
+	})
+
+	t.Run("multi-VOD backfill plans independent download_vod roots in one batch", func(t *testing.T) {
+		mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{TranscodeEnabled: true})
+		defer bus.Close()
+
+		t1 := time.Date(2026, 2, 10, 18, 0, 0, 0, time.UTC)
+		t2 := time.Date(2026, 2, 11, 18, 0, 0, 0, time.UTC)
+		reg := NewSourceRegistry()
+		reg.Register(&fakeVODSource{
+			name: TwitchSourceName,
+			candidates: []VODCandidate{
+				{SourceName: TwitchSourceName, ExternalID: "vod-1", TwitchVODID: "vod-1", Title: "Games & Shit", StartedAt: t1},
+				{SourceName: TwitchSourceName, ExternalID: "vod-2", TwitchVODID: "vod-2", Title: "Minecraft Speedrun", StartedAt: t2},
+			},
+		})
+		mgr.sources = reg
+
+		batch, err := mgr.EnqueueBackfillSourceBatch(ctx, BackfillVODPayload{
+			Source:         TwitchSourceName,
+			Limit:          5,
+			SortAsc:        true,
+			MaxPendingH264: 3,
+		})
+		if err != nil {
+			t.Fatalf("EnqueueBackfillSourceBatch failed: %v", err)
+		}
+		if batch.Name != "Backfill 2 Twitch VODs" || batch.CreatedBy != "system" {
+			t.Fatalf("batch = (name=%q created_by=%q), want (Backfill 2 Twitch VODs, system)", batch.Name, batch.CreatedBy)
+		}
+		if batch.ArchiveID != nil {
+			t.Fatalf("multi-VOD batch should have nil batch.ArchiveID, got %v", batch.ArchiveID)
+		}
+
+		batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch failed: %v", err)
+		}
+		// 2 VODs * (download_vod + import_chat + generate_sprites + transcode_av1) = 8 jobs
+		if len(batchJobs) != 8 {
+			t.Fatalf("expected 8 jobs for 2 VODs, got %d", len(batchJobs))
+		}
+		dl0 := batchJobs[0]
+		dl1 := batchJobs[4]
+		if dl0.JobType != jobs.TypeDownloadVOD || dl0.Status != jobs.StatusPending || len(dl0.DependsOn) != 0 {
+			t.Fatalf("dl0 = (%s, %s, deps=%v), want independent pending download_vod", dl0.JobType, dl0.Status, dl0.DependsOn)
+		}
+		if dl1.JobType != jobs.TypeDownloadVOD || dl1.Status != jobs.StatusPending || len(dl1.DependsOn) != 0 {
+			t.Fatalf("dl1 = (%s, %s, deps=%v), want independent pending download_vod (no cross-VOD failure cascade)", dl1.JobType, dl1.Status, dl1.DependsOn)
+		}
+		if dl0.Label != "2026-02-10 — Games & Shit" || dl1.Label != "2026-02-11 — Minecraft Speedrun" {
+			t.Fatalf("unexpected labels: %q / %q", dl0.Label, dl1.Label)
+		}
+		var p1 DownloadVODPayload
+		if err := dl1.DecodePayload(&p1); err != nil {
+			t.Fatalf("decode dl1 payload: %v", err)
+		}
+		if p1.MaxPendingH264 != 3 {
+			t.Fatalf("dl1 MaxPendingH264 = %d, want 3", p1.MaxPendingH264)
+		}
+	})
+
+	t.Run("no missing candidates returns ErrNoBackfillCandidates", func(t *testing.T) {
+		mgr, _, bus := newTestPipelineManager(true)
+		defer bus.Close()
+
+		reg := NewSourceRegistry()
+		reg.Register(&fakeVODSource{name: TwitchSourceName})
+		mgr.sources = reg
+
+		_, err := mgr.EnqueueBackfillBatch(ctx, "", 5, "admin")
+		if !errors.Is(err, ErrNoBackfillCandidates) {
+			t.Fatalf("expected ErrNoBackfillCandidates, got %v", err)
+		}
+	})
+}
+
+func TestDedupCatalogCandidates(t *testing.T) {
+	tBase := time.Date(2026, 2, 12, 15, 0, 0, 0, time.UTC)
+	failedArchID := uuid.New()
+	rows := []db.VODCatalogRow{
+		{SourceName: ArchiveOrgHLSSourceName, ExternalID: "hls-1", TwitchVODID: "100", Title: "Stream 1", StartedAt: tBase},
+		// Same broadcast within 90m (TS fallback) -> should be deduplicated away
+		{SourceName: ArchiveOrgTSSourceName, ExternalID: "ts-1", TwitchVODID: "100", Title: "Stream 1 TS", StartedAt: tBase.Add(5 * time.Minute)},
+		// Distinct stream 3h later with an existing failed archive -> should preserve RetryArchiveID
+		{SourceName: ArchiveOrgHLSSourceName, ExternalID: "hls-2", TwitchVODID: "101", Title: "Stream 2", StartedAt: tBase.Add(3 * time.Hour), ArchiveID: &failedArchID, ArchiveStatus: db.StatusFailed},
 	}
 
-	batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
-	if err != nil {
-		t.Fatalf("ListJobsByBatch failed: %v", err)
+	planned := dedupCatalogCandidates(rows, 5)
+	if len(planned) != 2 {
+		t.Fatalf("expected 2 deduplicated candidates, got %d", len(planned))
 	}
-	if len(batchJobs) != 1 {
-		t.Fatalf("expected 1 job in backfill batch, got %d", len(batchJobs))
+	if planned[0].Candidate.ExternalID != "hls-1" || planned[0].RetryArchiveID != uuid.Nil {
+		t.Fatalf("planned[0] = %+v", planned[0])
 	}
-	j := batchJobs[0]
-	if j.JobType != jobs.TypeBackfillVOD || j.Status != jobs.StatusPending {
-		t.Fatalf("job[0] = (%s, %s), want (backfill_vod, pending)", j.JobType, j.Status)
-	}
-	var payload BackfillVODPayload
-	if err := j.DecodePayload(&payload); err != nil {
-		t.Fatalf("decode backfill payload: %v", err)
-	}
-	if payload.VODID != "2345678901" || payload.Limit != 1 || payload.CreatedBy != "streamer" {
-		t.Fatalf("unexpected backfill payload: %+v", payload)
-	}
-
-	// Also verify multi-VOD limit batch naming.
-	batch2, err := mgr.EnqueueBackfillBatch(ctx, "", 5, "")
-	if err != nil {
-		t.Fatalf("EnqueueBackfillBatch(limit=5) failed: %v", err)
-	}
-	if batch2.Name != "Backfill Twitch VODs (limit 5)" || batch2.CreatedBy != "system" {
-		t.Fatalf("unexpected limit batch: name=%q created_by=%q", batch2.Name, batch2.CreatedBy)
+	if planned[1].Candidate.ExternalID != "hls-2" || planned[1].RetryArchiveID != failedArchID {
+		t.Fatalf("planned[1] = %+v, want retry archive %s", planned[1], failedArchID)
 	}
 }
 

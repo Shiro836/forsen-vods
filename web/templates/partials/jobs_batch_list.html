@@ -1,0 +1,116 @@
+{{define "jobs_batch_list"}}
+<div id="batch-jobs-panel"
+     class="jobs-batch-panel"
+     hx-get="/jobs/batch/{{.Batch.ID}}/partials/jobs"
+     hx-trigger="sse:job.status_changed delay:200ms, sse:batch.updated delay:200ms, sse:job.progress throttle:1s"
+     hx-swap="outerHTML">
+  <section class="jobs-summary" aria-label="Batch summary">
+    <div class="jobs-summary-top">
+      <div class="batch-stats tabular-nums" role="status" aria-live="polite">
+        <strong class="jobs-summary-pct">{{.Summary.OverallPct}}%</strong>
+        <span class="jobs-summary-count">{{.Summary.Completed}}/{{.Summary.Total}}</span>
+        {{- if gt .Summary.Running 0 -}}<span class="job-stat is-running">{{.Summary.Running}} running</span>{{- end -}}
+        {{- if gt .Summary.Pending 0 -}}<span class="job-stat is-pending">{{.Summary.Pending}} pending</span>{{- end -}}
+        {{- if gt .Summary.Blocked 0 -}}<span class="job-stat is-blocked">{{.Summary.Blocked}} blocked</span>{{- end -}}
+        {{- if gt .Summary.Failed 0 -}}<span class="job-stat is-failed">{{.Summary.Failed}} failed</span>{{- end -}}
+        {{- if gt .Summary.Cancelled 0 -}}<span class="job-stat is-cancelled">{{.Summary.Cancelled}} cancelled</span>{{- end -}}
+      </div>
+
+      <div class="jobs-summary-actions">
+        {{- if .HasRetryable -}}
+        <button type="button"
+                class="btn btn-sm"
+                hx-post="/jobs/batch/{{.Batch.ID}}/retry"
+                hx-target="#batch-jobs-panel"
+                hx-swap="outerHTML">
+          Retry Failed
+        </button>
+        {{- end -}}
+        {{- if .HasCancellable -}}
+        <button type="button"
+                class="btn btn-danger-ghost btn-sm"
+                hx-post="/jobs/batch/{{.Batch.ID}}/cancel"
+                hx-confirm="Cancel all remaining jobs in this batch?"
+                hx-target="#batch-jobs-panel"
+                hx-swap="outerHTML">
+          Cancel All
+        </button>
+        {{- end -}}
+      </div>
+    </div>
+
+    <div class="batch-progress-bar" role="img" aria-label="{{.Summary.Completed}} of {{.Summary.Total}} jobs completed">
+      {{- if gt .Summary.Completed 0 -}}<span class="batch-seg is-completed" style="width: {{pctFloat .Summary.Completed .Summary.Total}}"></span>{{- end -}}
+      {{- if gt .Summary.Running 0 -}}<span class="batch-seg is-running" style="width: {{pctFloat .Summary.Running .Summary.Total}}"></span>{{- end -}}
+      {{- if gt .Summary.Pending 0 -}}<span class="batch-seg is-pending" style="width: {{pctFloat .Summary.Pending .Summary.Total}}"></span>{{- end -}}
+      {{- if gt .Summary.Blocked 0 -}}<span class="batch-seg is-blocked" style="width: {{pctFloat .Summary.Blocked .Summary.Total}}"></span>{{- end -}}
+      {{- if gt .Summary.Failed 0 -}}<span class="batch-seg is-failed" style="width: {{pctFloat .Summary.Failed .Summary.Total}}"></span>{{- end -}}
+      {{- if gt .Summary.Cancelled 0 -}}<span class="batch-seg is-cancelled" style="width: {{pctFloat .Summary.Cancelled .Summary.Total}}"></span>{{- end -}}
+    </div>
+  </section>
+
+  {{- if eq (len .Jobs) 0 -}}
+  <p class="jobs-empty">No jobs in this batch.</p>
+  {{- else -}}
+  <ol class="job-list">
+    {{range .Jobs}}
+    <li class="job-row is-{{.Status}}" data-job-row="{{.ID}}">
+      <span class="status-dot is-{{.Status}}" aria-hidden="true"></span>
+
+      <div class="job-row-main">
+        <div class="job-row-title">
+          <span class="job-row-type">{{formatJobType .JobType}}</span>
+          {{- if .Label -}}
+          <span class="job-row-sep" aria-hidden="true">&mdash;</span>
+          <span class="job-row-label">{{.Label}}</span>
+          {{- end -}}
+        </div>
+
+        {{- if .Error -}}
+        <p class="job-row-error" role="alert">{{derefStr .Error}}</p>
+        {{- else if and .Progress .Progress.Message -}}
+        <p class="job-row-msg">{{.Progress.Message}}</p>
+        {{- end -}}
+      </div>
+
+      <div class="job-row-right tabular-nums">
+        {{- if eq .Status "running" -}}
+        <div class="job-row-progress-wrap">
+          {{- if isIndeterminateJob . -}}
+          <progress class="job-row-progress" max="100" aria-label="{{formatJobType .JobType}} progress"></progress>
+          {{- else -}}
+          <progress class="job-row-progress" value="{{.ProgressPct}}" max="100" aria-label="{{formatJobType .JobType}} progress"></progress>
+          <span class="job-row-pct">{{.ProgressPct}}%</span>
+          {{- end -}}
+        </div>
+        {{- end -}}
+
+        <span class="job-row-status is-{{.Status}}">
+          {{statusLabel .Status}}
+          {{- if gt .Attempts 0 -}}<span class="job-row-attempts">({{.Attempts}}/{{.MaxRetries}})</span>{{- end -}}
+        </span>
+
+        {{- if or (eq .Status "pending") (eq .Status "blocked") (eq .Status "running") -}}
+        <button type="button"
+                class="btn btn-danger-ghost btn-xs"
+                hx-post="/jobs/{{.ID}}/cancel"
+                hx-target="#batch-jobs-panel"
+                hx-swap="outerHTML">
+          Cancel
+        </button>
+        {{- else if or (eq .Status "failed") (eq .Status "cancelled") -}}
+        <button type="button"
+                class="btn btn-xs"
+                hx-post="/jobs/{{.ID}}/retry"
+                hx-target="#batch-jobs-panel"
+                hx-swap="outerHTML">
+          Retry
+        </button>
+        {{- end -}}
+      </div>
+    </li>
+    {{end}}
+  </ol>
+  {{- end -}}
+</div>
+{{end}}

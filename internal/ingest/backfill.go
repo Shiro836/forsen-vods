@@ -446,6 +446,20 @@ func (m *Manager) importOneCandidate(
 	retryArchive *db.Archive,
 	progressFn func(current, total int, msg string),
 ) (uuid.UUID, error) {
+	return m.importCandidate(ctx, src, broadcasterID, cand, enriched, retryArchive, uuid.Nil, true, progressFn)
+}
+
+func (m *Manager) importCandidate(
+	ctx context.Context,
+	src VODSource,
+	broadcasterID string,
+	cand VODCandidate,
+	enriched *EnrichedMetadata,
+	retryArchive *db.Archive,
+	presetArchiveID uuid.UUID,
+	includeChat bool,
+	progressFn func(current, total int, msg string),
+) (uuid.UUID, error) {
 	reportProgress := func(current, total int, msg string) {
 		if progressFn != nil {
 			progressFn(current, total, msg)
@@ -552,6 +566,7 @@ func (m *Manager) importOneCandidate(
 		_ = m.db.MarkArchiveImporting(ctx, archive.ID)
 	} else {
 		created, cErr := m.db.CreateArchive(ctx, db.CreateArchiveParams{
+			ID:             presetArchiveID,
 			TwitchVODID:    vodIDPtr,
 			ExternalSource: cand.SourceName,
 			ExternalID:     extIDPtr,
@@ -695,25 +710,27 @@ func (m *Manager) importOneCandidate(
 		)
 	}
 
-	reportProgress(len(entries), len(entries), fmt.Sprintf("Importing JustLog chat for %s", label))
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
 	chatChunks := 0
-	importer := m.chatImporter
-	if importer == nil {
-		importer = chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
-	}
-	if _, chunks, chatErr := importer.ImportFromJustLog(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, startedAt, endedAt, m.cfg.JustLogBaseURL); chatErr != nil {
-		if ctx.Err() != nil {
-			return failArchive(ctx.Err())
+	if includeChat {
+		reportProgress(len(entries), len(entries), fmt.Sprintf("Importing JustLog chat for %s", label))
+		importer := m.chatImporter
+		if importer == nil {
+			importer = chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
 		}
-		m.logger.Warn("backfill: JustLog VOD chat import failed; finalizing video without chat replay",
-			"archive_id", archive.ID,
-			"external_id", cand.ExternalID,
-			"justlog_url", m.cfg.JustLogBaseURL,
-			"err", chatErr,
-		)
-	} else {
-		chatChunks = chunks
+		if _, chunks, chatErr := importer.ImportFromJustLog(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, startedAt, endedAt, m.cfg.JustLogBaseURL); chatErr != nil {
+			if ctx.Err() != nil {
+				return failArchive(ctx.Err())
+			}
+			m.logger.Warn("backfill: JustLog VOD chat import failed; finalizing video without chat replay",
+				"archive_id", archive.ID,
+				"external_id", cand.ExternalID,
+				"justlog_url", m.cfg.JustLogBaseURL,
+				"err", chatErr,
+			)
+		} else {
+			chatChunks = chunks
+		}
 	}
 
 	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{

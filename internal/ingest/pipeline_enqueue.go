@@ -80,9 +80,9 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 
 	batchName := strings.TrimSpace(title)
 	if batchName == "" {
-		batchName = fmt.Sprintf("Post-stream %s", archiveID.String()[:8])
+		batchName = "Post-stream: " + m.archiveDisplayLabel(ctx, archiveID)
 	} else {
-		batchName = fmt.Sprintf("Post-stream: %s", batchName)
+		batchName = "Post-stream: " + formatVODStepLabel(time.Time{}, batchName, "", "")
 	}
 
 	b := jobs.NewBatch(batchName).
@@ -138,7 +138,7 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 	return batch, nil
 }
 
-// EnqueueBackfillBatch enqueues a tracked native Twitch backfill_vod job in a named DAG batch.
+// EnqueueBackfillBatch enqueues a tracked native Twitch per-VOD backfill DAG batch.
 func (m *Manager) EnqueueBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
 	return m.EnqueueBackfillSourceBatch(ctx, BackfillVODPayload{
 		Source:    TwitchSourceName,
@@ -146,84 +146,6 @@ func (m *Manager) EnqueueBackfillBatch(ctx context.Context, vodID string, limit 
 		Limit:     limit,
 		CreatedBy: createdBy,
 	})
-}
-
-// EnqueueBackfillSourceBatch enqueues a tracked backfill_vod job for any registered VODSource.
-// Each imported archive automatically enqueues its own sprites -> AV1 / extract_links follow-up batch.
-func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload BackfillVODPayload) (*jobs.JobBatch, error) {
-	if m.jobSvc == nil {
-		return nil, errors.New("ingest: job service is not configured")
-	}
-
-	payload.Source = strings.ToLower(strings.TrimSpace(payload.Source))
-	if payload.Source == "" {
-		payload.Source = TwitchSourceName
-	}
-	if payload.Source != TwitchSourceName && m.sources != nil {
-		if _, ok := m.sources.Get(payload.Source); !ok {
-			return nil, fmt.Errorf("%w: %q", ErrUnknownSource, payload.Source)
-		}
-	}
-	payload.VODID = strings.TrimSpace(payload.VODID)
-	payload.CreatedBy = strings.TrimSpace(payload.CreatedBy)
-	if payload.CreatedBy == "" {
-		payload.CreatedBy = "system"
-	}
-
-	srcLabel := payload.Source
-	switch payload.Source {
-	case TwitchSourceName:
-		srcLabel = "Twitch"
-	case ArchiveOrgCompositeSourceName:
-		srcLabel = "Archive.org"
-	case ArchiveOrgHLSSourceName:
-		srcLabel = "Archive.org HLS"
-	case ArchiveOrgTSSourceName:
-		srcLabel = "Archive.org TS"
-	}
-
-	batchName := fmt.Sprintf("Backfill %s VODs", srcLabel)
-	jobLabel := fmt.Sprintf("Download & import %s VODs", srcLabel)
-	if payload.VODID != "" {
-		if payload.Source == TwitchSourceName {
-			batchName = fmt.Sprintf("Backfill Twitch VOD %s", payload.VODID)
-			jobLabel = fmt.Sprintf("Download & import Twitch VOD %s", payload.VODID)
-		} else {
-			batchName = fmt.Sprintf("Backfill %s %s", srcLabel, payload.VODID)
-			jobLabel = fmt.Sprintf("Download & import %s (%s)", payload.VODID, srcLabel)
-		}
-	} else if payload.Limit > 0 {
-		if payload.Source == TwitchSourceName {
-			batchName = fmt.Sprintf("Backfill Twitch VODs (limit %d)", payload.Limit)
-			jobLabel = fmt.Sprintf("Download & import up to %d Twitch VODs", payload.Limit)
-		} else {
-			batchName = fmt.Sprintf("Backfill %d %s VOD(s)", payload.Limit, srcLabel)
-			jobLabel = fmt.Sprintf("Download & import up to %d %s VOD(s)", payload.Limit, srcLabel)
-		}
-	}
-
-	timeoutSec := 7200
-	if payload.Source != TwitchSourceName {
-		// External Archive.org multi-VOD batches take ~25m per VOD; scale timeout generously.
-		n := max(payload.Limit, 1)
-		if payload.VODID != "" {
-			n = 1
-		}
-		timeoutSec = min(max(n*3600, 7200), 43200)
-	}
-
-	b := jobs.NewBatch(batchName).WithCreatedBy(payload.CreatedBy)
-	b.Add(
-		jobs.TypeBackfillVOD,
-		jobLabel,
-		payload,
-	).WithRetries(2).WithTimeout(timeoutSec)
-
-	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
-	if err != nil {
-		return nil, fmt.Errorf("ingest: enqueue backfill batch: %w", err)
-	}
-	return batch, nil
 }
 
 // EnqueueSyncVODCatalogBatch enqueues a tracked sync_vod_catalog job to refresh the vod_catalog map.
@@ -279,12 +201,12 @@ func (m *Manager) EnqueueBackfillPostProcessBatch(ctx context.Context, archiveID
 		createdBy = "system"
 	}
 
-	shortID := archiveID.String()[:8]
-	batchName := fmt.Sprintf("Post-backfill %s", shortID)
+	label := m.archiveDisplayLabel(ctx, archiveID)
+	batchName := "Process: " + label
 	if m.cfg.TranscodeEnabled && !m.cfg.LinksExtractEnabled {
-		batchName = fmt.Sprintf("Transcode archive %s", shortID)
+		batchName = "Transcode: " + label
 	} else if !m.cfg.TranscodeEnabled && m.cfg.LinksExtractEnabled {
-		batchName = fmt.Sprintf("Extract links: %s", shortID)
+		batchName = "Extract links: " + label
 	}
 
 	b := jobs.NewBatch(batchName).
@@ -338,7 +260,7 @@ func (m *Manager) EnqueueStitchBatch(ctx context.Context, archiveID uuid.UUID, c
 		createdBy = "system"
 	}
 
-	b := jobs.NewBatch(fmt.Sprintf("Stitch archive %s", archiveID.String()[:8])).
+	b := jobs.NewBatch("Stitch: " + m.archiveDisplayLabel(ctx, archiveID)).
 		WithArchiveID(archiveID).
 		WithCreatedBy(createdBy)
 
@@ -418,7 +340,7 @@ func (m *Manager) EnqueueTranscodeBatch(ctx context.Context, archiveID uuid.UUID
 		}
 	}
 
-	b := jobs.NewBatch(fmt.Sprintf("Transcode archive %s", archiveID.String()[:8])).
+	b := jobs.NewBatch("Transcode: " + m.archiveDisplayLabel(ctx, archiveID)).
 		WithArchiveID(archiveID).
 		WithCreatedBy(createdBy)
 
@@ -455,11 +377,11 @@ func (m *Manager) EnqueueExtractLinksBatch(ctx context.Context, archiveID uuid.U
 		createdBy = "system"
 	}
 
-	shortID := archiveID.String()[:8]
-	batchName := fmt.Sprintf("Extract links: %s", shortID)
+	label := m.archiveDisplayLabel(ctx, archiveID)
+	batchName := "Extract links: " + label
 	jobLabel := "Extract reacted YouTube links"
 	if fullVOD {
-		batchName = fmt.Sprintf("Extract links (full VOD): %s", shortID)
+		batchName = "Extract links (full VOD): " + label
 		jobLabel = "Extract reacted YouTube links (full VOD)"
 	}
 
@@ -503,7 +425,7 @@ func (m *Manager) EnqueueImportChatBatch(ctx context.Context, archiveID uuid.UUI
 		createdBy = "system"
 	}
 
-	b := jobs.NewBatch(fmt.Sprintf("Import chat: %s", archiveID.String()[:8])).
+	b := jobs.NewBatch("Import chat: " + m.archiveDisplayLabel(ctx, archiveID)).
 		WithArchiveID(archiveID).
 		WithCreatedBy(createdBy)
 

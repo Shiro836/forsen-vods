@@ -16,53 +16,106 @@ import (
 )
 
 const (
-	defaultAdminBatchesLimit = 25
-	maxAPIBatchesLimit       = 100
+	defaultJobsBatchesLimit = 50
+	maxAPIBatchesLimit      = 100
 )
 
-type adminBatchesViewData struct {
+var errJobControllerUnavailable = errors.New("job controller is not configured")
+
+type jobsBatchesViewData struct {
 	Batches          []*jobs.BatchSummary
+	Filter           string // "all" | "active" | "failed"
+	AllCount         int
+	ActiveCount      int
+	FailedCount      int
 	HasJobController bool
 	Error            string
 }
 
-type adminBatchJobsViewData struct {
+type jobsPageViewData struct {
+	baseViewData
+	BatchesView jobsBatchesViewData
+}
+
+type jobsBatchViewData struct {
 	Batch          *jobs.JobBatch
 	Summary        jobs.BatchSummary
 	Jobs           []*jobs.Job
-	JobMap         map[uuid.UUID]*jobs.Job
 	HasCancellable bool
 	HasRetryable   bool
 	ArchiveTitle   string
 }
 
-type adminBatchPageViewData struct {
+type jobsBatchPageViewData struct {
 	baseViewData
-	adminBatchJobsViewData
+	jobsBatchViewData
 }
 
-func (s *Server) buildAdminBatchesView(ctx context.Context, limit int) adminBatchesViewData {
+func normalizeJobsFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "active":
+		return "active"
+	case "failed":
+		return "failed"
+	default:
+		return "all"
+	}
+}
+
+func (s *Server) buildJobsBatchesView(ctx context.Context, filter string, limit int) jobsBatchesViewData {
+	filter = normalizeJobsFilter(filter)
 	if s.jobs == nil {
-		return adminBatchesViewData{HasJobController: false}
+		return jobsBatchesViewData{Filter: filter, HasJobController: false}
 	}
 	if limit <= 0 {
-		limit = defaultAdminBatchesLimit
+		limit = defaultJobsBatchesLimit
 	}
-	batches, err := s.jobs.ListBatches(ctx, limit)
+	allBatches, err := s.jobs.ListBatches(ctx, limit)
 	if err != nil {
-		s.logger.Error("admin list job batches failed", "error", err)
-		return adminBatchesViewData{
+		s.logger.Error("jobs list batches failed", "error", err)
+		return jobsBatchesViewData{
+			Filter:           filter,
 			HasJobController: true,
 			Error:            "Failed to load job batches.",
 		}
 	}
-	return adminBatchesViewData{
-		Batches:          batches,
+
+	filtered := make([]*jobs.BatchSummary, 0, len(allBatches))
+	var activeCount, failedCount int
+	for _, b := range allBatches {
+		if b == nil {
+			continue
+		}
+		if b.IsActive() {
+			activeCount++
+		}
+		if b.HasFailed() {
+			failedCount++
+		}
+		switch filter {
+		case "active":
+			if !b.IsActive() {
+				continue
+			}
+		case "failed":
+			if !b.HasFailed() {
+				continue
+			}
+		}
+		filtered = append(filtered, b)
+	}
+
+	return jobsBatchesViewData{
+		Batches:          filtered,
+		Filter:           filter,
+		AllCount:         len(allBatches),
+		ActiveCount:      activeCount,
+		FailedCount:      failedCount,
 		HasJobController: true,
 	}
 }
 
-func (s *Server) buildAdminBatchJobsView(ctx context.Context, batchID uuid.UUID) (*adminBatchJobsViewData, error) {
+func (s *Server) buildJobsBatchView(ctx context.Context, batchID uuid.UUID) (*jobsBatchViewData, error) {
 	if s.jobs == nil {
 		return nil, errJobControllerUnavailable
 	}
@@ -72,17 +125,12 @@ func (s *Server) buildAdminBatchJobsView(ctx context.Context, batchID uuid.UUID)
 		return nil, err
 	}
 
-	rawJobs, err := s.jobs.ListJobsByBatch(ctx, batchID)
+	// Preserve exact insertion order (created_at ASC, id ASC) so multi-VOD steps stay grouped per VOD.
+	list, err := s.jobs.ListJobsByBatch(ctx, batchID)
 	if err != nil {
 		return nil, err
 	}
-
-	sorted := sortBatchJobsTopological(rawJobs)
-	jobMap := make(map[uuid.UUID]*jobs.Job, len(sorted))
-	for _, j := range sorted {
-		jobMap[j.ID] = j
-	}
-	summary := summarizeBatch(batch, sorted)
+	summary := summarizeBatch(batch, list)
 
 	var archiveTitle string
 	if batch.ArchiveID != nil && s.db != nil {
@@ -91,18 +139,15 @@ func (s *Server) buildAdminBatchJobsView(ctx context.Context, batchID uuid.UUID)
 		}
 	}
 
-	return &adminBatchJobsViewData{
+	return &jobsBatchViewData{
 		Batch:          batch,
 		Summary:        summary,
-		Jobs:           sorted,
-		JobMap:         jobMap,
+		Jobs:           list,
 		HasCancellable: summary.IsActive(),
 		HasRetryable:   summary.HasFailed(),
 		ArchiveTitle:   archiveTitle,
 	}, nil
 }
-
-var errJobControllerUnavailable = errors.New("job controller is not configured")
 
 func summarizeBatch(batch *jobs.JobBatch, list []*jobs.Job) jobs.BatchSummary {
 	sum := jobs.BatchSummary{
@@ -137,138 +182,78 @@ func summarizeBatch(batch *jobs.JobBatch, list []*jobs.Job) jobs.BatchSummary {
 	return sum
 }
 
-// sortBatchJobsTopological orders jobs in DAG execution order (roots first,
-// downstream dependents after all in-batch parents) while preserving original
-// list order for siblings at the same level.
-func sortBatchJobsTopological(list []*jobs.Job) []*jobs.Job {
-	n := len(list)
-	if n <= 1 {
-		out := make([]*jobs.Job, n)
-		copy(out, list)
-		return out
-	}
-
-	indexByID := make(map[uuid.UUID]int, n)
-	for i, j := range list {
-		if j != nil {
-			indexByID[j.ID] = i
-		}
-	}
-
-	inDegree := make([]int, n)
-	children := make([][]int, n)
-	for i, j := range list {
-		if j == nil {
-			continue
-		}
-		seen := make(map[int]struct{}, len(j.DependsOn))
-		for _, depID := range j.DependsOn {
-			parentIdx, ok := indexByID[depID]
-			if !ok || parentIdx == i {
-				continue
-			}
-			if _, dup := seen[parentIdx]; dup {
-				continue
-			}
-			seen[parentIdx] = struct{}{}
-			inDegree[i]++
-			children[parentIdx] = append(children[parentIdx], i)
-		}
-	}
-
-	// Process level-by-level in index order for deterministic DAG ordering.
-	queue := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		if inDegree[i] == 0 {
-			queue = append(queue, i)
-		}
-	}
-
-	visited := make([]bool, n)
-	out := make([]*jobs.Job, 0, n)
-	for head := 0; head < len(queue); head++ {
-		idx := queue[head]
-		visited[idx] = true
-		out = append(out, list[idx])
-		for _, childIdx := range children[idx] {
-			inDegree[childIdx]--
-			if inDegree[childIdx] == 0 {
-				queue = append(queue, childIdx)
-			}
-		}
-	}
-
-	// Fallback: append any remaining nodes if input contained an unexpected cycle.
-	for i := 0; i < n; i++ {
-		if !visited[i] {
-			out = append(out, list[i])
-		}
-	}
-	return out
-}
-
-func (s *Server) handleAdminBatchDetail(w http.ResponseWriter, r *http.Request) {
-	batchID, err := uuid.Parse(r.PathValue("id"))
-	if err != nil {
-		http.Error(w, "Invalid batch ID", http.StatusBadRequest)
-		return
-	}
-
-	batchView, err := s.buildAdminBatchJobsView(r.Context(), batchID)
-	if err != nil {
-		switch {
-		case errors.Is(err, errJobControllerUnavailable):
-			http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
-		case errors.Is(err, jobs.ErrNotFound):
-			http.Error(w, "Batch not found", http.StatusNotFound)
-		default:
-			s.logger.Error("admin batch detail failed", "batch_id", batchID, "error", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}
-		return
-	}
-
-	view := adminBatchPageViewData{
+func (s *Server) handleJobsPage(w http.ResponseWriter, r *http.Request) {
+	filter := normalizeJobsFilter(r.URL.Query().Get("filter"))
+	view := jobsPageViewData{
 		baseViewData: baseViewData{
 			AssetVersion: s.assetVersion,
 			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "admin",
+			ActiveNav:    "jobs",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
-		adminBatchJobsViewData: *batchView,
+		BatchesView: s.buildJobsBatchesView(r.Context(), filter, defaultJobsBatchesLimit),
 	}
-
-	s.renderPage(w, "admin_batch", http.StatusOK, view)
+	s.renderPage(w, "jobs", http.StatusOK, view)
 }
 
-func (s *Server) handleAdminBatchesPartial(w http.ResponseWriter, r *http.Request) {
-	view := s.buildAdminBatchesView(r.Context(), defaultAdminBatchesLimit)
-	s.renderPartial(w, "admin_batches", http.StatusOK, view)
+func (s *Server) handleJobsBatchesPartial(w http.ResponseWriter, r *http.Request) {
+	filter := normalizeJobsFilter(r.URL.Query().Get("filter"))
+	view := s.buildJobsBatchesView(r.Context(), filter, defaultJobsBatchesLimit)
+	s.renderPartial(w, "jobs_batch_cards", http.StatusOK, view)
 }
 
-func (s *Server) handleAdminBatchJobsPartial(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleJobsBatchDetail(w http.ResponseWriter, r *http.Request) {
 	batchID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, "Invalid batch ID", http.StatusBadRequest)
 		return
 	}
 
-	batchView, err := s.buildAdminBatchJobsView(r.Context(), batchID)
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
 	if err != nil {
-		switch {
-		case errors.Is(err, errJobControllerUnavailable):
-			http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
-		case errors.Is(err, jobs.ErrNotFound):
-			http.Error(w, "Batch not found", http.StatusNotFound)
-		default:
-			s.logger.Error("admin batch jobs partial failed", "batch_id", batchID, "error", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}
+		s.writeBatchLookupError(w, batchID, "jobs batch detail failed", err)
 		return
 	}
 
-	s.renderPartial(w, "admin_batch_jobs", http.StatusOK, batchView)
+	view := jobsBatchPageViewData{
+		baseViewData: baseViewData{
+			AssetVersion: s.assetVersion,
+			ColorScheme:  themeColorScheme(r),
+			ActiveNav:    "jobs",
+			Live:         s.ingest.LiveState(),
+			User:         s.currentUser(r),
+		},
+		jobsBatchViewData: *batchView,
+	}
+	s.renderPage(w, "jobs_batch", http.StatusOK, view)
+}
+
+func (s *Server) handleJobsBatchJobsPartial(w http.ResponseWriter, r *http.Request) {
+	batchID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid batch ID", http.StatusBadRequest)
+		return
+	}
+
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
+	if err != nil {
+		s.writeBatchLookupError(w, batchID, "jobs batch partial failed", err)
+		return
+	}
+	s.renderPartial(w, "jobs_batch_list", http.StatusOK, batchView)
+}
+
+func (s *Server) writeBatchLookupError(w http.ResponseWriter, batchID uuid.UUID, logMsg string, err error) {
+	switch {
+	case errors.Is(err, errJobControllerUnavailable):
+		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, jobs.ErrNotFound):
+		http.Error(w, "Batch not found", http.StatusNotFound)
+	default:
+		s.logger.Error(logMsg, "batch_id", batchID, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +306,7 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleJobsBatchCancel(w http.ResponseWriter, r *http.Request) {
 	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
@@ -335,19 +320,20 @@ func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) 
 
 	count, err := s.jobs.CancelBatch(r.Context(), batchID)
 	if err != nil {
-		s.logger.Error("admin cancel batch failed", "batch_id", batchID, "error", err)
+		s.logger.Error("cancel batch failed", "batch_id", batchID, "error", err)
 		http.Error(w, "Failed to cancel batch", http.StatusInternalServerError)
 		return
 	}
 
 	if r.Header.Get("HX-Target") == "batch-jobs-panel" {
-		if view, bErr := s.buildAdminBatchJobsView(r.Context(), batchID); bErr == nil {
-			s.renderPartial(w, "admin_batch_jobs", http.StatusOK, view)
+		if view, bErr := s.buildJobsBatchView(r.Context(), batchID); bErr == nil {
+			s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 			return
 		}
 	}
 	if r.Header.Get("HX-Request") == "true" {
-		s.renderPartial(w, "admin_batches", http.StatusOK, s.buildAdminBatchesView(r.Context(), defaultAdminBatchesLimit))
+		filter := normalizeJobsFilter(r.URL.Query().Get("filter"))
+		s.renderPartial(w, "jobs_batch_cards", http.StatusOK, s.buildJobsBatchesView(r.Context(), filter, defaultJobsBatchesLimit))
 		return
 	}
 
@@ -357,7 +343,7 @@ func (s *Server) handleAdminBatchCancel(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleJobsBatchRetry(w http.ResponseWriter, r *http.Request) {
 	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
@@ -371,19 +357,20 @@ func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
 
 	retried, err := s.jobs.RetryBatch(r.Context(), batchID)
 	if err != nil {
-		s.logger.Error("admin retry batch failed", "batch_id", batchID, "error", err)
+		s.logger.Error("retry batch failed", "batch_id", batchID, "error", err)
 		http.Error(w, "Failed to retry batch", http.StatusInternalServerError)
 		return
 	}
 
 	if r.Header.Get("HX-Target") == "batch-jobs-panel" {
-		if view, bErr := s.buildAdminBatchJobsView(r.Context(), batchID); bErr == nil {
-			s.renderPartial(w, "admin_batch_jobs", http.StatusOK, view)
+		if view, bErr := s.buildJobsBatchView(r.Context(), batchID); bErr == nil {
+			s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 			return
 		}
 	}
 	if r.Header.Get("HX-Request") == "true" {
-		s.renderPartial(w, "admin_batches", http.StatusOK, s.buildAdminBatchesView(r.Context(), defaultAdminBatchesLimit))
+		filter := normalizeJobsFilter(r.URL.Query().Get("filter"))
+		s.renderPartial(w, "jobs_batch_cards", http.StatusOK, s.buildJobsBatchesView(r.Context(), filter, defaultJobsBatchesLimit))
 		return
 	}
 
@@ -393,7 +380,7 @@ func (s *Server) handleAdminBatchRetry(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleJobsJobCancel(w http.ResponseWriter, r *http.Request) {
 	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
@@ -416,15 +403,15 @@ func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Job not found", http.StatusNotFound)
 			return
 		}
-		s.logger.Error("admin cancel job failed", "job_id", jobID, "error", err)
+		s.logger.Error("cancel job failed", "job_id", jobID, "error", err)
 		http.Error(w, "Failed to cancel job", http.StatusInternalServerError)
 		return
 	}
 
 	if r.Header.Get("HX-Request") == "true" {
 		if r.Header.Get("HX-Target") == "batch-jobs-panel" && batchID != nil {
-			if view, bErr := s.buildAdminBatchJobsView(r.Context(), *batchID); bErr == nil {
-				s.renderPartial(w, "admin_batch_jobs", http.StatusOK, view)
+			if view, bErr := s.buildJobsBatchView(r.Context(), *batchID); bErr == nil {
+				s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 				return
 			}
 		}
@@ -438,7 +425,7 @@ func (s *Server) handleAdminJobCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminJobRetry(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleJobsJobRetry(w http.ResponseWriter, r *http.Request) {
 	if s.jobs == nil {
 		http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
 		return
@@ -456,15 +443,15 @@ func (s *Server) handleAdminJobRetry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Job not found", http.StatusNotFound)
 			return
 		}
-		s.logger.Error("admin retry job failed", "job_id", jobID, "error", err)
+		s.logger.Error("retry job failed", "job_id", jobID, "error", err)
 		http.Error(w, "Failed to retry job", http.StatusInternalServerError)
 		return
 	}
 
 	if r.Header.Get("HX-Request") == "true" {
 		if r.Header.Get("HX-Target") == "batch-jobs-panel" && job != nil && job.BatchID != nil {
-			if view, bErr := s.buildAdminBatchJobsView(r.Context(), *job.BatchID); bErr == nil {
-				s.renderPartial(w, "admin_batch_jobs", http.StatusOK, view)
+			if view, bErr := s.buildJobsBatchView(r.Context(), *job.BatchID); bErr == nil {
+				s.renderPartial(w, "jobs_batch_list", http.StatusOK, view)
 				return
 			}
 		}
@@ -488,7 +475,7 @@ func (s *Server) handleAPIBatches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := defaultAdminBatchesLimit
+	limit := defaultJobsBatchesLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
@@ -520,17 +507,9 @@ func (s *Server) handleAPIBatchJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	batchView, err := s.buildAdminBatchJobsView(r.Context(), batchID)
+	batchView, err := s.buildJobsBatchView(r.Context(), batchID)
 	if err != nil {
-		switch {
-		case errors.Is(err, errJobControllerUnavailable):
-			http.Error(w, "Job queue is unavailable", http.StatusServiceUnavailable)
-		case errors.Is(err, jobs.ErrNotFound):
-			http.Error(w, "Batch not found", http.StatusNotFound)
-		default:
-			s.logger.Error("api batch jobs failed", "batch_id", batchID, "error", err)
-			http.Error(w, "Failed to load batch jobs", http.StatusInternalServerError)
-		}
+		s.writeBatchLookupError(w, batchID, "api batch jobs failed", err)
 		return
 	}
 
@@ -550,13 +529,13 @@ func batchNoticeHTML(prefix string, batch *jobs.JobBatch) template.HTML {
 	if batch == nil {
 		return template.HTML(escapedPrefix)
 	}
-	href := "/admin/batches/" + template.HTMLEscapeString(batch.ID.String())
-	label := batch.Name
-	if strings.TrimSpace(label) == "" {
-		label = "View batch " + shortID(batch.ID)
+	href := "/jobs/batch/" + template.HTMLEscapeString(batch.ID.String())
+	label := strings.TrimSpace(batch.Name)
+	if label == "" {
+		label = "View jobs"
 	}
 	return template.HTML(fmt.Sprintf(
-		`%s <a class="admin-notice-link" href="%s">Inspect batch (%s) &rarr;</a>`,
+		`%s <a class="admin-notice-link" href="%s">%s &rarr;</a>`,
 		escapedPrefix,
 		href,
 		template.HTMLEscapeString(label),

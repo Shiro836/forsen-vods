@@ -63,9 +63,16 @@ func TestNormalizeRoute(t *testing.T) {
 		{"/mod/partials/link-warnings", "/mod/*"},
 		{"/mod/links/550e8400-e29b-41d4-a716-446655440000/rescan", "/mod/*"},
 		{"/mod/segments/550e8400-e29b-41d4-a716-446655440000/delete", "/mod/*"},
-		{"/admin/batches/550e8400-e29b-41d4-a716-446655440000", "/admin/batches/{id}"},
-		{"/admin/batches/550e8400-e29b-41d4-a716-446655440000/cancel", "/admin/batches/{id}"},
-		{"/admin/jobs/550e8400-e29b-41d4-a716-446655440000/retry", "/admin/jobs/{id}"},
+		{"/jobs", "/jobs"},
+		{"/jobs/partials/batches", "/jobs/partials/batches"},
+		{"/jobs/batch/550e8400-e29b-41d4-a716-446655440000", "/jobs/batch/{id}"},
+		{"/jobs/batch/550e8400-e29b-41d4-a716-446655440000/cancel", "/jobs/batch/{id}"},
+		{"/jobs/batch/550e8400-e29b-41d4-a716-446655440000/partials/jobs", "/jobs/batch/{id}"},
+		{"/jobs/550e8400-e29b-41d4-a716-446655440000/retry", "/jobs/{id}"},
+		{"/jobs/550e8400-e29b-41d4-a716-446655440000/cancel", "/jobs/{id}"},
+		{"/admin/batches/550e8400-e29b-41d4-a716-446655440000", "/other"},
+		{"/admin/jobs/550e8400-e29b-41d4-a716-446655440000/retry", "/other"},
+		{"/admin/partials/batches", "/other"},
 		{"/admin/permissions/grant", "/admin/permissions/*"},
 		{"/admin/permissions/revoke", "/admin/permissions/*"},
 		{"/admin/partials/permissions", "/admin/partials/permissions"},
@@ -464,7 +471,7 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 		}
 	}
 
-	// Nil pool collector should describe metrics without panicking on Collect.
+	// Nil provider should describe metrics without panicking on Collect.
 	col := NewDBPoolCollector(nil)
 	descCh := make(chan *prometheus.Desc, 16)
 	col.Describe(descCh)
@@ -476,6 +483,32 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 	col.Collect(metricCh)
 	close(metricCh)
 	if len(metricCh) != 0 {
-		t.Fatalf("expected nil pool Collect to emit 0 metrics, got %d", len(metricCh))
+		t.Fatalf("expected nil provider Collect to emit 0 metrics, got %d", len(metricCh))
 	}
+
+	// Non-nil provider emits all 12 pool metrics.
+	fakeProv := fakePoolStatsProvider{
+		stats: db.PoolStats{
+			AcquiredConns: 2,
+			IdleConns:     3,
+			TotalConns:    5,
+			MaxConns:      10,
+			AcquireCount:  42,
+		},
+	}
+	colLive := NewDBPoolCollector(fakeProv)
+	liveCh := make(chan prometheus.Metric, 16)
+	colLive.Collect(liveCh)
+	close(liveCh)
+	if len(liveCh) != 12 {
+		t.Fatalf("expected 12 pool metrics, got %d", len(liveCh))
+	}
+}
+
+type fakePoolStatsProvider struct {
+	stats db.PoolStats
+}
+
+func (f fakePoolStatsProvider) PoolStats() db.PoolStats {
+	return f.stats
 }

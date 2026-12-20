@@ -14,6 +14,7 @@
 
 # Local scratch / media / caches / ops scripts / agent notes
 /STATE.md
+/PLANS.md
 /deploy.sh
 /tmp/
 /data/

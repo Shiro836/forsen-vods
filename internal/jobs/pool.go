@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
@@ -24,20 +23,20 @@ const (
 	defaultShutdownTimeout   = 15 * time.Second
 	notifyReconnectDelay     = 2 * time.Second
 	progressPublishInterval  = 400 * time.Millisecond
+	wakeupChannelName        = "jobs_wakeup"
 )
 
-// HandlerFunc executes a claimed job. Return nil on success, NewTransientError
-// for retryable failures, or NewPermanentError for terminal failures.
 type HandlerFunc func(ctx context.Context, job *Job) error
 
-// HeartbeatFunc persists a liveness heartbeat (and optional progress payload)
-// for the currently running job and publishes throttled SSE progress events.
 type HeartbeatFunc func(progress *JobProgress) error
+
+type WakeupListener interface {
+	Listen(ctx context.Context, channel string, onNotify func(payload string)) error
+}
 
 type heartbeatContextKey struct{}
 type attemptInfoContextKey struct{}
 
-// HeartbeatFromContext retrieves the job's HeartbeatFunc injected by Pool.
 func HeartbeatFromContext(ctx context.Context) (HeartbeatFunc, bool) {
 	if ctx == nil {
 		return nil, false
@@ -46,7 +45,6 @@ func HeartbeatFromContext(ctx context.Context) (HeartbeatFunc, bool) {
 	return fn, ok && fn != nil
 }
 
-// AttemptInfoFromContext retrieves the attempt and retry budget metadata injected by Pool.
 func AttemptInfoFromContext(ctx context.Context) (AttemptInfo, bool) {
 	if ctx == nil {
 		return AttemptInfo{}, false
@@ -55,25 +53,20 @@ func AttemptInfoFromContext(ctx context.Context) (AttemptInfo, bool) {
 	return info, ok
 }
 
-// LaneConfig configures an isolated resource lane inside a Pool.
 type LaneConfig struct {
 	Name     string
 	Workers  int
 	JobTypes []string
 }
 
-// PoolConfig configures worker polling, heartbeat, stale reaping, LISTEN/NOTIFY,
-// and shutdown behavior.
 type PoolConfig struct {
 	PollInterval      time.Duration
 	ReapInterval      time.Duration
 	HeartbeatInterval time.Duration
 	WorkerPrefix      string
 	ShutdownTimeout   time.Duration
-	// NotifyPool optionally enables PostgreSQL LISTEN jobs_wakeup for instant cross-process wakeups.
-	NotifyPool *pgxpool.Pool
-	// BackoffFunc overrides BackoffDelay when set (useful in tests).
-	BackoffFunc func(attempt int) time.Duration
+	WakeupListener    WakeupListener
+	BackoffFunc       func(attempt int) time.Duration
 }
 
 type lane struct {
@@ -86,9 +79,6 @@ type activeJob struct {
 	cancelled atomic.Bool
 }
 
-// Pool runs resource-isolated worker lanes that claim and execute DAG jobs
-// from Repository, promote downstream dependents, handle backoff retries,
-// publish progress/status events to events.Bus, and reap stale jobs.
 type Pool struct {
 	repo   Repository
 	bus    *events.Bus
@@ -103,7 +93,6 @@ type Pool struct {
 	active   map[uuid.UUID]*activeJob
 }
 
-// NewPool creates a new resource-lane-aware worker Pool.
 func NewPool(repo Repository, bus *events.Bus, logger *slog.Logger, cfg PoolConfig) *Pool {
 	if logger == nil {
 		logger = slog.Default()
@@ -136,8 +125,6 @@ func NewPool(repo Repository, bus *events.Bus, logger *slog.Logger, cfg PoolConf
 	}
 }
 
-// AddLane registers a worker lane with the specified concurrency and allowed job types.
-// If no jobTypes are provided, the lane may claim any job type.
 func (p *Pool) AddLane(name string, workers int, jobTypes ...string) {
 	if name == "" {
 		name = "default"
@@ -159,7 +146,6 @@ func (p *Pool) AddLane(name string, workers int, jobTypes ...string) {
 	p.mu.Unlock()
 }
 
-// Handle registers the execution handler for jobType.
 func (p *Pool) Handle(jobType string, fn HandlerFunc) {
 	p.mu.Lock()
 	p.handlers[jobType] = fn
@@ -173,7 +159,6 @@ func (p *Pool) getHandler(jobType string) (HandlerFunc, bool) {
 	return fn, ok
 }
 
-// Notify sends a non-blocking wake signal to every registered lane.
 func (p *Pool) Notify() {
 	p.mu.RLock()
 	lanes := p.lanes
@@ -187,8 +172,6 @@ func (p *Pool) Notify() {
 	}
 }
 
-// NotifyJobType sends a non-blocking wake signal to lanes that handle jobType
-// (or all lanes when jobType is empty).
 func (p *Pool) NotifyJobType(jobType string) {
 	if jobType == "" {
 		p.Notify()
@@ -208,8 +191,6 @@ func (p *Pool) NotifyJobType(jobType string) {
 	}
 }
 
-// CancelRunning immediately cancels the local context of jobID if it is
-// currently executing inside this Pool.
 func (p *Pool) CancelRunning(jobID uuid.UUID) {
 	p.activeMu.Lock()
 	entry, ok := p.active[jobID]
@@ -221,9 +202,6 @@ func (p *Pool) CancelRunning(jobID uuid.UUID) {
 	}
 }
 
-// Run starts all configured lane workers, the stale-job reaper, and optional
-// PostgreSQL LISTEN jobs_wakeup listener, blocking until ctx is cancelled and
-// all active workers have finished or gracefully unclaimed their in-flight jobs.
 func (p *Pool) Run(ctx context.Context) {
 	p.mu.Lock()
 	if len(p.lanes) == 0 {
@@ -237,15 +215,13 @@ func (p *Pool) Run(ctx context.Context) {
 
 	var wg sync.WaitGroup
 
-	// Start stale job reaper.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		p.runReaper(ctx)
 	}()
 
-	// Start optional Postgres LISTEN jobs_wakeup listener.
-	if p.cfg.NotifyPool != nil {
+	if p.cfg.WakeupListener != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -253,7 +229,6 @@ func (p *Pool) Run(ctx context.Context) {
 		}()
 	}
 
-	// Start lane workers.
 	for _, l := range lanes {
 		for w := 0; w < l.cfg.Workers; w++ {
 			workerID := fmt.Sprintf("%s:%s:%d", p.cfg.WorkerPrefix, l.cfg.Name, w+1)
@@ -271,50 +246,12 @@ func (p *Pool) Run(ctx context.Context) {
 
 func (p *Pool) runNotifyListener(ctx context.Context) {
 	for ctx.Err() == nil {
-		conn, err := p.cfg.NotifyPool.Acquire(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			p.logger.Warn("jobs: LISTEN acquire connection failed; falling back to polling", "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(notifyReconnectDelay):
-			}
-			continue
-		}
-
-		if _, err := conn.Exec(ctx, `LISTEN jobs_wakeup`); err != nil {
-			conn.Release()
-			if ctx.Err() != nil {
-				return
-			}
-			p.logger.Warn("jobs: LISTEN jobs_wakeup failed; retrying", "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(notifyReconnectDelay):
-			}
-			continue
-		}
-
-		for ctx.Err() == nil {
-			notif, err := conn.Conn().WaitForNotification(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					p.logger.Warn("jobs: LISTEN WaitForNotification disconnected; reconnecting", "err", err)
-				}
-				break
-			}
-			if notif != nil {
-				p.NotifyJobType(notif.Payload)
-			}
-		}
-
-		conn.Release()
+		err := p.cfg.WakeupListener.Listen(ctx, wakeupChannelName, p.NotifyJobType)
 		if ctx.Err() != nil {
 			return
+		}
+		if err != nil {
+			p.logger.Warn("jobs: LISTEN disconnected; reconnecting", "channel", wakeupChannelName, "err", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -418,39 +355,15 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 
 	handler, ok := p.getHandler(job.JobType)
 	if !ok {
-		errMsg := fmt.Sprintf("no handler registered for job type %q", job.JobType)
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), p.cfg.ShutdownTimeout)
-		defer cleanupCancel()
-
-		cascaded, err := p.repo.Fail(cleanupCtx, job.ID, workerID, job.Attempts, ErrClassPermanent, errMsg)
-		if err != nil {
-			if !errors.Is(err, ErrLeaseLost) {
-				p.logger.Error("jobs: fail missing handler", "job_id", job.ID, "err", err)
-			}
-		} else {
-			recordFinished("failed")
-			errClass := ErrClassPermanent
-			job.Status = StatusFailed
-			job.ErrorClass = &errClass
-			job.Error = &errMsg
-			publishJobStatus(p.bus, job)
-			for _, cj := range cascaded {
-				publishJobStatus(p.bus, cj)
-			}
-			if job.BatchID != nil {
-				publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_failed")
-			}
-		}
+		p.failMissingHandler(workerID, job, recordFinished)
 		return
 	}
 
 	jobCtx, jobCancel := context.WithCancel(poolCtx)
 	entry := &activeJob{cancel: jobCancel}
-
 	p.activeMu.Lock()
 	p.active[job.ID] = entry
 	p.activeMu.Unlock()
-
 	defer func() {
 		p.activeMu.Lock()
 		delete(p.active, job.ID)
@@ -458,14 +371,12 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 		jobCancel()
 	}()
 
-	var runCtx context.Context
-	var runCancel context.CancelFunc
+	runCtx := jobCtx
 	if job.TimeoutSeconds > 0 {
+		var runCancel context.CancelFunc
 		runCtx, runCancel = context.WithTimeout(jobCtx, time.Duration(job.TimeoutSeconds)*time.Second)
-	} else {
-		runCtx, runCancel = jobCtx, func() {}
+		defer runCancel()
 	}
-	defer runCancel()
 
 	var leaseLost atomic.Bool
 	onLeaseLost := func() {
@@ -479,50 +390,15 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 		}
 	}
 
-	hbFn := p.makeHeartbeatFunc(runCtx, workerID, job, onLeaseLost)
-	runCtx = context.WithValue(runCtx, heartbeatContextKey{}, hbFn)
+	runCtx = context.WithValue(runCtx, heartbeatContextKey{}, p.makeHeartbeatFunc(runCtx, workerID, job, onLeaseLost))
 	runCtx = context.WithValue(runCtx, attemptInfoContextKey{}, AttemptInfo{
 		Attempt:    job.Attempts,
 		MaxRetries: job.MaxRetries,
 	})
 
-	// Background auto-heartbeat loop keeps the lease alive for handlers that do not
-	// report progress frequently, and aborts the handler promptly if the lease is lost.
-	hbLoopCtx, hbLoopCancel := context.WithCancel(runCtx)
-	var hbWg sync.WaitGroup
-	hbWg.Add(1)
-	go func() {
-		defer hbWg.Done()
-		ticker := time.NewTicker(p.cfg.HeartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-hbLoopCtx.Done():
-				return
-			case <-ticker.C:
-				tickCtx, tickCancel := context.WithTimeout(hbLoopCtx, 5*time.Second)
-				err := p.repo.Heartbeat(tickCtx, job.ID, workerID, job.Attempts, nil)
-				tickCancel()
-				if err != nil {
-					if errors.Is(err, ErrLeaseLost) {
-						onLeaseLost()
-						return
-					}
-					if hbLoopCtx.Err() == nil {
-						p.logger.Warn("jobs: background heartbeat failed",
-							"job_id", job.ID,
-							"worker_id", workerID,
-							"err", err,
-						)
-					}
-				}
-			}
-		}
-	}()
-
+	stopHeartbeat := p.startAutoHeartbeat(runCtx, workerID, job, onLeaseLost)
 	runErr := p.invokeSafe(runCtx, handler, job)
-	hbLoopCancel()
-	hbWg.Wait()
+	stopHeartbeat()
 
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), p.cfg.ShutdownTimeout)
 	defer cleanupCancel()
@@ -533,134 +409,145 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 		p.logger.Info("jobs: job cancelled during execution", "job_id", job.ID, "worker_id", workerID)
 		return
 	}
-
-	// Lease lost (reaped or cancelled concurrently): do not overwrite DB state.
 	if leaseLost.Load() {
 		if status, err := p.repo.GetJobStatus(cleanupCtx, job.ID); err == nil && status == StatusCancelled {
 			recordFinished("cancelled")
 		}
 		return
 	}
-
-	// Graceful pool shutdown: return unfinished job to pending without burning a retry.
 	if poolCtx.Err() != nil && runErr != nil {
-		if status, err := p.repo.GetJobStatus(cleanupCtx, job.ID); err == nil && status == StatusCancelled {
-			recordFinished("cancelled")
-			return
-		}
-		if err := p.repo.Unclaim(cleanupCtx, job.ID, workerID, job.Attempts); err != nil {
-			if !errors.Is(err, ErrLeaseLost) {
-				p.logger.Error("jobs: unclaim on shutdown failed", "job_id", job.ID, "err", err)
-			}
-			return
-		}
-		job.Status = StatusPending
-		if job.Attempts > 0 {
-			job.Attempts--
-		}
-		publishJobStatus(p.bus, job)
+		p.handleShutdownUnclaim(cleanupCtx, workerID, job, recordFinished)
 		return
 	}
-
 	if runErr == nil {
-		completed, promoted, err := p.repo.Complete(cleanupCtx, job.ID, workerID, job.Attempts)
-		if err != nil {
-			if errors.Is(err, ErrLeaseLost) {
-				if status, sErr := p.repo.GetJobStatus(cleanupCtx, job.ID); sErr == nil && status == StatusCancelled {
-					recordFinished("cancelled")
-					return
+		p.handleJobSuccess(cleanupCtx, workerID, job, recordFinished)
+		return
+	}
+	p.handleJobFailure(cleanupCtx, workerID, job, runErr, recordFinished)
+}
+
+func (p *Pool) startAutoHeartbeat(runCtx context.Context, workerID string, job *Job, onLeaseLost func()) func() {
+	hbCtx, hbCancel := context.WithCancel(runCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(p.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				tickCtx, tickCancel := context.WithTimeout(hbCtx, 5*time.Second)
+				err := p.repo.Heartbeat(tickCtx, job.ID, workerID, job.Attempts, nil)
+				tickCancel()
+				if err != nil {
+					if errors.Is(err, ErrLeaseLost) {
+						onLeaseLost()
+						return
+					}
+					if hbCtx.Err() == nil {
+						p.logger.Warn("jobs: background heartbeat failed",
+							"job_id", job.ID,
+							"worker_id", workerID,
+							"err", err,
+						)
+					}
 				}
-				p.logger.Warn("jobs: complete rejected due to lost lease", "job_id", job.ID, "worker_id", workerID)
+			}
+		}
+	}()
+	return func() {
+		hbCancel()
+		wg.Wait()
+	}
+}
+
+func (p *Pool) failMissingHandler(workerID string, job *Job, recordFinished func(string)) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), p.cfg.ShutdownTimeout)
+	defer cancel()
+	errMsg := fmt.Sprintf("no handler registered for job type %q", job.JobType)
+	p.failJobAndPublish(cleanupCtx, workerID, job, ErrClassPermanent, errMsg, "fail missing handler", recordFinished)
+}
+
+func (p *Pool) handleShutdownUnclaim(ctx context.Context, workerID string, job *Job, recordFinished func(string)) {
+	if status, err := p.repo.GetJobStatus(ctx, job.ID); err == nil && status == StatusCancelled {
+		recordFinished("cancelled")
+		return
+	}
+	if err := p.repo.Unclaim(ctx, job.ID, workerID, job.Attempts); err != nil {
+		if !errors.Is(err, ErrLeaseLost) {
+			p.logger.Error("jobs: unclaim on shutdown failed", "job_id", job.ID, "err", err)
+		}
+		return
+	}
+	job.Status = StatusPending
+	if job.Attempts > 0 {
+		job.Attempts--
+	}
+	publishJobStatus(p.bus, job)
+}
+
+func (p *Pool) handleJobSuccess(ctx context.Context, workerID string, job *Job, recordFinished func(string)) {
+	completed, promoted, err := p.repo.Complete(ctx, job.ID, workerID, job.Attempts)
+	if err != nil {
+		if errors.Is(err, ErrLeaseLost) {
+			if status, sErr := p.repo.GetJobStatus(ctx, job.ID); sErr == nil && status == StatusCancelled {
+				recordFinished("cancelled")
 				return
 			}
-			p.logger.Error("jobs: complete failed", "job_id", job.ID, "err", err)
+			p.logger.Warn("jobs: complete rejected due to lost lease", "job_id", job.ID, "worker_id", workerID)
 			return
 		}
-		if !completed {
-			recordFinished("cancelled")
-			return
-		}
-		recordFinished("completed")
-		job.Status = StatusCompleted
-		publishJobStatus(p.bus, job)
-		for _, pj := range promoted {
-			publishJobStatus(p.bus, pj)
-		}
-		if len(promoted) > 0 {
-			p.Notify()
-		}
-		if job.BatchID != nil {
-			publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_completed")
-		}
+		p.logger.Error("jobs: complete failed", "job_id", job.ID, "err", err)
 		return
 	}
+	if !completed {
+		recordFinished("cancelled")
+		return
+	}
+	recordFinished("completed")
+	job.Status = StatusCompleted
+	publishJobStatus(p.bus, job)
+	for _, pj := range promoted {
+		publishJobStatus(p.bus, pj)
+	}
+	if len(promoted) > 0 {
+		p.Notify()
+	}
+	if job.BatchID != nil {
+		publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_completed")
+	}
+}
 
-	// If job was cancelled in DB concurrently while handler returned an error, leave it cancelled.
-	if status, err := p.repo.GetJobStatus(cleanupCtx, job.ID); err == nil && status == StatusCancelled {
+func (p *Pool) handleJobFailure(ctx context.Context, workerID string, job *Job, runErr error, recordFinished func(string)) {
+	if status, err := p.repo.GetJobStatus(ctx, job.ID); err == nil && status == StatusCancelled {
 		recordFinished("cancelled")
 		return
 	}
 
-	// Permanent error: fail immediately without retrying.
-	if IsPermanent(runErr) {
-		errMsg := runErr.Error()
-		cascaded, err := p.repo.Fail(cleanupCtx, job.ID, workerID, job.Attempts, ErrClassPermanent, errMsg)
-		if err != nil {
-			if !errors.Is(err, ErrLeaseLost) {
-				p.logger.Error("jobs: fail permanent error", "job_id", job.ID, "err", err)
-			}
-			return
-		}
-		recordFinished("failed")
-		errClass := ErrClassPermanent
-		job.Status = StatusFailed
-		job.ErrorClass = &errClass
-		job.Error = &errMsg
-		publishJobStatus(p.bus, job)
-		for _, cj := range cascaded {
-			publishJobStatus(p.bus, cj)
-		}
-		if job.BatchID != nil {
-			publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_failed")
-		}
-		return
-	}
-
-	// Transient (or unclassified / timeout) error: retry with backoff while attempts < max_retries.
-	if job.Attempts < job.MaxRetries {
-		delay := p.cfg.BackoffFunc(job.Attempts)
-		retryAt := time.Now().UTC().Add(delay)
-		errMsg := runErr.Error()
-		if err := p.repo.RetryScheduled(cleanupCtx, job.ID, workerID, job.Attempts, errMsg, retryAt); err != nil {
-			if !errors.Is(err, ErrLeaseLost) {
-				p.logger.Error("jobs: schedule transient retry failed", "job_id", job.ID, "err", err)
-			}
-			return
-		}
-		metrics.JobsRetriedTotal.WithLabelValues(job.JobType).Inc()
-		errClass := ErrClassTransient
-		job.Status = StatusPending
-		job.ScheduledAt = retryAt
-		job.ErrorClass = &errClass
-		job.Error = &errMsg
-		publishJobStatus(p.bus, job)
-		if delay <= p.cfg.PollInterval {
-			time.AfterFunc(delay, p.Notify)
-		}
-		return
-	}
-
-	// Retries exhausted: mark job failed with transient error class.
 	errMsg := runErr.Error()
-	cascaded, err := p.repo.Fail(cleanupCtx, job.ID, workerID, job.Attempts, ErrClassTransient, errMsg)
+	if IsPermanent(runErr) {
+		p.failJobAndPublish(ctx, workerID, job, ErrClassPermanent, errMsg, "fail permanent error", recordFinished)
+		return
+	}
+	if job.Attempts < job.MaxRetries {
+		p.scheduleJobRetry(ctx, workerID, job, errMsg)
+		return
+	}
+	p.failJobAndPublish(ctx, workerID, job, ErrClassTransient, errMsg, "fail exhausted retries", recordFinished)
+}
+
+func (p *Pool) failJobAndPublish(ctx context.Context, workerID string, job *Job, errClass, errMsg, logLabel string, recordFinished func(string)) {
+	cascaded, err := p.repo.Fail(ctx, job.ID, workerID, job.Attempts, errClass, errMsg)
 	if err != nil {
 		if !errors.Is(err, ErrLeaseLost) {
-			p.logger.Error("jobs: fail exhausted retries", "job_id", job.ID, "err", err)
+			p.logger.Error("jobs: "+logLabel, "job_id", job.ID, "err", err)
 		}
 		return
 	}
 	recordFinished("failed")
-	errClass := ErrClassTransient
 	job.Status = StatusFailed
 	job.ErrorClass = &errClass
 	job.Error = &errMsg
@@ -670,6 +557,27 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 	}
 	if job.BatchID != nil {
 		publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_failed")
+	}
+}
+
+func (p *Pool) scheduleJobRetry(ctx context.Context, workerID string, job *Job, errMsg string) {
+	delay := p.cfg.BackoffFunc(job.Attempts)
+	retryAt := time.Now().UTC().Add(delay)
+	if err := p.repo.RetryScheduled(ctx, job.ID, workerID, job.Attempts, errMsg, retryAt); err != nil {
+		if !errors.Is(err, ErrLeaseLost) {
+			p.logger.Error("jobs: schedule transient retry failed", "job_id", job.ID, "err", err)
+		}
+		return
+	}
+	metrics.JobsRetriedTotal.WithLabelValues(job.JobType).Inc()
+	errClass := ErrClassTransient
+	job.Status = StatusPending
+	job.ScheduledAt = retryAt
+	job.ErrorClass = &errClass
+	job.Error = &errMsg
+	publishJobStatus(p.bus, job)
+	if delay <= p.cfg.PollInterval {
+		time.AfterFunc(delay, p.Notify)
 	}
 }
 
@@ -740,8 +648,7 @@ func (p *Pool) makeHeartbeatFunc(jobCtx context.Context, workerID string, job *J
 	}
 }
 
-// BackoffDelay returns the retry delay for a failed attempt:
-// attempt 1 -> 5s, attempt 2 -> 30s, attempt 3 -> 2m30s, attempt 4+ -> 10m (cap).
+// BackoffDelay returns the retry delay: 1->5s, 2->30s, 3->2m30s, 4+->10m cap.
 func BackoffDelay(attempt int) time.Duration {
 	switch {
 	case attempt <= 1:

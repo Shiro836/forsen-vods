@@ -7,14 +7,12 @@ import (
 	"github.com/google/uuid"
 )
 
-// Archive sources.
 const (
 	SourceLive           = "live"
 	SourceVODBackfill    = "vod_backfill"
 	SourceExternalImport = "external_import"
 )
 
-// Archive lifecycle statuses.
 const (
 	StatusRecording   = "recording"
 	StatusImporting   = "importing"
@@ -24,13 +22,11 @@ const (
 	StatusFailed      = "failed"
 )
 
-// Video codecs.
 const (
 	CodecH264 = "h264"
 	CodecAV1  = "av1"
 )
 
-// Clip modes and job statuses.
 const (
 	ClipModeCopy = "copy"
 	ClipModeH264 = "h264"
@@ -41,7 +37,6 @@ const (
 	ClipFailed  = "failed"
 )
 
-// Emote & badge asset providers.
 const (
 	ProviderTwitch      = "twitch"
 	Provider7TV         = "7tv"
@@ -50,7 +45,6 @@ const (
 	ProviderTwitchBadge = "twitch_badge"
 )
 
-// Archive link kinds and sources.
 const (
 	LinkKindYouTube = "youtube"
 	LinkKindCustom  = "custom"
@@ -83,7 +77,6 @@ const (
 	ArchiveDurationLong   = "long"   // 7h+
 )
 
-// Archive links scan statuses.
 const (
 	LinksScanPending   = "pending"
 	LinksScanOK        = "ok"
@@ -92,7 +85,6 @@ const (
 	LinksScanFailed    = "failed"
 )
 
-// Permission roles and statuses.
 const (
 	RoleMod   = "mod"
 	RoleAdmin = "admin"
@@ -101,7 +93,6 @@ const (
 	PermissionStatusDenied  = "denied"
 )
 
-// User represents a Twitch account that has signed into BAJ VODS.
 type User struct {
 	ID           uuid.UUID `json:"id"`
 	TwitchUserID string    `json:"twitch_user_id"`
@@ -112,7 +103,6 @@ type User struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-// PermissionEntry represents a DB-backed role grant or denial keyed by Twitch user ID.
 type PermissionEntry struct {
 	ID           uuid.UUID  `json:"id"`
 	TwitchUserID string     `json:"twitch_user_id"`
@@ -126,20 +116,17 @@ type PermissionEntry struct {
 	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-// MutedSegment represents a muted audio range within a Twitch VOD.
 type MutedSegment struct {
 	OffsetMS   int64 `json:"offset_ms"`
 	DurationMS int64 `json:"duration_ms"`
 }
 
-// AdjacentArchive is a lightweight summary for Prev/Next VOD navigation on the watch page.
 type AdjacentArchive struct {
 	ID        uuid.UUID `json:"id"`
 	Title     string    `json:"title"`
 	StartedAt time.Time `json:"started_at"`
 }
 
-// Archive represents a row in the archives table.
 type Archive struct {
 	ID                uuid.UUID      `json:"id"`
 	TwitchStreamID    *string        `json:"twitch_stream_id,omitempty"`
@@ -176,7 +163,6 @@ type Archive struct {
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
-// ActiveHLSKey returns the MinIO key for the currently active HLS playlist.
 func (a Archive) ActiveHLSKey() string {
 	if a.ActiveCodec == CodecAV1 && a.HLSAV1Key != "" {
 		return a.HLSAV1Key
@@ -184,7 +170,6 @@ func (a Archive) ActiveHLSKey() string {
 	return a.HLSH264Key
 }
 
-// ArchiveChapter represents a row in archive_chapters.
 type ArchiveChapter struct {
 	ID         int64     `json:"id"`
 	ArchiveID  uuid.UUID `json:"archive_id"`
@@ -197,14 +182,12 @@ type ArchiveChapter struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// ViewerSample represents a time-series viewer count sample during a live stream.
 type ViewerSample struct {
 	ArchiveID   uuid.UUID `json:"archive_id"`
 	OffsetMS    int64     `json:"offset_ms"`
 	ViewerCount int       `json:"viewer_count"`
 }
 
-// Game represents cached Twitch game metadata.
 type Game struct {
 	GameID    string    `json:"game_id"`
 	Name      string    `json:"name"`
@@ -213,7 +196,6 @@ type Game struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// EmoteAsset represents a deduplicated mirrored emote or badge asset in MinIO.
 type EmoteAsset struct {
 	Provider    string    `json:"provider"`
 	ExternalID  string    `json:"external_id"`
@@ -227,7 +209,6 @@ type EmoteAsset struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// Clip represents a row in the clips table.
 type Clip struct {
 	ID             uuid.UUID  `json:"id"`
 	ArchiveID      uuid.UUID  `json:"archive_id"`
@@ -247,23 +228,21 @@ type Clip struct {
 	ExpiresAt      time.Time  `json:"expires_at"`
 }
 
-// Mode returns the clip format ("copy" or "h264") for HTML template compatibility.
+// Mode aliases Format for HTML templates.
 func (c Clip) Mode() string { return c.Format }
 
-// ClipWithArchive combines a Clip with its parent archive title.
 type ClipWithArchive struct {
 	Clip
 	ArchiveTitle string `json:"archive_title"`
 }
 
-// OffsetShift describes an incremental timeline shift applied to offsets at or
-// after PreStitchOffsetMS during lossless VOD gap stitching.
+// OffsetShift describes an incremental timeline shift applied at or after
+// PreStitchOffsetMS during lossless VOD gap stitching.
 type OffsetShift struct {
 	PreStitchOffsetMS int64
 	DeltaMS           int64
 }
 
-// ArchiveFilter controls search, filtering, sorting, and pagination in ListArchives.
 type ArchiveFilter struct {
 	Query    string
 	Game     string
@@ -278,7 +257,6 @@ type ArchiveFilter struct {
 	PerPage  int
 }
 
-// ArchiveSummary combines an Archive with its batch-loaded chapters, distinct game tags, and link count.
 type ArchiveSummary struct {
 	Archive
 	Chapters  []ArchiveChapter `json:"chapters"`
@@ -286,8 +264,6 @@ type ArchiveSummary struct {
 	LinkCount int              `json:"link_count"`
 }
 
-// FirstChapterOffsetSec returns the starting second of the first chapter matching gameName
-// (case-insensitive). Returns (0, false) if gameName is empty or not present in Chapters.
 func (a ArchiveSummary) FirstChapterOffsetSec(gameName string) (int64, bool) {
 	target := strings.TrimSpace(gameName)
 	if target == "" {
@@ -304,7 +280,6 @@ func (a ArchiveSummary) FirstChapterOffsetSec(gameName string) (int64, bool) {
 	return 0, false
 }
 
-// ArchiveListResult holds a paginated list of archives.
 type ArchiveListResult struct {
 	Items      []ArchiveSummary `json:"items"`
 	TotalCount int              `json:"total_count"`
@@ -313,7 +288,6 @@ type ArchiveListResult struct {
 	TotalPages int              `json:"total_pages"`
 }
 
-// GameOption represents a game entry for the UI filter picker.
 type GameOption struct {
 	GameID       string `json:"game_id"`
 	GameName     string `json:"game_name"`
@@ -321,7 +295,6 @@ type GameOption struct {
 	ArchiveCount int    `json:"archive_count"`
 }
 
-// RecentGameOption represents a recently played game for the Home games list.
 type RecentGameOption struct {
 	GameID       string    `json:"game_id"`
 	GameName     string    `json:"game_name"`
@@ -330,33 +303,30 @@ type RecentGameOption struct {
 	LastPlayedAt time.Time `json:"last_played_at"`
 }
 
-// ArchiveLink represents a detected YouTube link or manually added custom segment
-// within an archive.
 type ArchiveLink struct {
-	ID           uuid.UUID `json:"id"`
-	ArchiveID    uuid.UUID `json:"archive_id"`
-	Kind         string    `json:"kind"`
-	Source       string    `json:"source"`
-	YouTubeID    string    `json:"youtube_id"`
-	URL          string    `json:"url"`
-	Title        string    `json:"title"`
+	ID               uuid.UUID `json:"id"`
+	ArchiveID        uuid.UUID `json:"archive_id"`
+	Kind             string    `json:"kind"`
+	Source           string    `json:"source"`
+	YouTubeID        string    `json:"youtube_id"`
+	URL              string    `json:"url"`
+	Title            string    `json:"title"`
 	ChannelName      string    `json:"channel_name"`
 	ChannelURL       string    `json:"channel_url"`
 	ChannelAvatarKey string    `json:"channel_avatar_key,omitempty"`
 	Tag              string    `json:"tag"`
-	ThumbnailKey string    `json:"thumbnail_key"`
-	StartMS      int64     `json:"start_ms"`
-	EndMS        int64     `json:"end_ms"`
-	WatchedMS    int64     `json:"watched_ms"`
-	YTDurationMS int64     `json:"yt_duration_ms"`
-	YTStartSec   int       `json:"yt_start_sec"`
-	YTViewCount  *int64    `json:"yt_view_count,omitempty"`
-	CreatedBy    string    `json:"created_by"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ThumbnailKey     string    `json:"thumbnail_key"`
+	StartMS          int64     `json:"start_ms"`
+	EndMS            int64     `json:"end_ms"`
+	WatchedMS        int64     `json:"watched_ms"`
+	YTDurationMS     int64     `json:"yt_duration_ms"`
+	YTStartSec       int       `json:"yt_start_sec"`
+	YTViewCount      *int64    `json:"yt_view_count,omitempty"`
+	CreatedBy        string    `json:"created_by"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
-// ArchiveLinkWithVOD combines an ArchiveLink with parent VOD metadata for the global links feed.
 type ArchiveLinkWithVOD struct {
 	ArchiveLink
 	ArchiveTitle     string    `json:"archive_title"`
@@ -364,14 +334,12 @@ type ArchiveLinkWithVOD struct {
 	ArchiveStatus    string    `json:"archive_status"`
 }
 
-// LinkChannelOption represents a distinct channel entry for the links filter picker.
 type LinkChannelOption struct {
 	ChannelName string `json:"channel_name"`
 	AvatarKey   string `json:"avatar_key,omitempty"`
 	LinkCount   int    `json:"link_count"`
 }
 
-// LinkFilter controls search, filtering, sorting, and pagination in ListLinksFeed.
 type LinkFilter struct {
 	Query        string
 	Kind         string
@@ -388,7 +356,6 @@ type LinkFilter struct {
 	PerPage      int
 }
 
-// LinkListResult holds a paginated list of archive links with parent VOD metadata.
 type LinkListResult struct {
 	Items      []ArchiveLinkWithVOD `json:"items"`
 	TotalCount int                  `json:"total_count"`

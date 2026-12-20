@@ -113,6 +113,9 @@
           {{end}}
           {{if .User.IsAdmin}}
           <div class="side-tab-item">
+            <a class="side-tab{{if eq .ActiveNav "jobs"}} tab-active{{end}}" href="/jobs" hx-get="/jobs"{{if eq .ActiveNav "jobs"}} aria-current="page"{{end}}>Jobs</a>
+          </div>
+          <div class="side-tab-item">
             <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin" hx-get="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
           </div>
           {{end}}
@@ -150,6 +153,7 @@
             { "not": { "href_matches": "/clips/*/download" } },
             { "not": { "href_matches": "/vod/*/download" } },
             { "not": { "href_matches": "/admin*" } },
+            { "not": { "href_matches": "/jobs*" } },
             { "not": { "href_matches": "/mod*" } },
             { "not": { "selector_matches": "[hx-get]" } }
           ]

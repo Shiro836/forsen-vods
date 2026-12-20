@@ -136,7 +136,6 @@ func NormalizeRoute(path string) string {
 		"/admin",
 		"/admin/backfill",
 		"/admin/stitch",
-		"/admin/partials/batches",
 		"/admin/partials/permissions",
 		"/admin/partials/failed-archives",
 		"/partials/live-banner":
@@ -167,14 +166,16 @@ func NormalizeRoute(path string) string {
 		return "/clips/{id}"
 	case strings.HasPrefix(path, "/mod/"):
 		return "/mod/*"
-	case strings.HasPrefix(path, "/admin/batches/"):
-		return "/admin/batches/{id}"
-	case strings.HasPrefix(path, "/admin/partials/batch/"):
-		return "/admin/partials/batch/{id}"
+	case path == "/jobs":
+		return "/jobs"
+	case path == "/jobs/partials/batches":
+		return "/jobs/partials/batches"
+	case strings.HasPrefix(path, "/jobs/batch/"):
+		return "/jobs/batch/{id}"
+	case strings.HasPrefix(path, "/jobs/"):
+		return "/jobs/{id}"
 	case strings.HasPrefix(path, "/admin/permissions/"):
 		return "/admin/permissions/*"
-	case strings.HasPrefix(path, "/admin/jobs/"):
-		return "/admin/jobs/{id}"
 	case strings.HasPrefix(path, "/admin/stitch/"):
 		return "/admin/stitch/{id}"
 	case strings.HasPrefix(path, "/admin/transcode/"):

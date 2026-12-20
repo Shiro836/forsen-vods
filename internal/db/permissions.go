@@ -7,21 +7,27 @@ import (
 	"strings"
 
 	sq "github.com/Masterminds/squirrel"
+
+	"github.com/Shiro836/forsen-vods/internal/dbtx"
 )
 
 var (
-	// ErrInvalidRole is returned when an unknown permission role is requested.
 	ErrInvalidRole = errors.New("db: invalid permission role")
-	// ErrLastAdmin is returned when attempting to revoke the final remaining admin.
-	ErrLastAdmin = errors.New("db: cannot revoke the last remaining admin")
+	ErrLastAdmin   = errors.New("db: cannot revoke the last remaining admin")
+
+	userColumns = []string{
+		"id", "twitch_user_id", "twitch_login", "display_name", "avatar_url", "created_at", "updated_at",
+	}
+	permissionColumns = []string{
+		"id", "twitch_user_id", "twitch_login", "role", "status",
+		"granted_by", "revoked_by", "revoked_at", "created_at", "updated_at",
+	}
 )
 
-// IsValidRole reports whether role is a supported permission role ("mod" or "admin").
 func IsValidRole(role string) bool {
 	return role == RoleMod || role == RoleAdmin
 }
 
-// NormalizeRole trims and lowercases a permission role and validates it.
 func NormalizeRole(raw string) (string, error) {
 	role := strings.ToLower(strings.TrimSpace(raw))
 	if !IsValidRole(role) {
@@ -30,7 +36,6 @@ func NormalizeRole(raw string) (string, error) {
 	return role, nil
 }
 
-// UpsertUser inserts or updates a Twitch user record on OAuth sign-in.
 func (s *Store) UpsertUser(ctx context.Context, twitchUserID, login, displayName, avatarURL string) (*User, error) {
 	twitchUserID = strings.TrimSpace(twitchUserID)
 	login = strings.ToLower(strings.TrimSpace(login))
@@ -47,53 +52,42 @@ func (s *Store) UpsertUser(ctx context.Context, twitchUserID, login, displayName
 		displayName = login
 	}
 
-	q := psql.Insert("users").
+	conflict := OnConflictDoUpdate(
+		[]string{"twitch_user_id"},
+		"twitch_login = EXCLUDED.twitch_login",
+		"display_name = EXCLUDED.display_name",
+		"avatar_url = EXCLUDED.avatar_url",
+		"updated_at = NOW()",
+	)
+	q := Psql.Insert("users").
 		Columns("twitch_user_id", "twitch_login", "display_name", "avatar_url").
 		Values(twitchUserID, login, displayName, avatarURL).
-		Suffix(`ON CONFLICT (twitch_user_id) DO UPDATE SET
-			twitch_login = EXCLUDED.twitch_login,
-			display_name = EXCLUDED.display_name,
-			avatar_url   = EXCLUDED.avatar_url,
-			updated_at   = NOW()
-		RETURNING id, twitch_user_id, twitch_login, display_name, avatar_url, created_at, updated_at`)
+		Suffix(conflict + " " + Returning(userColumns...))
 
 	var u User
-	if err := queryRowSQL(ctx, s.pool, q).Scan(
-		&u.ID,
-		&u.TwitchUserID,
-		&u.TwitchLogin,
-		&u.DisplayName,
-		&u.AvatarURL,
-		&u.CreatedAt,
-		&u.UpdatedAt,
+	if err := s.QueryRow(ctx, q).Scan(
+		&u.ID, &u.TwitchUserID, &u.TwitchLogin, &u.DisplayName, &u.AvatarURL, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("db: upsert user %q: %w", login, err)
 	}
 	return &u, nil
 }
 
-// GetUserRoles returns the live mod and admin flags for twitchUserID.
-// Having the admin role implies mod access as well.
 func (s *Store) GetUserRoles(ctx context.Context, twitchUserID string) (isMod bool, isAdmin bool, err error) {
 	twitchUserID = strings.TrimSpace(twitchUserID)
 	if twitchUserID == "" {
 		return false, false, nil
 	}
 
-	q := psql.Select("role").
+	q := Psql.Select("role").
 		From("permissions").
 		Where(sq.Eq{"twitch_user_id": twitchUserID, "status": PermissionStatusGranted})
-	rows, err := querySQL(ctx, s.pool, q)
+	roles, err := CollectRows(ctx, s, q, scanString)
 	if err != nil {
 		return false, false, fmt.Errorf("db: get user roles for %q: %w", twitchUserID, err)
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var role string
-		if scanErr := rows.Scan(&role); scanErr != nil {
-			return false, false, fmt.Errorf("db: scan user role: %w", scanErr)
-		}
+	for _, role := range roles {
 		switch role {
 		case RoleMod:
 			isMod = true
@@ -101,17 +95,12 @@ func (s *Store) GetUserRoles(ctx context.Context, twitchUserID string) (isMod bo
 			isAdmin = true
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return false, false, fmt.Errorf("db: iterate user roles: %w", err)
-	}
-
 	if isAdmin {
 		isMod = true
 	}
 	return isMod, isAdmin, nil
 }
 
-// GrantRole upserts a granted permission row for twitchUserID and role.
 func (s *Store) GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, grantedBy string) error {
 	twitchUserID = strings.TrimSpace(twitchUserID)
 	twitchLogin = strings.ToLower(strings.TrimSpace(twitchLogin))
@@ -128,24 +117,25 @@ func (s *Store) GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, 
 		return errors.New("db: grant role: twitch_login is required")
 	}
 
-	q := psql.Insert("permissions").
+	conflict := OnConflictDoUpdate(
+		[]string{"twitch_user_id", "role"},
+		"twitch_login = EXCLUDED.twitch_login",
+		"status = ?",
+		"granted_by = EXCLUDED.granted_by",
+		"revoked_by = ''",
+		"revoked_at = NULL",
+		"updated_at = NOW()",
+	)
+	q := Psql.Insert("permissions").
 		Columns("twitch_user_id", "twitch_login", "role", "status", "granted_by", "revoked_by", "revoked_at").
 		Values(twitchUserID, twitchLogin, normRole, PermissionStatusGranted, grantedBy, "", nil).
-		Suffix(`ON CONFLICT (twitch_user_id, role) DO UPDATE SET
-			twitch_login = EXCLUDED.twitch_login,
-			status       = ?,
-			granted_by   = EXCLUDED.granted_by,
-			revoked_by   = '',
-			revoked_at   = NULL,
-			updated_at   = NOW()`, PermissionStatusGranted)
-	if _, err := execSQL(ctx, s.pool, q); err != nil {
+		Suffix(conflict, PermissionStatusGranted)
+	if _, err := s.Exec(ctx, q); err != nil {
 		return fmt.Errorf("db: grant role %q to %q: %w", normRole, twitchLogin, err)
 	}
 	return nil
 }
 
-// RevokeRole marks a granted permission row as denied. When revoking an admin,
-// it refuses to remove the final remaining granted admin.
 func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy string) error {
 	twitchUserID = strings.TrimSpace(twitchUserID)
 	revokedBy = strings.ToLower(strings.TrimSpace(revokedBy))
@@ -158,115 +148,78 @@ func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy st
 		return errors.New("db: revoke role: twitch_user_id is required")
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("db: revoke role begin tx: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-
-	if normRole == RoleAdmin {
-		// Lock currently granted admin rows to prevent concurrent revocation of the last admin.
-		lockQ := psql.Select("twitch_user_id").
-			From("permissions").
-			Where(sq.Eq{"role": RoleAdmin, "status": PermissionStatusGranted}).
-			Suffix("FOR UPDATE")
-		rows, qErr := querySQL(ctx, tx, lockQ)
-		if qErr != nil {
-			return fmt.Errorf("db: revoke role lock admins: %w", qErr)
-		}
-		var targetIsAdmin bool
-		var otherAdmins int
-		for rows.Next() {
-			var uid string
-			if scanErr := rows.Scan(&uid); scanErr != nil {
-				rows.Close()
-				return fmt.Errorf("db: revoke role scan admin: %w", scanErr)
+	return dbtx.Execute(ctx, s, dbtx.ReadCommitted, func(ctx context.Context) error {
+		if normRole == RoleAdmin {
+			// Lock granted admin rows to prevent concurrent revocation of the final admin.
+			lockQ := Psql.Select("twitch_user_id").
+				From("permissions").
+				Where(sq.Eq{"role": RoleAdmin, "status": PermissionStatusGranted}).
+				Suffix("FOR UPDATE")
+			adminIDs, err := CollectRows(ctx, s, lockQ, scanString)
+			if err != nil {
+				return fmt.Errorf("db: revoke role lock admins: %w", err)
 			}
-			if uid == twitchUserID {
-				targetIsAdmin = true
-			} else {
-				otherAdmins++
+
+			var targetIsAdmin bool
+			var otherAdmins int
+			for _, uid := range adminIDs {
+				if uid == twitchUserID {
+					targetIsAdmin = true
+				} else {
+					otherAdmins++
+				}
+			}
+			if !targetIsAdmin {
+				return ErrNotFound
+			}
+			if otherAdmins == 0 {
+				return ErrLastAdmin
 			}
 		}
-		if rowsErr := rows.Err(); rowsErr != nil {
-			rows.Close()
-			return fmt.Errorf("db: revoke role iterate admins: %w", rowsErr)
-		}
-		rows.Close()
 
-		if !targetIsAdmin {
-			return ErrNotFound
+		updQ := Psql.Update("permissions").
+			Set("status", PermissionStatusDenied).
+			Set("revoked_by", revokedBy).
+			Set("revoked_at", NowExpr).
+			Set("updated_at", NowExpr).
+			Where(sq.Eq{
+				"twitch_user_id": twitchUserID,
+				"role":           normRole,
+				"status":         PermissionStatusGranted,
+			})
+		if err := s.execRequired(ctx, updQ); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("db: revoke role %q for %q: %w", normRole, twitchUserID, err)
 		}
-		if otherAdmins == 0 {
-			return ErrLastAdmin
-		}
-	}
-
-	updQ := psql.Update("permissions").
-		Set("status", PermissionStatusDenied).
-		Set("revoked_by", revokedBy).
-		Set("revoked_at", sq.Expr("NOW()")).
-		Set("updated_at", sq.Expr("NOW()")).
-		Where(sq.Eq{
-			"twitch_user_id": twitchUserID,
-			"role":           normRole,
-			"status":         PermissionStatusGranted,
-		})
-	tag, err := execSQL(ctx, tx, updQ)
-	if err != nil {
-		return fmt.Errorf("db: revoke role %q for %q: %w", normRole, twitchUserID, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("db: revoke role commit tx: %w", err)
-	}
-	return nil
+		return nil
+	})
 }
 
-// ListGrantedRoles returns all currently granted permission entries for role,
-// ordered case-insensitively by Twitch login.
 func (s *Store) ListGrantedRoles(ctx context.Context, role string) ([]PermissionEntry, error) {
 	normRole, err := NormalizeRole(role)
 	if err != nil {
 		return nil, fmt.Errorf("db: list granted roles: %w", err)
 	}
 
-	q := psql.Select("id", "twitch_user_id", "twitch_login", "role", "status", "granted_by", "revoked_by", "revoked_at", "created_at", "updated_at").
+	q := Psql.Select(permissionColumns...).
 		From("permissions").
 		Where(sq.Eq{"role": normRole, "status": PermissionStatusGranted}).
 		OrderBy("lower(twitch_login) ASC")
-	rows, err := querySQL(ctx, s.pool, q)
+	entries, err := CollectRows(ctx, s, q, func(r Row) (PermissionEntry, error) {
+		var e PermissionEntry
+		err := r.Scan(
+			&e.ID, &e.TwitchUserID, &e.TwitchLogin, &e.Role, &e.Status,
+			&e.GrantedBy, &e.RevokedBy, &e.RevokedAt, &e.CreatedAt, &e.UpdatedAt,
+		)
+		return e, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("db: list granted roles %q: %w", normRole, err)
 	}
-	defer rows.Close()
-
-	entries := make([]PermissionEntry, 0)
-	for rows.Next() {
-		var e PermissionEntry
-		if scanErr := rows.Scan(
-			&e.ID,
-			&e.TwitchUserID,
-			&e.TwitchLogin,
-			&e.Role,
-			&e.Status,
-			&e.GrantedBy,
-			&e.RevokedBy,
-			&e.RevokedAt,
-			&e.CreatedAt,
-			&e.UpdatedAt,
-		); scanErr != nil {
-			return nil, fmt.Errorf("db: scan permission entry: %w", scanErr)
-		}
-		entries = append(entries, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db: iterate permission entries: %w", err)
+	if entries == nil {
+		return []PermissionEntry{}, nil
 	}
 	return entries, nil
 }

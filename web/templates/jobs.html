@@ -1,0 +1,11 @@
+{{define "title"}}Jobs &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-jobs{{end}}
+{{define "sse_url"}}/sse?topic=live,jobs{{end}}
+
+{{define "content"}}
+<div class="page-head">
+  <h1 class="page-title">Jobs</h1>
+</div>
+
+{{template "jobs_batch_cards" .BatchesView}}
+{{end}}

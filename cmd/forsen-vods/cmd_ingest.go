@@ -94,7 +94,7 @@ func runBackfill(args []string) error {
 
 	var jobSvc *jobs.Service
 	if *enqueue && !*dryRun {
-		jobSvc = jobs.NewService(jobs.NewPGRepo(store.Pool()), nil)
+		jobSvc = jobs.NewService(jobs.NewPGRepo(store), nil)
 	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))

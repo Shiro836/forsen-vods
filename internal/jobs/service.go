@@ -20,14 +20,17 @@ type WakeupNotifier interface {
 	Notify()
 }
 
+type CancelHook func(ctx context.Context, cancelledJobs []*Job)
+
 // Service coordinates DAG job persistence, event bus notifications, and
 // immediate Pool wake/cancel hooks.
 type Service struct {
-	repo      Repository
-	bus       *events.Bus
-	mu        sync.RWMutex
-	canceller CancelNotifier
-	wakeup    WakeupNotifier
+	repo       Repository
+	bus        *events.Bus
+	mu         sync.RWMutex
+	canceller  CancelNotifier
+	wakeup     WakeupNotifier
+	cancelHook CancelHook
 }
 
 // NewService constructs a Service backed by repo and optional event bus.
@@ -69,6 +72,25 @@ func (s *Service) notifyWakeup() {
 	s.mu.RUnlock()
 	if w != nil {
 		w.Notify()
+	}
+}
+
+// SetCancelHook registers a callback invoked after jobs or batches are cancelled.
+func (s *Service) SetCancelHook(fn CancelHook) {
+	s.mu.Lock()
+	s.cancelHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) runCancelHook(ctx context.Context, cancelledJobs []*Job) {
+	if len(cancelledJobs) == 0 {
+		return
+	}
+	s.mu.RLock()
+	hook := s.cancelHook
+	s.mu.RUnlock()
+	if hook != nil {
+		hook(ctx, cancelledJobs)
 	}
 }
 
@@ -188,8 +210,16 @@ func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
 
 	s.notifyCancel(id)
 
+	var cancelledList []*Job
+	job, getErr := s.repo.GetJob(ctx, id)
+	if getErr == nil && job != nil {
+		cancelledList = append(cancelledList, job)
+	}
+	cancelledList = append(cancelledList, cascaded...)
+	s.runCancelHook(ctx, cancelledList)
+
 	if s.bus != nil {
-		if job, getErr := s.repo.GetJob(ctx, id); getErr == nil {
+		if getErr == nil && job != nil {
 			publishJobStatus(s.bus, job)
 			for _, cj := range cascaded {
 				publishJobStatus(s.bus, cj)
@@ -227,17 +257,22 @@ func (s *Service) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, erro
 		return 0, err
 	}
 
-	var archiveID *uuid.UUID
+	var (
+		archiveID     *uuid.UUID
+		cancelledJobs []*Job
+	)
 	for _, j := range batchJobs {
 		if archiveID == nil && j.ArchiveID != nil {
 			archiveID = j.ArchiveID
 		}
 		if j.Status == StatusRunning || j.Status == StatusPending || j.Status == StatusBlocked {
 			s.notifyCancel(j.ID)
+			cancelledJobs = append(cancelledJobs, j)
 		}
 	}
 
 	if count > 0 {
+		s.runCancelHook(ctx, cancelledJobs)
 		publishBatchUpdated(s.bus, batchID, archiveID, "batch_cancelled")
 	}
 	return count, nil

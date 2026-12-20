@@ -1885,6 +1885,12 @@ func (f *fakeJobController) ListJobsByBatch(_ context.Context, batchID uuid.UUID
 			out = append(out, &cp)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID.String() < out[j].ID.String()
+	})
 	return out, nil
 }
 
@@ -2402,7 +2408,7 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 		return r
 	}
 
-	// 1. GET /admin shows permissions panel, batch summary, SSE hooks, and Stitch Gaps form (no duplicate admin metrics)
+	// 1. GET /admin shows permissions panel, Jobs nav tab, SSE hooks, and Stitch Gaps form (batches moved to /jobs)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin", nil))
 	if rec.Code != http.StatusOK {
@@ -2411,13 +2417,11 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	adminBody := rec.Body.String()
 	for _, want := range []string{
 		`sse-connect="/sse?topic=jobs,archives,links,clips,live,permissions"`,
-		"Post-Live Pipeline",
-		"/admin/batches/" + batchID.String(),
+		`href="/jobs"`,
 		"Stitch Archive Gaps",
 		`id="admin-permissions-panel"`,
 		`id="admin-permissions-lists"`,
 		`id="admin-archive-manage-panel"`,
-		`id="admin-batches-panel"`,
 		`id="admin-failed-archives-panel"`,
 	} {
 		if !strings.Contains(adminBody, want) {
@@ -2427,46 +2431,84 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	if strings.Count(adminBody, "sse-connect=") != 1 {
 		t.Errorf("GET /admin should open exactly 1 SSE connection, got %d", strings.Count(adminBody, "sse-connect="))
 	}
-	if strings.Contains(adminBody, `id="admin-metrics-panel"`) {
-		t.Errorf("GET /admin should not contain removed admin-metrics-panel")
+	for _, unwanted := range []string{`id="admin-metrics-panel"`, `id="admin-batches-panel"`} {
+		if strings.Contains(adminBody, unwanted) {
+			t.Errorf("GET /admin should not contain removed %s", unwanted)
+		}
 	}
 
-	// 2. GET /admin/batches/{id} renders DAG in topological order with dependency pills & progress bars
+	// 1b. GET /jobs renders clickable batch cards with 0-JS HTMX status filters (All / Active / Failed)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/batches/"+batchID.String(), nil))
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/jobs", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /admin/batches/{id} status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		t.Fatalf("GET /jobs status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	jobsBody := rec.Body.String()
+	for _, want := range []string{
+		`sse-connect="/sse?topic=live,jobs"`,
+		`id="jobs-batches-panel"`,
+		"Post-Live Pipeline",
+		"/jobs/batch/" + batchID.String(),
+		`href="/jobs?filter=active"`,
+		`href="/jobs?filter=failed"`,
+	} {
+		if !strings.Contains(jobsBody, want) {
+			t.Errorf("GET /jobs missing %q", want)
+		}
+	}
+	if strings.Count(jobsBody, "sse-connect=") != 1 {
+		t.Errorf("GET /jobs should open exactly 1 SSE connection, got %d", strings.Count(jobsBody, "sse-connect="))
+	}
+
+	// Filter query param works on /jobs/partials/batches
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/jobs/partials/batches?filter=failed", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Post-Live Pipeline") {
+		t.Fatalf("GET /jobs/partials/batches?filter=failed status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. GET /jobs/batch/{id} renders compact job rows in insertion order with progress bar only on running jobs
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/jobs/batch/"+batchID.String(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /jobs/batch/{id} status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
 	}
 	batchBody := rec.Body.String()
 	if !strings.Contains(batchBody, `sse-connect="/sse?topic=live,jobs&amp;batch_id=`+batchID.String()+`"`) {
 		t.Errorf("batch detail missing scoped SSE connect")
 	}
 	if strings.Count(batchBody, "sse-connect=") != 1 {
-		t.Errorf("GET /admin/batches/{id} should open exactly 1 SSE connection, got %d", strings.Count(batchBody, "sse-connect="))
-	}
-	if !strings.Contains(batchBody, "after: Reconcile VOD") {
-		t.Errorf("batch detail missing dependency pill 'after: Reconcile VOD'")
+		t.Errorf("GET /jobs/batch/{id} should open exactly 1 SSE connection, got %d", strings.Count(batchBody, "sse-connect="))
 	}
 	if !strings.Contains(batchBody, `sse:job.progress throttle:1s`) {
 		t.Errorf("batch detail missing HTMX sse:job.progress throttle trigger")
 	}
-	if strings.Contains(batchBody, `data-sse-job-progress`) {
-		t.Errorf("batch detail should not render removed data-sse-job-progress attribute")
+	if !strings.Contains(batchBody, `hx-confirm="Cancel all remaining jobs in this batch?"`) {
+		t.Errorf("batch detail missing hx-confirm on Cancel All")
 	}
 	if !strings.Contains(batchBody, errMsg) {
 		t.Errorf("batch detail missing failed job error message")
 	}
-	// Verify topological order: Reconcile VOD card must appear before AV1 Transcode card
-	rootIdx := strings.Index(batchBody, `data-job-card="`+jobRootID.String()+`"`)
-	childIdx := strings.Index(batchBody, `data-job-card="`+jobChildID.String()+`"`)
-	if rootIdx < 0 || childIdx < 0 || rootIdx >= childIdx {
-		t.Errorf("jobs not in topological order: rootIdx=%d childIdx=%d", rootIdx, childIdx)
+	if strings.Count(batchBody, `<progress class="job-row-progress"`) != 1 {
+		t.Errorf("batch detail should render <progress> only for the 1 running job, got %d", strings.Count(batchBody, `<progress class="job-row-progress"`))
+	}
+	for _, unwanted := range []string{`data-sse-job-progress`, "DAG Execution Steps", "Topological order", "Batch JSON"} {
+		if strings.Contains(batchBody, unwanted) {
+			t.Errorf("batch detail should not render removed %q", unwanted)
+		}
+	}
+	// Verify insertion order (CreatedAt ASC): root (t+0) before child (t+1s) before failed (t+2s)
+	rootIdx := strings.Index(batchBody, `data-job-row="`+jobRootID.String()+`"`)
+	childIdx := strings.Index(batchBody, `data-job-row="`+jobChildID.String()+`"`)
+	failedIdx := strings.Index(batchBody, `data-job-row="`+jobFailedID.String()+`"`)
+	if rootIdx < 0 || childIdx < 0 || failedIdx < 0 || !(rootIdx < childIdx && childIdx < failedIdx) {
+		t.Errorf("jobs not in insertion order: rootIdx=%d childIdx=%d failedIdx=%d", rootIdx, childIdx, failedIdx)
 	}
 
-	// 3. Admin HTMX partials (including HTMX-driven archive management controls)
+	// 3. Jobs & Admin HTMX partials (including HTMX-driven archive management controls)
 	for _, path := range []string{
-		"/admin/partials/batches",
-		"/admin/partials/batch/" + batchID.String(),
+		"/jobs/partials/batches",
+		"/jobs/batch/" + batchID.String() + "/partials/jobs",
 		"/admin/partials/permissions",
 		"/admin/partials/failed-archives",
 		"/admin/partials/manage-archive",
@@ -2479,10 +2521,12 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 			t.Errorf("GET %s failed: status=%d", path, rec.Code)
 		}
 	}
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/partials/metrics", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("removed GET /admin/partials/metrics status = %d, want 404", rec.Code)
+	for _, removed := range []string{"/admin/partials/metrics", "/admin/partials/batches", "/admin/batches/" + batchID.String()} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, adminReq(http.MethodGet, removed, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("removed GET %s status = %d, want 404", removed, rec.Code)
+		}
 	}
 
 	// 4. JSON API: GET /api/batches & GET /api/batches/{id}/jobs
@@ -2498,71 +2542,71 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 		t.Fatalf("GET /api/batches/{id}/jobs failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 5. POST /admin/stitch (form field) returns clickable link to batch
+	// 5. POST /admin/stitch (form field) returns clickable link to /jobs/batch/{id}
 	stitchForm := url.Values{"archive_id": {archID.String()}}
 	req := adminReq(http.MethodPost, "/admin/stitch", strings.NewReader(stitchForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+stitchBatch.ID.String()) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+stitchBatch.ID.String()) {
 		t.Fatalf("POST /admin/stitch failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if fpc.lastArchive != archID || fpc.lastBy != "shirogopher" {
 		t.Errorf("TriggerStitchBatch called with archive=%s by=%q", fpc.lastArchive, fpc.lastBy)
 	}
 
-	// 6. POST /admin/backfill with pipeline returns clickable link to batch
+	// 6. POST /admin/backfill with pipeline returns clickable link to /jobs/batch/{id}
 	bfForm := url.Values{"vod_id": {"999"}, "limit": {"2"}}
 	req = adminReq(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+backfillBatch.ID.String()) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+backfillBatch.ID.String()) {
 		t.Fatalf("POST /admin/backfill with pipeline failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 7. POST /admin/transcode/{id}/retry with pipeline returns clickable link to batch
+	// 7. POST /admin/transcode/{id}/retry with pipeline returns clickable link to /jobs/batch/{id}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/transcode/"+archID.String()+"/retry", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/batches/"+transcodeBatch.ID.String()) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+transcodeBatch.ID.String()) {
 		t.Fatalf("POST /admin/transcode/retry with pipeline failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 8. POST /admin/jobs/{id}/retry & cancel (HTMX targeting batch-jobs-panel)
-	req = adminReq(http.MethodPost, "/admin/jobs/"+jobFailedID.String()+"/retry", nil)
+	// 8. POST /jobs/{id}/retry & cancel (HTMX targeting batch-jobs-panel)
+	req = adminReq(http.MethodPost, "/jobs/"+jobFailedID.String()+"/retry", nil)
 	req.Header.Set("HX-Request", "true")
 	req.Header.Set("HX-Target", "batch-jobs-panel")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="batch-jobs-panel"`) || len(fjc.retriedJobs) != 1 {
-		t.Fatalf("POST /admin/jobs/{id}/retry failed: status=%d retried=%d", rec.Code, len(fjc.retriedJobs))
+		t.Fatalf("POST /jobs/{id}/retry failed: status=%d retried=%d", rec.Code, len(fjc.retriedJobs))
 	}
 
-	req = adminReq(http.MethodPost, "/admin/jobs/"+jobChildID.String()+"/cancel", nil)
+	req = adminReq(http.MethodPost, "/jobs/"+jobChildID.String()+"/cancel", nil)
 	req.Header.Set("HX-Request", "true")
 	req.Header.Set("HX-Target", "batch-jobs-panel")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="batch-jobs-panel"`) || len(fjc.cancelledJobs) != 1 {
-		t.Fatalf("POST /admin/jobs/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledJobs))
+		t.Fatalf("POST /jobs/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledJobs))
 	}
 
-	// 9. POST /admin/batches/{id}/cancel and /retry
-	req = adminReq(http.MethodPost, "/admin/batches/"+batchID.String()+"/cancel", nil)
+	// 9. POST /jobs/batch/{id}/cancel and /retry
+	req = adminReq(http.MethodPost, "/jobs/batch/"+batchID.String()+"/cancel", nil)
 	req.Header.Set("HX-Request", "true")
 	req.Header.Set("HX-Target", "batch-jobs-panel")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || len(fjc.cancelledBatch) != 1 {
-		t.Fatalf("POST /admin/batches/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledBatch))
+		t.Fatalf("POST /jobs/batch/{id}/cancel failed: status=%d cancelled=%d", rec.Code, len(fjc.cancelledBatch))
 	}
 
 	// Mark failed again so RetryBatch exercises JSON response too
 	fjc.jobs[jobFailedID].Status = jobs.StatusFailed
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/batches/"+batchID.String()+"/retry", nil))
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/jobs/batch/"+batchID.String()+"/retry", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"retried":1`) {
-		t.Fatalf("POST /admin/batches/{id}/retry JSON failed: status=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("POST /jobs/batch/{id}/retry JSON failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -2816,7 +2860,7 @@ func TestModLinksWarningsAndCustomSegments(t *testing.T) {
 	// 3. POST /mod/links/{id}/rescan — Mod gets plain notice without admin-only batch link; Admin gets batch link
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, modReq(http.MethodPost, "/mod/links/"+archID.String()+"/rescan", nil))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "/admin/batches/") {
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "/jobs/batch/") {
 		t.Fatalf("mod POST /mod/links/{id}/rescan unexpected: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if fpc.lastArchive != archID || fpc.lastFullVOD || fpc.lastBy != "moduser" {
@@ -2828,7 +2872,7 @@ func TestModLinksWarningsAndCustomSegments(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !fpc.lastFullVOD || !strings.Contains(rec.Body.String(), "/admin/batches/"+rescanBatch.ID.String()) {
+	if rec.Code != http.StatusOK || !fpc.lastFullVOD || !strings.Contains(rec.Body.String(), "/jobs/batch/"+rescanBatch.ID.String()) {
 		t.Fatalf("admin POST /mod/links/{id}/rescan full_vod=1 failed: status=%d fullVOD=%v body=%s", rec.Code, fpc.lastFullVOD, rec.Body.String())
 	}
 

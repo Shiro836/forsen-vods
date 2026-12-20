@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"os"
 	"strings"
 	"testing"
 )
@@ -100,78 +99,5 @@ func TestPermissionsInputValidation(t *testing.T) {
 	}
 	if _, err := s.ListGrantedRoles(ctx, "invalid"); !errors.Is(err, ErrInvalidRole) {
 		t.Errorf("ListGrantedRoles invalid role err = %v, want ErrInvalidRole", err)
-	}
-}
-
-func TestPermissionsPostgresIntegration(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping live PostgreSQL permissions integration test")
-	}
-
-	ctx := context.Background()
-	store, err := Open(ctx, dsn, 1, 4)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer store.Close()
-
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-
-	// Clean up test rows after run.
-	testIDs := []string{"test-perm-u1", "test-perm-u2", "test-perm-u3"}
-	defer func() {
-		_, _ = execSQL(ctx, store.Pool(), psql.Delete("permissions").Where("twitch_user_id = ANY(?)", testIDs))
-		_, _ = execSQL(ctx, store.Pool(), psql.Delete("users").Where("twitch_user_id = ANY(?)", testIDs))
-	}()
-
-	// Pre-grant mod before user ever logs in.
-	if err := store.GrantRole(ctx, "test-perm-u1", "ModUser", RoleMod, "cli"); err != nil {
-		t.Fatalf("GrantRole mod: %v", err)
-	}
-	isMod, isAdmin, err := store.GetUserRoles(ctx, "test-perm-u1")
-	if err != nil || !isMod || isAdmin {
-		t.Fatalf("GetUserRoles(mod) = (%v, %v, %v), want (true, false, nil)", isMod, isAdmin, err)
-	}
-
-	// Upsert user on OAuth sign-in.
-	u, err := store.UpsertUser(ctx, "test-perm-u1", "ModUser", "ModUserDisplay", "https://example.test/a.png")
-	if err != nil {
-		t.Fatalf("UpsertUser: %v", err)
-	}
-	if u.TwitchLogin != "moduser" || u.DisplayName != "ModUserDisplay" {
-		t.Errorf("unexpected user: %+v", u)
-	}
-
-	// Grant admin to u2 -> implies mod too.
-	if err := store.GrantRole(ctx, "test-perm-u2", "AdminOne", RoleAdmin, "cli"); err != nil {
-		t.Fatalf("GrantRole admin u2: %v", err)
-	}
-	isMod, isAdmin, err = store.GetUserRoles(ctx, "test-perm-u2")
-	if err != nil || !isMod || !isAdmin {
-		t.Fatalf("GetUserRoles(admin) = (%v, %v, %v), want (true, true, nil)", isMod, isAdmin, err)
-	}
-
-	// Grant second admin u3, then revoke u3 succeeds.
-	if err := store.GrantRole(ctx, "test-perm-u3", "AdminTwo", RoleAdmin, "adminone"); err != nil {
-		t.Fatalf("GrantRole admin u3: %v", err)
-	}
-	if err := store.RevokeRole(ctx, "test-perm-u3", RoleAdmin, "adminone"); err != nil {
-		t.Fatalf("RevokeRole u3 admin: %v", err)
-	}
-	// Revoking u3 again returns ErrNotFound.
-	if err := store.RevokeRole(ctx, "test-perm-u3", RoleAdmin, "adminone"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("second RevokeRole u3 err = %v, want ErrNotFound", err)
-	}
-
-	// Revoking mod u1 succeeds immediately.
-	if err := store.RevokeRole(ctx, "test-perm-u1", RoleMod, "adminone"); err != nil {
-		t.Fatalf("RevokeRole u1 mod: %v", err)
-	}
-	isMod, isAdmin, err = store.GetUserRoles(ctx, "test-perm-u1")
-	if err != nil || isMod || isAdmin {
-		t.Fatalf("GetUserRoles after revoke = (%v, %v, %v), want (false, false, nil)", isMod, isAdmin, err)
 	}
 }

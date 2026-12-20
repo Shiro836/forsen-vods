@@ -5,8 +5,6 @@ import (
 	"fmt"
 )
 
-// PublicStats holds lightweight aggregate counts and byte/duration totals
-// surfaced on the public /metrics page and exported as Prometheus gauges.
 type PublicStats struct {
 	TotalArchives        int
 	ReadyArchives        int
@@ -51,29 +49,30 @@ type PublicStats struct {
 	EmoteAssetsTotal int
 }
 
-// GetPublicStats executes fast aggregate queries over archives, archive_links,
-// clips, jobs, users, and emote_assets. All aggregates coalesce NULLs to zero
-// so empty tables return clean zeroed counts without scan errors.
+func countFilterInt(cond string) string {
+	return "COALESCE(COUNT(*) FILTER (WHERE " + cond + "), 0)::int"
+}
+
 func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 	stats := &PublicStats{}
 
-	archivesQ := psql.Select(
+	archivesQ := Psql.Select(
 		"COALESCE(COUNT(*), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE active_codec = 'av1'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'recording'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'recorded'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'transcoding'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'failed'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE hls_h264_key <> '' AND h264_deleted_at IS NULL), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE links_scan_status IN ('warning', 'failed')), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE chat_chunk_count > 0), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE thumbs_vtt_key <> ''), 0)::int",
+		countFilterInt("status = 'ready'"),
+		countFilterInt("active_codec = 'av1'"),
+		countFilterInt("status = 'recording'"),
+		countFilterInt("status = 'recorded'"),
+		countFilterInt("status = 'transcoding'"),
+		countFilterInt("status = 'failed'"),
+		countFilterInt("hls_h264_key <> '' AND h264_deleted_at IS NULL"),
+		countFilterInt("links_scan_status IN ('warning', 'failed')"),
+		countFilterInt("chat_chunk_count > 0"),
+		countFilterInt("thumbs_vtt_key <> ''"),
 		"COALESCE(SUM(duration_ms), 0)::bigint",
 		"COALESCE(SUM(source_size_bytes), 0)::bigint",
 		"COALESCE(SUM(archived_size_bytes), 0)::bigint",
 	).From("archives")
-	if err := queryRowSQL(ctx, s.pool, archivesQ).Scan(
+	if err := s.QueryRow(ctx, archivesQ).Scan(
 		&stats.TotalArchives,
 		&stats.ReadyArchives,
 		&stats.AV1Archives,
@@ -92,15 +91,15 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats archives: %w", err)
 	}
 
-	linksQ := psql.Select(
+	linksQ := Psql.Select(
 		"COALESCE(COUNT(*), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE kind = 'youtube'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE kind = 'custom'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE source = 'auto'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE source = 'manual'), 0)::int",
+		countFilterInt("kind = 'youtube'"),
+		countFilterInt("kind = 'custom'"),
+		countFilterInt("source = 'auto'"),
+		countFilterInt("source = 'manual'"),
 		"COALESCE(SUM(watched_ms), 0)::bigint",
 	).From("archive_links")
-	if err := queryRowSQL(ctx, s.pool, linksQ).Scan(
+	if err := s.QueryRow(ctx, linksQ).Scan(
 		&stats.TotalLinks,
 		&stats.YouTubeLinks,
 		&stats.CustomSegments,
@@ -111,18 +110,18 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats archive_links: %w", err)
 	}
 
-	clipsQ := psql.Select(
+	clipsQ := Psql.Select(
 		"COALESCE(COUNT(*), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'ready'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'queued'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'running'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'failed'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE format = 'copy'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE format = 'h264'), 0)::int",
+		countFilterInt("status = 'ready'"),
+		countFilterInt("status = 'queued'"),
+		countFilterInt("status = 'running'"),
+		countFilterInt("status = 'failed'"),
+		countFilterInt("format = 'copy'"),
+		countFilterInt("format = 'h264'"),
 		"COALESCE(SUM(file_size_bytes) FILTER (WHERE status = 'ready'), 0)::bigint",
 		"COALESCE(SUM(GREATEST(0, end_ms - start_ms)) FILTER (WHERE status = 'ready'), 0)::bigint",
 	).From("clips")
-	if err := queryRowSQL(ctx, s.pool, clipsQ).Scan(
+	if err := s.QueryRow(ctx, clipsQ).Scan(
 		&stats.TotalClips,
 		&stats.ReadyClips,
 		&stats.QueuedClips,
@@ -136,15 +135,15 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats clips: %w", err)
 	}
 
-	jobsQ := psql.Select(
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'running'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'pending'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'blocked'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'failed'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'completed'), 0)::int",
-		"COALESCE(COUNT(*) FILTER (WHERE status = 'cancelled'), 0)::int",
+	jobsQ := Psql.Select(
+		countFilterInt("status = 'running'"),
+		countFilterInt("status = 'pending'"),
+		countFilterInt("status = 'blocked'"),
+		countFilterInt("status = 'failed'"),
+		countFilterInt("status = 'completed'"),
+		countFilterInt("status = 'cancelled'"),
 	).From("jobs")
-	if err := queryRowSQL(ctx, s.pool, jobsQ).Scan(
+	if err := s.QueryRow(ctx, jobsQ).Scan(
 		&stats.JobsRunning,
 		&stats.JobsPending,
 		&stats.JobsBlocked,
@@ -155,13 +154,10 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats jobs: %w", err)
 	}
 
-	usersQ := psql.Select("COALESCE(COUNT(*), 0)::int").From("users")
-	if err := queryRowSQL(ctx, s.pool, usersQ).Scan(&stats.TotalUsers); err != nil {
+	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(*), 0)::int").From("users")).Scan(&stats.TotalUsers); err != nil {
 		return nil, fmt.Errorf("db: public stats users: %w", err)
 	}
-
-	emotesQ := psql.Select("COALESCE(COUNT(*), 0)::int").From("emote_assets")
-	if err := queryRowSQL(ctx, s.pool, emotesQ).Scan(&stats.EmoteAssetsTotal); err != nil {
+	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(*), 0)::int").From("emote_assets")).Scan(&stats.EmoteAssetsTotal); err != nil {
 		return nil, fmt.Errorf("db: public stats emote_assets: %w", err)
 	}
 
