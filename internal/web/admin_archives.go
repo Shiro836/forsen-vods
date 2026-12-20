@@ -190,8 +190,8 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
-	if limit > 50 {
-		limit = 50
+	if limit > 500 {
+		limit = 500
 	}
 	maxPendingH264 := 0
 	if rawMaxPending := strings.TrimSpace(r.FormValue("max_pending_h264")); rawMaxPending != "" {

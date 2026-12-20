@@ -5156,6 +5156,19 @@
     gap: 0.5rem;
   }
 
+  .vod-catalog-quick-backfill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .vod-catalog-limit-input {
+    inline-size: 4.5rem;
+    padding-block: 0.35rem;
+    padding-inline: 0.5rem;
+    font-size: 0.82rem;
+  }
+
   .vod-catalog-filters {
     display: flex;
     flex-wrap: wrap;

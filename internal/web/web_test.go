@@ -3766,7 +3766,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 		t.Fatalf("GET /admin status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"VOD Source Map", "Backfill 5 Missing", "Sync Catalog", "forsen-20261031-150024", "https://archive.org/details/forsen-20261031-150024"} {
+	for _, want := range []string{"VOD Source Map", "vc-backfill-limit", "Backfill Missing", "Sync Catalog", "forsen-20261031-150024", "https://archive.org/details/forsen-20261031-150024"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /admin missing %q", want)
 		}

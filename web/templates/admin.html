@@ -34,7 +34,7 @@
             </div>
             <div class="form-group form-group-sm">
               <label class="label" for="backfill-limit">Max VODs</label>
-              <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="50">
+              <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="500">
             </div>
             <div class="form-group form-group-sm">
               <label class="label" for="backfill-sort">Order</label>
@@ -101,15 +101,24 @@
           <h2 id="vod-catalog-heading" class="panel-title">VOD Source Map</h2>
         </div>
         <div class="vod-catalog-head-actions">
-          <button type="button"
-                  class="btn btn-primary btn-sm"
-                  hx-post="/admin/backfill"
-                  hx-include="#vod-catalog-filter-form"
-                  hx-vals='{"limit":"5","max_pending_h264":"6","default_source":"archive_org"}'
-                  hx-target="#admin-vod-catalog-notice"
-                  hx-swap="innerHTML">
-            Backfill 5 Missing
-          </button>
+          <form class="vod-catalog-quick-backfill"
+                hx-post="/admin/backfill"
+                hx-include="#vod-catalog-filter-form"
+                hx-target="#admin-vod-catalog-notice"
+                hx-swap="innerHTML">
+            <input type="hidden" name="default_source" value="archive_org">
+            <input type="hidden" name="max_pending_h264" value="6">
+            <label class="sr-only" for="vc-backfill-limit">VODs to backfill</label>
+            <input id="vc-backfill-limit"
+                   class="input tabular-nums vod-catalog-limit-input"
+                   type="number"
+                   name="limit"
+                   value="5"
+                   min="1"
+                   max="500"
+                   aria-label="Number of missing VODs to backfill">
+            <button type="submit" class="btn btn-primary btn-sm">Backfill Missing</button>
+          </form>
           <button type="button"
                   class="btn btn-secondary btn-sm"
                   hx-post="/admin/backfill/sync"
