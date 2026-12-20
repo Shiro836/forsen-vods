@@ -16,6 +16,8 @@
 /STATE.md
 /PLANS.md
 /deploy.sh
+/backups/
+backup_*.sql
 /tmp/
 /data/
 /testdata/links_golden/
