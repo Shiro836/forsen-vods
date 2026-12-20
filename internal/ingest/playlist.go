@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -17,8 +17,8 @@ const defaultDeduperRingSize = 64
 // RenderHLSPlaylist renders an RFC 8216 HLS MPEG-TS playlist from a SegmentIndex.
 // When finalized is false, it emits #EXT-X-PLAYLIST-TYPE:EVENT without #EXT-X-ENDLIST.
 // When finalized is true, it emits #EXT-X-PLAYLIST-TYPE:VOD with a trailing #EXT-X-ENDLIST.
-func RenderHLSPlaylist(idx *storage.SegmentIndex, finalized bool) string {
-	var segments []storage.SegmentEntry
+func RenderHLSPlaylist(idx *mediautil.SegmentIndex, finalized bool) string {
+	var segments []mediautil.SegmentEntry
 	if idx != nil {
 		segments = idx.Segments
 	}

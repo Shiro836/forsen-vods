@@ -196,6 +196,19 @@ func (c *Client) PutFile(ctx context.Context, key, filePath, contentType string)
 	return info.Size, nil
 }
 
+type countingReadCloser struct {
+	io.ReadCloser
+	direction string
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if n > 0 {
+		metrics.StorageBytesTotal.WithLabelValues(c.direction).Add(float64(n))
+	}
+	return n, err
+}
+
 // GetStream opens a streaming reader for an object and immediately validates its
 // metadata via Stat() so missing-object errors surface before Read.
 func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
@@ -214,10 +227,7 @@ func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, Obje
 		return nil, ObjectInfo{}, mapMinIOError("stat object", key, err)
 	}
 	metrics.StorageOpsTotal.WithLabelValues("get", "ok").Inc()
-	if info.Size > 0 {
-		metrics.StorageBytesTotal.WithLabelValues("download").Add(float64(info.Size))
-	}
-	return obj, objectInfoFromMinIO(info), nil
+	return &countingReadCloser{ReadCloser: obj, direction: "download"}, objectInfoFromMinIO(info), nil
 }
 
 // GetStreamRange opens a streaming reader for a byte range of an object using
@@ -243,10 +253,7 @@ func (c *Client) GetStreamRange(ctx context.Context, key string, start, end int6
 		return nil, ObjectInfo{}, mapMinIOError("stat object range", key, err)
 	}
 	metrics.StorageOpsTotal.WithLabelValues("get", "ok").Inc()
-	if end >= start {
-		metrics.StorageBytesTotal.WithLabelValues("download").Add(float64(end - start + 1))
-	}
-	return obj, objectInfoFromMinIO(info), nil
+	return &countingReadCloser{ReadCloser: obj, direction: "download"}, objectInfoFromMinIO(info), nil
 }
 
 // GetBytes downloads an entire object into memory.
@@ -363,6 +370,7 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 		return 0, fmt.Errorf("storage: refusing DeletePrefix with empty prefix")
 	}
 
+	start := time.Now()
 	listCtx, cancelList := context.WithCancel(ctx)
 	defer cancelList()
 
@@ -406,17 +414,21 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 
 	cancelList()
 	wg.Wait()
+	metrics.StorageOpDurationSeconds.WithLabelValues("delete_prefix").Observe(time.Since(start).Seconds())
 
 	deleted := listed - failedCount
 	if deleted < 0 {
 		deleted = 0
 	}
 	if listErr != nil {
+		metrics.StorageOpsTotal.WithLabelValues("delete_prefix", "error").Inc()
 		return deleted, fmt.Errorf("storage: list prefix %q: %w", prefix, listErr)
 	}
 	if len(removeErrs) > 0 {
+		metrics.StorageOpsTotal.WithLabelValues("delete_prefix", "error").Inc()
 		return deleted, fmt.Errorf("storage: delete prefix %q errors: %s", prefix, strings.Join(removeErrs, "; "))
 	}
+	metrics.StorageOpsTotal.WithLabelValues("delete_prefix", "ok").Inc()
 	return deleted, nil
 }
 

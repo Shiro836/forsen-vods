@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,7 +33,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("db migrate: acquire advisory lock: %w", err)
 	}
 	defer func() {
-		_, _ = execWith(context.Background(), conn, Psql.Select().Column("pg_advisory_unlock(?)", migrationAdvisoryLockID))
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := execWith(unlockCtx, conn, Psql.Select().Column("pg_advisory_unlock(?)", migrationAdvisoryLockID)); unlockErr != nil {
+			// Never return an advisory-locked connection to the pool.
+			_ = conn.Conn().Close(unlockCtx)
+		}
 	}()
 
 	const createTrackingTable = `
@@ -98,7 +104,9 @@ func applyMigration(ctx context.Context, conn *pgxpool.Conn, name string) (err e
 	completed := false
 	defer func() {
 		if !completed || err != nil {
-			if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer rbCancel()
+			if rbErr := tx.Rollback(rbCtx); rbErr != nil {
 				err = errors.Join(err, rbErr)
 			}
 			return

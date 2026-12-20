@@ -11,7 +11,7 @@ import (
 
 func applyLinkFilter(b sq.SelectBuilder, filter LinkFilter) sq.SelectBuilder {
 	if q := strings.TrimSpace(filter.Query); q != "" {
-		pat := "%" + q + "%"
+		pat := "%" + EscapeLike(q) + "%"
 		or := sq.Or{
 			sq.ILike{"l.title": pat},
 			sq.ILike{"l.channel_name": pat},
@@ -29,7 +29,7 @@ func applyLinkFilter(b sq.SelectBuilder, filter LinkFilter) sq.SelectBuilder {
 		b = b.Where(sq.Eq{"l.kind": kind})
 	}
 	if ch := strings.TrimSpace(filter.Channel); ch != "" {
-		b = b.Where(sq.ILike{"l.channel_name": "%" + ch + "%"})
+		b = b.Where(sq.ILike{"l.channel_name": "%" + EscapeLike(ch) + "%"})
 	}
 	if tag := strings.TrimSpace(filter.Tag); tag != "" {
 		b = b.Where(sq.Expr("lower(l.tag) = lower(?)", tag))
@@ -160,7 +160,7 @@ func (s *Store) ListDistinctLinkChannels(ctx context.Context, query string, limi
 	).From("archive_links").
 		Where(sq.NotEq{"channel_name": ""})
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
-		q = q.Where(sq.ILike{"channel_name": "%" + trimmed + "%"})
+		q = q.Where(sq.ILike{"channel_name": "%" + EscapeLike(trimmed) + "%"})
 	}
 	q = q.GroupBy("channel_name").
 		OrderBy("link_count DESC", "lower(channel_name) ASC")

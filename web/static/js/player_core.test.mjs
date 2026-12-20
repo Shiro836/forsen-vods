@@ -975,6 +975,30 @@ describe('Controls Visibility State Machine (pinned / armed / hidden)', () => {
     assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
     assert.deepEqual(menuClose.effects, []);
   });
+
+  it('toggles controls visibility cleanly on TOUCH_TAP_TOGGLE_CONTROLS without pausing', () => {
+    const ctrl = createPlayerController({ durationSec: 3600 });
+    ctrl.dispatch({ type: 'VIDEO_PLAY' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+
+    // Tap while visible -> hides immediately and cancels timer.
+    const hide = ctrl.dispatch({ type: 'TOUCH_TAP_TOGGLE_CONTROLS' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.HIDDEN);
+    assert.equal(isControlsVisible(ctrl.getState()), false);
+    assert.deepEqual(hide.effects, [{ type: 'cancel_idle_hide' }]);
+
+    // Tap while hidden -> reveals controls and schedules idle hide.
+    const show = ctrl.dispatch({ type: 'TOUCH_TAP_TOGGLE_CONTROLS' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.ARMED);
+    assert.equal(isControlsVisible(ctrl.getState()), true);
+    assert.deepEqual(show.effects, [{ type: 'schedule_idle_hide', delayMs: IDLE_HIDE_DELAY_MS }]);
+
+    // Tap while paused -> stays pinned.
+    ctrl.dispatch({ type: 'VIDEO_PAUSE' });
+    const pausedTap = ctrl.dispatch({ type: 'TOUCH_TAP_TOGGLE_CONTROLS' });
+    assert.equal(ctrl.getState().controlsState, CONTROLS_STATE.PINNED);
+    assert.deepEqual(pausedTap.effects, []);
+  });
 });
 
 describe('Direct pure reducer smoke check', () => {

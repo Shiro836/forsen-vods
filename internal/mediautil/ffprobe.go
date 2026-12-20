@@ -89,9 +89,9 @@ func ProbeVideoStream(ctx context.Context, bin, filePath string) (VideoStreamInf
 	}
 
 	st := parsed.Streams[0]
-	durSec := parsePositiveFloat(parsed.Format.Duration)
+	durSec := ParsePositiveFloat(parsed.Format.Duration)
 	if durSec <= 0 {
-		durSec = parsePositiveFloat(st.Duration)
+		durSec = ParsePositiveFloat(st.Duration)
 	}
 
 	return VideoStreamInfo{
@@ -118,8 +118,8 @@ func VerifyMinHeight(ctx context.Context, bin, filePath string, minHeight int) e
 }
 
 func selectFPS(rFrameRate, avgFrameRate string) float64 {
-	rFPS := parseFrameRate(rFrameRate)
-	avgFPS := parseFrameRate(avgFrameRate)
+	rFPS := ParseFrameRate(rFrameRate)
+	avgFPS := ParseFrameRate(avgFrameRate)
 
 	if rFPS > 0 && rFPS <= 240 {
 		return rFPS
@@ -133,7 +133,8 @@ func selectFPS(rFrameRate, avgFrameRate string) float64 {
 	return avgFPS
 }
 
-func parseFrameRate(raw string) float64 {
+// ParseFrameRate parses an ffprobe rational or decimal frame rate string (e.g. "60000/1001" or "60").
+func ParseFrameRate(raw string) float64 {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "N/A" || s == "0/0" {
 		return 0
@@ -150,10 +151,11 @@ func parseFrameRate(raw string) float64 {
 		}
 		return v
 	}
-	return parsePositiveFloat(s)
+	return ParsePositiveFloat(s)
 }
 
-func parsePositiveFloat(raw string) float64 {
+// ParsePositiveFloat parses a strictly positive finite float from ffprobe string output.
+func ParsePositiveFloat(raw string) float64 {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "N/A" {
 		return 0

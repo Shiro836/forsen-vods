@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,13 +39,35 @@ type ExtractResult struct {
 	ScanWarning      string    `json:"scan_warning,omitempty"`
 }
 
+// ArchiveLinkStore is the narrow database contract required by Extractor.
+type ArchiveLinkStore interface {
+	LiveLinkStore
+	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
+	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
+	ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID, links []db.ArchiveLink) error
+	UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid.UUID, status, warning string) error
+}
+
+// ExtractorObjectStore is the narrow object storage contract required by Extractor.
+type ExtractorObjectStore interface {
+	ImageMirrorStore
+	GetSegmentIndex(ctx context.Context, key string) (*mediautil.SegmentIndex, error)
+	DownloadToFile(ctx context.Context, key, dstPath string) (int64, error)
+	PutFile(ctx context.Context, key, filePath, contentType string) (int64, error)
+}
+
+var (
+	_ ArchiveLinkStore     = (*db.Store)(nil)
+	_ ExtractorObjectStore = (*storage.Client)(nil)
+)
+
 // Extractor extracts YouTube links from archived VODs and live broadcasts via raw-1x RGB24
 // top-chrome contact sheets read by a Vision LLM, hide/return coalescing, and YouTube Data
 // API v3 / oEmbed verification.
 type Extractor struct {
 	cfg        config.Config
-	store      *db.Store
-	storage    *storage.Client
+	store      ArchiveLinkStore
+	storage    ExtractorObjectStore
 	downloader mediautil.FileDownloader
 	sampler    chunkSampler
 	quota      *storage.QuotaGuard
@@ -97,8 +120,8 @@ func (e *Extractor) publishLinksUpdated(archiveID uuid.UUID, scanStatus string, 
 // from Config (leaving Vision nil when VisionLLMURL/VisionLLMModel are unset).
 type ExtractorDeps struct {
 	Config     config.Config
-	Store      *db.Store
-	Storage    *storage.Client
+	Store      ArchiveLinkStore
+	Storage    ExtractorObjectStore
 	Downloader mediautil.FileDownloader
 	Quota      *storage.QuotaGuard
 	Logger     *slog.Logger
@@ -159,18 +182,10 @@ func (e *Extractor) stripLayout(frameW, frameH int) StripLayout {
 }
 
 func (e *Extractor) ensureWorkDir(relSubpath string) (string, error) {
-	if e.quota != nil {
-		return e.quota.EnsureDir(relSubpath)
+	if e.quota == nil {
+		return "", errors.New("links: QuotaGuard is required for scratch staging")
 	}
-	base := strings.TrimSpace(e.cfg.TmpDir)
-	if base == "" {
-		base = os.TempDir()
-	}
-	dir := filepath.Join(base, relSubpath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", fmt.Errorf("links: mkdir scratch %q: %w", dir, err)
-	}
-	return dir, nil
+	return e.quota.EnsureDir(relSubpath)
 }
 
 func (e *Extractor) coalesceParams() (minPresenceMS, hideMergeWindowMS int64) {
@@ -217,9 +232,20 @@ func (e *Extractor) ExtractArchiveLinks(
 		return nil, fmt.Errorf("links: load chapters for archive %s: %w", archiveID, err)
 	}
 
+	markScanFailed := func(scanErr error) {
+		if info, ok := jobs.AttemptInfoFromContext(ctx); ok && info.WillRetry() && !jobs.IsPermanent(scanErr) {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := e.store.UpdateArchiveLinksScanStatus(statusCtx, archiveID, db.LinksScanFailed, scanErr.Error()); err != nil {
+			e.logger.Warn("links: failed to persist scan failed status", "archive_id", archiveID, "err", err)
+		}
+	}
+
 	segIdx, err := e.loadSegmentIndex(ctx, archive)
 	if err != nil {
-		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		markScanFailed(err)
 		return nil, err
 	}
 
@@ -233,12 +259,12 @@ func (e *Extractor) ExtractArchiveLinks(
 
 	outcome, err := e.extractLinksFromIndex(ctx, archiveID, durationMS, chapters, segIdx, fullVOD, progressFn)
 	if err != nil {
-		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		markScanFailed(err)
 		return nil, err
 	}
 
 	if err := e.store.ReplaceAutoArchiveLinks(ctx, archiveID, outcome.Links); err != nil {
-		_ = e.store.UpdateArchiveLinksScanStatus(ctx, archiveID, db.LinksScanFailed, err.Error())
+		markScanFailed(err)
 		return nil, fmt.Errorf("links: persist auto links for archive %s: %w", archiveID, err)
 	}
 	if len(outcome.Links) > 0 {
@@ -285,7 +311,7 @@ func (e *Extractor) extractLinksFromIndex(
 	archiveID uuid.UUID,
 	durationMS int64,
 	chapters []db.ArchiveChapter,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	fullVOD bool,
 	progressFn func(cur, total int, msg string),
 ) (indexExtractOutcome, error) {
@@ -361,13 +387,14 @@ func (e *Extractor) extractLinksFromIndex(
 		if err := ctx.Err(); err != nil {
 			return indexExtractOutcome{}, err
 		}
-		resolved, ok := e.resolveAndMirrorSegment(ctx, archiveID, seg, metaCache, fallbackCapture)
+		resolved, ok := e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, false)
 		if !ok {
 			continue
 		}
 		resolvedLinks = append(resolvedLinks, resolved)
 	}
 
+	e.batchMirrorChannelAvatars(ctx, resolvedLinks)
 	resolvedLinks = MergeAdjacentResolvedLinks(resolvedLinks, hideMergeWindowMS)
 
 	return indexExtractOutcome{
@@ -467,6 +494,17 @@ func (e *Extractor) resolveAndMirrorSegment(
 	seg RawSegment,
 	metaCache map[string]*VideoMeta,
 	fallbackCapture unavailableFallbackFunc,
+) (db.ArchiveLink, bool) {
+	return e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, true)
+}
+
+func (e *Extractor) resolveAndMirrorSegmentOpts(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	seg RawSegment,
+	metaCache map[string]*VideoMeta,
+	fallbackCapture unavailableFallbackFunc,
+	mirrorAvatar bool,
 ) (db.ArchiveLink, bool) {
 	if e.Resolver == nil {
 		return db.ArchiveLink{}, false
@@ -609,14 +647,16 @@ func (e *Extractor) resolveAndMirrorSegment(
 				"error", thumbErr,
 			)
 		}
-		var avErr error
-		avatarKey, avErr = e.mirrorChannelAvatar(ctx, meta.ChannelID, meta.ChannelURL)
-		if avErr != nil {
-			e.logger.Warn("links failed to mirror channel avatar",
-				"archive_id", archiveID,
-				"channel_id", meta.ChannelID,
-				"error", avErr,
-			)
+		if mirrorAvatar {
+			var avErr error
+			avatarKey, avErr = e.mirrorChannelAvatar(ctx, meta.ChannelID, meta.ChannelURL)
+			if avErr != nil {
+				e.logger.Warn("links failed to mirror channel avatar",
+					"archive_id", archiveID,
+					"channel_id", meta.ChannelID,
+					"error", avErr,
+				)
+			}
 		}
 	}
 
@@ -647,6 +687,187 @@ type channelAvatarFetcher interface {
 // ChannelAvatarKey returns the deterministic MinIO key for a mirrored YouTube channel avatar.
 func ChannelAvatarKey(channelID string) string {
 	return fmt.Sprintf("assets/yt/ch/%s.jpg", channelID)
+}
+
+// ArchiveLinkExtractor is the narrow interface satisfied by *Extractor for DAG job registration.
+type ArchiveLinkExtractor interface {
+	ExtractArchiveLinks(ctx context.Context, archiveID uuid.UUID, fullVOD bool, progressFn func(current, total int, message string)) (*ExtractResult, error)
+}
+
+// RegisterJobHandlers registers the extract_links DAG job handler on pool for this Extractor.
+func (e *Extractor) RegisterJobHandlers(pool *jobs.Pool) {
+	RegisterJobHandlers(pool, e, e.eventBus.Load())
+}
+
+// RegisterJobHandlers registers the extract_links DAG job handler on pool.
+func RegisterJobHandlers(pool *jobs.Pool, ext ArchiveLinkExtractor, bus *events.Bus) {
+	if pool == nil {
+		return
+	}
+	type extractLinksPayload struct {
+		ArchiveID uuid.UUID `json:"archive_id"`
+		FullVOD   bool      `json:"full_vod,omitempty"`
+	}
+	pool.Handle(jobs.TypeExtractLinks, func(ctx context.Context, job *jobs.Job) error {
+		var payload extractLinksPayload
+		if err := job.DecodePayload(&payload); err != nil {
+			return jobs.NewPermanentError(err)
+		}
+		if payload.ArchiveID == uuid.Nil {
+			return jobs.NewPermanentError(errors.New("links: extract_links payload missing archive_id"))
+		}
+		if ext == nil {
+			return jobs.NewPermanentError(errors.New("links: link extractor is not configured"))
+		}
+
+		var progressFn func(current, total int, message string)
+		if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+			progressFn = func(current, total int, message string) {
+				pct := 0
+				if total > 0 && current > 0 {
+					pct = min(99, (current*100)/total)
+				}
+				_ = hb(&jobs.JobProgress{
+					Current: current,
+					Total:   total,
+					Pct:     pct,
+					Message: message,
+				})
+			}
+		}
+
+		res, err := ext.ExtractArchiveLinks(ctx, payload.ArchiveID, payload.FullVOD, progressFn)
+		if err != nil {
+			return ClassifyExtractError(err)
+		}
+
+		if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+			msg := "Link extraction complete"
+			if res != nil {
+				if res.ScanStatus == db.LinksScanWarning && strings.TrimSpace(res.ScanWarning) != "" {
+					msg = fmt.Sprintf("Warning: %s", strings.TrimSpace(res.ScanWarning))
+				} else {
+					msg = fmt.Sprintf("Extracted %d YouTube link(s) across %d window(s)", res.LinksFound, res.ChaptersScanned)
+				}
+			}
+			_ = hb(&jobs.JobProgress{
+				Current: 1,
+				Total:   1,
+				Pct:     100,
+				Message: msg,
+			})
+		}
+
+		if bus != nil {
+			updateData := map[string]any{
+				"archive_id": payload.ArchiveID,
+				"reason":     "links_extracted",
+				"full_vod":   payload.FullVOD,
+			}
+			if res != nil {
+				updateData["links_found"] = res.LinksFound
+				updateData["chapters_scanned"] = res.ChaptersScanned
+				updateData["keyframes_scanned"] = res.KeyframesScanned
+				updateData["changed_frames"] = res.ChangedFrames
+				updateData["links_scan_status"] = res.ScanStatus
+				if res.ScanWarning != "" {
+					updateData["links_scan_warning"] = res.ScanWarning
+				}
+			}
+			bus.Publish(events.TopicArchives, events.Event{
+				Type:  events.ArchiveUpdated,
+				Scope: map[string]string{"archive_id": payload.ArchiveID.String()},
+				Data:  updateData,
+			})
+		}
+		return nil
+	})
+}
+
+// ClassifyExtractError marks deterministic non-retryable link extraction errors as permanent.
+func ClassifyExtractError(err error) error {
+	if err == nil || jobs.IsPermanent(err) || jobs.IsTransient(err) {
+		return err
+	}
+	if errors.Is(err, db.ErrNotFound) ||
+		errors.Is(err, ErrMissingDependency) ||
+		errors.Is(err, ErrEmptySegmentIndex) ||
+		errors.Is(err, ErrNoH264Segments) ||
+		errors.Is(err, ErrArchiveNotFound) ||
+		errors.Is(err, ErrVisionNotConfigured) ||
+		storage.IsNotFound(err) {
+		return jobs.NewPermanentError(err)
+	}
+	return err
+}
+
+// batchMirrorChannelAvatars resolves all missing YouTube channel avatars across links in a
+// single batched YouTube API lookup, mirrors them concurrently, and stamps ChannelAvatarKey.
+func (e *Extractor) batchMirrorChannelAvatars(ctx context.Context, linksList []db.ArchiveLink) {
+	if e.storage == nil || len(linksList) == 0 {
+		return
+	}
+	channelIDByIdx := make([]string, len(linksList))
+	resolvedKeys := make(map[string]string)
+	missingIDs := make([]string, 0)
+	seen := make(map[string]struct{})
+	for i, l := range linksList {
+		if l.ChannelAvatarKey != "" {
+			continue
+		}
+		cid := ExtractYouTubeChannelID(l.ChannelURL)
+		if cid == "" {
+			continue
+		}
+		channelIDByIdx[i] = cid
+		if _, dup := seen[cid]; dup {
+			continue
+		}
+		seen[cid] = struct{}{}
+		key := ChannelAvatarKey(cid)
+		if exists, err := e.storage.Exists(ctx, key); err == nil && exists {
+			resolvedKeys[cid] = key
+			continue
+		}
+		missingIDs = append(missingIDs, cid)
+	}
+
+	if len(missingIDs) > 0 {
+		if fetcher, ok := e.Resolver.(channelAvatarFetcher); ok {
+			avatars, err := fetcher.FetchChannelAvatars(ctx, missingIDs)
+			if err != nil {
+				e.logger.Warn("links batch fetch channel avatars failed", "channels", len(missingIDs), "error", err)
+			} else if len(avatars) > 0 {
+				var mu sync.Mutex
+				_ = mediautil.RunPool(ctx, missingIDs, 6, func(pCtx context.Context, cid string) error {
+					avatarURL := strings.TrimSpace(avatars[cid])
+					if avatarURL == "" {
+						return nil
+					}
+					key, mErr := MirrorImage(pCtx, e.httpClient, e.storage, ChannelAvatarKey(cid), avatarURL, false)
+					if mErr != nil {
+						e.logger.Warn("links mirror channel avatar failed", "channel_id", cid, "error", mErr)
+						return nil
+					}
+					if key != "" {
+						mu.Lock()
+						resolvedKeys[cid] = key
+						mu.Unlock()
+					}
+					return nil
+				})
+			}
+		}
+	}
+
+	for i, cid := range channelIDByIdx {
+		if cid == "" {
+			continue
+		}
+		if key, ok := resolvedKeys[cid]; ok {
+			linksList[i].ChannelAvatarKey = key
+		}
+	}
 }
 
 func (e *Extractor) mirrorChannelAvatar(ctx context.Context, channelID, channelURL string) (string, error) {
@@ -689,8 +910,14 @@ func (e *Extractor) mirrorYouTubeThumbnail(ctx context.Context, videoID, thumbUR
 	return MirrorImage(ctx, e.httpClient, e.storage, fmt.Sprintf("assets/yt/%s.jpg", videoID), thumbURL, false)
 }
 
+// ImageMirrorStore is the narrow storage contract required by MirrorImage.
+type ImageMirrorStore interface {
+	Exists(ctx context.Context, key string) (bool, error)
+	PutBytes(ctx context.Context, key string, data []byte, contentType, contentEncoding string) error
+}
+
 // MirrorImage downloads imageURL and uploads it to MinIO at key (skipping if already present unless force is true).
-func MirrorImage(ctx context.Context, client *http.Client, store *storage.Client, key, imageURL string, force bool) (string, error) {
+func MirrorImage(ctx context.Context, client *http.Client, store ImageMirrorStore, key, imageURL string, force bool) (string, error) {
 	if store == nil || strings.TrimSpace(key) == "" || strings.TrimSpace(imageURL) == "" {
 		return "", nil
 	}

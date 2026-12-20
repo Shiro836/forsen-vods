@@ -18,6 +18,7 @@ type CancelNotifier interface {
 // WakeupNotifier wakes idle worker Pool lanes immediately after new work is queued.
 type WakeupNotifier interface {
 	Notify()
+	NotifyJobType(jobType string)
 }
 
 type CancelHook func(ctx context.Context, cancelledJobs []*Job)
@@ -75,6 +76,26 @@ func (s *Service) notifyWakeup() {
 	}
 }
 
+func (s *Service) notifyWakeupForJobs(jobList []*Job) {
+	s.mu.RLock()
+	w := s.wakeup
+	s.mu.RUnlock()
+	if w == nil || len(jobList) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(jobList))
+	for _, j := range jobList {
+		if j == nil || j.Status != StatusPending {
+			continue
+		}
+		if _, dup := seen[j.JobType]; dup {
+			continue
+		}
+		seen[j.JobType] = struct{}{}
+		w.NotifyJobType(j.JobType)
+	}
+}
+
 // SetCancelHook registers a callback invoked after jobs or batches are cancelled.
 func (s *Service) SetCancelHook(fn CancelHook) {
 	s.mu.Lock()
@@ -103,15 +124,31 @@ func (s *Service) notifyCancel(jobID uuid.UUID) {
 	}
 }
 
+// CreateJobTx inserts a standalone pending job inside the caller's active dbtx
+// transaction without publishing SSE events or waking workers prematurely.
+// Callers must invoke NotifyEnqueued(job) once the enclosing transaction commits.
+func (s *Service) CreateJobTx(ctx context.Context, p *CreateJobParams) (*Job, error) {
+	return s.repo.CreateJob(ctx, p, nil)
+}
+
+// NotifyEnqueued publishes the JobStatusChanged SSE event and wakes idle workers
+// for a job created via CreateJobTx after its enclosing transaction has committed.
+func (s *Service) NotifyEnqueued(job *Job) {
+	if job == nil {
+		return
+	}
+	publishJobStatus(s.bus, job)
+	s.notifyWakeupForJobs([]*Job{job})
+}
+
 // Enqueue creates a standalone pending job, publishes a JobStatusChanged event,
 // and wakes idle workers.
 func (s *Service) Enqueue(ctx context.Context, p *CreateJobParams) (*Job, error) {
-	job, err := s.repo.CreateJob(ctx, p, nil)
+	job, err := s.CreateJobTx(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	publishJobStatus(s.bus, job)
-	s.notifyWakeup()
+	s.NotifyEnqueued(job)
 	return job, nil
 }
 
@@ -138,7 +175,7 @@ func (s *Service) EnqueueBatch(ctx context.Context, params *CreateBatchParams) (
 			},
 		})
 	}
-	s.notifyWakeup()
+	s.notifyWakeupForJobs(created)
 	return batch, created, nil
 }
 
@@ -165,7 +202,7 @@ func (s *Service) EnqueueBatchDedup(ctx context.Context, params *CreateBatchPara
 			},
 		})
 	}
-	s.notifyWakeup()
+	s.notifyWakeupForJobs(created)
 	return batch, created, nil
 }
 
@@ -203,42 +240,25 @@ func (s *Service) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error)
 // CancelJob cancels a pending, blocked, or running job (cascading to transitive
 // blocked descendants) and immediately triggers local cancellation in the Pool.
 func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
-	cancelled, cascaded, err := s.repo.CancelJob(ctx, id)
-	if err != nil || !cancelled {
-		return cancelled, err
+	job, cascaded, err := s.repo.CancelJob(ctx, id)
+	if err != nil || job == nil {
+		return false, err
 	}
 
 	s.notifyCancel(id)
 
-	var cancelledList []*Job
-	job, getErr := s.repo.GetJob(ctx, id)
-	if getErr == nil && job != nil {
-		cancelledList = append(cancelledList, job)
-	}
+	cancelledList := make([]*Job, 0, 1+len(cascaded))
+	cancelledList = append(cancelledList, job)
 	cancelledList = append(cancelledList, cascaded...)
 	s.runCancelHook(ctx, cancelledList)
 
 	if s.bus != nil {
-		if getErr == nil && job != nil {
-			publishJobStatus(s.bus, job)
-			for _, cj := range cascaded {
-				publishJobStatus(s.bus, cj)
-			}
-			if job.BatchID != nil {
-				publishBatchUpdated(s.bus, *job.BatchID, job.ArchiveID, "job_cancelled")
-			}
-		} else {
-			s.bus.Publish(events.TopicJobs, events.Event{
-				Type:  events.JobStatusChanged,
-				Scope: map[string]string{"job_id": id.String()},
-				Data: map[string]any{
-					"job_id": id,
-					"status": StatusCancelled,
-				},
-			})
-			for _, cj := range cascaded {
-				publishJobStatus(s.bus, cj)
-			}
+		publishJobStatus(s.bus, job)
+		for _, cj := range cascaded {
+			publishJobStatus(s.bus, cj)
+		}
+		if job.BatchID != nil {
+			publishBatchUpdated(s.bus, *job.BatchID, job.ArchiveID, "job_cancelled")
 		}
 	}
 	return true, nil
@@ -247,50 +267,46 @@ func (s *Service) CancelJob(ctx context.Context, id uuid.UUID) (bool, error) {
 // CancelBatch cancels all pending, blocked, and running jobs in batchID and
 // immediately signals the Pool to cancel any locally running jobs in the batch.
 func (s *Service) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error) {
-	batchJobs, err := s.repo.ListJobsByBatch(ctx, batchID)
+	cancelledJobs, err := s.repo.CancelBatch(ctx, batchID)
 	if err != nil {
 		return 0, err
 	}
 
-	count, err := s.repo.CancelBatch(ctx, batchID)
-	if err != nil {
-		return 0, err
-	}
-
-	var (
-		archiveID     *uuid.UUID
-		cancelledJobs []*Job
-	)
-	for _, j := range batchJobs {
+	var archiveID *uuid.UUID
+	for _, j := range cancelledJobs {
 		if archiveID == nil && j.ArchiveID != nil {
 			archiveID = j.ArchiveID
 		}
-		if j.Status == StatusRunning || j.Status == StatusPending || j.Status == StatusBlocked {
-			s.notifyCancel(j.ID)
-			cancelledJobs = append(cancelledJobs, j)
-		}
+		s.notifyCancel(j.ID)
 	}
 
-	if count > 0 {
+	if len(cancelledJobs) > 0 {
 		s.runCancelHook(ctx, cancelledJobs)
+		for _, j := range cancelledJobs {
+			publishJobStatus(s.bus, j)
+		}
 		publishBatchUpdated(s.bus, batchID, archiveID, "batch_cancelled")
 	}
-	return count, nil
+	return len(cancelledJobs), nil
 }
 
 // RetryJob manually resets a failed or cancelled job to pending (or blocked)
-// with attempts=0 and wakes idle workers if the job is immediately claimable.
+// with attempts=0, revives cascaded descendants to blocked, publishes SSE updates,
+// and wakes idle workers if the job is immediately claimable.
 func (s *Service) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	job, err := s.repo.RetryJob(ctx, id)
+	job, revived, err := s.repo.RetryJob(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	publishJobStatus(s.bus, job)
+	for _, rj := range revived {
+		publishJobStatus(s.bus, rj)
+	}
 	if job.BatchID != nil {
 		publishBatchUpdated(s.bus, *job.BatchID, job.ArchiveID, "job_retried")
 	}
 	if job.Status == StatusPending {
-		s.notifyWakeup()
+		s.notifyWakeupForJobs([]*Job{job})
 	}
 	return job, nil
 }
@@ -304,20 +320,14 @@ func (s *Service) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, er
 	}
 	if len(retried) > 0 {
 		var archiveID *uuid.UUID
-		hasPending := false
 		for _, j := range retried {
 			if archiveID == nil && j.ArchiveID != nil {
 				archiveID = j.ArchiveID
 			}
-			if j.Status == StatusPending {
-				hasPending = true
-			}
 			publishJobStatus(s.bus, j)
 		}
 		publishBatchUpdated(s.bus, batchID, archiveID, "batch_retried")
-		if hasPending {
-			s.notifyWakeup()
-		}
+		s.notifyWakeupForJobs(retried)
 	}
 	return retried, nil
 }

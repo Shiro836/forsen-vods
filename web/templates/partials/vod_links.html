@@ -1,6 +1,6 @@
 {{define "vod_links"}}
 <div id="vod-links-dynamic"
-     hx-get="/vod/{{.Archive.ID}}/partials/links"
+     hx-get="/vod/{{.Archive.ID}}/partials/links{{if .ActiveLinkID}}?link={{urlQuery .ActiveLinkID}}{{end}}"
      hx-trigger="sse:links.updated delay:250ms"
      hx-swap="outerHTML">
   <div class="vod-links-toolbar">
@@ -157,6 +157,7 @@
               <button type="submit" class="btn btn-sm">Save Changes</button>
             </div>
           </div>
+          <div id="edit-error-{{$link.ID}}" class="segment-edit-error"></div>
         </form>
       </div>
       {{end}}

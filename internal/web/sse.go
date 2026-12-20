@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ const (
 	defaultSSEGlobalLimit = 500
 	defaultSSEUserLimit   = 16
 	defaultSSEIPLimit     = 12
+	sseWriteDeadline      = 30 * time.Second
 )
 
 var sseKeepaliveInterval = 15 * time.Second
@@ -141,13 +143,18 @@ func parseSSETopics(raw string) ([]string, bool) {
 }
 
 func clientIPFromRequest(r *http.Request) string {
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
+	remoteHost := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
+		remoteHost = host
 	}
-	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
-		return host
+	if addr, err := netip.ParseAddr(remoteHost); err == nil && (addr.IsLoopback() || addr.IsPrivate()) {
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			if parsed, pErr := netip.ParseAddr(realIP); pErr == nil {
+				return parsed.String()
+			}
+		}
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return remoteHost
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -242,9 +249,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	ch := subscribeTopics(ctx, bus, subTopics)
 
 	rc := http.NewResponseController(w)
-	// Disable server deadlines on long-lived SSE streams where supported.
+	// Disable read deadline on long-lived SSE streams and use rolling write deadlines
+	// per frame/keepalive so stalled peers time out cleanly.
 	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
+	setWriteDeadline := func() {
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteDeadline))
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -252,6 +262,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	setWriteDeadline()
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
 		return
 	}
@@ -265,6 +276,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-keepalive.C:
+			setWriteDeadline()
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}
@@ -297,6 +309,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				s.logger.Warn("sse marshal event failed", "topics", topics, "event_type", evt.Type, "error", err)
 				continue
 			}
+			setWriteDeadline()
 			if err := writeSSEFrame(w, evt.Type, dataBytes); err != nil {
 				return
 			}

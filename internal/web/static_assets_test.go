@@ -19,13 +19,13 @@ func TestStaticAssetsPrecompressedBrotliGzipAndETag(t *testing.T) {
 	h := staticAssetsHandler(assets)
 
 	// Per-file content hash URL
-	cssURL := assetURL("/static/style.css")
-	if !strings.HasPrefix(cssURL, "/static/style.css?v=") || len(cssURL) != len("/static/style.css?v=")+12 {
-		t.Fatalf("unexpected assetURL for style.css: %q", cssURL)
+	cssURL := assetURL("/static/css/shell.css")
+	if !strings.HasPrefix(cssURL, "/static/css/shell.css?v=") || len(cssURL) != len("/static/css/shell.css?v=")+12 {
+		t.Fatalf("unexpected assetURL for shell.css: %q", cssURL)
 	}
 	hlsURL := assetURL("/static/vendor/hls.min.js")
-	if cssURL[len("/static/style.css?v="):] == hlsURL[len("/static/vendor/hls.min.js?v="):] {
-		t.Fatal("expected distinct per-file hashes for style.css and hls.min.js")
+	if cssURL[len("/static/css/shell.css?v="):] == hlsURL[len("/static/vendor/hls.min.js?v="):] {
+		t.Fatal("expected distinct per-file hashes for shell.css and hls.min.js")
 	}
 
 	// Brotli preferred when client advertises br
@@ -53,7 +53,7 @@ func TestStaticAssetsPrecompressedBrotliGzipAndETag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("brotli decode failed: %v", err)
 	}
-	if string(decodedBR) != string(assets["/static/style.css"].raw) {
+	if string(decodedBR) != string(assets["/static/css/shell.css"].raw) {
 		t.Fatal("brotli decoded body mismatch")
 	}
 
@@ -81,7 +81,7 @@ func TestStaticAssetsPrecompressedBrotliGzipAndETag(t *testing.T) {
 	}
 	decodedGZ, err := io.ReadAll(zr)
 	_ = zr.Close()
-	if err != nil || string(decodedGZ) != string(assets["/static/style.css"].raw) {
+	if err != nil || string(decodedGZ) != string(assets["/static/css/shell.css"].raw) {
 		t.Fatalf("gzip decoded body mismatch: err=%v", err)
 	}
 

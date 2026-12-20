@@ -49,6 +49,32 @@ func (bw *etagBufferWriter) Header() http.Header {
 	return bw.rw.Header()
 }
 
+const maxETagBufferBytes = 4 << 20 // 4 MiB safety cap before switching to passthrough
+
+func hasNoStoreCacheControl(h http.Header) bool {
+	for _, v := range h.Values("Cache-Control") {
+		if strings.Contains(strings.ToLower(v), "no-store") {
+			return true
+		}
+	}
+	return false
+}
+
+func (bw *etagBufferWriter) switchToPassthrough() {
+	if bw.passthrough {
+		return
+	}
+	bw.passthrough = true
+	if !bw.headerSent {
+		bw.headerSent = true
+		bw.rw.WriteHeader(bw.status)
+	}
+	if bw.buf.Len() > 0 {
+		_, _ = bw.rw.Write(bw.buf.Bytes())
+		bw.buf.Reset()
+	}
+}
+
 func (bw *etagBufferWriter) WriteHeader(status int) {
 	if bw.passthrough {
 		if !bw.headerSent {
@@ -57,10 +83,9 @@ func (bw *etagBufferWriter) WriteHeader(status int) {
 		}
 		return
 	}
-	if bw.rw.Header().Get("X-Accel-Redirect") != "" {
-		bw.passthrough = true
-		bw.headerSent = true
-		bw.rw.WriteHeader(status)
+	if bw.rw.Header().Get("X-Accel-Redirect") != "" || hasNoStoreCacheControl(bw.rw.Header()) {
+		bw.status = status
+		bw.switchToPassthrough()
 		return
 	}
 	bw.status = status
@@ -74,21 +99,15 @@ func (bw *etagBufferWriter) Write(b []byte) (int, error) {
 		}
 		return bw.rw.Write(b)
 	}
+	if hasNoStoreCacheControl(bw.rw.Header()) || bw.buf.Len()+len(b) > maxETagBufferBytes {
+		bw.switchToPassthrough()
+		return bw.rw.Write(b)
+	}
 	return bw.buf.Write(b)
 }
 
 func (bw *etagBufferWriter) Flush() {
-	if !bw.passthrough {
-		bw.passthrough = true
-		if !bw.headerSent {
-			bw.headerSent = true
-			bw.rw.WriteHeader(bw.status)
-		}
-		if bw.buf.Len() > 0 {
-			_, _ = bw.rw.Write(bw.buf.Bytes())
-			bw.buf.Reset()
-		}
-	}
+	bw.switchToPassthrough()
 	if f, ok := bw.rw.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -112,7 +131,7 @@ func (bw *etagBufferWriter) finish(r *http.Request) {
 	if bw.passthrough {
 		return
 	}
-	if bw.status != http.StatusOK || bw.buf.Len() == 0 {
+	if bw.status != http.StatusOK || bw.buf.Len() == 0 || hasNoStoreCacheControl(bw.rw.Header()) {
 		bw.rw.WriteHeader(bw.status)
 		if bw.buf.Len() > 0 {
 			_, _ = bw.rw.Write(bw.buf.Bytes())

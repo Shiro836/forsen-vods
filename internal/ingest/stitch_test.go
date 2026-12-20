@@ -24,15 +24,16 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
-func makeLiveSegs(start time.Time, count int, segDurMS int64, startSeq int) []storage.SegmentEntry {
-	out := make([]storage.SegmentEntry, count)
+func makeLiveSegs(start time.Time, count int, segDurMS int64, startSeq int) []mediautil.SegmentEntry {
+	out := make([]mediautil.SegmentEntry, count)
 	for i := 0; i < count; i++ {
 		pdt := start.Add(time.Duration(int64(i)*segDurMS) * time.Millisecond).UTC()
-		out[i] = storage.SegmentEntry{
+		out[i] = mediautil.SegmentEntry{
 			Seq:        startSeq + i,
 			Key:        fmt.Sprintf("archives/test/h264/seg_%06d.ts", startSeq+i),
 			StartMS:    int64(startSeq+i) * segDurMS,
@@ -71,7 +72,7 @@ func TestDetectGaps_PrefixMiddleTailMultiGap(t *testing.T) {
 	span2 := makeLiveSegs(vodStart.Add(145*time.Second), 28, 2000, len(span1A)+len(span1B)) // [145s..201s]
 	span3 := makeLiveSegs(vodStart.Add(210*time.Second), 25, 2000, len(span1A)+len(span1B)+len(span2)) // [210s..260s]
 
-	var live []storage.SegmentEntry
+	var live []mediautil.SegmentEntry
 	live = append(live, span1A...)
 	live = append(live, span1B...)
 	live = append(live, span2...)
@@ -132,7 +133,7 @@ func TestDetectGaps_Errors(t *testing.T) {
 }
 
 func TestStitchHelpers(t *testing.T) {
-	segs := []storage.SegmentEntry{
+	segs := []mediautil.SegmentEntry{
 		{Seq: 0, Key: "archives/a/h264/seg_000000.ts", StartMS: 0, DurationMS: 2000, Muted: false},
 		{Seq: 1, Key: "archives/a/h264/stitch_000004.ts", StartMS: 2000, DurationMS: 10000, Muted: true},
 		{Seq: 2, Key: "archives/a/h264/stitch_000005.ts", StartMS: 12000, DurationMS: 10000, Muted: true},
@@ -211,7 +212,7 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 
 	// 3. Split "live" recording starting at t=14s into 8 x 2s segments (seg_000000.ts .. seg_000007.ts).
 	vodStart := time.Date(2026, 6, 1, 18, 0, 0, 0, time.UTC)
-	liveEntries := make([]storage.SegmentEntry, 8)
+	liveEntries := make([]mediautil.SegmentEntry, 8)
 	for i := 0; i < 8; i++ {
 		segName := fmt.Sprintf("seg_%06d.ts", i)
 		segPath := filepath.Join(tmpDir, segName)
@@ -228,7 +229,7 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 			t.Fatalf("probe live seg %d: dur=%v hasVideo=%v hasAudio=%v err=%v", i, durSec, hasVideo, hasAudio, err)
 		}
 		info, _ := os.Stat(segPath)
-		liveEntries[i] = storage.SegmentEntry{
+		liveEntries[i] = mediautil.SegmentEntry{
 			Seq:        i,
 			Key:        "archives/test/h264/" + segName,
 			StartMS:    int64(i * 2000),
@@ -291,9 +292,9 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 	stitch1Info, _ := os.Stat(stitch1Path)
 
 	// 8. Build stitched SegmentIndex with Discontinuity: true at the VOD->Live transition and render HLS playlist.
-	stitchedSegs := make([]storage.SegmentEntry, 0, 2+len(liveEntries))
+	stitchedSegs := make([]mediautil.SegmentEntry, 0, 2+len(liveEntries))
 	stitchedSegs = append(stitchedSegs,
-		storage.SegmentEntry{
+		mediautil.SegmentEntry{
 			Seq:        0,
 			Key:        "archives/test/h264/stitch_000000.ts",
 			StartMS:    0,
@@ -301,7 +302,7 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 			Bytes:      int64(len(vod0Bytes)),
 			PDT:        vodStart.Format(time.RFC3339Nano),
 		},
-		storage.SegmentEntry{
+		mediautil.SegmentEntry{
 			Seq:        1,
 			Key:        "archives/test/h264/stitch_000001.ts",
 			StartMS:    int64(math.Round(vod0DurSec * 1000)),
@@ -321,8 +322,8 @@ func TestFFmpeg_Synthetic1080p60PrefixSpliceIntegration(t *testing.T) {
 		stitchedSegs = append(stitchedSegs, le)
 	}
 
-	idx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	idx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       uuid.NewString(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -446,20 +447,20 @@ func TestTrimMPEGTSStreamCopy_RejectsVideoOnlySegment(t *testing.T) {
 func TestRebuildStitchedTimeline_TrimmedAndUntrimmedSeams(t *testing.T) {
 	combined := []timelineEntry{
 		// Prefix gap: 2 untrimmed VOD segments followed by 1 trimmed boundary segment
-		{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
-		{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
-		{entry: storage.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 4_000, Bytes: 50}, isVOD: true, isTrimmed: true},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000, Bytes: 100, Muted: true}, isVOD: true, isTrimmed: false},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 4_000, Bytes: 50}, isVOD: true, isTrimmed: true},
 		// Live span (2 segments)
-		{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 2_000, Bytes: 30, Muted: true}, isVOD: false},
-		{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
+		{entry: mediautil.SegmentEntry{Key: "seg_000000.ts", DurationMS: 2_000, Bytes: 30, Muted: true}, isVOD: false},
+		{entry: mediautil.SegmentEntry{Key: "seg_000001.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
 		// Middle gap: trimmed start -> untrimmed middle -> trimmed end
-		{entry: storage.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 5_000, Bytes: 60}, isVOD: true, isTrimmed: true},
-		{entry: storage.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 10_000, Bytes: 100}, isVOD: true, isTrimmed: false},
-		{entry: storage.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 5_000, Bytes: 60}, isVOD: true, isTrimmed: true},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 10_000, Bytes: 100}, isVOD: true, isTrimmed: false},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
 		// Adjacent trimmed segment (e.g. two short boundary trims)
-		{entry: storage.SegmentEntry{Key: "stitch_000006.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
+		{entry: mediautil.SegmentEntry{Key: "stitch_000006.ts", DurationMS: 3_000, Bytes: 40}, isVOD: true, isTrimmed: true},
 		// Live tail
-		{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
+		{entry: mediautil.SegmentEntry{Key: "seg_000002.ts", DurationMS: 2_000, Bytes: 30}, isVOD: false},
 	}
 
 	rebuilt, totalDurMS, totalBytes := rebuildStitchedTimeline(combined)
@@ -511,19 +512,19 @@ func TestComputeChatOffsetShifts_PrefixMiddleAndTail(t *testing.T) {
 	t.Run("prefix_middle_and_tail", func(t *testing.T) {
 		combined := []timelineEntry{
 			// Prefix gap: 1220s + trimmed 10s = 1230s
-			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 1_220_000}, isVOD: true},
-			{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000}, isVOD: true, isTrimmed: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 1_220_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 10_000}, isVOD: true, isTrimmed: true},
 			// Live span 1: 12_431s total
-			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 6_000_000}, isVOD: false},
-			{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 6_431_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "seg_000000.ts", DurationMS: 6_000_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "seg_000001.ts", DurationMS: 6_431_000}, isVOD: false},
 			// Middle gap: trimmed 3.5s + 220s + trimmed 6.5s = 230s
-			{entry: storage.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 3_500}, isVOD: true, isTrimmed: true},
-			{entry: storage.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 220_000}, isVOD: true},
-			{entry: storage.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 6_500}, isVOD: true, isTrimmed: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000002.ts", DurationMS: 3_500}, isVOD: true, isTrimmed: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000003.ts", DurationMS: 220_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000004.ts", DurationMS: 6_500}, isVOD: true, isTrimmed: true},
 			// Live span 2: 3_000s total
-			{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 3_000_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "seg_000002.ts", DurationMS: 3_000_000}, isVOD: false},
 			// Tail gap: 300s (must NOT produce an OffsetShift)
-			{entry: storage.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 300_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000005.ts", DurationMS: 300_000}, isVOD: true},
 		}
 
 		rebuilt, _, _ := rebuildStitchedTimeline(combined)
@@ -544,11 +545,11 @@ func TestComputeChatOffsetShifts_PrefixMiddleAndTail(t *testing.T) {
 
 	t.Run("middle_gap_only", func(t *testing.T) {
 		combined := []timelineEntry{
-			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
-			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
-			{entry: storage.SegmentEntry{Key: "seg_000001.ts", DurationMS: 100_000}, isVOD: false},
-			{entry: storage.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 30_000}, isVOD: true},
-			{entry: storage.SegmentEntry{Key: "seg_000002.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "seg_000001.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000001.ts", DurationMS: 30_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "seg_000002.ts", DurationMS: 100_000}, isVOD: false},
 		}
 		rebuilt, _, _ := rebuildStitchedTimeline(combined)
 		shifts := computeChatOffsetShifts(combined, rebuilt)
@@ -563,8 +564,8 @@ func TestComputeChatOffsetShifts_PrefixMiddleAndTail(t *testing.T) {
 
 	t.Run("tail_gap_only", func(t *testing.T) {
 		combined := []timelineEntry{
-			{entry: storage.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
-			{entry: storage.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
+			{entry: mediautil.SegmentEntry{Key: "seg_000000.ts", DurationMS: 100_000}, isVOD: false},
+			{entry: mediautil.SegmentEntry{Key: "stitch_000000.ts", DurationMS: 45_000}, isVOD: true},
 		}
 		rebuilt, _, _ := rebuildStitchedTimeline(combined)
 		shifts := computeChatOffsetShifts(combined, rebuilt)
@@ -678,7 +679,7 @@ type fakeStitchStore struct {
 	mu      sync.Mutex
 	trace   *fakeStitchTrace
 	objects map[string][]byte
-	indexes map[string]*storage.SegmentIndex
+	indexes map[string]*mediautil.SegmentIndex
 }
 
 func (f *fakeStitchStore) Exists(_ context.Context, key string) (bool, error) {
@@ -725,7 +726,7 @@ func (f *fakeStitchStore) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
-func (f *fakeStitchStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+func (f *fakeStitchStore) GetSegmentIndex(_ context.Context, key string) (*mediautil.SegmentIndex, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	idx, ok := f.indexes[key]
@@ -733,14 +734,14 @@ func (f *fakeStitchStore) GetSegmentIndex(_ context.Context, key string) (*stora
 		return nil, storage.ErrNotFound
 	}
 	cp := *idx
-	cp.Segments = append([]storage.SegmentEntry(nil), idx.Segments...)
+	cp.Segments = append([]mediautil.SegmentEntry(nil), idx.Segments...)
 	return &cp, nil
 }
 
-func (f *fakeStitchStore) PutSegmentIndex(_ context.Context, key string, idx *storage.SegmentIndex) error {
+func (f *fakeStitchStore) PutSegmentIndex(_ context.Context, key string, idx *mediautil.SegmentIndex) error {
 	f.mu.Lock()
 	cp := *idx
-	cp.Segments = append([]storage.SegmentEntry(nil), idx.Segments...)
+	cp.Segments = append([]mediautil.SegmentEntry(nil), idx.Segments...)
 	f.indexes[key] = &cp
 	f.mu.Unlock()
 	f.trace.record("store:PutH264SegmentIndex")
@@ -789,9 +790,9 @@ func newStitchFixture(t *testing.T, quota *storage.QuotaGuard, dbUpdateErr error
 	// VOD has 6 x 10s segments = 60s [18:00:00 .. 18:01:00].
 	// Live recording started 20s late: 4 x 10s segments [18:00:20 .. 18:01:00].
 	// Prefix gap is exactly 20s -> matches VOD seg 0 (10s) + VOD seg 1 (10s) with ZERO FFmpeg trimming needed!
-	liveSegs := make([]storage.SegmentEntry, 4)
+	liveSegs := make([]mediautil.SegmentEntry, 4)
 	for i := 0; i < 4; i++ {
-		liveSegs[i] = storage.SegmentEntry{
+		liveSegs[i] = mediautil.SegmentEntry{
 			Seq:        i,
 			Key:        h264SegmentKey(archiveID, i),
 			StartMS:    int64(i * 10_000),
@@ -815,8 +816,8 @@ func newStitchFixture(t *testing.T, quota *storage.QuotaGuard, dbUpdateErr error
 	}
 
 	origPlaylist := "#EXTM3U\nORIGINAL_PLAYLIST\n"
-	origIdx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	origIdx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       archiveID.String(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -833,7 +834,7 @@ func newStitchFixture(t *testing.T, quota *storage.QuotaGuard, dbUpdateErr error
 			h264PlaylistKey(archiveID):  []byte(origPlaylist),
 			chat.ChunkKey(archiveID, 0): liveChunk,
 		},
-		indexes: map[string]*storage.SegmentIndex{
+		indexes: map[string]*mediautil.SegmentIndex{
 			h264SegmentIndexKey(archiveID): origIdx,
 		},
 	}

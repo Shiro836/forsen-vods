@@ -3,6 +3,9 @@ package dbtx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
+	"time"
 )
 
 type IsoLevel string
@@ -12,19 +15,23 @@ const (
 	RepeatableRead  IsoLevel = "repeatable read"
 	ReadCommitted   IsoLevel = "read committed"
 	ReadUncommitted IsoLevel = "read uncommitted"
+
+	rollbackTimeout = 5 * time.Second
 )
 
-type Transaction struct {
-	Transact Transact
-	IsoLevel IsoLevel
-}
+var (
+	ErrNilTransact            = errors.New("dbtx: nil Transact")
+	ErrNonComparableTransact  = errors.New("dbtx: non-comparable Transact")
+	ErrIsolationLevelMismatch = errors.New("dbtx: nested transaction isolation level mismatch")
+)
 
 type txKey struct {
 	Transact Transact
 }
 
 type txValue struct {
-	Tx Tx
+	Tx       Tx
+	IsoLevel IsoLevel
 }
 
 type Tx interface {
@@ -36,8 +43,23 @@ type Transact interface {
 	Begin(context.Context, IsoLevel) (Tx, error)
 }
 
+func makeTxKey(d Transact) (txKey, error) {
+	if d == nil {
+		return txKey{}, ErrNilTransact
+	}
+	t := reflect.TypeOf(d)
+	if t == nil || !t.Comparable() {
+		return txKey{}, fmt.Errorf("%w: %T", ErrNonComparableTransact, d)
+	}
+	return txKey{Transact: d}, nil
+}
+
 func CurrentTx[TxType any](ctx context.Context, d Transact) (TxType, bool) {
-	tx, ok := ctx.Value(txKey{Transact: d}).(txValue)
+	key, err := makeTxKey(d)
+	if err != nil {
+		return *new(TxType), false
+	}
+	tx, ok := ctx.Value(key).(txValue)
 	if !ok {
 		return *new(TxType), false
 	}
@@ -53,7 +75,14 @@ type TxFunc[T any] func(ctx context.Context) (T, error)
 type TxExecuteFunc func(ctx context.Context) error
 
 func Do[T any](ctx context.Context, transact Transact, isoLevel IsoLevel, callback TxFunc[T]) (value T, err error) {
-	if ctx.Value(txKey{Transact: transact}) != nil {
+	key, err := makeTxKey(transact)
+	if err != nil {
+		return *new(T), err
+	}
+	if existing, ok := ctx.Value(key).(txValue); ok {
+		if isoLevel != "" && existing.IsoLevel != "" && isoLevel != existing.IsoLevel {
+			return *new(T), fmt.Errorf("%w: active=%q requested=%q", ErrIsolationLevelMismatch, existing.IsoLevel, isoLevel)
+		}
 		return callback(ctx)
 	}
 
@@ -66,7 +95,9 @@ func Do[T any](ctx context.Context, transact Transact, isoLevel IsoLevel, callba
 	completed := false
 	defer func() {
 		if !completed || err != nil {
-			if rollbackErr := transaction.Rollback(context.WithoutCancel(ctx)); rollbackErr != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+			defer rbCancel()
+			if rollbackErr := transaction.Rollback(rbCtx); rollbackErr != nil {
 				err = errors.Join(err, rollbackErr)
 			}
 			return
@@ -74,8 +105,9 @@ func Do[T any](ctx context.Context, transact Transact, isoLevel IsoLevel, callba
 		err = transaction.Commit(ctx)
 	}()
 
-	txCtx := context.WithValue(ctx, txKey{Transact: transact}, txValue{
-		Tx: transaction,
+	txCtx := context.WithValue(ctx, key, txValue{
+		Tx:       transaction,
+		IsoLevel: isoLevel,
 	})
 
 	value, err = callback(txCtx)
@@ -88,8 +120,4 @@ func Execute(ctx context.Context, transact Transact, isoLevel IsoLevel, callback
 		return struct{}{}, callback(ctx)
 	})
 	return err
-}
-
-func (t Transaction) Execute(ctx context.Context, callback TxExecuteFunc) error {
-	return Execute(ctx, t.Transact, t.IsoLevel, callback)
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -599,7 +599,7 @@ func (m *Manager) importCandidate(
 	}
 
 	var (
-		entries    []storage.SegmentEntry
+		entries    []mediautil.SegmentEntry
 		cursorMS   int64
 		totalBytes int64
 		width      = initWidth
@@ -633,7 +633,7 @@ func (m *Manager) importCandidate(
 			return failArchive(fmt.Errorf("ingest: download %s segments: %w", label, dlErr))
 		}
 
-		entries = make([]storage.SegmentEntry, len(resolved.Segments))
+		entries = make([]mediautil.SegmentEntry, len(resolved.Segments))
 		for i, seg := range resolved.Segments {
 			durMS := max(int64(0), seg.DurationMS)
 			pdtStr := ""
@@ -641,7 +641,7 @@ func (m *Manager) importCandidate(
 				pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
 			}
 			muted := seg.Muted || overlapsMutedRange(cursorMS, cursorMS+durMS, resolved.MutedSegments)
-			entries[i] = storage.SegmentEntry{
+			entries[i] = mediautil.SegmentEntry{
 				Seq:           i,
 				Key:           h264SegmentKey(archive.ID, i),
 				StartMS:       cursorMS,
@@ -675,8 +675,8 @@ func (m *Manager) importCandidate(
 		return failArchive(fmt.Errorf("%w: %q", ErrUnsupportedMedia, resolved.Kind))
 	}
 
-	segIdx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	segIdx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       archive.ID.String(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",

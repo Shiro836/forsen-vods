@@ -11,7 +11,6 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
-	"github.com/Shiro836/forsen-vods/internal/links"
 )
 
 // ExtractLinksPayload is the JSON payload for extract_links jobs.
@@ -19,14 +18,6 @@ type ExtractLinksPayload struct {
 	ArchiveID uuid.UUID `json:"archive_id"`
 	FullVOD   bool      `json:"full_vod,omitempty"`
 }
-
-// LinkExtractor extracts reacted YouTube links from an archived VOD.
-// Satisfied by *links.Extractor.
-type LinkExtractor interface {
-	ExtractArchiveLinks(ctx context.Context, archiveID uuid.UUID, fullVOD bool, progressFn func(current, total int, msg string)) (*links.ExtractResult, error)
-}
-
-var _ LinkExtractor = (*links.Extractor)(nil)
 
 // ArchiveJobPayload is the JSON payload for archive-scoped DAG jobs
 // (generate_sprites, transcode_av1, import_chat).
@@ -46,7 +37,7 @@ type StitchGapsPayload struct {
 	Force     bool      `json:"force,omitempty"`
 }
 
-// BackfillVODPayload is the JSON payload for backfill_vod jobs.
+// BackfillVODPayload configures a per-VOD backfill batch planning request.
 type BackfillVODPayload struct {
 	Source         string     `json:"source,omitempty"`
 	VODID          string     `json:"vod_id,omitempty"`

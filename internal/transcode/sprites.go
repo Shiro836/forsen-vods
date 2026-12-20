@@ -52,7 +52,7 @@ func (d storageFileDownloader) GetFile(ctx context.Context, key, dstPath string)
 func (w *Worker) GenerateSpritesWithProgress(
 	ctx context.Context,
 	archive *db.Archive,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	onProgress func(done, total int, msg string),
 ) (string, error) {
 	if archive == nil {
@@ -131,10 +131,12 @@ func (w *Worker) GenerateSpritesWithProgress(
 	}
 
 	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-		doneCnt  atomic.Int64
+		wg             sync.WaitGroup
+		errOnce        sync.Once
+		firstErr       error
+		doneCnt        atomic.Int64
+		skippedMu      sync.Mutex
+		skippedBatches = make(map[int]bool)
 	)
 
 	for i := 0; i < workers; i++ {
@@ -158,6 +160,9 @@ func (w *Worker) GenerateSpritesWithProgress(
 
 				firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(batchStartMS, batchEndMS)
 				if !ok {
+					skippedMu.Lock()
+					skippedBatches[batchIdx] = true
+					skippedMu.Unlock()
 					w.logger.Warn("sprite batch has no overlapping segments, skipping",
 						"archive_id", archive.ID,
 						"batch", batchIdx,
@@ -210,7 +215,7 @@ func (w *Worker) GenerateSpritesWithProgress(
 		onProgress(numBatches, numBatches, "Uploading hover sprite manifest")
 	}
 
-	vttContent := buildVTT(archive.ID.String(), totalDurationMS, intervalSec)
+	vttContent := buildVTTFiltered(archive.ID.String(), totalDurationMS, intervalSec, skippedBatches)
 	vttKey := fmt.Sprintf("archives/%s/thumbs/thumbs.vtt", archive.ID)
 	if err := w.storage.PutBytes(ctx, vttKey, []byte(vttContent), "text/vtt; charset=utf-8", ""); err != nil {
 		return "", fmt.Errorf("transcode: upload thumbs.vtt %q: %w", vttKey, err)
@@ -238,7 +243,7 @@ func (w *Worker) generateSpriteBatch(
 	intervalSec int,
 	isFMP4 bool,
 	initPath string,
-	segs []storage.SegmentEntry,
+	segs []mediautil.SegmentEntry,
 ) error {
 	batchDir := filepath.Join(thumbsBaseDir, fmt.Sprintf("batch_%03d", batchIdx))
 	if err := os.MkdirAll(batchDir, 0o750); err != nil {
@@ -335,7 +340,7 @@ func (w *Worker) generatePosterWebP(
 	totalDurationMS int64,
 	isFMP4 bool,
 	initPath string,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 ) error {
 	if err := w.quota.RequireFree(w.cfg.TmpMinFreeGiB); err != nil {
 		return fmt.Errorf("scratch quota check before poster: %w", err)
@@ -356,7 +361,7 @@ func (w *Worker) generatePosterWebP(
 		_ = os.RemoveAll(posterDir)
 	}()
 
-	localSegs, err := downloadSegmentsConcurrent(ctx, w.storage, []storage.SegmentEntry{seg}, posterDir, 1)
+	localSegs, err := downloadSegmentsConcurrent(ctx, w.storage, []mediautil.SegmentEntry{seg}, posterDir, 1)
 	if err != nil {
 		return fmt.Errorf("download poster segment: %w", err)
 	}
@@ -464,6 +469,10 @@ func (w *Worker) GeneratePosterOnly(ctx context.Context, archive *db.Archive, fo
 // buildVTT generates deterministic WebVTT cues mapping every intervalSec slice of
 // [0, totalDurationMS) to its exact 160x90 tile coordinate inside 10x10 WebP sprite sheets.
 func buildVTT(archiveID string, totalDurationMS int64, intervalSec int) string {
+	return buildVTTFiltered(archiveID, totalDurationMS, intervalSec, nil)
+}
+
+func buildVTTFiltered(archiveID string, totalDurationMS int64, intervalSec int, skippedBatches map[int]bool) string {
 	if intervalSec <= 0 {
 		intervalSec = 15
 	}
@@ -481,7 +490,10 @@ func buildVTT(archiveID string, totalDurationMS int64, intervalSec int) string {
 		}
 		endMS := min(startMS+stepMS, totalDurationMS)
 
-		sheetIdx := cueIdx / int64(spriteFramesPerSheet)
+		sheetIdx := int(cueIdx / int64(spriteFramesPerSheet))
+		if skippedBatches[sheetIdx] {
+			continue
+		}
 		posInSheet := int(cueIdx % int64(spriteFramesPerSheet))
 		col := posInSheet % spriteCols
 		row := posInSheet / spriteCols
@@ -515,7 +527,7 @@ func formatVTTTimestamp(ms int64) string {
 func downloadSegmentsConcurrent(
 	ctx context.Context,
 	client *storage.Client,
-	segs []storage.SegmentEntry,
+	segs []mediautil.SegmentEntry,
 	dstDir string,
 	concurrency int,
 ) ([]string, error) {

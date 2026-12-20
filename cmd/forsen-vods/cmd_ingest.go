@@ -14,7 +14,6 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
-	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
@@ -438,146 +437,42 @@ func runIndexChatUsers(args []string) error {
 	}
 	defer store.Close()
 
-	httpClient := &http.Client{Timeout: 60 * time.Second}
-	dayCache := make(map[string]*chat.JustLogDayUserIDs)
-	getDayMaps := func(arch *db.Archive) ([]*chat.JustLogDayUserIDs, error) {
-		startUTC := arch.StartedAt.UTC().Add(-1 * time.Hour)
-		endUTC := arch.StartedAt.UTC().Add(time.Duration(arch.DurationMS)*time.Millisecond + time.Hour)
-		if arch.EndedAt != nil && arch.EndedAt.After(arch.StartedAt) {
-			endUTC = arch.EndedAt.UTC().Add(1 * time.Hour)
-		}
-		cur := time.Date(startUTC.Year(), startUTC.Month(), startUTC.Day(), 0, 0, 0, 0, time.UTC)
-		last := time.Date(endUTC.Year(), endUTC.Month(), endUTC.Day(), 0, 0, 0, 0, time.UTC)
-		var maps []*chat.JustLogDayUserIDs
-		for !cur.After(last) {
-			dayKey := cur.Format("2006-01-02")
-			dm, cached := dayCache[dayKey]
-			if !cached {
-				var fetchErr error
-				dm, fetchErr = chat.FetchJustLogDayUserIDs(ctx, httpClient, cfg.JustLogBaseURL, cfg.TwitchChannelLogin, cur)
-				if fetchErr != nil {
-					return nil, fetchErr
-				}
-				dayCache[dayKey] = dm
-				logger.Info("fetched justlog user-id map for day", "day", dayKey, "msg_ids", len(dm.ByMsgID), "users", len(dm.ByUser))
-			}
-			maps = append(maps, dm)
-			cur = cur.AddDate(0, 0, 1)
-		}
-		return maps, nil
-	}
-
-	indexOne := func(arch *db.Archive) (indexed bool, users int, msgs int, stamped int, missing int, err error) {
-		if arch == nil || arch.Status == db.StatusRecording || arch.Status == db.StatusImporting || arch.ChatChunkCount <= 0 {
-			return false, 0, 0, 0, 0, nil
-		}
-		if !*force && !*backfillUIDs {
-			exists, exErr := minioClient.Exists(ctx, chat.UserIndexKey(arch.ID))
-			if exErr != nil {
-				return false, 0, 0, 0, 0, exErr
-			}
-			if exists {
-				return false, 0, 0, 0, 0, nil
-			}
-		}
-		if *backfillUIDs {
-			dayMaps, dmErr := getDayMaps(arch)
-			if dmErr != nil {
-				return false, 0, 0, 0, 0, dmErr
-			}
-			res, bfErr := chat.BackfillUserIDsAndBuildIndex(ctx, minioClient, arch.ID, arch.ChatChunkCount, dayMaps)
-			if bfErr != nil {
-				return false, 0, 0, 0, 0, bfErr
-			}
-			if res.ChunksRewritten > 0 {
-				if err := store.UpdateArchiveEmoteManifest(ctx, arch.ID, arch.EmoteManifestKey, arch.ChatChunkCount); err != nil {
-					logger.Warn("bump archive updated_at after uid backfill failed", "archive_id", arch.ID, "error", err)
-				}
-			}
-			return true, res.IndexedUsers, res.IndexedMessages, res.StampedUIDs, res.MissingUIDs, nil
-		}
-		u, m, buildErr := chat.BuildUserIndexFromChunks(ctx, minioClient, arch.ID, arch.ChatChunkCount)
-		if buildErr != nil {
-			return false, 0, 0, 0, 0, buildErr
-		}
-		return true, u, m, 0, 0, nil
-	}
-
-	started := time.Now()
+	var targetArchiveID uuid.UUID
 	if rawID := strings.TrimSpace(*archiveIDStr); rawID != "" {
-		archiveID, parseErr := uuid.Parse(rawID)
+		parsed, parseErr := uuid.Parse(rawID)
 		if parseErr != nil {
 			return fmt.Errorf("index-chat-users: invalid --archive-id: %w", parseErr)
 		}
-		arch, getErr := store.GetArchiveByID(ctx, archiveID)
-		if getErr != nil {
-			return fmt.Errorf("index-chat-users: load archive %s: %w", archiveID, getErr)
-		}
-		indexed, users, msgs, stamped, missing, idxErr := indexOne(arch)
-		if idxErr != nil {
-			return fmt.Errorf("index-chat-users: %s: %w", archiveID, idxErr)
-		}
-		logger.Info("index-chat-users complete",
-			"archive_id", arch.ID,
-			"indexed", indexed,
-			"users", users,
-			"messages", msgs,
-			"stamped_uids", stamped,
-			"missing_uids", missing,
-			"elapsed", time.Since(started).Round(time.Millisecond),
-		)
-		return nil
+		targetArchiveID = parsed
 	}
 
-	var built, skipped, failed, totalUsers, totalMsgs, totalStamped, totalMissing int
-	for page := 1; ; page++ {
-		res, listErr := store.ListArchives(ctx, db.ArchiveFilter{Page: page, PerPage: 100})
-		if listErr != nil {
-			return fmt.Errorf("index-chat-users: list archives page %d: %w", page, listErr)
-		}
-		for i := range res.Items {
-			arch := &res.Items[i].Archive
-			indexed, users, msgs, stamped, missing, idxErr := indexOne(arch)
-			if idxErr != nil {
-				failed++
-				logger.Error("index-chat-users failed for archive", "archive_id", arch.ID, "error", idxErr)
-				continue
-			}
-			if indexed {
-				built++
-				totalUsers += users
-				totalMsgs += msgs
-				totalStamped += stamped
-				totalMissing += missing
-				logger.Info("indexed archive chat users",
-					"archive_id", arch.ID,
-					"chunks", arch.ChatChunkCount,
-					"users", users,
-					"messages", msgs,
-					"stamped_uids", stamped,
-					"missing_uids", missing,
-				)
-			} else {
-				skipped++
-			}
-		}
-		if page >= res.TotalPages || len(res.Items) == 0 {
-			break
-		}
+	started := time.Now()
+	res, err := chat.IndexArchiveUsers(ctx, store, minioClient, chat.IndexArchiveUsersParams{
+		ArchiveID:      targetArchiveID,
+		Force:          *force,
+		BackfillUIDs:   *backfillUIDs,
+		JustLogBaseURL: cfg.JustLogBaseURL,
+		ChannelLogin:   cfg.TwitchChannelLogin,
+		HTTPClient:     &http.Client{Timeout: 60 * time.Second},
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("index-chat-users: %w", err)
 	}
 
-	logger.Info("index-chat-users batch complete",
-		"built", built,
-		"skipped", skipped,
-		"failed", failed,
-		"total_users", totalUsers,
-		"total_messages", totalMsgs,
-		"total_stamped_uids", totalStamped,
-		"total_missing_uids", totalMissing,
+	logger.Info("index-chat-users complete",
+		"archive_id", targetArchiveID,
+		"built", res.Built,
+		"skipped", res.Skipped,
+		"failed", res.Failed,
+		"total_users", res.TotalUsers,
+		"total_messages", res.TotalMsgs,
+		"total_stamped_uids", res.TotalStamped,
+		"total_missing_uids", res.TotalMissing,
 		"elapsed", time.Since(started).Round(time.Millisecond),
 	)
-	if failed > 0 {
-		return fmt.Errorf("index-chat-users: %d archive(s) failed", failed)
+	if res.Failed > 0 {
+		return fmt.Errorf("index-chat-users: %d archive(s) failed", res.Failed)
 	}
 	return nil
 }

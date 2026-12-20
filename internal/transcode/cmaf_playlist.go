@@ -3,17 +3,80 @@ package transcode
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
-// ParsePackagedPlaylist parses a generated CMAF fMP4 HLS playlist.m3u8 into a storage.SegmentIndex.
+// packageChunksToCMAF concatenates encoded chunk MP4s into a CMAF fMP4 HLS playlist
+// inside outDir and parses the resulting playlist into a SegmentIndex.
+func packageChunksToCMAF(
+	ctx context.Context,
+	ffmpegBin string,
+	concatListPath string,
+	chunkOutputs []string,
+	outDir string,
+	gopSec int,
+	archiveID string,
+	width, height int,
+	fps float64,
+) (string, *mediautil.SegmentIndex, error) {
+	if err := mediautil.WriteConcatList(concatListPath, chunkOutputs); err != nil {
+		return "", nil, fmt.Errorf("transcode: write chunk concat list: %w", err)
+	}
+	if gopSec <= 0 {
+		gopSec = 4
+	}
+	playlistPath := filepath.Join(outDir, "playlist.m3u8")
+	segPattern := filepath.Join(outDir, "seg_%06d.m4s")
+	pkgArgs := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "concat", "-safe", "0", "-i", concatListPath,
+		"-c", "copy",
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(gopSec),
+		"-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_flags", "independent_segments",
+		"-hls_segment_filename", segPattern,
+		playlistPath,
+	}
+	if err := mediautil.RunFFmpeg(ctx, ffmpegBin, pkgArgs); err != nil {
+		return "", nil, fmt.Errorf("transcode: CMAF fMP4 packaging failed: %w", err)
+	}
+	playlistBytes, err := os.ReadFile(playlistPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("transcode: read packaged playlist.m3u8: %w", err)
+	}
+	av1Index, err := ParsePackagedPlaylist(
+		playlistBytes,
+		archiveID,
+		width,
+		height,
+		fps,
+		func(filename string) (int64, error) {
+			st, statErr := os.Stat(filepath.Join(outDir, filename))
+			if statErr != nil {
+				return 0, statErr
+			}
+			return st.Size(), nil
+		},
+	)
+	if err != nil {
+		return "", nil, fmt.Errorf("transcode: parse packaged playlist.m3u8: %w", err)
+	}
+	return playlistPath, av1Index, nil
+}
+
+// ParsePackagedPlaylist parses a generated CMAF fMP4 HLS playlist.m3u8 into a mediautil.SegmentIndex.
 // sizeLookup may be nil (leaving SegmentEntry.Bytes as 0) or return the local file byte size for each filename.
 func ParsePackagedPlaylist(
 	playlistData []byte,
@@ -21,7 +84,7 @@ func ParsePackagedPlaylist(
 	width, height int,
 	fps float64,
 	sizeLookup func(filename string) (int64, error),
-) (*storage.SegmentIndex, error) {
+) (*mediautil.SegmentIndex, error) {
 	if strings.TrimSpace(archiveID) == "" {
 		return nil, fmt.Errorf("archiveID is required")
 	}
@@ -29,7 +92,7 @@ func ParsePackagedPlaylist(
 	prefix := fmt.Sprintf("archives/%s/av1/", archiveID)
 	var (
 		initURI        string
-		segments       []storage.SegmentEntry
+		segments       []mediautil.SegmentEntry
 		pendingDurSec  float64
 		hasPendingDur  bool
 		pendingDiscont bool
@@ -83,7 +146,7 @@ func ParsePackagedPlaylist(
 		nextEndMS := int64(math.Round(cumSec * 1000))
 		durMS := max(int64(0), nextEndMS-prevEndMS)
 
-		segments = append(segments, storage.SegmentEntry{
+		segments = append(segments, mediautil.SegmentEntry{
 			Seq:           len(segments),
 			Key:           prefix + filename,
 			StartMS:       prevEndMS,
@@ -107,8 +170,8 @@ func ParsePackagedPlaylist(
 		return nil, fmt.Errorf("packaged playlist contains zero segments")
 	}
 
-	return &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	return &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       archiveID,
 		Codec:           db.CodecAV1,
 		Container:       "fmp4",

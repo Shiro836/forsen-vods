@@ -204,8 +204,8 @@ func TestClipAndLinkValidation(t *testing.T) {
 
 	var s Store
 	ctx := context.Background()
-	if _, err := s.CreateClipWithJob(ctx, CreateClipWithJobParams{}); err == nil {
-		t.Error("CreateClipWithJob with empty job_type expected error")
+	if _, err := s.CreateClip(ctx, CreateClipParams{}); err == nil {
+		t.Error("CreateClip with empty archive_id/job_id expected error")
 	}
 	if _, err := s.UpdateArchiveLink(ctx, uuid.New(), UpdateArchiveLinkParams{StartMS: -1, EndMS: 10}); err == nil {
 		t.Error("UpdateArchiveLink negative start_ms expected error")

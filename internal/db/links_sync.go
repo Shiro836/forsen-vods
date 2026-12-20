@@ -159,37 +159,154 @@ func (s *Store) ReplaceAutoArchiveLinks(ctx context.Context, archiveID uuid.UUID
 			}
 		}
 
-		for _, u := range updates {
-			l := u.incoming
-			avatarKey := strings.TrimSpace(l.ChannelAvatarKey)
-			updQ := Psql.Update("archive_links").
-				Set("kind", l.Kind).
-				Set("youtube_id", l.YouTubeID).
-				Set("url", l.URL).
-				Set("title", l.Title).
-				Set("channel_name", l.ChannelName).
-				Set("channel_url", l.ChannelURL).
-				Set("channel_avatar_key", sq.Expr("CASE WHEN ? <> '' THEN ? ELSE channel_avatar_key END", avatarKey, avatarKey)).
-				Set("tag", l.Tag).
-				Set("thumbnail_key", l.ThumbnailKey).
-				Set("start_ms", l.StartMS).
-				Set("end_ms", l.EndMS).
-				Set("watched_ms", l.WatchedMS).
-				Set("yt_duration_ms", l.YTDurationMS).
-				Set("yt_start_sec", l.YTStartSec).
-				Set("yt_view_count", sq.Expr("COALESCE(?, yt_view_count)", l.YTViewCount)).
-				Set("created_by", l.CreatedBy).
+		if len(updates) > 0 {
+			n := len(updates)
+			ids := make([]uuid.UUID, n)
+			kinds := make([]string, n)
+			ytIDs := make([]string, n)
+			urls := make([]string, n)
+			titles := make([]string, n)
+			chNames := make([]string, n)
+			chURLs := make([]string, n)
+			avatarKeys := make([]string, n)
+			tags := make([]string, n)
+			thumbKeys := make([]string, n)
+			starts := make([]int64, n)
+			ends := make([]int64, n)
+			watched := make([]int64, n)
+			ytDurs := make([]int64, n)
+			ytStarts := make([]int32, n)
+			ytViews := make([]*int64, n)
+			createdBys := make([]string, n)
+			for i, u := range updates {
+				l := u.incoming
+				ids[i] = u.existingID
+				kinds[i] = l.Kind
+				ytIDs[i] = l.YouTubeID
+				urls[i] = l.URL
+				titles[i] = l.Title
+				chNames[i] = l.ChannelName
+				chURLs[i] = l.ChannelURL
+				avatarKeys[i] = strings.TrimSpace(l.ChannelAvatarKey)
+				tags[i] = l.Tag
+				thumbKeys[i] = l.ThumbnailKey
+				starts[i] = l.StartMS
+				ends[i] = l.EndMS
+				watched[i] = l.WatchedMS
+				ytDurs[i] = l.YTDurationMS
+				ytStarts[i] = int32(l.YTStartSec)
+				ytViews[i] = l.YTViewCount
+				createdBys[i] = l.CreatedBy
+			}
+			updQ := Psql.Update("archive_links AS l").
+				PrefixExpr(UnnestCTE("v",
+					UnnestColumn{Name: "id", PGType: "uuid[]", Values: ids},
+					UnnestColumn{Name: "kind", PGType: "text[]", Values: kinds},
+					UnnestColumn{Name: "youtube_id", PGType: "text[]", Values: ytIDs},
+					UnnestColumn{Name: "url", PGType: "text[]", Values: urls},
+					UnnestColumn{Name: "title", PGType: "text[]", Values: titles},
+					UnnestColumn{Name: "channel_name", PGType: "text[]", Values: chNames},
+					UnnestColumn{Name: "channel_url", PGType: "text[]", Values: chURLs},
+					UnnestColumn{Name: "channel_avatar_key", PGType: "text[]", Values: avatarKeys},
+					UnnestColumn{Name: "tag", PGType: "text[]", Values: tags},
+					UnnestColumn{Name: "thumbnail_key", PGType: "text[]", Values: thumbKeys},
+					UnnestColumn{Name: "start_ms", PGType: "bigint[]", Values: starts},
+					UnnestColumn{Name: "end_ms", PGType: "bigint[]", Values: ends},
+					UnnestColumn{Name: "watched_ms", PGType: "bigint[]", Values: watched},
+					UnnestColumn{Name: "yt_duration_ms", PGType: "bigint[]", Values: ytDurs},
+					UnnestColumn{Name: "yt_start_sec", PGType: "int[]", Values: ytStarts},
+					UnnestColumn{Name: "yt_view_count", PGType: "bigint[]", Values: ytViews},
+					UnnestColumn{Name: "created_by", PGType: "text[]", Values: createdBys},
+				)).
+				Set("kind", sq.Expr("v.kind")).
+				Set("youtube_id", sq.Expr("v.youtube_id")).
+				Set("url", sq.Expr("v.url")).
+				Set("title", sq.Expr("v.title")).
+				Set("channel_name", sq.Expr("v.channel_name")).
+				Set("channel_url", sq.Expr("v.channel_url")).
+				Set("channel_avatar_key", sq.Expr("CASE WHEN v.channel_avatar_key <> '' THEN v.channel_avatar_key ELSE l.channel_avatar_key END")).
+				Set("tag", sq.Expr("v.tag")).
+				Set("thumbnail_key", sq.Expr("v.thumbnail_key")).
+				Set("start_ms", sq.Expr("v.start_ms")).
+				Set("end_ms", sq.Expr("v.end_ms")).
+				Set("watched_ms", sq.Expr("v.watched_ms")).
+				Set("yt_duration_ms", sq.Expr("v.yt_duration_ms")).
+				Set("yt_start_sec", sq.Expr("v.yt_start_sec")).
+				Set("yt_view_count", sq.Expr("COALESCE(v.yt_view_count, l.yt_view_count)")).
+				Set("created_by", sq.Expr("v.created_by")).
 				Set("updated_at", NowExpr).
-				Where(sq.Eq{"id": u.existingID})
+				From("v").
+				Where("l.id = v.id")
 			if _, err := s.Exec(ctx, updQ); err != nil {
-				return fmt.Errorf("db: update matched auto archive link %s for archive %s: %w", u.existingID, archiveID, err)
+				return fmt.Errorf("db: bulk update %d matched auto links for archive %s: %w", n, archiveID, err)
 			}
 		}
 
-		for _, l := range inserts {
-			l.Source = LinkSourceAuto
-			if _, err := s.Exec(ctx, insertArchiveLinkQuery(archiveID, l)); err != nil {
-				return fmt.Errorf("db: insert auto archive link %q for archive %s: %w", l.Title, archiveID, err)
+		if len(inserts) > 0 {
+			n := len(inserts)
+			archIDs := make([]uuid.UUID, n)
+			kinds := make([]string, n)
+			sources := make([]string, n)
+			ytIDs := make([]string, n)
+			urls := make([]string, n)
+			titles := make([]string, n)
+			chNames := make([]string, n)
+			chURLs := make([]string, n)
+			avatarKeys := make([]string, n)
+			tags := make([]string, n)
+			thumbKeys := make([]string, n)
+			starts := make([]int64, n)
+			ends := make([]int64, n)
+			watched := make([]int64, n)
+			ytDurs := make([]int64, n)
+			ytStarts := make([]int32, n)
+			ytViews := make([]*int64, n)
+			createdBys := make([]string, n)
+			for i, l := range inserts {
+				archIDs[i] = archiveID
+				kinds[i] = l.Kind
+				sources[i] = LinkSourceAuto
+				ytIDs[i] = l.YouTubeID
+				urls[i] = l.URL
+				titles[i] = l.Title
+				chNames[i] = l.ChannelName
+				chURLs[i] = l.ChannelURL
+				avatarKeys[i] = strings.TrimSpace(l.ChannelAvatarKey)
+				tags[i] = l.Tag
+				thumbKeys[i] = l.ThumbnailKey
+				starts[i] = l.StartMS
+				ends[i] = l.EndMS
+				watched[i] = l.WatchedMS
+				ytDurs[i] = l.YTDurationMS
+				ytStarts[i] = int32(l.YTStartSec)
+				ytViews[i] = l.YTViewCount
+				createdBys[i] = l.CreatedBy
+			}
+			insQ := Psql.Insert("archive_links").
+				PrefixExpr(UnnestCTE("v",
+					UnnestColumn{Name: "archive_id", PGType: "uuid[]", Values: archIDs},
+					UnnestColumn{Name: "kind", PGType: "text[]", Values: kinds},
+					UnnestColumn{Name: "source", PGType: "text[]", Values: sources},
+					UnnestColumn{Name: "youtube_id", PGType: "text[]", Values: ytIDs},
+					UnnestColumn{Name: "url", PGType: "text[]", Values: urls},
+					UnnestColumn{Name: "title", PGType: "text[]", Values: titles},
+					UnnestColumn{Name: "channel_name", PGType: "text[]", Values: chNames},
+					UnnestColumn{Name: "channel_url", PGType: "text[]", Values: chURLs},
+					UnnestColumn{Name: "channel_avatar_key", PGType: "text[]", Values: avatarKeys},
+					UnnestColumn{Name: "tag", PGType: "text[]", Values: tags},
+					UnnestColumn{Name: "thumbnail_key", PGType: "text[]", Values: thumbKeys},
+					UnnestColumn{Name: "start_ms", PGType: "bigint[]", Values: starts},
+					UnnestColumn{Name: "end_ms", PGType: "bigint[]", Values: ends},
+					UnnestColumn{Name: "watched_ms", PGType: "bigint[]", Values: watched},
+					UnnestColumn{Name: "yt_duration_ms", PGType: "bigint[]", Values: ytDurs},
+					UnnestColumn{Name: "yt_start_sec", PGType: "int[]", Values: ytStarts},
+					UnnestColumn{Name: "yt_view_count", PGType: "bigint[]", Values: ytViews},
+					UnnestColumn{Name: "created_by", PGType: "text[]", Values: createdBys},
+				)).
+				Columns(archiveLinkInsertColumns...).
+				Select(sq.Select(archiveLinkInsertColumns...).From("v"))
+			if _, err := s.Exec(ctx, insQ); err != nil {
+				return fmt.Errorf("db: bulk insert %d auto links for archive %s: %w", n, archiveID, err)
 			}
 		}
 		return nil

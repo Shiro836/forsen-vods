@@ -9,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
@@ -69,47 +67,15 @@ func (s *Server) handleUploadAV1Bundle(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(remoteBundleReadWindow))
 	r.Body = http.MaxBytesReader(w, r.Body, maxRemoteBundleBytes)
 
-	uploadStart := time.Now()
-	res, err := s.bundleImporter.ImportAV1Bundle(r.Context(), archiveID, r.Body)
+	res, err := s.remoteBundleSvc().importAndFinalize(r.Context(), archiveID, r.Body)
 	if err != nil {
-		s.logger.Error("remote AV1 bundle import failed", "archive_id", archiveID, "err", err)
-		switch {
-		case errors.Is(err, db.ErrNotFound):
-			metrics.RemoteBundleUploadsTotal.WithLabelValues("invalid").Inc()
-			http.Error(w, "archive not found", http.StatusNotFound)
-		case errors.Is(err, transcode.ErrInvalidPack):
-			metrics.RemoteBundleUploadsTotal.WithLabelValues("invalid").Inc()
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		default:
-			metrics.RemoteBundleUploadsTotal.WithLabelValues("error").Inc()
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		var svcErr *serviceError
+		if errors.As(err, &svcErr) {
+			http.Error(w, svcErr.Message, svcErr.Status)
+			return
 		}
+		http.Error(w, "remote AV1 bundle import failed", http.StatusInternalServerError)
 		return
-	}
-	metrics.RemoteBundleUploadsTotal.WithLabelValues("ok").Inc()
-	metrics.RemoteBundleUploadDurationSeconds.Observe(time.Since(uploadStart).Seconds())
-	if res != nil && res.ArchivedBytes > 0 {
-		metrics.RemoteBundleBytesTotal.Add(float64(res.ArchivedBytes))
-	}
-
-	if s.eventBus != nil {
-		s.eventBus.Publish(events.TopicArchives, events.Event{
-			Type:  events.ArchiveUpdated,
-			Scope: map[string]string{"archive_id": archiveID.String()},
-			Data: map[string]any{
-				"archive_id":          archiveID,
-				"status":              db.StatusReady,
-				"active_codec":        db.CodecAV1,
-				"archived_size_bytes": res.ArchivedBytes,
-				"reason":              "remote_av1_imported",
-			},
-		})
-	}
-
-	if s.cfg.LinksExtractEnabled && s.pipeline != nil {
-		if _, lErr := s.pipeline.TriggerExtractLinksBatch(r.Context(), archiveID, false, "remote-worker"); lErr != nil {
-			s.logger.Warn("failed to enqueue extract_links after remote AV1 import", "archive_id", archiveID, "err", lErr)
-		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

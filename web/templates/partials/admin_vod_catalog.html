@@ -2,6 +2,7 @@
 <div id="admin-vod-catalog-body"
      hx-get="/admin/partials/vod-catalog"
      hx-include="#vod-catalog-filter-form,#vod-catalog-page-state"
+     hx-disinherit="hx-include"
      hx-trigger="sse:archive.updated delay:300ms, sse:job.status_changed delay:400ms"
      hx-swap="outerHTML">
   <input id="vod-catalog-page-state" type="hidden" name="page" value="{{.Page}}">
@@ -78,14 +79,17 @@
           </td>
           <td data-label="Action">
             {{- if .CanImport -}}
-            <button type="button"
-                    class="btn btn-secondary btn-sm"
-                    hx-post="/admin/backfill"
-                    hx-vals='{"source":"{{.SourceName}}","vod_id":"{{.ExternalID}}","limit":"1"}'
-                    hx-target="#admin-vod-catalog-notice"
-                    hx-swap="innerHTML">
-              {{if eq .State "failed"}}Retry{{else}}Import{{end}}
-            </button>
+            <form class="inline-form"
+                  hx-post="/admin/backfill"
+                  hx-target="#admin-vod-catalog-notice"
+                  hx-swap="innerHTML">
+              <input type="hidden" name="source" value="{{.SourceName}}">
+              <input type="hidden" name="vod_id" value="{{.ExternalID}}">
+              <input type="hidden" name="limit" value="1">
+              <button type="submit" class="btn btn-secondary btn-sm">
+                {{if eq .State "failed"}}Retry{{else}}Import{{end}}
+              </button>
+            </form>
             {{- else if .ArchiveID -}}
             <a class="btn btn-secondary btn-sm" href="/vod/{{.ArchiveID}}">Watch</a>
             {{- end -}}

@@ -25,6 +25,7 @@ import (
 const (
 	maxUserIndexCacheEntries = 128
 	userIndexNotFoundTTL     = 10 * time.Second
+	userIndexFetchTimeout    = 15 * time.Second
 )
 
 type userIndexCacheKey struct {
@@ -111,47 +112,58 @@ func (c *userChatIndexCache) Get(ctx context.Context, archiveID uuid.UUID, versi
 	c.inflight[key] = call
 	c.mu.Unlock()
 
-	idx, found, err := c.fetch(ctx, archiveID)
-	if err != nil {
-		metrics.UserChatCacheTotal.WithLabelValues("error").Inc()
-	} else {
-		metrics.UserChatCacheTotal.WithLabelValues("miss").Inc()
-	}
-
-	c.mu.Lock()
-	delete(c.inflight, key)
-	if err == nil {
-		entry := &userIndexCacheEntry{key: key}
-		if found {
-			entry.index = idx
+	// Detach singleflight fetch from caller #1's cancellation so coalesced waiters
+	// aren't poisoned when caller #1 disconnects early.
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), userIndexFetchTimeout)
+		defer cancel()
+		idx, found, err := c.fetch(fetchCtx, archiveID)
+		if err != nil {
+			metrics.UserChatCacheTotal.WithLabelValues("error").Inc()
 		} else {
-			entry.notFoundAt = time.Now()
+			metrics.UserChatCacheTotal.WithLabelValues("miss").Inc()
 		}
-		if elem, exists := c.items[key]; exists {
-			elem.Value = entry
-			c.ll.MoveToFront(elem)
-		} else {
-			elem := c.ll.PushFront(entry)
-			c.items[key] = elem
-			for c.ll.Len() > c.cap {
-				back := c.ll.Back()
-				if back == nil {
-					break
-				}
-				old := back.Value.(*userIndexCacheEntry)
-				delete(c.items, old.key)
-				c.ll.Remove(back)
+
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if err == nil {
+			entry := &userIndexCacheEntry{key: key}
+			if found {
+				entry.index = idx
+			} else {
+				entry.notFoundAt = time.Now()
 			}
+			if elem, exists := c.items[key]; exists {
+				elem.Value = entry
+				c.ll.MoveToFront(elem)
+			} else {
+				elem := c.ll.PushFront(entry)
+				c.items[key] = elem
+				for c.ll.Len() > c.cap {
+					back := c.ll.Back()
+					if back == nil {
+						break
+					}
+					old := back.Value.(*userIndexCacheEntry)
+					delete(c.items, old.key)
+					c.ll.Remove(back)
+				}
+			}
+			metrics.UserChatCacheEntries.Set(float64(c.ll.Len()))
 		}
-		metrics.UserChatCacheEntries.Set(float64(c.ll.Len()))
-	}
-	call.index = idx
-	call.found = found
-	call.err = err
-	close(call.done)
-	c.mu.Unlock()
+		call.index = idx
+		call.found = found
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
 
-	return idx, found, err
+	select {
+	case <-call.done:
+		return call.index, call.found, call.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
 }
 
 func (c *userChatIndexCache) fetch(ctx context.Context, archiveID uuid.UUID) (*chat.UserIndex, bool, error) {

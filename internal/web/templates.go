@@ -2,11 +2,8 @@ package web
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"html/template"
-	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -103,6 +100,9 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/base.html",
 			"templates/partials/live_banner.html",
 			"templates/partials/clip_status.html",
+			"templates/partials/vod_player.html",
+			"templates/partials/vod_cutter.html",
+			"templates/partials/vod_chat.html",
 			"templates/partials/vod_header.html",
 			"templates/partials/vod_chapters.html",
 			"templates/partials/vod_links.html",
@@ -147,7 +147,8 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 
 	pages = make(map[string]*template.Template, len(pageSpecs))
 	for name, files := range pageSpecs {
-		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
+		allFiles := append([]string{"templates/partials/nav_links.html"}, files...)
+		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, allFiles...)
 		if parseErr != nil {
 			return nil, nil, fmt.Errorf("page %s: %w", name, parseErr)
 		}
@@ -176,6 +177,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"admin_failed_archives":         "templates/partials/admin_failed_archives.html",
 		"admin_vod_catalog":             "templates/partials/admin_vod_catalog.html",
 		"admin_manage_archive_controls": "templates/partials/admin_manage_archive_controls.html",
+		"admin_archive_options":         "templates/partials/admin_archive_options.html",
 		"mod_link_warnings":             "templates/partials/mod_link_warnings.html",
 	}
 
@@ -211,32 +213,10 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 	return pages, partials, nil
 }
 
-func computeAssetVersion(fsys fs.FS) (string, error) {
-	h := sha256.New()
-	err := fs.WalkDir(fsys, "static", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		data, err := fs.ReadFile(fsys, path)
-		if err != nil {
-			return err
-		}
-		_, _ = io.WriteString(h, path)
-		_, _ = h.Write(data)
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil))[:10], nil
-}
-
 func templateFuncs() template.FuncMap {
 	return template.FuncMap{
 		"asset":             assetURL,
+		"navItems":          navItems,
 		"formatDuration":    formatDuration,
 		"formatBytes":       formatBytes,
 		"formatDate":         formatDate,
@@ -281,25 +261,15 @@ func templateFuncs() template.FuncMap {
 			}
 			return *p
 		},
-		"derefFloat32": func(p *float32) float32 {
-			if p == nil {
-				return 0
-			}
-			return *p
-		},
 		"derefStr": func(p *string) string {
 			if p == nil {
 				return ""
 			}
 			return *p
 		},
-		"percent":            calcPercent,
 		"pctFloat":           calcPctFloat,
 		"shortID":            shortID,
-		"shortIDPtr":         shortIDPtr,
-		"statusBadgeClass":   statusBadgeClass,
 		"statusLabel":        statusLabel,
-		"jobDepLabels":       jobDepLabels,
 		"formatJobType":      formatJobType,
 		"isIndeterminateJob": isIndeterminateJob,
 	}

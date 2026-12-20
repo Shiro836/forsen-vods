@@ -2,6 +2,7 @@ package cutter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +16,10 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/dbtx"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -31,27 +34,36 @@ const (
 	maxCutTimeoutSeconds = 24 * 3600
 )
 
-type cutterDB interface {
+// CutterDB is the narrow database contract required by Service.
+type CutterDB interface {
+	dbtx.Transact
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 	FindReusableClip(ctx context.Context, archiveID uuid.UUID, startMS, endMS int64, format string) (*db.Clip, error)
-	CreateClipWithJob(ctx context.Context, p db.CreateClipWithJobParams) (*db.Clip, error)
+	CreateClip(ctx context.Context, p db.CreateClipParams) (*db.Clip, error)
 	GetClip(ctx context.Context, id uuid.UUID) (*db.Clip, error)
 	MarkClipRunning(ctx context.Context, id uuid.UUID) error
 	CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, snappedEndMS *int64, filePath string, fileSizeBytes int64) error
 	FailClip(ctx context.Context, id uuid.UUID, errMsg string) error
 }
 
-type clipObjectStore interface {
+type clipJobEnqueuer interface {
+	CreateJobTx(ctx context.Context, p *jobs.CreateJobParams) (*jobs.Job, error)
+	NotifyEnqueued(job *jobs.Job)
+}
+
+// ClipObjectStore is the narrow object storage contract required by Service.
+type ClipObjectStore interface {
 	streamStore
-	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
+	GetSegmentIndex(ctx context.Context, key string) (*mediautil.SegmentIndex, error)
 	PutFile(ctx context.Context, key, filePath, contentType string) (int64, error)
 	PutStreamWithSize(ctx context.Context, key string, r io.Reader, size int64, contentType, contentEncoding string) (int64, error)
 	DeleteObject(ctx context.Context, key string) error
 }
 
 var (
-	_ cutterDB        = (*db.Store)(nil)
-	_ clipObjectStore = (*storage.Client)(nil)
+	_ CutterDB        = (*db.Store)(nil)
+	_ clipJobEnqueuer = (*jobs.Service)(nil)
+	_ ClipObjectStore = (*storage.Client)(nil)
 )
 
 // ErrInvalidCutRequest is returned when a clip submission fails input validation.
@@ -68,26 +80,26 @@ type ClipJobPayload struct {
 // executing strictly through the unified PostgreSQL DAG job pool.
 type Service struct {
 	cfg    config.Config
-	db     cutterDB
-	store  clipObjectStore
+	db     CutterDB
+	store  ClipObjectStore
 	quota  *storage.QuotaGuard
 	logger *slog.Logger
 
 	nvencGPUs  []int
 	nvencSlots []int
 	gpuRR      atomic.Uint64
-	running   atomic.Int32
-	eventBus  atomic.Pointer[events.Bus]
+	running    atomic.Int32
+	eventBus   atomic.Pointer[events.Bus]
 
-	wakeupMu sync.RWMutex
-	wakeup   jobs.WakeupNotifier
+	jobsMu sync.RWMutex
+	jobs   clipJobEnqueuer
 }
 
 // NewService constructs a configured VOD cutter Service.
 func NewService(
 	cfg config.Config,
-	database *db.Store,
-	store *storage.Client,
+	database CutterDB,
+	store ClipObjectStore,
 	quota *storage.QuotaGuard,
 	logger *slog.Logger,
 ) *Service {
@@ -107,19 +119,10 @@ func NewService(
 		slots = append([]int(nil), gpus...)
 	}
 
-	var dbStore cutterDB
-	if database != nil {
-		dbStore = database
-	}
-	var objStore clipObjectStore
-	if store != nil {
-		objStore = store
-	}
-
 	return &Service{
 		cfg:        cfg,
-		db:         dbStore,
-		store:      objStore,
+		db:         database,
+		store:      store,
 		quota:      quota,
 		logger:     logger,
 		nvencGPUs:  gpus,
@@ -132,32 +135,28 @@ func (s *Service) SetEventBus(bus *events.Bus) {
 	s.eventBus.Store(bus)
 }
 
-// SetWakeupNotifier wires an immediate wakeup notifier (typically *jobs.Pool)
-// invoked whenever SubmitClip inserts a new clip DAG job.
-func (s *Service) SetWakeupNotifier(w jobs.WakeupNotifier) {
-	s.wakeupMu.Lock()
-	s.wakeup = w
-	s.wakeupMu.Unlock()
+// SetJobService wires the unified DAG job service used by SubmitClip to enqueue
+// clip jobs atomically alongside clip rows.
+func (s *Service) SetJobService(jobSvc clipJobEnqueuer) {
+	s.jobsMu.Lock()
+	s.jobs = jobSvc
+	s.jobsMu.Unlock()
 }
 
-// RegisterJobHandlers registers cut_clip_copy and cut_clip_h264 handlers on pool
-// and wires pool as the wakeup notifier for newly submitted clips.
+// RegisterJobHandlers registers cut_clip_copy and cut_clip_h264 handlers on pool.
 func (s *Service) RegisterJobHandlers(pool *jobs.Pool) {
 	if pool == nil {
 		return
 	}
 	pool.Handle(jobs.TypeCutClipCopy, s.processClipJob)
 	pool.Handle(jobs.TypeCutClipH264, s.processClipJob)
-	s.SetWakeupNotifier(pool)
 }
 
-func (s *Service) notifyWakeup() {
-	s.wakeupMu.RLock()
-	w := s.wakeup
-	s.wakeupMu.RUnlock()
-	if w != nil {
-		w.Notify()
-	}
+func (s *Service) jobEnqueuer() clipJobEnqueuer {
+	s.jobsMu.RLock()
+	j := s.jobs
+	s.jobsMu.RUnlock()
+	return j
 }
 
 func (s *Service) publishClipStatus(clip *db.Clip, status, errMsg string) {
@@ -241,26 +240,52 @@ func (s *Service) SubmitClip(ctx context.Context, archiveID uuid.UUID, startMS, 
 	}
 
 	timeoutSec := computeCutTimeoutSeconds(s.cutTimeout(), clampedEndMS-startMS, format)
+	jobSvc := s.jobEnqueuer()
+	if jobSvc == nil {
+		return nil, errors.New("cutter: job service is not configured")
+	}
 
-	clip, err := s.db.CreateClipWithJob(ctx, db.CreateClipWithJobParams{
-		ArchiveID:      archiveID,
-		CreatedBy:      strings.TrimSpace(createdBy),
-		StartMS:        startMS,
-		EndMS:          clampedEndMS,
-		Format:         format,
-		ExpiresAt:      time.Now().UTC().Add(s.clipRetention()),
-		JobType:        jobType,
-		JobLabel:       label,
-		Priority:       clipJobPriority,
-		MaxRetries:     2,
-		TimeoutSeconds: timeoutSec,
+	clipID := uuid.New()
+	payloadBytes, err := json.Marshal(ClipJobPayload{
+		ClipID:    clipID,
+		ArchiveID: archiveID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cutter: marshal clip job payload: %w", err)
+	}
+
+	var createdJob *jobs.Job
+	clip, err := dbtx.Do(ctx, s.db, dbtx.ReadCommitted, func(txCtx context.Context) (*db.Clip, error) {
+		j, err := jobSvc.CreateJobTx(txCtx, &jobs.CreateJobParams{
+			ArchiveID:      &archiveID,
+			JobType:        jobType,
+			Label:          label,
+			Payload:        payloadBytes,
+			Priority:       clipJobPriority,
+			MaxRetries:     2,
+			TimeoutSeconds: timeoutSec,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("cutter: enqueue clip job: %w", err)
+		}
+		createdJob = j
+		return s.db.CreateClip(txCtx, db.CreateClipParams{
+			ID:        clipID,
+			ArchiveID: archiveID,
+			JobID:     j.ID,
+			CreatedBy: strings.TrimSpace(createdBy),
+			StartMS:   startMS,
+			EndMS:     clampedEndMS,
+			Format:    format,
+			ExpiresAt: time.Now().UTC().Add(s.clipRetention()),
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cutter: create clip: %w", err)
 	}
 
+	jobSvc.NotifyEnqueued(createdJob)
 	s.publishClipStatus(clip, db.ClipQueued, "")
-	s.notifyWakeup()
 	return clip, nil
 }
 

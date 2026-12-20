@@ -99,9 +99,10 @@ type Manager struct {
 	snapMu sync.RWMutex
 	snap   LiveSnapshot
 
-	activeMu  sync.Mutex
-	active    *activeSession
-	sessionWG sync.WaitGroup
+	activeMu        sync.Mutex
+	active          *activeSession
+	startingSession bool
+	sessionWG       sync.WaitGroup
 
 	backfillRunning atomic.Bool
 }
@@ -176,6 +177,7 @@ func (m *Manager) defaultSourceRegistry() *SourceRegistry {
 	}
 	iaHLS := NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
 		HTTPClient:      m.directHTTP,
+		Quota:           m.quota,
 		FFprobeBin:      m.cfg.FFprobeBin,
 		MinSourceHeight: m.cfg.TwitchMinSourceHeight,
 	})
@@ -224,17 +226,21 @@ func (m *Manager) publishLiveEvent(eventType string, snap LiveSnapshot) {
 }
 
 func (m *Manager) publishArchiveUpdated(archiveID uuid.UUID, data map[string]any) {
-	if m.eventBus == nil || archiveID == uuid.Nil {
+	if m.eventBus == nil {
 		return
 	}
 	payload := make(map[string]any, len(data)+1)
 	for k, v := range data {
 		payload[k] = v
 	}
-	payload["archive_id"] = archiveID
+	var scope map[string]string
+	if archiveID != uuid.Nil {
+		payload["archive_id"] = archiveID
+		scope = map[string]string{"archive_id": archiveID.String()}
+	}
 	m.eventBus.Publish(events.TopicArchives, events.Event{
 		Type:  events.ArchiveUpdated,
-		Scope: map[string]string{"archive_id": archiveID.String()},
+		Scope: scope,
 		Data:  payload,
 	})
 }

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 // buildTSPacket creates a single 188-byte MPEG-TS packet with payload-only AFC=1.
@@ -403,7 +403,7 @@ func TestFFmpeg_MixedPIDAndPTSReset_EncodeAndSprites(t *testing.T) {
 			t.Fatal(err)
 		}
 		outWebP := filepath.Join(batchDir, "sprite_000.webp")
-		segs := []storage.SegmentEntry{
+		segs := []mediautil.SegmentEntry{
 			{Seq: 0, StartMS: 0, DurationMS: 2000},
 			{Seq: 1, StartMS: 2000, DurationMS: 2000},
 			{Seq: 2, StartMS: 4000, DurationMS: 2000},
@@ -440,7 +440,7 @@ func TestFFmpeg_MixedPIDAndPTSReset_EncodeAndSprites(t *testing.T) {
 }
 
 func TestPlanSpriteRuns(t *testing.T) {
-	segs := []storage.SegmentEntry{
+	segs := []mediautil.SegmentEntry{
 		{Seq: 0, StartMS: 0, DurationMS: 10_000},
 		{Seq: 1, StartMS: 10_000, DurationMS: 10_000}, // [0..20s) -> run 0
 		{Seq: 2, StartMS: 20_000, DurationMS: 4_000},  // [20..24s) -> run 1 (no 15s boundary falls inside!)

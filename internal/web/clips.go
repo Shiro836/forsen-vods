@@ -10,9 +10,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/cutter"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 type clipStatusViewData struct {
@@ -142,70 +140,4 @@ func (s *Server) handleClipStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.renderPartial(w, "clip_status", http.StatusOK, clipStatusViewData{Job: clip})
-}
-
-func (s *Server) handleAdminDeleteClip(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
-		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Database unavailable.")
-		return
-	}
-
-	clipID, err := uuid.Parse(r.PathValue("id"))
-	if err != nil {
-		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid clip ID.")
-		return
-	}
-
-	ctx := r.Context()
-	clip, err := s.db.GetClip(ctx, clipID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Clip not found.")
-			return
-		}
-		s.logger.Error("admin delete clip lookup failed", "clip_id", clipID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to load clip.")
-		return
-	}
-
-	if clip.FilePath != "" && s.store != nil {
-		if delErr := s.store.DeleteObject(ctx, clip.FilePath); delErr != nil && !storage.IsNotFound(delErr) {
-			s.logger.Warn("admin delete clip object failed", "clip_id", clipID, "key", clip.FilePath, "error", delErr)
-		}
-	}
-
-	if err := s.db.DeleteClip(ctx, clipID); err != nil {
-		s.logger.Error("admin delete clip db failed", "clip_id", clipID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to delete clip.")
-		return
-	}
-
-	s.publishClipDeleted(clipID, clip.ArchiveID)
-	if r.Header.Get("HX-Request") == "true" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: "Clip deleted.",
-	})
-}
-
-func (s *Server) publishClipDeleted(clipID, archiveID uuid.UUID) {
-	if s.eventBus == nil {
-		return
-	}
-	scope := map[string]string{"clip_id": clipID.String()}
-	if archiveID != uuid.Nil {
-		scope["archive_id"] = archiveID.String()
-	}
-	s.eventBus.Publish(events.TopicClips, events.Event{
-		Type:  events.ClipStatusChanged,
-		Scope: scope,
-		Data: map[string]any{
-			"clip_id":    clipID,
-			"archive_id": archiveID,
-			"status":     "deleted",
-		},
-	})
 }

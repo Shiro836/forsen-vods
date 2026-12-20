@@ -27,6 +27,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -690,7 +691,7 @@ type fakeStore struct {
 	bucketErr       error
 	bucketCalls     int
 	objects         map[string][]byte
-	segIndices      map[string]*storage.SegmentIndex
+	segIndices      map[string]*mediautil.SegmentIndex
 	getStreamCalls  []string
 	openReaders     int
 	maxOpenReaders  int
@@ -808,7 +809,7 @@ func (f *fakeStore) Head(_ context.Context, key string) (storage.ObjectInfo, err
 	}, nil
 }
 
-func (f *fakeStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+func (f *fakeStore) GetSegmentIndex(_ context.Context, key string) (*mediautil.SegmentIndex, error) {
 	f.mu.Lock()
 	if f.segIndices != nil {
 		if idx, ok := f.segIndices[key]; ok {
@@ -821,7 +822,7 @@ func (f *fakeStore) GetSegmentIndex(_ context.Context, key string) (*storage.Seg
 	if !ok {
 		return nil, storage.ErrNotFound
 	}
-	return storage.UnmarshalSegmentIndex(data)
+	return mediautil.UnmarshalSegmentIndex(data)
 }
 
 func (f *fakeStore) DeleteObject(_ context.Context, key string) error {
@@ -1559,6 +1560,7 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/clips", strings.NewReader(form.Encode()))
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	postReq.Header.Set("HX-Request", "true")
 	postReq.AddCookie(userCookie)
 	rec = httptest.NewRecorder()
@@ -1609,15 +1611,21 @@ func TestTemplateRenderingAndPages(t *testing.T) {
 
 	// 9. Static assets embedded
 	for _, assetPath := range []string{
-		"/static/style.css",
+		"/static/css/shell.css",
+		"/static/css/catalog.css",
+		"/static/css/watch.css",
+		"/static/css/admin.css",
 		"/static/img/logo.png",
 		"/static/vendor/htmx.min.js",
 		"/static/vendor/htmx-ext-sse.js",
 		"/static/vendor/hls.min.js",
 		"/static/js/app.js",
+		"/static/js/vod_shared.js",
 		"/static/js/player_sse.js",
 		"/static/js/player.js",
 		"/static/js/cutter.js",
+		"/static/js/chat_ui.js",
+		"/static/js/chat_mychat.js",
 		"/static/js/chat.js",
 	} {
 		rec = httptest.NewRecorder()
@@ -1813,6 +1821,7 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 	bfForm := url.Values{"vod_id": {"23456789"}, "limit": {"3"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -1823,6 +1832,7 @@ func TestAdminTwitchOAuthAndActions(t *testing.T) {
 
 	// POST /admin/transcode/{id}/retry with admin cookie -> 200 & queues DAG transcode batch
 	req = httptest.NewRequest(http.MethodPost, "/admin/transcode/"+archID.String()+"/retry", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -2404,6 +2414,9 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	adminCookie := mustSessionCookie(t, srv, "shirogopher")
 	adminReq := func(method, target string, body io.Reader) *http.Request {
 		r := httptest.NewRequest(method, target, body)
+		if method != http.MethodGet && method != http.MethodHead {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
 		r.AddCookie(adminCookie)
 		return r
 	}
@@ -2802,11 +2815,17 @@ func TestModLinksWarningsAndCustomSegments(t *testing.T) {
 
 	modReq := func(method, target string, body io.Reader) *http.Request {
 		r := httptest.NewRequest(method, target, body)
+		if method != http.MethodGet && method != http.MethodHead {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
 		r.AddCookie(modCookie)
 		return r
 	}
 	adminReq := func(method, target string, body io.Reader) *http.Request {
 		r := httptest.NewRequest(method, target, body)
+		if method != http.MethodGet && method != http.MethodHead {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
 		r.AddCookie(adminCookie)
 		return r
 	}
@@ -3273,6 +3292,7 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 	}
 	createReq := httptest.NewRequest(http.MethodPost, "/mod/segments", strings.NewReader(createForm.Encode()))
 	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	createReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	createReq.AddCookie(adminCookie)
 	createRec := httptest.NewRecorder()
 	srv.ServeHTTP(createRec, createReq)
@@ -3281,6 +3301,7 @@ func TestFullSiteSSECoverageAndMultiplexing(t *testing.T) {
 	}
 
 	dismissReq := httptest.NewRequest(http.MethodPost, "/mod/links/"+archID.String()+"/dismiss", nil)
+	dismissReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	dismissReq.AddCookie(adminCookie)
 	dismissRec := httptest.NewRecorder()
 	srv.ServeHTTP(dismissRec, dismissReq)
@@ -3345,6 +3366,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	grantForm := url.Values{"twitch_login": {"@HelperMod"}, "role": {"mod"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/grant", strings.NewReader(grantForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("HX-Request", "true")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
@@ -3399,6 +3421,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	unknownForm := url.Values{"twitch_login": {"nobody_exists"}, "role": {"mod"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/grant", strings.NewReader(unknownForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3410,6 +3433,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	selfRevoke := url.Values{"twitch_user_id": {"1001"}, "role": {"admin"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/revoke", strings.NewReader(selfRevoke.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3421,6 +3445,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	grantCo := url.Values{"twitch_login": {"coadmin"}, "role": {"admin"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/grant", strings.NewReader(grantCo.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3431,6 +3456,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	revokeCo := url.Values{"twitch_login": {"coadmin"}, "role": {"admin"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/revoke", strings.NewReader(revokeCo.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3442,6 +3468,7 @@ func TestDBPermissionsModAdminAndRevocation(t *testing.T) {
 	revokeMod := url.Values{"twitch_user_id": {"2002"}, "twitch_login": {"helpermod"}, "role": {"mod"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/permissions/revoke", strings.NewReader(revokeMod.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3838,6 +3865,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -3852,6 +3880,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	syncForm := url.Values{"source": {"archive_org"}, "year": {"2026"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill/sync", strings.NewReader(syncForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)

@@ -20,11 +20,13 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/cutter"
+	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
+	"github.com/Shiro836/forsen-vods/internal/reaper"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 	"github.com/Shiro836/forsen-vods/internal/web"
@@ -207,9 +209,9 @@ func runServe(args []string) error {
 		return fmt.Errorf("serve: init scratch quota guard: %w", err)
 	}
 
-	reaper := cutter.NewReaper(cfg, store, minioClient, logger.With("component", "reaper"))
+	storageReaper := reaper.New(cfg, store, minioClient, logger.With("component", "reaper"))
 	// Clean all leftover scratch directories BEFORE starting transcode or cutter workers.
-	if _, err := reaper.CleanAllScratchOnStartup(); err != nil {
+	if _, err := storageReaper.CleanAllScratchOnStartup(); err != nil {
 		logger.Warn("startup scratch cleanup reported errors", "err", err)
 	}
 
@@ -259,9 +261,12 @@ func runServe(args []string) error {
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	transcodeWorker := transcode.NewWorker(cfg, store, minioClient, quota, logger)
 	transcodeWorker.SetEventBus(eventBus)
+	transcodeWorker.RegisterJobHandlers(jobPool)
+	linkExtractor.RegisterJobHandlers(jobPool)
 	bundleImporter := transcode.NewBundleImporter(cfg, store, minioClient, quota, logger)
 	clipSvc := cutter.NewService(cfg, store, minioClient, quota, logger.With("component", "cutter"))
 	clipSvc.SetEventBus(eventBus)
+	clipSvc.SetJobService(jobSvc)
 	clipSvc.RegisterJobHandlers(jobPool)
 
 	chatImporter := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
@@ -280,8 +285,7 @@ func runServe(args []string) error {
 		ChatImporter:     chatImporter,
 		Logger:           logger,
 	})
-	ingestMgr.RegisterJobHandlers(jobPool, transcodeWorker)
-	ingestMgr.RegisterLinkExtractorHandler(jobPool, linkExtractor)
+	ingestMgr.RegisterJobHandlers(jobPool)
 	jobSvc.SetCancelHook(ingestMgr.CleanupCancelledDownloadJobs)
 
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
@@ -334,6 +338,9 @@ func runServe(args []string) error {
 		close(httpErrCh)
 	}()
 
+	// Register Prometheus collectors before opening the metrics listener so the first scrape is complete.
+	metrics.RegisterDBPoolCollector(dbPoolStatsAdapter{store: store})
+
 	var metricsSrv *http.Server
 	if addr := strings.TrimSpace(cfg.MetricsAddr); addr != "" {
 		mln, err := net.Listen("tcp", addr)
@@ -365,9 +372,15 @@ func runServe(args []string) error {
 		jobPool.Run(ctx)
 		return nil
 	})
-	startWorker("reaper", reaper.Run)
+	startWorker("reaper", storageReaper.Run)
 	startWorker("metrics", func(ctx context.Context) error {
-		metrics.RegisterDBPoolCollector(store)
+		fetchSnapshotStats := func(qCtx context.Context) (*metrics.SnapshotStats, error) {
+			st, err := store.GetPublicStats(qCtx)
+			if err != nil || st == nil {
+				return nil, err
+			}
+			return toMetricsSnapshotStats(st), nil
+		}
 		freeGiB := func() (float64, error) {
 			freeBytes, totalBytes, err := quota.SpaceBytes()
 			if err != nil {
@@ -378,7 +391,7 @@ func runServe(args []string) error {
 		}
 		metrics.StartSnapshotCollector(
 			ctx,
-			store.GetPublicStats,
+			fetchSnapshotStats,
 			freeGiB,
 			func() (bool, int, int64) {
 				snap := ingestMgr.LiveSnapshot()
@@ -415,13 +428,15 @@ func runServe(args []string) error {
 		logger.Warn("http server graceful shutdown timed out; closing", "err", err)
 		_ = httpSrv.Close()
 	}
+	cancelHTTP()
 	if metricsSrv != nil {
-		if err := metricsSrv.Shutdown(httpShutdownCtx); err != nil {
+		metricsShutdownCtx, cancelMetrics := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := metricsSrv.Shutdown(metricsShutdownCtx); err != nil {
 			logger.Warn("prometheus metrics server graceful shutdown timed out; closing", "err", err)
 			_ = metricsSrv.Close()
 		}
+		cancelMetrics()
 	}
-	cancelHTTP()
 
 	// 2. Cancel daemon context so cutter, transcode worker, reaper, and live recorder checkpoint/flush cleanly.
 	cancelDaemon()
@@ -444,4 +459,69 @@ func runServe(args []string) error {
 	store.Close()
 	logger.Info("forsen-vods daemon shutdown complete")
 	return serveErr
+}
+
+type dbPoolStatsAdapter struct {
+	store *db.Store
+}
+
+func (a dbPoolStatsAdapter) PoolStats() metrics.PoolStats {
+	st := a.store.PoolStats()
+	return metrics.PoolStats{
+		AcquiredConns:           st.AcquiredConns,
+		IdleConns:               st.IdleConns,
+		ConstructingConns:       st.ConstructingConns,
+		TotalConns:              st.TotalConns,
+		MaxConns:                st.MaxConns,
+		AcquireCount:            st.AcquireCount,
+		AcquireDuration:         st.AcquireDuration,
+		EmptyAcquireCount:       st.EmptyAcquireCount,
+		CanceledAcquireCount:    st.CanceledAcquireCount,
+		NewConnsCount:           st.NewConnsCount,
+		MaxLifetimeDestroyCount: st.MaxLifetimeDestroyCount,
+		MaxIdleDestroyCount:     st.MaxIdleDestroyCount,
+	}
+}
+
+func toMetricsSnapshotStats(st *db.PublicStats) *metrics.SnapshotStats {
+	return &metrics.SnapshotStats{
+		TotalArchives:        st.TotalArchives,
+		ReadyArchives:        st.ReadyArchives,
+		AV1Archives:          st.AV1Archives,
+		RecordingArchives:    st.RecordingArchives,
+		ImportingArchives:    st.ImportingArchives,
+		RecordedArchives:     st.RecordedArchives,
+		TranscodingArchives:  st.TranscodingArchives,
+		FailedArchives:       st.FailedArchives,
+		H264RetainedArchives: st.H264RetainedArchives,
+		LinksWarningArchives: st.LinksWarningArchives,
+		ChatArchivedCount:    st.ChatArchivedCount,
+		SpritesReadyCount:    st.SpritesReadyCount,
+		TotalDurationMS:      st.TotalDurationMS,
+		TotalSourceBytes:     st.TotalSourceBytes,
+		TotalArchivedBytes:   st.TotalArchivedBytes,
+		TotalLinks:           st.TotalLinks,
+		YouTubeLinks:         st.YouTubeLinks,
+		CustomSegments:       st.CustomSegments,
+		AutoLinks:            st.AutoLinks,
+		ManualLinks:          st.ManualLinks,
+		TotalLinksWatchedMS:  st.TotalLinksWatchedMS,
+		TotalClips:           st.TotalClips,
+		ReadyClips:           st.ReadyClips,
+		QueuedClips:          st.QueuedClips,
+		RunningClips:         st.RunningClips,
+		FailedClips:          st.FailedClips,
+		ClipsCopyCount:       st.ClipsCopyCount,
+		ClipsH264Count:       st.ClipsH264Count,
+		ReadyClipsBytes:      st.ReadyClipsBytes,
+		ReadyClipsDurationMS: st.ReadyClipsDurationMS,
+		JobsRunning:          st.JobsRunning,
+		JobsPending:          st.JobsPending,
+		JobsBlocked:          st.JobsBlocked,
+		JobsFailed:           st.JobsFailed,
+		JobsCompleted:        st.JobsCompleted,
+		JobsCancelled:        st.JobsCancelled,
+		TotalUsers:           st.TotalUsers,
+		EmoteAssetsTotal:     st.EmoteAssetsTotal,
+	}
 }

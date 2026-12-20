@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -449,7 +449,7 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 			pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
 		}
 
-		entry := storage.SegmentEntry{
+		entry := mediautil.SegmentEntry{
 			Seq:           seq,
 			Key:           segKey,
 			StartMS:       startMS,

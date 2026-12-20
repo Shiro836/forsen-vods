@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html/template"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,13 +22,6 @@ const (
 	defaultLinkChannelLimit = 2000
 	thumbCaptureTimeout     = 30 * time.Second
 )
-
-var archiveOptionsTmpl = template.Must(template.New("archive_options").Funcs(templateFuncs()).Parse(
-	`<option value="">Select an archive&hellip;</option>` +
-		`{{range .Items}}<option value="{{.ID}}"{{if eq $.Selected .ID.String}} selected{{end}}>` +
-		`{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}` +
-		`</option>{{end}}`,
-))
 
 type linksFilterState struct {
 	Query            string
@@ -367,9 +359,8 @@ func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
 
 	view := linksViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "links",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "links",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
@@ -527,8 +518,12 @@ func (s *Server) renderArchiveOptionsHTML(ctx context.Context, q, selected strin
 		}
 	}
 
+	tmpl, ok := s.partials["admin_archive_options"]
+	if !ok {
+		return nil, false, errors.New("web: admin_archive_options partial missing")
+	}
 	var buf bytes.Buffer
-	if err := archiveOptionsTmpl.Execute(&buf, struct {
+	if err := tmpl.ExecuteTemplate(&buf, "admin_archive_options", struct {
 		Items    []db.ArchiveSummary
 		Selected string
 	}{
@@ -629,11 +624,9 @@ func (s *Server) handleModLinkRescan(w http.ResponseWriter, r *http.Request) {
 	if fullVOD {
 		prefix = fmt.Sprintf("Full VOD link scan queued for archive %s.", shortID(archiveID))
 	}
-	var msg any = prefix
+	notice := adminNoticeViewData{Message: prefix}
 	if actor.HasAdmin() {
-		msg = batchNoticeHTML(prefix, batch)
+		notice = batchNoticeData(prefix, batch)
 	}
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: msg,
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, notice)
 }

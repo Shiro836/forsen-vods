@@ -41,10 +41,9 @@ type Server struct {
 	twitchUsers TwitchUserResolver
 	logger      *slog.Logger
 
-	pages        map[string]*template.Template
-	partials     map[string]*template.Template
-	assetVersion string
-	cspHeader    string
+	pages     map[string]*template.Template
+	partials  map[string]*template.Template
+	cspHeader string
 	handler      http.Handler
 
 	clipLimiter *slidingWindowLimiter
@@ -56,6 +55,9 @@ type Server struct {
 	healthCacheTTL time.Duration
 	healthMu       sync.Mutex
 	healthCached   healthCacheEntry
+
+	startedAt          time.Time
+	startupDBCheckWin  time.Duration
 
 	userChatCache *userChatIndexCache
 
@@ -112,11 +114,6 @@ func NewServer(deps Deps) (*Server, error) {
 		return nil, fmt.Errorf("web: parse templates: %w", err)
 	}
 
-	assetVersion, err := computeAssetVersion(webassets.StaticFS)
-	if err != nil {
-		return nil, fmt.Errorf("web: compute asset version: %w", err)
-	}
-
 	s := &Server{
 		cfg:            deps.Config,
 		db:             deps.DB,
@@ -134,13 +131,13 @@ func NewServer(deps Deps) (*Server, error) {
 		logger:         logger.With("component", "web"),
 		pages:          pages,
 		partials:       partials,
-		assetVersion:   assetVersion,
 		clipLimiter:    newSlidingWindowLimiter(clipRateLimitMax, clipRateLimitWindow),
 		sseLimiter:     newSSEConnLimiter(defaultSSEGlobalLimit, defaultSSEUserLimit, defaultSSEIPLimit),
 		thumbSem:        make(chan struct{}, maxThumbCaptures),
 		fullVODSem:      make(chan struct{}, maxFullVODDownloads),
 		bundleUploadSem: make(chan struct{}, maxRemoteBundleUploads),
 		healthCacheTTL: defaultHealthCacheTTL,
+		startedAt:      time.Now(),
 		userChatCache:  newUserChatIndexCache(deps.Store, maxUserIndexCacheEntries),
 	}
 	s.cspHeader = s.buildCSPHeader()
@@ -229,7 +226,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/archives/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteArchive)))
 	mux.Handle("POST /admin/archives/{id}/import-chat", s.requireAdminAuth(http.HandlerFunc(s.handleAdminImportChat)))
 	mux.Handle("POST /admin/archives/{id}/extract-links", s.requireAdminAuth(http.HandlerFunc(s.handleAdminExtractLinks)))
-	mux.Handle("POST /admin/clips/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteClip)))
 
 	// Admin Jobs UI & controls
 	mux.Handle("GET /jobs", s.requireAdminAuth(http.HandlerFunc(s.handleJobsPage)))

@@ -10,7 +10,7 @@ import (
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 
-	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/sqlutil"
 )
 
 var (
@@ -29,7 +29,7 @@ var (
 	}
 )
 
-func scanJob(row db.Row) (*Job, error) {
+func scanJob(row sqlutil.Row) (*Job, error) {
 	var (
 		j           Job
 		payloadRaw  []byte
@@ -42,7 +42,7 @@ func scanJob(row db.Row) (*Job, error) {
 		&j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, sqlutil.ErrNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -62,10 +62,10 @@ func scanJob(row db.Row) (*Job, error) {
 	return &j, nil
 }
 
-func scanBatch(row db.Row) (*JobBatch, error) {
+func scanBatch(row sqlutil.Row) (*JobBatch, error) {
 	var b JobBatch
 	if err := row.Scan(&b.ID, &b.Name, &b.ArchiveID, &b.CreatedBy, &b.CreatedAt); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, sqlutil.ErrNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -73,7 +73,7 @@ func scanBatch(row db.Row) (*JobBatch, error) {
 	return &b, nil
 }
 
-func scanBatchSummary(row db.Row) (*BatchSummary, error) {
+func scanBatchSummary(row sqlutil.Row) (*BatchSummary, error) {
 	var s BatchSummary
 	if err := row.Scan(
 		&s.ID, &s.Name, &s.ArchiveID, &s.CreatedBy, &s.CreatedAt,
@@ -116,11 +116,11 @@ func (r *PGRepo) attachDependencies(ctx context.Context, list []*Job) error {
 		jobID uuid.UUID
 		depID uuid.UUID
 	}
-	q := db.Psql.Select("job_id", "depends_on").
+	q := sqlutil.Psql.Select("job_id", "depends_on").
 		From("job_dependencies").
 		Where(sq.Expr("job_id = ANY(?::uuid[])", ids)).
 		OrderBy("job_id", "depends_on")
-	edges, err := db.CollectRows(ctx, r.store, q, func(row db.Row) (depEdge, error) {
+	edges, err := sqlutil.CollectRows(ctx, r.store, q, func(row sqlutil.Row) (depEdge, error) {
 		var e depEdge
 		err := row.Scan(&e.jobID, &e.depID)
 		return e, err

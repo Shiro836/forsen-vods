@@ -14,7 +14,6 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 func TestSelectProfileForChapter(t *testing.T) {
@@ -69,9 +68,9 @@ func TestBuildChunkPlan(t *testing.T) {
 	//   [0s .. 100s)   -> Just Chatting (react)
 	//   [100s .. 160s) -> Hearthstone (game_2d) with discontinuity at seg 65 (130s)
 	//   [160s .. 240s) -> Elden Ring (game_3d)
-	segs := make([]storage.SegmentEntry, 120)
+	segs := make([]mediautil.SegmentEntry, 120)
 	for i := 0; i < 120; i++ {
-		segs[i] = storage.SegmentEntry{
+		segs[i] = mediautil.SegmentEntry{
 			Seq:           i,
 			Key:           fmt.Sprintf("archives/test/h264/seg_%06d.ts", i),
 			StartMS:       int64(i) * 2000,
@@ -79,8 +78,8 @@ func TestBuildChunkPlan(t *testing.T) {
 			Discontinuity: i == 65,
 		}
 	}
-	idx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	idx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       "test",
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -228,8 +227,8 @@ func TestParsePackagedPlaylist(t *testing.T) {
 		t.Fatalf("ParsePackagedPlaylist unexpected error: %v", err)
 	}
 
-	if idx.Version != storage.SegmentIndexVersion {
-		t.Errorf("Version=%d, want %d", idx.Version, storage.SegmentIndexVersion)
+	if idx.Version != mediautil.SegmentIndexVersion {
+		t.Errorf("Version=%d, want %d", idx.Version, mediautil.SegmentIndexVersion)
 	}
 	if idx.Codec != db.CodecAV1 || idx.Container != "fmp4" {
 		t.Errorf("Codec=%q Container=%q, want av1/fmp4", idx.Codec, idx.Container)

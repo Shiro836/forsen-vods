@@ -11,9 +11,50 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-
-	"github.com/Shiro836/forsen-vods/internal/db"
 )
+
+// SnapshotStats holds point-in-time archive, link, clip, and job aggregates
+// pushed into Prometheus gauges by UpdateSnapshot.
+type SnapshotStats struct {
+	TotalArchives        int
+	ReadyArchives        int
+	AV1Archives          int
+	RecordingArchives    int
+	ImportingArchives    int
+	RecordedArchives     int
+	TranscodingArchives  int
+	FailedArchives       int
+	H264RetainedArchives int
+	LinksWarningArchives int
+	ChatArchivedCount    int
+	SpritesReadyCount    int
+	TotalDurationMS      int64
+	TotalSourceBytes     int64
+	TotalArchivedBytes   int64
+	TotalLinks           int
+	YouTubeLinks         int
+	CustomSegments       int
+	AutoLinks            int
+	ManualLinks          int
+	TotalLinksWatchedMS  int64
+	TotalClips           int
+	ReadyClips           int
+	QueuedClips          int
+	RunningClips         int
+	FailedClips          int
+	ClipsCopyCount       int
+	ClipsH264Count       int
+	ReadyClipsBytes      int64
+	ReadyClipsDurationMS int64
+	JobsRunning          int
+	JobsPending          int
+	JobsBlocked          int
+	JobsFailed           int
+	JobsCompleted        int
+	JobsCancelled        int
+	TotalUsers           int
+	EmoteAssetsTotal     int
+}
 
 const (
 	defaultSnapshotInterval = 15 * time.Second
@@ -206,6 +247,10 @@ func normalizePattern(pattern string) string {
 	}
 
 	switch pat {
+	case "/":
+		// Bare "/" in Go ServeMux is a catch-all subtree match (including 404 probes),
+		// not the exact home page ("/{$}"); fall back to path normalization.
+		return ""
 	case "/{$}":
 		return "/"
 	case "/static/{path...}":
@@ -223,6 +268,13 @@ func normalizePattern(pattern string) string {
 		}
 	}
 	return pat
+}
+
+func normalizeRequestRoute(pattern, path string) string {
+	if route := normalizePattern(pattern); route != "" {
+		return route
+	}
+	return NormalizeRoute(path)
 }
 
 type responseWriter struct {
@@ -275,10 +327,7 @@ func Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(rw, r)
 
-		route := normalizePattern(r.Pattern)
-		if route == "" {
-			route = NormalizeRoute(r.URL.Path)
-		}
+		route := normalizeRequestRoute(r.Pattern, r.URL.Path)
 		HTTPRequestsTotal.WithLabelValues(r.Method, route, strconv.Itoa(rw.status)).Inc()
 		if rw.bytes > 0 {
 			HTTPResponseBytesTotal.WithLabelValues(route).Add(float64(rw.bytes))
@@ -290,13 +339,14 @@ func Middleware(next http.Handler) http.Handler {
 }
 
 // UpdateSnapshot sets the point-in-time archive, queue, tmpfs, and live stream gauges.
-func UpdateSnapshot(stats *db.PublicStats, freeGiB float64, freeOK bool, liveRecording bool, liveViewers int, liveDurMS int64) {
+func UpdateSnapshot(stats *SnapshotStats, freeGiB float64, freeOK bool, liveRecording bool, liveViewers int, liveDurMS int64) {
 	if stats != nil {
 		ArchivesTotal.WithLabelValues("total").Set(float64(stats.TotalArchives))
 		ArchivesTotal.WithLabelValues("ready").Set(float64(stats.ReadyArchives))
 		ArchivesTotal.WithLabelValues("av1").Set(float64(stats.AV1Archives))
 
 		ArchivesByStatus.WithLabelValues("recording").Set(float64(stats.RecordingArchives))
+		ArchivesByStatus.WithLabelValues("importing").Set(float64(stats.ImportingArchives))
 		ArchivesByStatus.WithLabelValues("recorded").Set(float64(stats.RecordedArchives))
 		ArchivesByStatus.WithLabelValues("transcoding").Set(float64(stats.TranscodingArchives))
 		ArchivesByStatus.WithLabelValues("ready").Set(float64(stats.ReadyArchives))
@@ -369,7 +419,7 @@ type LiveStateFunc func() (recording bool, viewers int, durationMS int64)
 // and continues refreshing on interval (defaulting to 15s) until ctx is cancelled.
 func StartSnapshotCollector(
 	ctx context.Context,
-	fetchStatsFn func(context.Context) (*db.PublicStats, error),
+	fetchStatsFn func(context.Context) (*SnapshotStats, error),
 	freeGiBFn func() (float64, error),
 	liveStateFn LiveStateFunc,
 	interval time.Duration,
@@ -383,7 +433,7 @@ func StartSnapshotCollector(
 	}
 
 	collect := func() {
-		var stats *db.PublicStats
+		var stats *SnapshotStats
 		if fetchStatsFn != nil {
 			qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			var err error
@@ -448,6 +498,8 @@ func NewMetricsServer(addr string) *http.Server {
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 }

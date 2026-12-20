@@ -19,8 +19,8 @@ func TestPGRepoQueryBuildersDollarPlaceholders(t *testing.T) {
 	if strings.Contains(claimSQL, "?") {
 		t.Fatalf("unexpected '?' in claimSQL:\n%s", claimSQL)
 	}
-	if len(claimArgs) != 5 {
-		t.Fatalf("claimArgs len = %d, want 5 (%v)", len(claimArgs), claimArgs)
+	if len(claimArgs) != 6 {
+		t.Fatalf("claimArgs len = %d, want 6 (%v)", len(claimArgs), claimArgs)
 	}
 	for _, needle := range []string{
 		"WITH next_job AS (SELECT j.id AS next_id FROM jobs j",

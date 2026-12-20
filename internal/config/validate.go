@@ -119,7 +119,11 @@ func (c ServerConfig) validateServe(isProd bool) []string {
 	var errs []string
 	requireNonEmpty(&errs, isProd, "HTTP_ADDR", c.HTTPAddr)
 	requireNonEmpty(&errs, isProd, "PUBLIC_BASE_URL", c.PublicBaseURL)
+	validateHTTPURL(&errs, "PUBLIC_BASE_URL", c.PublicBaseURL)
 	requireNonEmpty(&errs, isProd, "SESSION_SECRET", c.SessionSecret)
+	if isProd && strings.TrimSpace(c.SessionSecret) != "" && len(strings.TrimSpace(c.SessionSecret)) < 32 {
+		errs = append(errs, "SESSION_SECRET must be at least 32 characters in production")
+	}
 	validateHTTPURL(&errs, "GRAFANA_DASHBOARD_URL", c.GrafanaDashboardURL)
 	return errs
 }
@@ -246,6 +250,7 @@ func (c ChatConfig) validateBase() []string {
 	if c.ChatChunkDurationMS < 1000 {
 		errs = append(errs, fmt.Sprintf("CHAT_CHUNK_DURATION_MS must be >= 1000, got %d", c.ChatChunkDurationMS))
 	}
+	validateHTTPURL(&errs, "JUSTLOG_BASE_URL", c.JustLogBaseURL)
 	return errs
 }
 
@@ -287,14 +292,10 @@ func (c TranscodeConfig) validateSVTAV1() []string {
 }
 
 func (c TranscodeConfig) validateFull() []string {
-	errs := c.validateSVTAV1()
+	var errs []string
 	enc := strings.ToLower(strings.TrimSpace(c.TranscodeEncoder))
 	switch enc {
-	case "nvenc", "svtav1":
-	default:
-		errs = append(errs, fmt.Sprintf("TRANSCODE_ENCODER must be 'nvenc' or 'svtav1', got %q", c.TranscodeEncoder))
-	}
-	if enc == "nvenc" {
+	case "nvenc":
 		if len(c.NVENCSlots) == 0 {
 			errs = append(errs, "NVENC_SLOTS must contain at least one GPU index when TRANSCODE_ENCODER=nvenc")
 		}
@@ -302,6 +303,21 @@ func (c TranscodeConfig) validateFull() []string {
 			if g < 0 {
 				errs = append(errs, fmt.Sprintf("NVENC_SLOTS contains negative GPU index %d", g))
 			}
+		}
+		switch strings.ToLower(strings.TrimSpace(c.NVENCPreset)) {
+		case "p1", "p2", "p3", "p4", "p5", "p6", "p7":
+		default:
+			errs = append(errs, fmt.Sprintf("NVENC_PRESET must be one of p1..p7, got %q", c.NVENCPreset))
+		}
+		switch strings.ToLower(strings.TrimSpace(c.NVENCTune)) {
+		case "hq", "ll", "ull", "lossless":
+		default:
+			errs = append(errs, fmt.Sprintf("NVENC_TUNE must be one of hq|ll|ull|lossless, got %q", c.NVENCTune))
+		}
+		switch strings.ToLower(strings.TrimSpace(c.NVENCMultipass)) {
+		case "disabled", "qres", "fullres":
+		default:
+			errs = append(errs, fmt.Sprintf("NVENC_MULTIPASS must be one of disabled|qres|fullres, got %q", c.NVENCMultipass))
 		}
 		for _, item := range []struct {
 			name string
@@ -315,6 +331,10 @@ func (c TranscodeConfig) validateFull() []string {
 				errs = append(errs, fmt.Sprintf("%s must be in 1..63, got %d", item.name, item.val))
 			}
 		}
+	case "svtav1":
+		errs = append(errs, c.validateSVTAV1()...)
+	default:
+		errs = append(errs, fmt.Sprintf("TRANSCODE_ENCODER must be 'nvenc' or 'svtav1', got %q", c.TranscodeEncoder))
 	}
 	if c.TranscodeWorkers < 1 {
 		errs = append(errs, fmt.Sprintf("TRANSCODE_WORKERS must be >= 1, got %d", c.TranscodeWorkers))

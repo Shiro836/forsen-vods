@@ -11,20 +11,22 @@ import (
 const DefaultBufferSize = 64
 
 type subscriber struct {
-	id uint64
-	ch chan Event
+	id     uint64
+	mu     sync.Mutex
+	ch     chan Event
+	closed bool
+	stop   func() bool
 }
 
 // Bus is an in-process, concurrency-safe publish/subscribe event bus.
 // Publish never blocks slow subscribers; when a subscriber's buffer is full,
 // the oldest buffered event is evicted to make room for the newest event.
 type Bus struct {
-	mu       sync.RWMutex
-	bufSize  int
-	nextID   uint64
-	closed   bool
-	closedCh chan struct{}
-	subs     map[string]map[uint64]*subscriber
+	mu      sync.RWMutex
+	bufSize int
+	nextID  uint64
+	closed  bool
+	subs    map[string]map[uint64]*subscriber
 }
 
 // NewBus creates a new Bus with DefaultBufferSize per subscriber.
@@ -39,9 +41,8 @@ func NewBusWithBuffer(bufSize int) *Bus {
 		bufSize = DefaultBufferSize
 	}
 	return &Bus{
-		bufSize:  bufSize,
-		closedCh: make(chan struct{}),
-		subs:     make(map[string]map[uint64]*subscriber),
+		bufSize: bufSize,
+		subs:    make(map[string]map[uint64]*subscriber),
 	}
 }
 
@@ -67,10 +68,15 @@ func (b *Bus) Publish(topic string, evt Event) {
 	}
 
 	for _, sub := range topicSubs {
+		sub.mu.Lock()
+		if sub.closed {
+			sub.mu.Unlock()
+			continue
+		}
 		select {
 		case sub.ch <- evt:
 		default:
-			// Evict the oldest buffered event so Publish never blocks a worker.
+			// Atomically evict the oldest buffered event so Publish never blocks a worker.
 			select {
 			case <-sub.ch:
 				metrics.EventBusDroppedTotal.WithLabelValues(topic).Inc()
@@ -82,6 +88,7 @@ func (b *Bus) Publish(topic string, evt Event) {
 				metrics.EventBusDroppedTotal.WithLabelValues(topic).Inc()
 			}
 		}
+		sub.mu.Unlock()
 	}
 }
 
@@ -117,16 +124,10 @@ func (b *Bus) Subscribe(ctx context.Context, topic string) <-chan Event {
 		b.subs[topic] = make(map[uint64]*subscriber)
 	}
 	b.subs[topic][id] = sub
-	closedCh := b.closedCh
+	sub.stop = context.AfterFunc(ctx, func() {
+		b.unsubscribe(topic, id)
+	})
 	b.mu.Unlock()
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			b.unsubscribe(topic, id)
-		case <-closedCh:
-		}
-	}()
 
 	return sub.ch
 }
@@ -149,7 +150,12 @@ func (b *Bus) unsubscribe(topic string, id uint64) {
 	if len(topicSubs) == 0 {
 		delete(b.subs, topic)
 	}
-	close(sub.ch)
+	sub.mu.Lock()
+	if !sub.closed {
+		sub.closed = true
+		close(sub.ch)
+	}
+	sub.mu.Unlock()
 }
 
 // SubscriberCount returns the number of active subscribers on topic.
@@ -176,11 +182,18 @@ func (b *Bus) Close() {
 		return
 	}
 	b.closed = true
-	close(b.closedCh)
 
 	for topic, topicSubs := range b.subs {
 		for id, sub := range topicSubs {
-			close(sub.ch)
+			if sub.stop != nil {
+				sub.stop()
+			}
+			sub.mu.Lock()
+			if !sub.closed {
+				sub.closed = true
+				close(sub.ch)
+			}
+			sub.mu.Unlock()
 			delete(topicSubs, id)
 		}
 		delete(b.subs, topic)

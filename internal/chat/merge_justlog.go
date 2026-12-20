@@ -1,10 +1,7 @@
 package chat
 
 import (
-	"bufio"
 	"context"
-	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -54,52 +51,15 @@ func fetchJustLogDayForWindows(
 	windows []epochWindow,
 	seenTwitchEmotes map[string]string,
 ) ([]Message, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dayURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "forsen-vods/1.0")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), justLogMaxLineBytes)
-
 	var msgs []Message
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		ircMsg := ParseIRCLine(line)
-		if ircMsg == nil {
-			continue
-		}
-		if ircMsg.Command != "PRIVMSG" && ircMsg.Command != "USERNOTICE" {
-			continue
-		}
+	err := scanJustLogDay(ctx, httpClient, dayURL, func(ircMsg *IRCMessage) {
 		tsRaw := strings.TrimSpace(ircMsg.Tags["tmi-sent-ts"])
 		if tsRaw == "" {
-			continue
+			return
 		}
 		tsMS, parseErr := strconv.ParseInt(tsRaw, 10, 64)
 		if parseErr != nil {
-			continue
+			return
 		}
 
 		matched := false
@@ -110,7 +70,7 @@ func fetchJustLogDayForWindows(
 			}
 		}
 		if !matched {
-			continue
+			return
 		}
 
 		offsetMS := tsMS - newStartEpochMS
@@ -119,7 +79,7 @@ func fetchJustLogDayForWindows(
 		}
 		msg, ok := IRCMessageToChatMessage(ircMsg, offsetMS)
 		if !ok {
-			continue
+			return
 		}
 		for _, te := range msg.TwitchEmotes {
 			if _, exists := seenTwitchEmotes[te.ID]; !exists {
@@ -129,11 +89,8 @@ func fetchJustLogDayForWindows(
 			}
 		}
 		msgs = append(msgs, msg)
-	}
-	if err := scanner.Err(); err != nil {
-		return msgs, fmt.Errorf("scan lines: %w", err)
-	}
-	return msgs, nil
+	})
+	return msgs, err
 }
 
 // mergeAndDeduplicateMessages combines shifted live messages with JustLog gap messages,

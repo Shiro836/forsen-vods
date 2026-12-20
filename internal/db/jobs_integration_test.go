@@ -137,13 +137,13 @@ func TestPostgres_JobsPGRepoDAGLifecycleAndWakeup(t *testing.T) {
 		t.Fatalf("Fail D: %v", err)
 	}
 	// RetryJob resets failed D back to pending (all deps A,B,C completed).
-	retriedD, err := repo.RetryJob(ctx, jobD.ID)
-	if err != nil || retriedD.Status != jobs.StatusPending || retriedD.Attempts != 0 {
-		t.Fatalf("RetryJob D = (%+v, %v)", retriedD, err)
+	retriedD, revivedD, err := repo.RetryJob(ctx, jobD.ID)
+	if err != nil || retriedD.Status != jobs.StatusPending || retriedD.Attempts != 0 || len(revivedD) != 0 {
+		t.Fatalf("RetryJob D = (%+v, %d revived, %v)", retriedD, len(revivedD), err)
 	}
 	// CancelBatch cancels remaining pending D.
-	if cancelledN, err := repo.CancelBatch(ctx, batch.ID); err != nil || cancelledN != 1 {
-		t.Fatalf("CancelBatch = (%d, %v), want 1", cancelledN, err)
+	if cancelledJobs, err := repo.CancelBatch(ctx, batch.ID); err != nil || len(cancelledJobs) != 1 {
+		t.Fatalf("CancelBatch = (%d, %v), want 1", len(cancelledJobs), err)
 	}
 
 	// 2. Cascading Fail & RetryBatch & Cascading CancelJob on chain X -> Y -> Z.
@@ -180,8 +180,8 @@ func TestPostgres_JobsPGRepoDAGLifecycleAndWakeup(t *testing.T) {
 	}
 	// CancelJob on X cascades cancellation to Y and Z.
 	cancelled, cascCancel, err := repo.CancelJob(ctx, chain[0].ID)
-	if err != nil || !cancelled || len(cascCancel) != 2 {
-		t.Fatalf("CancelJob X = (cancelled=%v, casc=%d, err=%v)", cancelled, len(cascCancel), err)
+	if err != nil || cancelled == nil || len(cascCancel) != 2 {
+		t.Fatalf("CancelJob X = (cancelled=%v, casc=%d, err=%v)", cancelled != nil, len(cascCancel), err)
 	}
 
 	// 3. ResetOrphanedJobs scoped by worker prefix & ReapStale (retry vs exhausted cascade).
@@ -204,8 +204,8 @@ func TestPostgres_JobsPGRepoDAGLifecycleAndWakeup(t *testing.T) {
 	if _, err := store.Exec(ctx, db.Psql.Update("jobs").Set("lease_expires_at", sq.Expr("NOW() - interval '10 seconds'")).Where(sq.Eq{"id": orphan.ID})); err != nil {
 		t.Fatalf("expire lease: %v", err)
 	}
-	if reaped, err := repo.ReapStale(ctx); err != nil || reaped < 1 {
-		t.Fatalf("ReapStale = (%d, %v), want >= 1", reaped, err)
+	if reaped, err := repo.ReapStale(ctx); err != nil || reaped.TotalReaped() < 1 {
+		t.Fatalf("ReapStale = (%+v, %v), want >= 1", reaped, err)
 	}
 	if afterReap, err := repo.GetJob(ctx, orphan.ID); err != nil || afterReap.Status != jobs.StatusPending {
 		t.Fatalf("after ReapStale = (%+v, %v), want pending", afterReap, err)
@@ -312,8 +312,8 @@ func TestPostgres_JobsOrderingRetryReviveAndCancelHook(t *testing.T) {
 	}
 
 	// Retrying ONLY download_vod must revive all 4 cascaded descendants back to blocked.
-	if _, err := repo.RetryJob(ctx, created[0].ID); err != nil {
-		t.Fatalf("RetryJob download_vod: %v", err)
+	if _, revived, err := repo.RetryJob(ctx, created[0].ID); err != nil || len(revived) != 4 {
+		t.Fatalf("RetryJob download_vod = (%d revived, %v), want 4", len(revived), err)
 	}
 	afterRetry, err := repo.ListJobsByBatch(ctx, batch.ID)
 	if err != nil {

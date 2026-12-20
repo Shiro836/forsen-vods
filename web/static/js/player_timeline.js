@@ -404,7 +404,7 @@ export function createTimelineController({
         updateHoverFill(evt.clientX, span > 0 ? (rel / span) * 100 : 0);
         updateTooltip(evt.clientX, sec);
         dispatchAction({ type: 'REQUEST_SEEK', seconds: sec });
-      } else {
+      } else if (evt.pointerType !== 'touch') {
         updateHoverFill(evt.clientX);
         updateTooltip(evt.clientX);
       }

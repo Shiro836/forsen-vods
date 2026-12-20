@@ -16,7 +16,6 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -30,7 +29,7 @@ const (
 )
 
 type singleFileIngestResult struct {
-	Entries         []storage.SegmentEntry
+	Entries         []mediautil.SegmentEntry
 	TotalDurationMS int64
 	TotalBytes      int64
 	Width           int
@@ -169,7 +168,7 @@ func (m *Manager) ingestSingleFileToMinIO(
 		return nil, err
 	}
 
-	entries := make([]storage.SegmentEntry, len(parsed.Segments))
+	entries := make([]mediautil.SegmentEntry, len(parsed.Segments))
 	var cursorMS int64
 	var totalBytes int64
 	for i, seg := range parsed.Segments {
@@ -179,7 +178,7 @@ func (m *Manager) ingestSingleFileToMinIO(
 			pdtStr = startedAt.UTC().Add(time.Duration(cursorMS) * time.Millisecond).Format(time.RFC3339Nano)
 		}
 		muted := overlapsMutedRange(cursorMS, cursorMS+durMS, resolved.MutedSegments)
-		entries[i] = storage.SegmentEntry{
+		entries[i] = mediautil.SegmentEntry{
 			Seq:           i,
 			Key:           h264SegmentKey(archiveID, i),
 			StartMS:       cursorMS,
@@ -204,22 +203,13 @@ func (m *Manager) ingestSingleFileToMinIO(
 }
 
 func (m *Manager) ensureIngestScratchDir(archiveID uuid.UUID) (string, error) {
-	rel := filepath.Join("ingest", archiveID.String())
-	if m.quota != nil {
-		if err := m.quota.RequireFree(0); err != nil {
-			return "", fmt.Errorf("ingest: scratch quota check: %w", err)
-		}
-		return m.quota.EnsureDir(rel)
+	if m.quota == nil {
+		return "", fmt.Errorf("ingest: QuotaGuard is required for scratch staging")
 	}
-	base := strings.TrimSpace(m.cfg.TmpDir)
-	if base == "" {
-		base = os.TempDir()
+	if err := m.quota.RequireFree(0); err != nil {
+		return "", fmt.Errorf("ingest: scratch quota check: %w", err)
 	}
-	dir := filepath.Join(base, rel)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", fmt.Errorf("ingest: mkdir scratch %q: %w", dir, err)
-	}
-	return dir, nil
+	return m.quota.EnsureDir(filepath.Join("ingest", archiveID.String()))
 }
 
 func (m *Manager) uploadLocalSegmentsToMinIO(

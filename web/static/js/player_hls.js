@@ -27,9 +27,19 @@ export function createHlsController({
   let hls = null;
   let currentUrl = cfg.hlsUrl || '';
   let mediaRecoveryCooldown = 0;
+  let networkRetryCount = 0;
+  let networkRetryTimer = 0;
+  const MAX_NETWORK_RETRIES = 5;
   let engineName = 'HLS';
   let lastFragSn = null;
   let lastFragLoadMs = null;
+
+  function clearNetworkRetryTimer() {
+    if (networkRetryTimer) {
+      window.clearTimeout(networkRetryTimer);
+      networkRetryTimer = 0;
+    }
+  }
 
   function handleNativeVideoError() {
     const err = video.error;
@@ -92,10 +102,14 @@ export function createHlsController({
       hls.attachMedia(video);
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        networkRetryCount = 0;
+        clearNetworkRetryTimer();
         dispatchAction(readyAction());
       });
 
       hls.on(window.Hls.Events.FRAG_LOADED, (_evt, data) => {
+        networkRetryCount = 0;
+        clearNetworkRetryTimer();
         const frag = data?.frag;
         const stats = data?.frag?.stats || data?.stats;
         if (frag && Number.isFinite(frag.sn)) {
@@ -121,8 +135,29 @@ export function createHlsController({
           return;
         }
         if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-          dispatchAction({ type: 'VIDEO_ERROR', message: 'Network stall, retrying stream\u2026', fatal: false });
-          hls.startLoad();
+          if (networkRetryCount >= MAX_NETWORK_RETRIES) {
+            dispatchAction({
+              type: 'VIDEO_ERROR',
+              message: 'Playback error: stream network connection lost.',
+              fatal: true,
+            });
+            return;
+          }
+          networkRetryCount += 1;
+          const backoffMs = Math.min(16000, 1000 * 2 ** (networkRetryCount - 1));
+          dispatchAction({
+            type: 'VIDEO_ERROR',
+            message: `Network stall, retrying (${networkRetryCount}/${MAX_NETWORK_RETRIES})\u2026`,
+            fatal: false,
+          });
+          clearNetworkRetryTimer();
+          const activeHls = hls;
+          networkRetryTimer = window.setTimeout(() => {
+            networkRetryTimer = 0;
+            if (hls && hls === activeHls) {
+              hls.startLoad();
+            }
+          }, backoffMs);
         } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
           const now = Date.now();
           if (now - mediaRecoveryCooldown > 5000) {
@@ -204,6 +239,8 @@ export function createHlsController({
   }
 
   function destroy() {
+    clearNetworkRetryTimer();
+    networkRetryCount = 0;
     if (hls) {
       try {
         hls.destroy();

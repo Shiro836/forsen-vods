@@ -12,7 +12,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -75,7 +75,7 @@ type stitchedSegmentPlan struct {
 }
 
 type timelineEntry struct {
-	entry     storage.SegmentEntry
+	entry     mediautil.SegmentEntry
 	isVOD     bool
 	isTrimmed bool
 }
@@ -84,7 +84,7 @@ type timelineEntry struct {
 // [vodStart, vodStart + vodDurationMS] and returns all prefix, middle, and tail gaps >= minGap.
 // Every live segment must carry a valid RFC3339Nano PDT timestamp; missing/invalid PDT returns
 // a wrapped ErrMissingPDT or ErrInvalidPDT error.
-func DetectGaps(vodStart time.Time, vodDurationMS int64, liveSegs []storage.SegmentEntry, minGap time.Duration) ([]Gap, error) {
+func DetectGaps(vodStart time.Time, vodDurationMS int64, liveSegs []mediautil.SegmentEntry, minGap time.Duration) ([]Gap, error) {
 	if len(liveSegs) == 0 {
 		return nil, fmt.Errorf("%w: cannot detect gaps with zero live segments", ErrEmptyH264Index)
 	}
@@ -194,7 +194,7 @@ func planStitchSegments(
 	vodStartUTC time.Time,
 	vodSegs []twitch.Segment,
 	helixMuted []twitch.MutedRange,
-	liveSegs []storage.SegmentEntry,
+	liveSegs []mediautil.SegmentEntry,
 	gaps []Gap,
 ) []stitchedSegmentPlan {
 	mergedVODMuted := mergeMutedSegments(helixMuted, vodSegs)
@@ -270,8 +270,8 @@ func planStitchSegments(
 // spliced live+VOD timeline. It sets Discontinuity=true on every live<->VOD seam AND
 // on every boundary touching a trimmed stitch segment (whose -mpegts_copyts 0 resets
 // PTS/PCR to ~0s relative to adjacent untrimmed VOD segments).
-func rebuildStitchedTimeline(combined []timelineEntry) (rebuilt []storage.SegmentEntry, totalDurMS int64, totalBytes int64) {
-	rebuilt = make([]storage.SegmentEntry, len(combined))
+func rebuildStitchedTimeline(combined []timelineEntry) (rebuilt []mediautil.SegmentEntry, totalDurMS int64, totalBytes int64) {
+	rebuilt = make([]mediautil.SegmentEntry, len(combined))
 	for i := range combined {
 		e := combined[i].entry
 		if i > 0 {
@@ -297,7 +297,7 @@ func rebuildStitchedTimeline(combined []timelineEntry) (rebuilt []storage.Segmen
 // Every prefix or middle gap inserted before a live segment produces an OffsetShift at that
 // live segment's pre-stitch offset equal to the exact stitched segment duration inserted before
 // it; tail gaps appended after the final live segment produce no shift.
-func computeChatOffsetShifts(combined []timelineEntry, rebuilt []storage.SegmentEntry) []chat.OffsetShift {
+func computeChatOffsetShifts(combined []timelineEntry, rebuilt []mediautil.SegmentEntry) []chat.OffsetShift {
 	var (
 		shifts          []chat.OffsetShift
 		preLiveCursorMS int64
@@ -341,7 +341,7 @@ func h264StitchSegmentKey(archiveID uuid.UUID, seq int) string {
 	return fmt.Sprintf("archives/%s/h264/stitch_%06d.ts", archiveID.String(), seq)
 }
 
-func nextAvailableStitchSeq(segments []storage.SegmentEntry) int {
+func nextAvailableStitchSeq(segments []mediautil.SegmentEntry) int {
 	maxSeq := -1
 	for _, seg := range segments {
 		base := path.Base(seg.Key)
@@ -356,7 +356,7 @@ func nextAvailableStitchSeq(segments []storage.SegmentEntry) int {
 	return maxSeq + 1
 }
 
-func collectMutedSegmentsFromIndex(segments []storage.SegmentEntry) []db.MutedSegment {
+func collectMutedSegmentsFromIndex(segments []mediautil.SegmentEntry) []db.MutedSegment {
 	var out []db.MutedSegment
 	for _, seg := range segments {
 		if !seg.Muted || seg.DurationMS <= 0 {

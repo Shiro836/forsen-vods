@@ -98,7 +98,9 @@ func (r *LiveRecorder) runIRCSession(ctx context.Context) error {
 	)
 
 	for {
-		_, data, err := conn.Read(ctx)
+		readCtx, cancelRead := context.WithTimeout(ctx, ircReadTimeout)
+		_, data, err := conn.Read(readCtx)
+		cancelRead()
 		if err != nil {
 			return fmt.Errorf("read irc frame: %w", err)
 		}

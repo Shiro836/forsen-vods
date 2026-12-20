@@ -132,14 +132,17 @@ func ExtractSingleKeyframeStrip(ctx context.Context, ffmpegBin string, tsBytes [
 		"pipe:1",
 	}
 
-	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	cmdCtx, cancelCmd := context.WithCancel(ctx)
+	defer cancelCmd()
+
+	cmd := exec.CommandContext(cmdCtx, ffmpegBin, args...)
 	cmd.Stdin = bytes.NewReader(tsBytes)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("links: keyframe strip stdout pipe: %w", err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{maxBytes: 64 << 10}
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("links: start ffmpeg keyframe strip: %w", err)
@@ -147,6 +150,13 @@ func ExtractSingleKeyframeStrip(ctx context.Context, ffmpegBin string, tsBytes [
 
 	buf := make([]byte, layout.FrameBytes())
 	_, readErr := io.ReadFull(stdout, buf)
+	if readErr != nil {
+		_ = stdout.Close()
+		cancelCmd()
+	} else {
+		// Close stdout so FFmpeg exits cleanly even if extra bytes remain.
+		_ = stdout.Close()
+	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return nil, fmt.Errorf("links: read keyframe strip: %w (ffmpeg stderr: %s)", readErr, strings.TrimSpace(stderr.String()))

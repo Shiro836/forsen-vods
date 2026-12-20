@@ -24,9 +24,9 @@ const (
 	maxErrorMessageLen = 2000
 )
 
-// workerStore defines the narrow DB persistence methods required by Worker,
+// WorkerStore defines the narrow DB persistence methods required by Worker,
 // satisfied by *db.Store and cleanly mockable in unit tests.
-type workerStore interface {
+type WorkerStore interface {
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 	ListChapters(ctx context.Context, archiveID uuid.UUID) ([]db.ArchiveChapter, error)
 	UpdateArchiveThumbs(ctx context.Context, id uuid.UUID, thumbsVTTKey string) error
@@ -36,11 +36,13 @@ type workerStore interface {
 	PromoteAV1(ctx context.Context, params db.PromoteAV1Params) error
 }
 
+type workerStore = WorkerStore
+
 // Worker executes post-stream WebP sprite generation and chapter-adaptive AV1 transcoding
 // invoked by the unified DAG job pool and the `forsen-vods transcode` CLI command.
 type Worker struct {
 	cfg           config.Config
-	store         workerStore
+	store         WorkerStore
 	storage       *storage.Client
 	quota         *storage.QuotaGuard
 	logger        *slog.Logger
@@ -52,7 +54,7 @@ type Worker struct {
 // NewWorker constructs a transcode Worker with all required dependencies.
 func NewWorker(
 	cfg config.Config,
-	store *db.Store,
+	store WorkerStore,
 	storageClient *storage.Client,
 	quota *storage.QuotaGuard,
 	logger *slog.Logger,
@@ -60,13 +62,9 @@ func NewWorker(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var ws workerStore
-	if store != nil {
-		ws = store
-	}
 	return &Worker{
 		cfg:           cfg,
-		store:         ws,
+		store:         store,
 		storage:       storageClient,
 		quota:         quota,
 		logger:        logger.With("component", "transcode"),
@@ -77,6 +75,53 @@ func NewWorker(
 // SetEventBus configures the optional in-process event bus for archive update notifications.
 func (w *Worker) SetEventBus(bus *events.Bus) {
 	w.eventBus.Store(bus)
+}
+
+// JobRunner is the narrow interface satisfied by *Worker for DAG job registration.
+type JobRunner interface {
+	RunSpritesJob(ctx context.Context, archiveID uuid.UUID) error
+	RunTranscodeAV1Job(ctx context.Context, archiveID uuid.UUID) error
+}
+
+// RegisterJobHandlers registers generate_sprites and transcode_av1 handlers on pool.
+func (w *Worker) RegisterJobHandlers(pool *jobs.Pool) {
+	RegisterJobHandlers(pool, w)
+}
+
+// RegisterJobHandlers registers generate_sprites and transcode_av1 handlers on pool.
+func RegisterJobHandlers(pool *jobs.Pool, runner JobRunner) {
+	if pool == nil {
+		return
+	}
+	type archivePayload struct {
+		ArchiveID uuid.UUID `json:"archive_id"`
+	}
+	pool.Handle(jobs.TypeGenerateSprites, func(ctx context.Context, job *jobs.Job) error {
+		var payload archivePayload
+		if err := job.DecodePayload(&payload); err != nil {
+			return jobs.NewPermanentError(err)
+		}
+		if payload.ArchiveID == uuid.Nil {
+			return jobs.NewPermanentError(errors.New("transcode: generate_sprites payload missing archive_id"))
+		}
+		if runner == nil {
+			return jobs.NewPermanentError(errors.New("transcode: transcode worker is not configured"))
+		}
+		return runner.RunSpritesJob(ctx, payload.ArchiveID)
+	})
+	pool.Handle(jobs.TypeTranscodeAV1, func(ctx context.Context, job *jobs.Job) error {
+		var payload archivePayload
+		if err := job.DecodePayload(&payload); err != nil {
+			return jobs.NewPermanentError(err)
+		}
+		if payload.ArchiveID == uuid.Nil {
+			return jobs.NewPermanentError(errors.New("transcode: transcode_av1 payload missing archive_id"))
+		}
+		if runner == nil {
+			return jobs.NewPermanentError(errors.New("transcode: transcode worker is not configured"))
+		}
+		return runner.RunTranscodeAV1Job(ctx, payload.ArchiveID)
+	})
 }
 
 func (w *Worker) publishArchiveUpdated(archiveID uuid.UUID, data map[string]any) {

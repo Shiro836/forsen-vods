@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -88,9 +89,13 @@ func (s *Server) isMutableMediaKey(ctx context.Context, key string) (mutable boo
 		if live.State != "idle" && live.ArchiveID != "" {
 			return live.ArchiveID == archiveID
 		}
-		// During the brief startup window before live recovery attaches live_hls,
-		// consult Postgres so an active 'recording' archive never gets cached.
-		if s.db != nil {
+		// Only consult Postgres during the brief startup window before live recovery
+		// attaches live_hls; never query Postgres on steady-state offline media requests.
+		startupWin := s.startupDBCheckWin
+		if startupWin <= 0 {
+			startupWin = 30 * time.Second
+		}
+		if s.db != nil && !s.startedAt.IsZero() && time.Since(s.startedAt) < startupWin {
 			if id, err := uuid.Parse(archiveID); err == nil {
 				if arch, err := s.db.GetArchiveByID(ctx, id); err == nil && arch != nil {
 					return arch.Status == db.StatusRecording

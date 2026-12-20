@@ -1,0 +1,27 @@
+{{define "nav_sidebar_links"}}
+{{- $nav := navItems .User -}}
+{{- range $nav.Primary}}
+<div class="side-tab-item">
+  <a class="side-tab{{if eq $.ActiveNav .Key}} tab-active{{end}}" href="{{.Href}}" hx-get="{{.Href}}"{{if eq $.ActiveNav .Key}} aria-current="page"{{end}}>{{.Label}}</a>
+</div>
+{{- end}}
+{{- if $nav.Staff}}
+<div class="side-tabs-section">
+  {{- range $nav.Staff}}
+  <div class="side-tab-item">
+    <a class="side-tab{{if eq $.ActiveNav .Key}} tab-active{{end}}" href="{{.Href}}" hx-get="{{.Href}}"{{if eq $.ActiveNav .Key}} aria-current="page"{{end}}>{{.Label}}</a>
+  </div>
+  {{- end}}
+</div>
+{{- end}}
+{{end}}
+
+{{define "nav_header_links"}}
+{{- $nav := navItems .User -}}
+{{- range $nav.Primary}}
+<a class="btn-1 header-nav-link" href="{{.Href}}">{{.ShortLabel}}</a>
+{{- end}}
+{{- range $nav.Staff}}
+<a class="btn-1 header-nav-link" href="{{.Href}}">{{.ShortLabel}}</a>
+{{- end}}
+{{end}}

@@ -26,7 +26,7 @@ type unavailableFallbackCapture struct {
 type unavailableFallbackFunc func(ctx context.Context, offsetMS int64, tabTitleHint string) (unavailableFallbackCapture, error)
 
 type storageFileDownloader struct {
-	c *storage.Client
+	c ExtractorObjectStore
 }
 
 func (d storageFileDownloader) GetFile(ctx context.Context, key, dstPath string) error {
@@ -40,7 +40,7 @@ func (d storageFileDownloader) GetFile(ctx context.Context, key, dstPath string)
 func (e *Extractor) captureFrameFromIndex(
 	ctx context.Context,
 	archiveID uuid.UUID,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	offsetMS int64,
 	tabTitleHint string,
 	extractMetadata bool,
@@ -82,7 +82,7 @@ func (e *Extractor) captureFrameFromIndex(
 	defer func() { _ = os.RemoveAll(workDir) }()
 
 	seg := segIdx.Segments[firstIdx]
-	playlistPath, err := e.prepareLocalPlaylist(ctx, workDir, segIdx, []storage.SegmentEntry{seg})
+	playlistPath, err := e.prepareLocalPlaylist(ctx, workDir, segIdx, []mediautil.SegmentEntry{seg})
 	if err != nil {
 		return unavailableFallbackCapture{}, fmt.Errorf("links: prepare single-segment playlist: %w", err)
 	}
@@ -217,7 +217,7 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 	return visionYouTubeID, "", "", false
 }
 
-func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (*storage.SegmentIndex, error) {
+func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (*mediautil.SegmentIndex, error) {
 	candidates := make([]string, 0, 3)
 	if strings.TrimSpace(archive.SegmentIndexKey) != "" {
 		candidates = append(candidates, archive.SegmentIndexKey)
@@ -261,8 +261,8 @@ func (e *Extractor) loadSegmentIndex(ctx context.Context, archive *db.Archive) (
 func (e *Extractor) prepareLocalPlaylist(
 	ctx context.Context,
 	dir string,
-	segIdx *storage.SegmentIndex,
-	segs []storage.SegmentEntry,
+	segIdx *mediautil.SegmentIndex,
+	segs []mediautil.SegmentEntry,
 ) (string, error) {
 	isFMP4 := strings.EqualFold(segIdx.Container, "fmp4")
 	ext := ".ts"

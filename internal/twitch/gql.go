@@ -20,9 +20,8 @@ const (
 	DefaultGQLClientID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 	DefaultGQLEndpoint = "https://gql.twitch.tv/gql"
 
-	// Persisted query hashes for Twitch GQL VOD metadata & chat replay.
+	// Persisted query hash for Twitch GQL VOD chapters.
 	VODChaptersQueryHash = "71835d5ef425e154bf282453a926d99b328cdc5e32f36d3a209d0f4778b41203"
-	VODCommentsQueryHash = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
 
 	deviceIDLength   = 32
 	deviceIDAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -362,13 +361,16 @@ func (c *GQLClient) GetLivePlaybackToken(ctx context.Context, channelLogin strin
 				)
 			}
 			if err := c.VerifyTurboAccount(ctx); err != nil {
-				return nil, fmt.Errorf(
-					"REFUSING CAPTURE: %w: channel=%q user_id=%d: %w",
-					ErrAdFreeAssertionFailed,
-					channelLogin,
-					payload.UserID,
-					err,
-				)
+				if errors.Is(err, ErrTurboNotActive) {
+					return nil, fmt.Errorf(
+						"REFUSING CAPTURE: %w: channel=%q user_id=%d: %w",
+						ErrAdFreeAssertionFailed,
+						channelLogin,
+						payload.UserID,
+						err,
+					)
+				}
+				return nil, fmt.Errorf("twitch: verify turbo account for channel %q (user_id=%d): %w", channelLogin, payload.UserID, err)
 			}
 		}
 	}
@@ -407,7 +409,7 @@ func (c *GQLClient) VerifyTurboAccount(ctx context.Context) error {
 		Variables:     map[string]any{},
 	}, &data)
 	if err != nil {
-		return fmt.Errorf("%w: query currentUser: %v", ErrTurboNotActive, err)
+		return fmt.Errorf("twitch: verify turbo query currentUser: %w", err)
 	}
 	if data.CurrentUser == nil {
 		return fmt.Errorf("%w: OAuth token did not resolve to an authenticated Twitch user", ErrTurboNotActive)
@@ -553,176 +555,4 @@ func (c *GQLClient) GetVODChapters(ctx context.Context, vodID string) ([]VODChap
 		chapters = append(chapters, ch)
 	}
 	return chapters, nil
-}
-
-// VODCommentBadge represents a badge attached to a VOD chat message.
-type VODCommentBadge struct {
-	SetID   string `json:"set_id"`
-	Version string `json:"version"`
-}
-
-// VODCommentFragment represents a text or native Twitch emote fragment inside a VOD chat message.
-type VODCommentFragment struct {
-	Text    string `json:"text"`
-	EmoteID string `json:"emote_id,omitempty"`
-	From    int    `json:"from,omitempty"`
-}
-
-// VODComment represents a single VOD chat replay message.
-type VODComment struct {
-	ID                   string               `json:"id"`
-	CommenterID          string               `json:"commenter_id"`
-	CommenterLogin       string               `json:"commenter_login"`
-	CommenterDisplayName string               `json:"commenter_display_name"`
-	ContentOffsetSeconds int                  `json:"content_offset_seconds"`
-	OffsetMS             int64                `json:"offset_ms"`
-	CreatedAt            time.Time            `json:"created_at"`
-	UserColor            string               `json:"user_color"`
-	Badges               []VODCommentBadge    `json:"badges,omitempty"`
-	Fragments            []VODCommentFragment `json:"fragments,omitempty"`
-	Body                 string               `json:"body"`
-}
-
-// VODCommentsPage represents one paginated slice of VOD chat comments.
-type VODCommentsPage struct {
-	Comments    []VODComment `json:"comments"`
-	HasNextPage bool         `json:"has_next_page"`
-	NextCursor  string       `json:"next_cursor"`
-}
-
-type vodCommentsData struct {
-	Video *struct {
-		ID       string `json:"id"`
-		Comments *struct {
-			Edges []struct {
-				Cursor string `json:"cursor"`
-				Node   struct {
-					ID        string `json:"id"`
-					Commenter *struct {
-						ID          string `json:"id"`
-						Login       string `json:"login"`
-						DisplayName string `json:"displayName"`
-					} `json:"commenter"`
-					ContentOffsetSeconds int       `json:"contentOffsetSeconds"`
-					CreatedAt            time.Time `json:"createdAt"`
-					Message              struct {
-						Fragments []struct {
-							Text  string `json:"text"`
-							Emote *struct {
-								EmoteID string `json:"emoteID"`
-								From    int    `json:"from"`
-							} `json:"emote"`
-						} `json:"fragments"`
-						UserBadges []struct {
-							SetID   string `json:"setID"`
-							Version string `json:"version"`
-						} `json:"userBadges"`
-						UserColor string `json:"userColor"`
-					} `json:"message"`
-				} `json:"node"`
-			} `json:"edges"`
-			PageInfo struct {
-				HasNextPage     bool `json:"hasNextPage"`
-				HasPreviousPage bool `json:"hasPreviousPage"`
-			} `json:"pageInfo"`
-		} `json:"comments"`
-	} `json:"video"`
-}
-
-// GetVODCommentsPage fetches a page of VOD chat comments using persisted query
-// VideoCommentsByOffsetOrCursor. If cursor is non-empty, pagination resumes from cursor;
-// otherwise offsetSec (defaulting to 0 when nil) is used.
-func (c *GQLClient) GetVODCommentsPage(ctx context.Context, vodID string, offsetSec *int, cursor string) (*VODCommentsPage, error) {
-	vodID = strings.TrimSpace(vodID)
-	if vodID == "" {
-		return nil, errors.New("twitch: vodID is required")
-	}
-
-	vars := map[string]any{
-		"videoID": vodID,
-	}
-	if cursor != "" {
-		vars["cursor"] = cursor
-	} else if offsetSec != nil {
-		vars["contentOffsetSeconds"] = *offsetSec
-	} else {
-		vars["contentOffsetSeconds"] = 0
-	}
-
-	req := gqlRequest{
-		OperationName: "VideoCommentsByOffsetOrCursor",
-		Variables:     vars,
-		Extensions: map[string]any{
-			"persistedQuery": map[string]any{
-				"version":    1,
-				"sha256Hash": VODCommentsQueryHash,
-			},
-		},
-	}
-
-	var data vodCommentsData
-	if err := c.doGQL(ctx, req, &data); err != nil {
-		return nil, err
-	}
-	if data.Video == nil {
-		return nil, fmt.Errorf("%w: vod %q", ErrNotFound, vodID)
-	}
-
-	page := &VODCommentsPage{}
-	if data.Video.Comments == nil {
-		return page, nil
-	}
-
-	edges := data.Video.Comments.Edges
-	page.Comments = make([]VODComment, 0, len(edges))
-	page.HasNextPage = data.Video.Comments.PageInfo.HasNextPage
-
-	for _, edge := range edges {
-		n := edge.Node
-		cm := VODComment{
-			ID:                   n.ID,
-			ContentOffsetSeconds: n.ContentOffsetSeconds,
-			OffsetMS:             int64(n.ContentOffsetSeconds) * 1000,
-			CreatedAt:            n.CreatedAt,
-			UserColor:            n.Message.UserColor,
-		}
-		if n.Commenter != nil {
-			cm.CommenterID = n.Commenter.ID
-			cm.CommenterLogin = n.Commenter.Login
-			cm.CommenterDisplayName = n.Commenter.DisplayName
-		}
-
-		if len(n.Message.UserBadges) > 0 {
-			cm.Badges = make([]VODCommentBadge, len(n.Message.UserBadges))
-			for i, b := range n.Message.UserBadges {
-				cm.Badges[i] = VODCommentBadge{
-					SetID:   b.SetID,
-					Version: b.Version,
-				}
-			}
-		}
-
-		if len(n.Message.Fragments) > 0 {
-			cm.Fragments = make([]VODCommentFragment, len(n.Message.Fragments))
-			var body strings.Builder
-			for i, f := range n.Message.Fragments {
-				frag := VODCommentFragment{Text: f.Text}
-				if f.Emote != nil {
-					frag.EmoteID = f.Emote.EmoteID
-					frag.From = f.Emote.From
-				}
-				cm.Fragments[i] = frag
-				body.WriteString(f.Text)
-			}
-			cm.Body = body.String()
-		}
-
-		page.Comments = append(page.Comments, cm)
-	}
-
-	if page.HasNextPage && len(edges) > 0 {
-		page.NextCursor = edges[len(edges)-1].Cursor
-	}
-
-	return page, nil
 }

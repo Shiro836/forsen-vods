@@ -12,20 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Shiro836/forsen-vods/internal/dbtx"
+	"github.com/Shiro836/forsen-vods/internal/sqlutil"
 )
 
-var ErrNotFound = errors.New("db: record not found")
+var ErrNotFound = sqlutil.ErrNotFound
 
-type Row interface {
-	Scan(dest ...any) error
-}
-
-type Rows interface {
-	Close()
-	Err() error
-	Next() bool
-	Scan(dest ...any) error
-}
+type Row = sqlutil.Row
+type Rows = sqlutil.Rows
 
 type PoolStats struct {
 	AcquiredConns           int32
@@ -130,10 +123,6 @@ func (s *Store) Begin(ctx context.Context, isoLevel dbtx.IsoLevel) (dbtx.Tx, err
 	return s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: toPgxIsoLevel(isoLevel)})
 }
 
-func (s *Store) InTx(ctx context.Context, fn func(context.Context) error) error {
-	return dbtx.Execute(ctx, s, dbtx.ReadCommitted, fn)
-}
-
 func (s *Store) querier(ctx context.Context) queryExecer {
 	if tx, ok := dbtx.CurrentTx[pgx.Tx](ctx, s); ok {
 		return tx
@@ -159,7 +148,7 @@ func (s *Store) QueryRow(ctx context.Context, b sq.Sqlizer) Row {
 
 // Listen subscribes to a PostgreSQL LISTEN/NOTIFY channel on a dedicated pool
 // connection until ctx is cancelled or the connection drops.
-func (s *Store) Listen(ctx context.Context, channel string, onNotify func(payload string)) error {
+func (s *Store) Listen(ctx context.Context, channel string, onNotify func(payload string)) (retErr error) {
 	if !isValidPGIdentifier(channel) {
 		return fmt.Errorf("db: invalid listen channel %q", channel)
 	}
@@ -167,11 +156,25 @@ func (s *Store) Listen(ctx context.Context, channel string, onNotify func(payloa
 	if err != nil {
 		return fmt.Errorf("db: listen acquire connection: %w", err)
 	}
-	defer conn.Release()
+
+	subscribed := false
+	defer func() {
+		if subscribed {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if retErr != nil {
+				_ = conn.Conn().Close(cleanupCtx)
+			} else if _, unlistenErr := conn.Exec(cleanupCtx, "UNLISTEN *"); unlistenErr != nil {
+				_ = conn.Conn().Close(cleanupCtx)
+			}
+		}
+		conn.Release()
+	}()
 
 	if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
 		return fmt.Errorf("db: LISTEN %s: %w", channel, err)
 	}
+	subscribed = true
 
 	for ctx.Err() == nil {
 		notif, err := conn.Conn().WaitForNotification(ctx)

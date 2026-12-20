@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 )
 
@@ -37,8 +36,10 @@ type adminViewData struct {
 }
 
 type adminNoticeViewData struct {
-	IsError bool
-	Message any
+	IsError   bool
+	Message   string
+	LinkHref  string
+	LinkLabel string
 }
 
 func pipelineUserError(err error, fallback string) string {
@@ -60,14 +61,14 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 
 	view := adminViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "admin",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "admin",
 			Live:         s.ingest.LiveState(),
 			User:         user,
 		},
 		Permissions: s.buildPermissionsView(ctx, user, nil),
 		VODCatalog: s.buildAdminVODCatalogView(ctx, db.VODCatalogFilter{
+			Source:  "archive_org",
 			State:   "missing",
 			Page:    1,
 			PerPage: defaultVODCatalogPerPage,
@@ -247,9 +248,7 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 	if vodID != "" {
 		prefix = fmt.Sprintf("Backfill batch queued for %s (%s).", vodID, source)
 	}
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML(prefix, batch),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(prefix, batch))
 }
 
 func (s *Server) handleAdminTranscodeRetry(w http.ResponseWriter, r *http.Request) {
@@ -277,9 +276,7 @@ func (s *Server) handleAdminTranscodeRetry(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML("Transcode batch queued for "+shortID(archiveID)+".", batch),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData("Transcode batch queued for "+shortID(archiveID)+".", batch))
 }
 
 func (s *Server) handleAdminUpdateArchiveTitle(w http.ResponseWriter, r *http.Request) {
@@ -337,50 +334,14 @@ func (s *Server) handleAdminDeleteArchive(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ctx := r.Context()
-	archive, err := s.db.GetArchiveByID(ctx, archiveID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Archive not found.")
+	if err := s.archiveAdminSvc().deleteArchive(r.Context(), archiveID); err != nil {
+		var svcErr *serviceError
+		if errors.As(err, &svcErr) {
+			s.renderAdminNoticeErr(w, r, svcErr.Status, svcErr.Message)
 			return
 		}
-		s.logger.Error("admin delete archive load failed", "archive_id", archiveID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to load archive.")
+		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to delete archive.")
 		return
-	}
-
-	if archive.Status == db.StatusRecording {
-		s.renderAdminNoticeErr(w, r, http.StatusConflict, "Cannot delete an archive that is currently recording.")
-		return
-	}
-
-	prefix := fmt.Sprintf("archives/%s/", archiveID.String())
-	if s.store != nil {
-		if _, delErr := s.store.DeletePrefix(ctx, prefix); delErr != nil {
-			s.logger.Error("admin delete archive storage prefix failed", "archive_id", archiveID, "prefix", prefix, "error", delErr)
-			s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to delete archive media objects.")
-			return
-		}
-	}
-
-	if err := s.db.DeleteArchive(ctx, archiveID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			s.renderAdminNoticeErr(w, r, http.StatusNotFound, "Archive not found.")
-			return
-		}
-		s.logger.Error("admin delete archive db failed", "archive_id", archiveID, "error", err)
-		s.renderAdminNoticeErr(w, r, http.StatusInternalServerError, "Failed to delete archive record.")
-		return
-	}
-
-	s.publishArchiveUpdated(archiveID, "archive_deleted")
-	s.publishLinksUpdated(archiveID, "archive_deleted")
-	if s.eventBus != nil {
-		s.eventBus.Publish(events.TopicClips, events.Event{
-			Type:  events.ClipStatusChanged,
-			Scope: map[string]string{"archive_id": archiveID.String()},
-			Data:  map[string]any{"archive_id": archiveID, "reason": "archive_deleted"},
-		})
 	}
 
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
@@ -413,9 +374,7 @@ func (s *Server) handleAdminImportChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML("Chat import batch queued for "+shortID(archiveID)+".", batch),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData("Chat import batch queued for "+shortID(archiveID)+".", batch))
 }
 
 func (s *Server) handleAdminExtractLinks(w http.ResponseWriter, r *http.Request) {
@@ -451,7 +410,5 @@ func (s *Server) handleAdminExtractLinks(w http.ResponseWriter, r *http.Request)
 	if fullVOD {
 		prefix = "Full VOD link extraction batch queued for " + shortID(archiveID) + "."
 	}
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML(prefix, batch),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(prefix, batch))
 }

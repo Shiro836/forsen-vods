@@ -9,6 +9,7 @@ import {
   saveShowRemainingTime,
   saveViewerCurvePref,
 } from './player_storage.js';
+import { VOD_EVENTS, dispatchVodEvent } from './vod_shared.js';
 
 export function blurOnPointerClick(evt, el) {
   if (evt && evt.detail > 0 && el && typeof el.blur === 'function') {
@@ -82,6 +83,10 @@ export function createControlsController({
   const speedList = settingsMenu?.querySelector('.ctrl-speed-grid') || null;
   const speedItems = settingsMenu ? Array.from(settingsMenu.querySelectorAll('[data-speed]')) : [];
 
+  const centerIconPlay = centerPlayBtn?.querySelector('.icon-play') || null;
+  const centerIconPause = centerPlayBtn?.querySelector('.icon-pause') || null;
+  const controlsBar = document.getElementById('player-controls');
+
   let lastPointerType = 'mouse';
   let showRemainingTime = loadShowRemainingTime();
   let bezelTimer = null;
@@ -90,8 +95,11 @@ export function createControlsController({
   let seekRippleDir = 0;
   let bufferingTimer = null;
   let clickTimer = null;
+  let touchTapTimer = null;
   let lastTapAt = 0;
   let lastTapZone = '';
+  let touchSeekActiveUntil = 0;
+  let lockedOrientation = false;
 
   function isPlayerFullscreen() {
     return Boolean(document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen);
@@ -170,6 +178,11 @@ export function createControlsController({
       iconPause.toggleAttribute('hidden', !playing);
       playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     }
+    if (centerIconPlay && centerIconPause && centerPlayBtn) {
+      centerIconPlay.toggleAttribute('hidden', playing);
+      centerIconPause.toggleAttribute('hidden', !playing);
+      centerPlayBtn.setAttribute('aria-label', playing ? 'Pause video' : 'Play video');
+    }
   }
 
   function syncVolumeUI() {
@@ -216,19 +229,58 @@ export function createControlsController({
     });
   }
 
+  function unlockOrientationIfNeeded() {
+    if (!lockedOrientation) return;
+    lockedOrientation = false;
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      // Ignore unsupported orientation unlock
+    }
+  }
+
+  function lockLandscapeOnTouch() {
+    const isCoarse =
+      lastPointerType === 'touch' ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+    if (!isCoarse || !screen.orientation || typeof screen.orientation.lock !== 'function') return;
+    screen.orientation
+      .lock('landscape')
+      .then(() => {
+        lockedOrientation = true;
+      })
+      .catch(() => {});
+  }
+
   function toggleFullscreen() {
     if (document.fullscreenElement) {
+      unlockOrientationIfNeeded();
       document.exitFullscreen().catch(() => {});
     } else if (document.webkitFullscreenElement && typeof document.webkitExitFullscreen === 'function') {
+      unlockOrientationIfNeeded();
       document.webkitExitFullscreen();
     } else if (typeof container.requestFullscreen === 'function') {
-      container.requestFullscreen().catch(() => {});
+      container
+        .requestFullscreen()
+        .then(() => {
+          lockLandscapeOnTouch();
+        })
+        .catch(() => {});
     } else if (typeof container.webkitRequestFullscreen === 'function') {
       container.webkitRequestFullscreen();
+      lockLandscapeOnTouch();
     } else if (typeof video.webkitEnterFullscreen === 'function') {
       video.webkitEnterFullscreen();
     }
   }
+
+  const onFullscreenChange = () => {
+    if (!isPlayerFullscreen()) {
+      unlockOrientationIfNeeded();
+    }
+  };
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   function togglePiP() {
     if (!document.pictureInPictureEnabled) return;
@@ -312,21 +364,40 @@ export function createControlsController({
       const relX = rect.width > 0 ? (evt.clientX - rect.left) / rect.width : 0.5;
       const zone = relX < 0.35 ? 'left' : relX > 0.65 ? 'right' : 'center';
       const now = Date.now();
-      if (zone !== 'center' && zone === lastTapZone && now - lastTapAt < 320) {
-        lastTapAt = 0;
+      const isDoubleTap = zone !== 'center' && zone === lastTapZone && now - lastTapAt < 320;
+      const isChainSeek = zone !== 'center' && zone === lastTapZone && now < touchSeekActiveUntil;
+
+      if (isDoubleTap || isChainSeek) {
+        window.clearTimeout(touchTapTimer);
+        touchTapTimer = null;
+        lastTapAt = now;
+        lastTapZone = zone;
+        touchSeekActiveUntil = now + 650;
         const delta = zone === 'left' ? -10 : 10;
         dispatchAction({ type: 'REQUEST_RELATIVE_SEEK', deltaSec: delta });
         showSeekRipple(delta);
         return;
       }
+
       lastTapAt = now;
       lastTapZone = zone;
+      window.clearTimeout(touchTapTimer);
 
-      if (!video.paused && !core.isControlsVisible(controller.getState())) {
-        dispatchAction({ type: 'POINTER_ACTIVITY', pointerType: 'touch' });
-        return;
+      const handleSingleTouchTap = () => {
+        touchTapTimer = null;
+        if (video.paused || video.ended) {
+          togglePlay(false);
+          return;
+        }
+        dispatchAction({ type: 'TOUCH_TAP_TOGGLE_CONTROLS' });
+      };
+
+      // Brief debounce on left/right zones so double-tap seek doesn't flash controls first.
+      if (zone !== 'center') {
+        touchTapTimer = window.setTimeout(handleSingleTouchTap, 240);
+      } else {
+        handleSingleTouchTap();
       }
-      togglePlay(true);
       return;
     }
 
@@ -347,6 +418,7 @@ export function createControlsController({
   });
 
   video.addEventListener('dblclick', (evt) => {
+    if (lastPointerType === 'touch') return;
     window.clearTimeout(clickTimer);
     clickTimer = null;
     toggleFullscreen();
@@ -495,7 +567,7 @@ export function createControlsController({
         other.setAttribute('aria-selected', String(other === btn));
       });
       if (tab === 'cut') {
-        window.dispatchEvent(new CustomEvent('vod:openclip', { detail: { keepRange: true } }));
+        dispatchVodEvent(VOD_EVENTS.OPENCLIP, { keepRange: true });
       }
     });
   });
@@ -503,6 +575,13 @@ export function createControlsController({
   // Controls idle hide/show lifecycle.
   let lastPointerX = null;
   let lastPointerY = null;
+
+  // Keep controls visible while interacting with toolbar buttons on touch devices.
+  controlsBar?.addEventListener('pointerdown', (evt) => {
+    if (evt.pointerType === 'touch') {
+      dispatchAction({ type: 'POINTER_ACTIVITY', pointerType: 'touch' });
+    }
+  });
 
   container.addEventListener('pointerenter', (evt) => {
     if (evt.pointerType === 'touch') return;
@@ -576,7 +655,7 @@ export function createControlsController({
         toggleFullscreen();
         break;
       case 'toggle_chat':
-        dispatch('vod:togglechat');
+        dispatch(VOD_EVENTS.TOGGLECHAT);
         break;
       case 'share_timestamp':
         copyShareURL('auto');
@@ -605,7 +684,7 @@ export function createControlsController({
         break;
       case 'clip_hotkey':
         if (core.isZoomedState(controller.getState())) exitSegmentFocusUI();
-        dispatch('vod:cliphotkey', {
+        dispatch(VOD_EVENTS.CLIPHOTKEY, {
           which: action.which,
           timeMs: Math.floor((video.currentTime || 0) * 1000),
         });

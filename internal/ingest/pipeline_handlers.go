@@ -11,19 +11,12 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
-	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
-// RegisterJobHandlers registers all ingest, chat import, and transcode DAG job handlers on pool.
-func (m *Manager) RegisterJobHandlers(
-	pool *jobs.Pool,
-	transcodeW interface {
-		RunSpritesJob(context.Context, uuid.UUID) error
-		RunTranscodeAV1Job(context.Context, uuid.UUID) error
-	},
-) {
+// RegisterJobHandlers registers ingest and chat import DAG job handlers on pool.
+func (m *Manager) RegisterJobHandlers(pool *jobs.Pool) {
 	if pool == nil {
 		return
 	}
@@ -33,97 +26,6 @@ func (m *Manager) RegisterJobHandlers(
 	pool.Handle(jobs.TypeDownloadVOD, m.handleDownloadVODJob)
 	pool.Handle(jobs.TypeSyncVODCatalog, m.handleSyncVODCatalogJob)
 	pool.Handle(jobs.TypeImportChat, m.handleImportChatJob)
-
-	pool.Handle(jobs.TypeGenerateSprites, func(ctx context.Context, job *jobs.Job) error {
-		var payload ArchiveJobPayload
-		if err := job.DecodePayload(&payload); err != nil {
-			return jobs.NewPermanentError(err)
-		}
-		if payload.ArchiveID == uuid.Nil {
-			return jobs.NewPermanentError(errors.New("ingest: generate_sprites payload missing archive_id"))
-		}
-		if transcodeW == nil {
-			return jobs.NewPermanentError(errors.New("ingest: transcode worker is not configured"))
-		}
-		return transcodeW.RunSpritesJob(ctx, payload.ArchiveID)
-	})
-
-	pool.Handle(jobs.TypeTranscodeAV1, func(ctx context.Context, job *jobs.Job) error {
-		var payload ArchiveJobPayload
-		if err := job.DecodePayload(&payload); err != nil {
-			return jobs.NewPermanentError(err)
-		}
-		if payload.ArchiveID == uuid.Nil {
-			return jobs.NewPermanentError(errors.New("ingest: transcode_av1 payload missing archive_id"))
-		}
-		if transcodeW == nil {
-			return jobs.NewPermanentError(errors.New("ingest: transcode worker is not configured"))
-		}
-		return transcodeW.RunTranscodeAV1Job(ctx, payload.ArchiveID)
-	})
-}
-
-// RegisterLinkExtractorHandler registers the extract_links DAG job handler on pool.
-func (m *Manager) RegisterLinkExtractorHandler(pool *jobs.Pool, ext LinkExtractor) {
-	if pool == nil {
-		return
-	}
-	pool.Handle(jobs.TypeExtractLinks, func(ctx context.Context, job *jobs.Job) error {
-		return m.handleExtractLinksJob(ctx, job, ext)
-	})
-}
-
-func (m *Manager) handleExtractLinksJob(ctx context.Context, job *jobs.Job, ext LinkExtractor) error {
-	var payload ExtractLinksPayload
-	if err := job.DecodePayload(&payload); err != nil {
-		return jobs.NewPermanentError(err)
-	}
-	if payload.ArchiveID == uuid.Nil {
-		return jobs.NewPermanentError(errors.New("ingest: extract_links payload missing archive_id"))
-	}
-	if ext == nil {
-		return jobs.NewPermanentError(errors.New("ingest: link extractor is not configured"))
-	}
-
-	hbProgress := makeHeartbeatProgressFunc(ctx)
-	res, err := ext.ExtractArchiveLinks(ctx, payload.ArchiveID, payload.FullVOD, hbProgress)
-	if err != nil {
-		return classifyExtractLinksError(err)
-	}
-
-	if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
-		msg := "Link extraction complete"
-		if res != nil {
-			if res.ScanStatus == db.LinksScanWarning && strings.TrimSpace(res.ScanWarning) != "" {
-				msg = fmt.Sprintf("Warning: %s", strings.TrimSpace(res.ScanWarning))
-			} else {
-				msg = fmt.Sprintf("Extracted %d YouTube link(s) across %d window(s)", res.LinksFound, res.ChaptersScanned)
-			}
-		}
-		_ = hb(&jobs.JobProgress{
-			Current: 1,
-			Total:   1,
-			Pct:     100,
-			Message: msg,
-		})
-	}
-
-	updateData := map[string]any{
-		"reason":   "links_extracted",
-		"full_vod": payload.FullVOD,
-	}
-	if res != nil {
-		updateData["links_found"] = res.LinksFound
-		updateData["chapters_scanned"] = res.ChaptersScanned
-		updateData["keyframes_scanned"] = res.KeyframesScanned
-		updateData["changed_frames"] = res.ChangedFrames
-		updateData["links_scan_status"] = res.ScanStatus
-		if res.ScanWarning != "" {
-			updateData["links_scan_warning"] = res.ScanWarning
-		}
-	}
-	m.publishArchiveUpdated(payload.ArchiveID, updateData)
-	return nil
 }
 
 func (m *Manager) handleReconcileVODJob(ctx context.Context, job *jobs.Job) error {
@@ -534,22 +436,6 @@ func classifyStitchError(err error) error {
 		errors.Is(err, ErrNoTwitchIdentity) ||
 		errors.Is(err, ErrEmptyH264Index) ||
 		errors.Is(err, twitch.ErrNo1080pSource) ||
-		storage.IsNotFound(err) {
-		return jobs.NewPermanentError(err)
-	}
-	return err
-}
-
-func classifyExtractLinksError(err error) error {
-	if err == nil || jobs.IsPermanent(err) || jobs.IsTransient(err) {
-		return err
-	}
-	if errors.Is(err, db.ErrNotFound) ||
-		errors.Is(err, links.ErrMissingDependency) ||
-		errors.Is(err, links.ErrEmptySegmentIndex) ||
-		errors.Is(err, links.ErrNoH264Segments) ||
-		errors.Is(err, links.ErrArchiveNotFound) ||
-		errors.Is(err, links.ErrVisionNotConfigured) ||
 		storage.IsNotFound(err) {
 		return jobs.NewPermanentError(err)
 	}

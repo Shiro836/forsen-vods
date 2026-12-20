@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -32,7 +33,7 @@ var _ streamStore = (*storage.Client)(nil)
 // /verify route so ffprobe can inspect streamed H.264 outputs directly from S3.
 type loopbackServer struct {
 	store    streamStore
-	segIdx   *storage.SegmentIndex
+	segIdx   *mediautil.SegmentIndex
 	startIdx int
 	endIdx   int
 	token    string
@@ -47,7 +48,7 @@ type loopbackServer struct {
 	closeErr  error
 }
 
-func newLoopbackServer(store streamStore, segIdx *storage.SegmentIndex, startIdx, endIdx int) (*loopbackServer, error) {
+func newLoopbackServer(store streamStore, segIdx *mediautil.SegmentIndex, startIdx, endIdx int) (*loopbackServer, error) {
 	if store == nil {
 		return nil, errors.New("cutter: loopback store is required")
 	}

@@ -19,21 +19,12 @@ import { createHlsController } from './player_hls.js';
 import { buildLinkExternalURL, createSegmentsController } from './player_segments.js';
 import { createControlsController } from './player_controls.js';
 import { createStatsController } from './player_stats.js';
+import { VOD_EVENTS, dispatchVodEvent, readVodConfig } from './vod_shared.js';
 
 export { buildLinkExternalURL, formatDeepLinkTime, formatTime };
 
-function readConfig() {
-  const el = document.getElementById('vod-config');
-  if (!el) return null;
-  try {
-    return JSON.parse(el.textContent || '{}');
-  } catch {
-    return null;
-  }
-}
-
 function initPlayer(core) {
-  const cfg = readConfig();
+  const cfg = readVodConfig();
   const shell = document.getElementById('vod-app');
   const video = document.getElementById('vod-video');
   const container = document.getElementById('player-container');
@@ -84,9 +75,7 @@ function initPlayer(core) {
   let hlsCtrl = null;
   let statsCtrl = null;
 
-  function dispatch(name, detail) {
-    window.dispatchEvent(new CustomEvent(name, { detail }));
-  }
+  const dispatch = dispatchVodEvent;
 
   function showStatus(msg, persist = false) {
     if (!statusOverlay) return;
@@ -248,7 +237,7 @@ function initPlayer(core) {
     syncMediaSessionPosition(cur, dur);
 
     if (emitTimeUpdate) {
-      dispatch('vod:timeupdate', {
+      dispatch(VOD_EVENTS.TIMEUPDATE, {
         currentTimeMs: Math.floor(cur * 1000),
         durationMs: Math.floor(dur * 1000),
         paused: video.paused,
@@ -277,7 +266,7 @@ function initPlayer(core) {
           syncProgressUI(true, eff.seconds);
           break;
         case 'emit_seeked':
-          dispatch('vod:seeked', {
+          dispatch(VOD_EVENTS.SEEKED, {
             currentTimeMs: eff.currentTimeMs,
             seekToken: eff.seekToken,
           });
@@ -523,7 +512,7 @@ function initPlayer(core) {
     dispatchAction,
     onDurationUpdated: (totalDur) => {
       timeline.renderTimelineOverlays();
-      dispatch('vod:durationchange', { durationMs: Math.floor(totalDur * 1000) });
+      dispatch(VOD_EVENTS.DURATIONCHANGE, { durationMs: Math.floor(totalDur * 1000) });
     },
   });
 
@@ -584,7 +573,7 @@ function initPlayer(core) {
       dispatchAction({ type: 'UPDATE_DURATION', durationSec: dur });
       timeline.renderTimelineOverlays();
       syncProgressUI(false);
-      dispatch('vod:durationchange', { durationMs: Math.floor(dur * 1000) });
+      dispatch(VOD_EVENTS.DURATIONCHANGE, { durationMs: Math.floor(dur * 1000) });
     }
   });
   video.addEventListener('seeked', () => {
@@ -597,7 +586,7 @@ function initPlayer(core) {
   });
 
   // External seek requests (from chat.js or cutter.js).
-  window.addEventListener('vod:seekto', (evt) => {
+  window.addEventListener(VOD_EVENTS.SEEKTO, (evt) => {
     const timeMs = evt.detail?.timeMs;
     if (Number.isFinite(timeMs)) {
       dispatchAction({ type: 'REQUEST_SEEK', seconds: timeMs / 1000 });

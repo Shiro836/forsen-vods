@@ -15,7 +15,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 const (
@@ -167,7 +167,7 @@ type chunkSampleResult struct {
 // chunkSampler decodes keyframe top-chrome strips for a scan window and selects the
 // transition/periodic frames to inspect. Tests can wrap or replace it to cache FFmpeg decoding.
 type chunkSampler interface {
-	SampleChunk(ctx context.Context, workDir string, chunkIdx int, segIdx *storage.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error)
+	SampleChunk(ctx context.Context, workDir string, chunkIdx int, segIdx *mediautil.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error)
 }
 
 type stripFrameResult struct {
@@ -175,12 +175,6 @@ type stripFrameResult struct {
 	ytStartSec   int
 	tabTitleHint string
 	obstructed   bool
-}
-
-type stripBatchRange struct {
-	batchIdx   int
-	startIndex int
-	endIndex   int
 }
 
 func scaledCropRect(frameW, frameH, x, y, w, h int) cropRect {
@@ -319,38 +313,401 @@ func (e *Extractor) scanChunk(
 	ctx context.Context,
 	workDir string,
 	chunkIdx int,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	chunk scanWindow,
 	layout StripLayout,
 ) ([]Observation, int, int, error) {
-	var (
-		sampled chunkSampleResult
-		err     error
-	)
 	if e.sampler != nil {
-		sampled, err = e.sampler.SampleChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
-	} else {
-		sampled, err = e.sampleChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
+		sampled, err := e.sampler.SampleChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if sampled.totalFrames == 0 {
+			return nil, 0, 0, nil
+		}
+		obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, sampled.totalFrames, sampled.points, layout)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		return obs, sampled.totalFrames, sampled.changedFrames, nil
 	}
-	if err != nil {
-		return nil, 0, 0, err
+	return e.streamScanChunk(ctx, workDir, chunkIdx, segIdx, chunk, layout)
+}
+
+func (e *Extractor) streamScanChunk(
+	ctx context.Context,
+	workDir string,
+	chunkIdx int,
+	segIdx *mediautil.SegmentIndex,
+	chunk scanWindow,
+	layout StripLayout,
+) ([]Observation, int, int, error) {
+	if e.Vision == nil {
+		return nil, 0, 0, ErrVisionNotConfigured
 	}
-	if sampled.totalFrames == 0 {
+	firstIdx, lastIdx, ok := segIdx.FindOverlappingRange(chunk.StartMS, chunk.EndMS)
+	if !ok {
 		return nil, 0, 0, nil
 	}
 
-	obs, err := e.evaluateStripPoints(ctx, chunkIdx, chunk.StartMS, sampled.totalFrames, sampled.points, layout)
+	chunkDir := filepath.Join(workDir, fmt.Sprintf("chunk_%03d", chunkIdx))
+	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+		return nil, 0, 0, fmt.Errorf("links: mkdir chunk dir %q: %w", chunkDir, err)
+	}
+	defer func() { _ = os.RemoveAll(chunkDir) }()
+
+	segs := segIdx.Segments[firstIdx : lastIdx+1]
+	playlistPath, err := e.prepareLocalPlaylist(ctx, chunkDir, segIdx, segs)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("links: prepare chunk %d playlist: %w", chunkIdx, err)
+	}
+
+	leadMS := chunk.StartMS - segs[0].StartMS
+	if leadMS < 0 {
+		leadMS = 0
+	}
+	durMS := chunk.EndMS - chunk.StartMS
+	if durMS <= 0 {
+		return nil, 0, 0, nil
+	}
+
+	leadSec := float64(leadMS) / 1000.0
+	durSec := float64(durMS) / 1000.0
+	stripRect := layout.StripRect
+	relURLRect := layout.RelURLRect
+
+	vf := fmt.Sprintf("fps=0.5:eof_action=pass,crop=%d:%d:%d:%d,format=rgb24", stripRect.W, stripRect.H, stripRect.X, stripRect.Y)
+	args := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-skip_frame", "nokey",
+		"-allowed_extensions", "ALL",
+		"-i", playlistPath,
+		"-ss", fmt.Sprintf("%.3f", leadSec),
+		"-t", fmt.Sprintf("%.3f", durSec),
+		"-an", "-sn", "-dn",
+		"-vf", vf,
+		"-f", "rawvideo",
+		"-pix_fmt", "rgb24",
+		"pipe:1",
+	}
+
+	cmdCtx, cancelCmd := context.WithCancel(ctx)
+	defer cancelCmd()
+
+	cmd := exec.CommandContext(cmdCtx, e.ffmpegBin(), args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
+	}
+	stderr := &limitedBuffer{maxBytes: 64 << 10}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, 0, 0, fmt.Errorf("links: start ffmpeg scan: %w", err)
+	}
+
+	eval := e.newStripBatchEvaluator(ctx, chunkIdx, layout)
+	frameSize := layout.FrameBytes()
+	curBuf := make([]byte, frameSize)
+	prevBuf := make([]byte, frameSize)
+
+	var (
+		totalFrames     int
+		changedFrames   int
+		lastVisionFrame = -periodicVisionIntervalFrames
+		frameIndices    []int
+		pending         = make([]visionSamplePoint, 0, visionStripBatchSize)
+		batchStart      int
+	)
+
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		eval.submit(batchStart, pending)
+		batchStart += len(pending)
+		pending = make([]visionSamplePoint, 0, visionStripBatchSize)
+	}
+
+	for {
+		_, readErr := io.ReadFull(stdout, curBuf)
+		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			break
+		}
+		if readErr != nil {
+			_ = stdout.Close()
+			cancelCmd()
+			_ = cmd.Wait()
+			eval.abort()
+			return nil, 0, 0, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
+		}
+
+		isChanged := totalFrames == 0 || meanAbsDiffRect(prevBuf, curBuf, stripRect.W, stripRect.H, relURLRect) > frameDiffThreshold
+		isPeriodic := totalFrames-lastVisionFrame >= periodicVisionIntervalFrames
+		if isChanged || isPeriodic {
+			if isChanged {
+				changedFrames++
+			}
+			stripCopy := make([]byte, len(curBuf))
+			copy(stripCopy, curBuf)
+			frameIndices = append(frameIndices, totalFrames)
+			pending = append(pending, visionSamplePoint{
+				frameIdx: totalFrames,
+				offsetMS: chunk.StartMS + int64(totalFrames)*defaultSampleStepMS,
+				stripBuf: stripCopy,
+			})
+			lastVisionFrame = totalFrames
+			if len(pending) >= visionStripBatchSize {
+				flushPending()
+			}
+		}
+
+		copy(prevBuf, curBuf)
+		totalFrames++
+	}
+
+	if err := cmd.Wait(); err != nil {
+		eval.abort()
+		return nil, 0, 0, fmt.Errorf("links: ffmpeg keyframe scan failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+
+	flushPending()
+	pointResults, err := eval.finish(len(frameIndices))
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	return obs, sampled.totalFrames, sampled.changedFrames, nil
+	if totalFrames == 0 {
+		return nil, 0, 0, nil
+	}
+	obs := expandStripResults(chunk.StartMS, totalFrames, frameIndices, pointResults)
+	return obs, totalFrames, changedFrames, nil
+}
+
+type stripBatchJob struct {
+	batchIdx   int
+	startIndex int
+	points     []visionSamplePoint
+}
+
+type stripBatchEvaluator struct {
+	ext           *Extractor
+	ctx           context.Context
+	chunkIdx      int
+	layout        StripLayout
+	batchCh       chan stripBatchJob
+	wg            sync.WaitGroup
+	mu            sync.Mutex
+	results       map[int]stripFrameResult
+	batchCount    int
+	visionWarns   int
+	failedBatches int
+	firstBatchErr error
+	closed        bool
+}
+
+func (e *Extractor) newStripBatchEvaluator(ctx context.Context, chunkIdx int, layout StripLayout) *stripBatchEvaluator {
+	ev := &stripBatchEvaluator{
+		ext:      e,
+		ctx:      ctx,
+		chunkIdx: chunkIdx,
+		layout:   layout,
+		batchCh:  make(chan stripBatchJob, visionBatchConcurrency),
+		results:  make(map[int]stripFrameResult),
+	}
+	for range visionBatchConcurrency {
+		ev.wg.Add(1)
+		go ev.worker()
+	}
+	return ev
+}
+
+func (ev *stripBatchEvaluator) submit(startIndex int, pts []visionSamplePoint) {
+	job := stripBatchJob{
+		batchIdx:   ev.batchCount,
+		startIndex: startIndex,
+		points:     pts,
+	}
+	ev.batchCount++
+	select {
+	case ev.batchCh <- job:
+	case <-ev.ctx.Done():
+	}
+}
+
+func (ev *stripBatchEvaluator) abort() {
+	if !ev.closed {
+		ev.closed = true
+		close(ev.batchCh)
+	}
+	ev.wg.Wait()
+}
+
+func (ev *stripBatchEvaluator) finish(totalPoints int) ([]stripFrameResult, error) {
+	if !ev.closed {
+		ev.closed = true
+		close(ev.batchCh)
+	}
+	ev.wg.Wait()
+
+	if err := ev.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ev.visionWarns > maxVisionWarnsPerChunk {
+		ev.ext.logger.Warn("links vision batch errors suppressed in chunk",
+			"chunk", ev.chunkIdx,
+			"total_errors", ev.visionWarns,
+			"suppressed", ev.visionWarns-maxVisionWarnsPerChunk,
+		)
+	}
+	if ev.batchCount > 0 && ev.failedBatches == ev.batchCount {
+		return nil, fmt.Errorf("links: all %d vision strip batches failed in chunk %d: %w", ev.batchCount, ev.chunkIdx, ev.firstBatchErr)
+	}
+	out := make([]stripFrameResult, totalPoints)
+	for i := 0; i < totalPoints; i++ {
+		if r, ok := ev.results[i]; ok {
+			out[i] = r
+		}
+	}
+	return out, nil
+}
+
+func (ev *stripBatchEvaluator) logWarn(msg string, job stripBatchJob, err error) {
+	ev.mu.Lock()
+	ev.visionWarns++
+	count := ev.visionWarns
+	if ev.firstBatchErr == nil {
+		ev.firstBatchErr = err
+	}
+	ev.mu.Unlock()
+	if count <= maxVisionWarnsPerChunk {
+		ev.ext.logger.Warn(msg,
+			"chunk", ev.chunkIdx,
+			"batch", job.batchIdx,
+			"offset_ms", job.points[0].offsetMS,
+			"rows", len(job.points),
+			"error", err,
+		)
+	}
+}
+
+func (ev *stripBatchEvaluator) worker() {
+	defer ev.wg.Done()
+	for job := range ev.batchCh {
+		if ev.ctx.Err() != nil {
+			return
+		}
+		rowCount := len(job.points)
+		strips := make([][]byte, rowCount)
+		for k := 0; k < rowCount; k++ {
+			strips[k] = job.points[k].stripBuf
+		}
+		releaseStrips := func() {
+			for k := 0; k < rowCount; k++ {
+				job.points[k].stripBuf = nil
+				strips[k] = nil
+			}
+		}
+
+		sheetPNG, composeErr := composeContactSheetPNG(strips, ev.layout.StripRect.W, ev.layout.StripRect.H)
+		if composeErr != nil {
+			releaseStrips()
+			ev.mu.Lock()
+			ev.failedBatches++
+			ev.mu.Unlock()
+			ev.logWarn("links compose strip contact sheet failed", job, composeErr)
+			continue
+		}
+
+		rows, visionErr := ev.ext.Vision.ExtractYouTubeStrips(ev.ctx, sheetPNG, rowCount)
+		if visionErr != nil && ev.ctx.Err() == nil {
+			rows, visionErr = ev.ext.Vision.ExtractYouTubeStrips(ev.ctx, sheetPNG, rowCount)
+		}
+		if visionErr != nil {
+			releaseStrips()
+			if ev.ctx.Err() != nil {
+				return
+			}
+			ev.mu.Lock()
+			ev.failedBatches++
+			ev.mu.Unlock()
+			ev.logWarn("links vision batch strip extraction failed", job, visionErr)
+			continue
+		}
+
+		localRes := make([]stripFrameResult, rowCount)
+		retryRow := make([]bool, rowCount)
+		for _, row := range rows {
+			if row.Idx < 0 || row.Idx >= rowCount {
+				continue
+			}
+			norm := normalizeVisionStripRow(row)
+			if norm.invalidID {
+				retryRow[row.Idx] = true
+			}
+			localRes[row.Idx] = stripResultFromRow(norm)
+		}
+
+		if rowCount > 1 {
+			for k := 0; k < rowCount; k++ {
+				if !retryRow[k] {
+					continue
+				}
+				if ev.ctx.Err() != nil {
+					releaseStrips()
+					return
+				}
+				singlePNG, err := composeContactSheetPNG([][]byte{strips[k]}, ev.layout.StripRect.W, ev.layout.StripRect.H)
+				if err != nil {
+					continue
+				}
+				singleRows, err := ev.ext.Vision.ExtractYouTubeStrips(ev.ctx, singlePNG, 1)
+				if err != nil {
+					if ev.ctx.Err() != nil {
+						releaseStrips()
+						return
+					}
+					continue
+				}
+				localRes[k] = stripResultForIndex(singleRows, 0)
+			}
+		}
+		releaseStrips()
+
+		ev.mu.Lock()
+		for k := 0; k < rowCount; k++ {
+			ev.results[job.startIndex+k] = localRes[k]
+		}
+		ev.mu.Unlock()
+	}
+}
+
+func expandStripResults(chunkStartMS int64, totalFrames int, frameIndices []int, pointResults []stripFrameResult) []Observation {
+	obs := make([]Observation, totalFrames)
+	ptCursor := 0
+	var active stripFrameResult
+	for f := 0; f < totalFrames; f++ {
+		if ptCursor < len(frameIndices) && frameIndices[ptCursor] == f {
+			res := pointResults[ptCursor]
+			if !res.obstructed {
+				active = res
+			}
+			ptCursor++
+		}
+		obs[f] = Observation{
+			OffsetMS:     chunkStartMS + int64(f)*defaultSampleStepMS,
+			YouTubeID:    active.youtubeID,
+			YTStartSec:   active.ytStartSec,
+			TabTitleHint: active.tabTitleHint,
+		}
+	}
+	return obs
 }
 
 func (e *Extractor) sampleChunk(
 	ctx context.Context,
 	workDir string,
 	chunkIdx int,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	chunk scanWindow,
 	layout StripLayout,
 ) (chunkSampleResult, error) {
@@ -403,13 +760,16 @@ func (e *Extractor) sampleChunk(
 		"pipe:1",
 	}
 
-	cmd := exec.CommandContext(ctx, e.ffmpegBin(), args...)
+	cmdCtx, cancelCmd := context.WithCancel(ctx)
+	defer cancelCmd()
+
+	cmd := exec.CommandContext(cmdCtx, e.ffmpegBin(), args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return chunkSampleResult{}, fmt.Errorf("links: ffmpeg stdout pipe: %w", err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{maxBytes: 64 << 10}
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return chunkSampleResult{}, fmt.Errorf("links: start ffmpeg scan: %w", err)
@@ -432,6 +792,8 @@ func (e *Extractor) sampleChunk(
 			break
 		}
 		if readErr != nil {
+			_ = stdout.Close()
+			cancelCmd()
 			_ = cmd.Wait()
 			return chunkSampleResult{}, fmt.Errorf("links: read raw rgb24 frame %d: %w", totalFrames, readErr)
 		}
@@ -467,6 +829,27 @@ func (e *Extractor) sampleChunk(
 	}, nil
 }
 
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	maxBytes int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.maxBytes > 0 && b.buf.Len() < b.maxBytes {
+		rem := b.maxBytes - b.buf.Len()
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
 // evaluateStripPoints batches sampled raw-1x RGB24 strips into vertical contact sheets of
 // up to visionStripBatchSize (8), runs up to visionBatchConcurrency (2) concurrent Vision
 // LLM calls, and expands results chronologically across all intervening static frames.
@@ -485,180 +868,25 @@ func (e *Extractor) evaluateStripPoints(
 		return nil, nil
 	}
 
-	pointResults := make([]stripFrameResult, len(points))
+	frameIndices := make([]int, len(points))
+	for i, pt := range points {
+		frameIndices[i] = pt.frameIdx
+	}
+
+	var pointResults []stripFrameResult
 	if len(points) > 0 {
-		var batches []stripBatchRange
+		eval := e.newStripBatchEvaluator(ctx, chunkIdx, layout)
 		for start := 0; start < len(points); start += visionStripBatchSize {
 			end := min(start+visionStripBatchSize, len(points))
-			batches = append(batches, stripBatchRange{
-				batchIdx:   len(batches),
-				startIndex: start,
-				endIndex:   end,
-			})
+			eval.submit(start, points[start:end])
 		}
-
-		batchCh := make(chan stripBatchRange, len(batches))
-		for _, b := range batches {
-			batchCh <- b
-		}
-		close(batchCh)
-
-		workers := min(visionBatchConcurrency, len(batches))
-		var (
-			wg            sync.WaitGroup
-			errMu         sync.Mutex
-			visionWarns   int
-			failedBatches int
-			firstBatchErr error
-		)
-
-		logVisionWarn := func(msg string, b stripBatchRange, err error) {
-			errMu.Lock()
-			visionWarns++
-			count := visionWarns
-			if firstBatchErr == nil {
-				firstBatchErr = err
-			}
-			errMu.Unlock()
-			if count <= maxVisionWarnsPerChunk {
-				e.logger.Warn(msg,
-					"chunk", chunkIdx,
-					"batch", b.batchIdx,
-					"offset_ms", points[b.startIndex].offsetMS,
-					"rows", b.endIndex-b.startIndex,
-					"error", err,
-				)
-			}
-		}
-
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for b := range batchCh {
-					if ctx.Err() != nil {
-						return
-					}
-					rowCount := b.endIndex - b.startIndex
-					strips := make([][]byte, rowCount)
-					for k := 0; k < rowCount; k++ {
-						strips[k] = points[b.startIndex+k].stripBuf
-					}
-					sheetPNG, composeErr := composeContactSheetPNG(strips, layout.StripRect.W, layout.StripRect.H)
-					releaseStrips := func() {
-						for k := 0; k < rowCount; k++ {
-							points[b.startIndex+k].stripBuf = nil
-							strips[k] = nil
-						}
-					}
-					if composeErr != nil {
-						releaseStrips()
-						errMu.Lock()
-						failedBatches++
-						errMu.Unlock()
-						logVisionWarn("links compose strip contact sheet failed", b, composeErr)
-						continue
-					}
-
-					rows, visionErr := e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
-					if visionErr != nil && ctx.Err() == nil {
-						// Retry transient Vision batch failures once before dropping the batch.
-						rows, visionErr = e.Vision.ExtractYouTubeStrips(ctx, sheetPNG, rowCount)
-					}
-					if visionErr != nil {
-						releaseStrips()
-						if ctx.Err() != nil {
-							return
-						}
-						errMu.Lock()
-						failedBatches++
-						errMu.Unlock()
-						logVisionWarn("links vision batch strip extraction failed", b, visionErr)
-						continue
-					}
-
-					retryRow := make([]bool, rowCount)
-					for _, row := range rows {
-						if row.Idx < 0 || row.Idx >= rowCount {
-							continue
-						}
-						norm := normalizeVisionStripRow(row)
-						if norm.invalidID {
-							retryRow[row.Idx] = true
-						}
-						pointResults[b.startIndex+row.Idx] = stripResultFromRow(norm)
-					}
-
-					// When a multi-row sheet reports is_youtube=true with a truncated/malformed ID,
-					// re-read only that single strip at full 1-row resolution.
-					if rowCount > 1 {
-						for k := 0; k < rowCount; k++ {
-							if !retryRow[k] {
-								continue
-							}
-							if ctx.Err() != nil {
-								releaseStrips()
-								return
-							}
-							singlePNG, err := composeContactSheetPNG([][]byte{strips[k]}, layout.StripRect.W, layout.StripRect.H)
-							if err != nil {
-								continue
-							}
-							singleRows, err := e.Vision.ExtractYouTubeStrips(ctx, singlePNG, 1)
-							if err != nil {
-								if ctx.Err() != nil {
-									releaseStrips()
-									return
-								}
-								continue
-							}
-							pointResults[b.startIndex+k] = stripResultForIndex(singleRows, 0)
-						}
-					}
-					releaseStrips()
-				}
-			}()
-		}
-
-		wg.Wait()
-
-		if err := ctx.Err(); err != nil {
+		var err error
+		pointResults, err = eval.finish(len(points))
+		if err != nil {
 			return nil, err
 		}
-		if visionWarns > maxVisionWarnsPerChunk {
-			e.logger.Warn("links vision batch errors suppressed in chunk",
-				"chunk", chunkIdx,
-				"total_errors", visionWarns,
-				"suppressed", visionWarns-maxVisionWarnsPerChunk,
-			)
-		}
-		if failedBatches == len(batches) {
-			return nil, fmt.Errorf("links: all %d vision strip batches failed in chunk %d: %w", len(batches), chunkIdx, firstBatchErr)
-		}
 	}
-
-	// Expand evaluated transition/periodic results across all consecutive static frames.
-	// Obstructed frames (e.g. tooltip, notification, or partial window drag covering the
-	// address bar) preserve the prior active observation rather than falsely ending a span.
-	obs := make([]Observation, totalFrames)
-	ptCursor := 0
-	var active stripFrameResult
-	for f := 0; f < totalFrames; f++ {
-		if ptCursor < len(points) && points[ptCursor].frameIdx == f {
-			res := pointResults[ptCursor]
-			if !res.obstructed {
-				active = res
-			}
-			ptCursor++
-		}
-		obs[f] = Observation{
-			OffsetMS:     chunkStartMS + int64(f)*defaultSampleStepMS,
-			YouTubeID:    active.youtubeID,
-			YTStartSec:   active.ytStartSec,
-			TabTitleHint: active.tabTitleHint,
-		}
-	}
-	return obs, nil
+	return expandStripResults(chunkStartMS, totalFrames, frameIndices, pointResults), nil
 }
 
 // meanAbsDiffRect computes the mean L1 per-channel RGB difference strictly over rect

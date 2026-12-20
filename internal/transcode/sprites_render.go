@@ -8,7 +8,6 @@ import (
 	"strconv"
 
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 type spriteRunPlan struct {
@@ -30,7 +29,7 @@ func (w *Worker) renderSpriteBatchLocal(
 	isFMP4 bool,
 	initPath string,
 	localSegs []string,
-	segs []storage.SegmentEntry,
+	segs []mediautil.SegmentEntry,
 ) error {
 	leadMS := max(int64(0), batchStartMS-segs[0].StartMS)
 	durMS := batchEndMS - batchStartMS
@@ -180,7 +179,7 @@ func (w *Worker) renderSpriteBatchLocal(
 // VTT tile coordinates.
 func planSpriteRuns(
 	runs []segmentRun,
-	segs []storage.SegmentEntry,
+	segs []mediautil.SegmentEntry,
 	batchStartMS int64,
 	batchEndMS int64,
 	intervalSec int,

@@ -23,6 +23,8 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/dbtx"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
@@ -30,7 +32,7 @@ import (
 type fakeObjectStore struct {
 	mu           sync.Mutex
 	objects      map[string][]byte
-	segIndices   map[string]*storage.SegmentIndex
+	segIndices   map[string]*mediautil.SegmentIndex
 	deletedKeys  []string
 	putStreamErr error
 	onPutStart   func()
@@ -65,7 +67,7 @@ func (f *fakeObjectStore) GetStream(_ context.Context, key string) (io.ReadClose
 	}, nil
 }
 
-func (f *fakeObjectStore) GetSegmentIndex(_ context.Context, key string) (*storage.SegmentIndex, error) {
+func (f *fakeObjectStore) GetSegmentIndex(_ context.Context, key string) (*mediautil.SegmentIndex, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.segIndices != nil {
@@ -120,11 +122,20 @@ type fakeCutterDB struct {
 	reusableClip    *db.Clip
 	reusableErr     error
 	createClipCalls int
-	lastCreateParam db.CreateClipWithJobParams
+	lastCreateParam db.CreateClipParams
 	completedKey    string
 	completedSize   int64
 	snappedStartMS  *int64
 	snappedEndMS    *int64
+}
+
+type noopTx struct{}
+
+func (noopTx) Commit(context.Context) error   { return nil }
+func (noopTx) Rollback(context.Context) error { return nil }
+
+func (f *fakeCutterDB) Begin(context.Context, dbtx.IsoLevel) (dbtx.Tx, error) {
+	return noopTx{}, nil
 }
 
 func (f *fakeCutterDB) GetArchiveByID(_ context.Context, id uuid.UUID) (*db.Archive, error) {
@@ -144,12 +155,14 @@ func (f *fakeCutterDB) FindReusableClip(_ context.Context, _ uuid.UUID, _, _ int
 	return nil, db.ErrNotFound
 }
 
-func (f *fakeCutterDB) CreateClipWithJob(_ context.Context, p db.CreateClipWithJobParams) (*db.Clip, error) {
+func (f *fakeCutterDB) CreateClip(_ context.Context, p db.CreateClipParams) (*db.Clip, error) {
 	f.createClipCalls++
 	f.lastCreateParam = p
+	jobID := p.JobID
 	return &db.Clip{
-		ID:        uuid.New(),
+		ID:        p.ID,
 		ArchiveID: p.ArchiveID,
+		JobID:     &jobID,
 		CreatedBy: p.CreatedBy,
 		StartMS:   p.StartMS,
 		EndMS:     p.EndMS,
@@ -172,12 +185,28 @@ func (f *fakeCutterDB) CompleteClip(_ context.Context, _ uuid.UUID, snappedStart
 }
 func (f *fakeCutterDB) FailClip(_ context.Context, _ uuid.UUID, _ string) error { return nil }
 
-type fakeWakeup struct {
-	count atomic.Int32
+type fakeClipJobEnqueuer struct {
+	createCalls atomic.Int32
+	notifyCalls atomic.Int32
+	lastParams  *jobs.CreateJobParams
 }
 
-func (w *fakeWakeup) Notify() {
-	w.count.Add(1)
+func (f *fakeClipJobEnqueuer) CreateJobTx(_ context.Context, p *jobs.CreateJobParams) (*jobs.Job, error) {
+	f.createCalls.Add(1)
+	cp := *p
+	f.lastParams = &cp
+	return &jobs.Job{
+		ID:             uuid.New(),
+		ArchiveID:      p.ArchiveID,
+		JobType:        p.JobType,
+		Label:          p.Label,
+		Status:         jobs.StatusPending,
+		TimeoutSeconds: p.TimeoutSeconds,
+	}, nil
+}
+
+func (f *fakeClipJobEnqueuer) NotifyEnqueued(_ *jobs.Job) {
+	f.notifyCalls.Add(1)
 }
 
 func TestLoopbackServerAndPlaylists(t *testing.T) {
@@ -191,11 +220,11 @@ func TestLoopbackServerAndPlaylists(t *testing.T) {
 		"clips/out.mp4":      []byte("VERIFY-MP4-BYTES"),
 	})
 
-	fmp4Idx := &storage.SegmentIndex{
+	fmp4Idx := &mediautil.SegmentIndex{
 		Version:   1,
 		Container: containerFMP4,
 		InitKey:   "av1/init.mp4",
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{Seq: 0, Key: "av1/seg_000000.m4s", StartMS: 0, DurationMS: 4000},
 			{Seq: 1, Key: "av1/seg_000001.m4s", StartMS: 4000, DurationMS: 4500},
 			{Seq: 2, Key: "av1/seg_000002.m4s", StartMS: 8500, DurationMS: 3800},
@@ -299,10 +328,10 @@ func TestLoopbackServerAndPlaylists(t *testing.T) {
 	}
 
 	// Verify MPEG-TS loopback & playlist with #EXT-X-DISCONTINUITY.
-	tsIdx := &storage.SegmentIndex{
+	tsIdx := &mediautil.SegmentIndex{
 		Version:   1,
 		Container: containerMPEGTS,
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{Seq: 0, Key: "ts/seg_000000.ts", StartMS: 0, DurationMS: 2000},
 			{Seq: 1, Key: "ts/seg_000001.ts", StartMS: 2000, DurationMS: 2100, Discontinuity: true},
 			{Seq: 2, Key: "ts/seg_000002.ts", StartMS: 4100, DurationMS: 2000},
@@ -420,11 +449,11 @@ func TestSubmitClipDedupAndTimeout(t *testing.T) {
 			FilePath:  "archives/test/clips/existing.mp4",
 		}
 		fdb := &fakeCutterDB{archive: archive, reusableClip: existing}
-		wake := &fakeWakeup{}
+		jobEnq := &fakeClipJobEnqueuer{}
 
 		svc := NewService(config.Defaults(), nil, nil, nil, nil)
 		svc.db = fdb
-		svc.SetWakeupNotifier(wake)
+		svc.SetJobService(jobEnq)
 
 		got, err := svc.SubmitClip(context.Background(), archiveID, 60_000, 120_000, db.ClipModeCopy, "baj")
 		if err != nil {
@@ -434,33 +463,33 @@ func TestSubmitClipDedupAndTimeout(t *testing.T) {
 			t.Fatalf("SubmitClip returned clip %s, want reused %s", got.ID, existing.ID)
 		}
 		if fdb.createClipCalls != 0 {
-			t.Fatalf("CreateClipWithJob calls = %d, want 0", fdb.createClipCalls)
+			t.Fatalf("CreateClip calls = %d, want 0", fdb.createClipCalls)
 		}
-		if wake.count.Load() != 0 {
-			t.Fatalf("wakeup count = %d, want 0 when reusing clip", wake.count.Load())
+		if jobEnq.notifyCalls.Load() != 0 {
+			t.Fatalf("notify count = %d, want 0 when reusing clip", jobEnq.notifyCalls.Load())
 		}
 	})
 
 	t.Run("creates new clip with dynamically scaled timeout on dedup miss", func(t *testing.T) {
 		fdb := &fakeCutterDB{archive: archive}
-		wake := &fakeWakeup{}
+		jobEnq := &fakeClipJobEnqueuer{}
 
 		svc := NewService(config.Defaults(), nil, nil, nil, nil)
 		svc.db = fdb
-		svc.SetWakeupNotifier(wake)
+		svc.SetJobService(jobEnq)
 
 		got, err := svc.SubmitClip(context.Background(), archiveID, 0, 10*3600*1000, db.ClipModeH264, "baj")
 		if err != nil {
 			t.Fatalf("SubmitClip: %v", err)
 		}
-		if got == nil || fdb.createClipCalls != 1 {
-			t.Fatalf("expected 1 CreateClipWithJob call, got calls=%d clip=%v", fdb.createClipCalls, got)
+		if got == nil || fdb.createClipCalls != 1 || jobEnq.createCalls.Load() != 1 {
+			t.Fatalf("expected 1 CreateClip+CreateJobTx call, got clipCalls=%d jobCalls=%d clip=%v", fdb.createClipCalls, jobEnq.createCalls.Load(), got)
 		}
-		if fdb.lastCreateParam.TimeoutSeconds != 18_600 {
-			t.Fatalf("TimeoutSeconds = %d, want 18600 for 10h h264 clip", fdb.lastCreateParam.TimeoutSeconds)
+		if jobEnq.lastParams == nil || jobEnq.lastParams.TimeoutSeconds != 18_600 {
+			t.Fatalf("TimeoutSeconds = %+v, want 18600 for 10h h264 clip", jobEnq.lastParams)
 		}
-		if wake.count.Load() != 1 {
-			t.Fatalf("wakeup count = %d, want 1", wake.count.Load())
+		if jobEnq.notifyCalls.Load() != 1 {
+			t.Fatalf("notify count = %d, want 1", jobEnq.notifyCalls.Load())
 		}
 	})
 
@@ -567,11 +596,11 @@ func TestRunFFmpegToStorageAndLoopbackVerify(t *testing.T) {
 			t.Fatalf("uploaded size = %d, want > 0", n)
 		}
 
-		segIdx := &storage.SegmentIndex{
+		segIdx := &mediautil.SegmentIndex{
 			Version:   1,
 			Container: containerFMP4,
 			InitKey:   "av1/init.mp4",
-			Segments:  []storage.SegmentEntry{{Seq: 0, Key: "av1/seg_0.m4s", StartMS: 0, DurationMS: 4000}},
+			Segments:  []mediautil.SegmentEntry{{Seq: 0, Key: "av1/seg_0.m4s", StartMS: 0, DurationMS: 4000}},
 		}
 		lb, err := newLoopbackServer(store, segIdx, 0, 0)
 		if err != nil {
@@ -596,11 +625,11 @@ func TestWriteRangePlaylistAndVerifyOutputStrictness(t *testing.T) {
 		"av1/seg_000001.m4s": []byte("S1"),
 		"av1/seg_000002.m4s": []byte("S2"),
 	})
-	idx := &storage.SegmentIndex{
+	idx := &mediautil.SegmentIndex{
 		Version:   1,
 		Container: containerFMP4,
 		InitKey:   "av1/init.mp4",
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{Seq: 0, Key: "av1/seg_000000.m4s", StartMS: 0, DurationMS: 4000},
 			{Seq: 1, Key: "av1/seg_000001.m4s", StartMS: 4000, DurationMS: 4000},
 			{Seq: 2, Key: "av1/seg_000002.m4s", StartMS: 8000, DurationMS: 4000},
@@ -734,7 +763,7 @@ func TestRealTwitchSampleCopyAndParallelH264Cut(t *testing.T) {
 		t.Fatal(err)
 	}
 	var (
-		segs      []storage.SegmentEntry
+		segs      []mediautil.SegmentEntry
 		curStart  int64
 		pendingMS int64
 	)
@@ -754,7 +783,7 @@ func TestRealTwitchSampleCopyAndParallelH264Cut(t *testing.T) {
 			}
 			key := fmt.Sprintf("archives/%s/av1/%s", archiveID, line)
 			objs[key] = data
-			segs = append(segs, storage.SegmentEntry{
+			segs = append(segs, mediautil.SegmentEntry{
 				Seq:        len(segs),
 				Key:        key,
 				StartMS:    curStart,
@@ -768,7 +797,7 @@ func TestRealTwitchSampleCopyAndParallelH264Cut(t *testing.T) {
 		t.Fatalf("expected >=4 CMAF segments for parallel test, got %d", len(segs))
 	}
 
-	segIdx := &storage.SegmentIndex{
+	segIdx := &mediautil.SegmentIndex{
 		Version:         1,
 		ArchiveID:       archiveID.String(),
 		Codec:           db.CodecAV1,
@@ -781,7 +810,7 @@ func TestRealTwitchSampleCopyAndParallelH264Cut(t *testing.T) {
 		Segments:        segs,
 	}
 	store := newFakeObjectStore(objs)
-	store.segIndices = map[string]*storage.SegmentIndex{segIndexKey: segIdx}
+	store.segIndices = map[string]*mediautil.SegmentIndex{segIndexKey: segIdx}
 
 	archive := &db.Archive{
 		ID:              archiveID,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -270,7 +271,7 @@ func (p *Pool) runReaper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			reaped, err := p.repo.ReapStale(ctx)
+			res, err := p.repo.ReapStale(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -278,10 +279,45 @@ func (p *Pool) runReaper(ctx context.Context) {
 				p.logger.Warn("jobs: reap stale failed", "err", err)
 				continue
 			}
+			reaped := res.TotalReaped()
 			if reaped > 0 {
 				metrics.JobsReapedStaleTotal.Add(float64(reaped))
-				p.logger.Info("jobs: reaped stale running jobs", "count", reaped)
-				p.Notify()
+				p.logger.Info("jobs: reaped stale running jobs",
+					"count", reaped,
+					"retried", len(res.Retried),
+					"failed", len(res.Failed),
+					"cascaded", len(res.Cascaded),
+				)
+				notifiedBatches := make(map[uuid.UUID]*uuid.UUID)
+				seenTypes := make(map[string]struct{})
+				for _, rj := range res.Retried {
+					metrics.JobsRetriedTotal.WithLabelValues(rj.JobType).Inc()
+					publishJobStatus(p.bus, rj)
+					if rj.BatchID != nil {
+						notifiedBatches[*rj.BatchID] = rj.ArchiveID
+					}
+					if _, dup := seenTypes[rj.JobType]; !dup {
+						seenTypes[rj.JobType] = struct{}{}
+						p.NotifyJobType(rj.JobType)
+					}
+				}
+				for _, fj := range res.Failed {
+					metrics.JobsCompletedTotal.WithLabelValues(fj.JobType, "failed").Inc()
+					publishJobStatus(p.bus, fj)
+					if fj.BatchID != nil {
+						notifiedBatches[*fj.BatchID] = fj.ArchiveID
+					}
+				}
+				for _, cj := range res.Cascaded {
+					metrics.JobsCompletedTotal.WithLabelValues(cj.JobType, "failed").Inc()
+					publishJobStatus(p.bus, cj)
+					if cj.BatchID != nil {
+						notifiedBatches[*cj.BatchID] = cj.ArchiveID
+					}
+				}
+				for batchID, archiveID := range notifiedBatches {
+					publishBatchUpdated(p.bus, batchID, archiveID, "stale_reaped")
+				}
 			}
 		}
 	}
@@ -510,11 +546,13 @@ func (p *Pool) handleJobSuccess(ctx context.Context, workerID string, job *Job, 
 	recordFinished("completed")
 	job.Status = StatusCompleted
 	publishJobStatus(p.bus, job)
+	seenTypes := make(map[string]struct{}, len(promoted))
 	for _, pj := range promoted {
 		publishJobStatus(p.bus, pj)
-	}
-	if len(promoted) > 0 {
-		p.Notify()
+		if _, dup := seenTypes[pj.JobType]; !dup {
+			seenTypes[pj.JobType] = struct{}{}
+			p.NotifyJobType(pj.JobType)
+		}
 	}
 	if job.BatchID != nil {
 		publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_completed")
@@ -577,13 +615,20 @@ func (p *Pool) scheduleJobRetry(ctx context.Context, workerID string, job *Job, 
 	job.Error = &errMsg
 	publishJobStatus(p.bus, job)
 	if delay <= p.cfg.PollInterval {
-		time.AfterFunc(delay, p.Notify)
+		jobType := job.JobType
+		time.AfterFunc(delay, func() { p.NotifyJobType(jobType) })
 	}
 }
 
 func (p *Pool) invokeSafe(ctx context.Context, handler HandlerFunc, job *Job) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			p.logger.Error("jobs: handler panicked",
+				"job_id", job.ID,
+				"job_type", job.JobType,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
 			err = NewPermanentError(fmt.Errorf("job panic: %v", r))
 		}
 	}()

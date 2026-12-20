@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,9 +192,12 @@ func inFlightSegmentContext(parent context.Context, normalTimeout, shutdownGrace
 			}
 		}
 	}()
+	var stopOnce sync.Once
 	return ctx, func() {
-		close(stop)
-		cancel()
+		stopOnce.Do(func() {
+			close(stop)
+			cancel()
+		})
 	}
 }
 

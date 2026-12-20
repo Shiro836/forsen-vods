@@ -246,6 +246,42 @@ func TestValidateInvariants(t *testing.T) {
 			mutate: func(c *Config) { c.VisionLLMURL = "ftp://127.0.0.1:8080" },
 			want:   "VISION_LLM_URL",
 		},
+		{
+			name:   "reject invalid PUBLIC_BASE_URL",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.PublicBaseURL = "not-a-url" },
+			want:   "PUBLIC_BASE_URL",
+		},
+		{
+			name:   "reject invalid JUSTLOG_BASE_URL",
+			mode:   ModeBackfill,
+			mutate: func(c *Config) { c.JustLogBaseURL = "ftp://logs.ivr.fi" },
+			want:   "JUSTLOG_BASE_URL",
+		},
+		{
+			name:   "reject short SESSION_SECRET in production",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.SessionSecret = "too-short" },
+			want:   "SESSION_SECRET",
+		},
+		{
+			name:   "reject invalid NVENC_PRESET",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.NVENCPreset = "p9" },
+			want:   "NVENC_PRESET",
+		},
+		{
+			name:   "reject invalid NVENC_TUNE",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.NVENCTune = "turbo" },
+			want:   "NVENC_TUNE",
+		},
+		{
+			name:   "reject invalid NVENC_MULTIPASS",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.NVENCMultipass = "triple" },
+			want:   "NVENC_MULTIPASS",
+		},
 	}
 
 	for _, tc := range cases {

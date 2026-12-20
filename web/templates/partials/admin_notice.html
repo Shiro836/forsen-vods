@@ -1,5 +1,5 @@
 {{define "admin_notice"}}
 <div class="admin-notice {{if .IsError}}is-error{{else}}is-success{{end}}" role="status" aria-live="polite">
-  <strong>{{if .IsError}}Error:{{else}}Success:{{end}}</strong> {{.Message}}
+  <strong>{{if .IsError}}Error:{{else}}Success:{{end}}</strong> {{.Message}}{{if .LinkHref}} <a class="admin-notice-link" href="{{.LinkHref}}">{{.LinkLabel}} &rarr;</a>{{end}}
 </div>
 {{end}}

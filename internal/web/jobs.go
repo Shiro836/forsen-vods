@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
@@ -186,9 +185,8 @@ func (s *Server) handleJobsPage(w http.ResponseWriter, r *http.Request) {
 	filter := normalizeJobsFilter(r.URL.Query().Get("filter"))
 	view := jobsPageViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "jobs",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "jobs",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
@@ -218,9 +216,8 @@ func (s *Server) handleJobsBatchDetail(w http.ResponseWriter, r *http.Request) {
 
 	view := jobsBatchPageViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "jobs",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "jobs",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},
@@ -260,10 +257,7 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 	rawID := strings.TrimSpace(r.PathValue("id"))
 	if rawID == "" {
 		if err := r.ParseForm(); err != nil {
-			s.renderPartial(w, "admin_notice", http.StatusBadRequest, adminNoticeViewData{
-				IsError: true,
-				Message: "Invalid stitch form parameters.",
-			})
+			s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid stitch form parameters.")
 			return
 		}
 		rawID = strings.TrimSpace(r.FormValue("archive_id"))
@@ -271,10 +265,7 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 
 	archiveID, err := uuid.Parse(rawID)
 	if err != nil {
-		s.renderPartial(w, "admin_notice", http.StatusBadRequest, adminNoticeViewData{
-			IsError: true,
-			Message: "Please select a valid archive ID to stitch.",
-		})
+		s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Please select a valid archive ID to stitch.")
 		return
 	}
 
@@ -298,12 +289,10 @@ func (s *Server) handleAdminStitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML(
-			fmt.Sprintf("Stitch gaps batch queued for archive %s.", shortID(archiveID)),
-			batch,
-		),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(
+		fmt.Sprintf("Stitch gaps batch queued for archive %s.", shortID(archiveID)),
+		batch,
+	))
 }
 
 func (s *Server) handleJobsBatchCancel(w http.ResponseWriter, r *http.Request) {
@@ -524,22 +513,19 @@ func (s *Server) handleAPIBatchJobs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func batchNoticeHTML(prefix string, batch *jobs.JobBatch) template.HTML {
-	escapedPrefix := template.HTMLEscapeString(prefix)
+func batchNoticeData(prefix string, batch *jobs.JobBatch) adminNoticeViewData {
 	if batch == nil {
-		return template.HTML(escapedPrefix)
+		return adminNoticeViewData{Message: prefix}
 	}
-	href := "/jobs/batch/" + template.HTMLEscapeString(batch.ID.String())
 	label := strings.TrimSpace(batch.Name)
 	if label == "" {
 		label = "View jobs"
 	}
-	return template.HTML(fmt.Sprintf(
-		`%s <a class="admin-notice-link" href="%s">%s &rarr;</a>`,
-		escapedPrefix,
-		href,
-		template.HTMLEscapeString(label),
-	))
+	return adminNoticeViewData{
+		Message:   prefix,
+		LinkHref:  "/jobs/batch/" + batch.ID.String(),
+		LinkLabel: label,
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

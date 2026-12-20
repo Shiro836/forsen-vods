@@ -11,8 +11,8 @@ import (
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 
-	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/dbtx"
+	"github.com/Shiro836/forsen-vods/internal/sqlutil"
 )
 
 func uncompletedDepsSelect(jobIDCol string) sq.SelectBuilder {
@@ -34,12 +34,12 @@ func fencedRunningJobFilter(id uuid.UUID, workerID string, attempts int) sq.Eq {
 
 func buildRetryJobsUpdate() sq.UpdateBuilder {
 	statusCase := sq.Case().
-		When(db.ExistsExpr(uncompletedDepsSelect("jobs.id")), sq.Expr("?", StatusBlocked)).
+		When(sqlutil.ExistsExpr(uncompletedDepsSelect("jobs.id")), sq.Expr("?", StatusBlocked)).
 		Else(sq.Expr("?", StatusPending))
-	return db.Psql.Update("jobs").
+	return sqlutil.Psql.Update("jobs").
 		Set("status", statusCase).
 		Set("attempts", 0).
-		Set("scheduled_at", db.NowExpr).
+		Set("scheduled_at", sqlutil.NowExpr).
 		Set("worker_id", nil).
 		Set("claimed_at", nil).
 		Set("lease_expires_at", nil).
@@ -47,17 +47,17 @@ func buildRetryJobsUpdate() sq.UpdateBuilder {
 		Set("error", nil).
 		Set("error_class", nil).
 		Set("progress", nil).
-		Set("updated_at", db.NowExpr)
+		Set("updated_at", sqlutil.NowExpr)
 }
 
 func buildUnclaimJobsUpdate() sq.UpdateBuilder {
-	return db.Psql.Update("jobs").
+	return sqlutil.Psql.Update("jobs").
 		Set("status", StatusPending).
 		Set("worker_id", nil).
 		Set("claimed_at", nil).
 		Set("lease_expires_at", nil).
 		Set("attempts", sq.Expr("GREATEST(attempts - 1, 0)")).
-		Set("updated_at", db.NowExpr)
+		Set("updated_at", sqlutil.NowExpr)
 }
 
 func buildDescendantsCTE(rootCond sq.Sqlizer) sq.Sqlizer {
@@ -67,17 +67,17 @@ func buildDescendantsCTE(rootCond sq.Sqlizer) sq.Sqlizer {
 	recursive := sq.Select("d.job_id").
 		From("job_dependencies d").
 		InnerJoin("descendants anc ON d.depends_on = anc.job_id")
-	return db.WithRecursiveCTE("descendants", base, recursive)
+	return sqlutil.WithRecursiveCTE("descendants", base, recursive)
 }
 
 func buildCascadeDescendantsUpdate(rootCond sq.Sqlizer, status string) sq.UpdateBuilder {
-	return db.Psql.Update("jobs").
+	return sqlutil.Psql.Update("jobs").
 		PrefixExpr(buildDescendantsCTE(rootCond)).
 		Set("status", status).
 		Set("lease_expires_at", nil).
-		Set("completed_at", db.NowExpr).
-		Set("updated_at", db.NowExpr).
-		Where(db.InSubquery("id", sq.Select("job_id").From("descendants"))).
+		Set("completed_at", sqlutil.NowExpr).
+		Set("updated_at", sqlutil.NowExpr).
+		Where(sqlutil.InSubquery("id", sq.Select("job_id").From("descendants"))).
 		Where(sq.Eq{"status": StatusBlocked})
 }
 
@@ -86,24 +86,24 @@ func buildClaimQuery(workerID string, jobTypes []string) sq.UpdateBuilder {
 		From("jobs j").
 		Where(sq.Eq{"j.status": StatusPending}).
 		Where("j.scheduled_at <= NOW()").
-		Where(db.NotExistsExpr(uncompletedDepsSelect("j.id"))).
+		Where(sqlutil.NotExistsExpr(uncompletedDepsSelect("j.id"))).
 		OrderBy("j.priority DESC", "j.scheduled_at ASC", "j.created_at ASC").
 		Limit(1).
 		Suffix("FOR UPDATE OF j SKIP LOCKED")
 	if len(jobTypes) > 0 {
 		nextJob = nextJob.Where(sq.Expr("j.job_type = ANY(?::text[])", jobTypes))
 	}
-	return db.Psql.Update("jobs").
-		PrefixExpr(db.WithCTE("next_job", nextJob)).
+	return sqlutil.Psql.Update("jobs").
+		PrefixExpr(sqlutil.WithCTE("next_job", nextJob)).
 		Set("status", StatusRunning).
 		Set("worker_id", workerID).
 		Set("attempts", sq.Expr("attempts + 1")).
-		Set("claimed_at", db.NowExpr).
-		Set("lease_expires_at", sq.Expr("NOW() + interval '120 seconds'")).
-		Set("updated_at", db.NowExpr).
+		Set("claimed_at", sqlutil.NowExpr).
+		Set("lease_expires_at", sq.Expr("NOW() + make_interval(secs => ?)", int(DefaultLeaseDuration.Seconds()))).
+		Set("updated_at", sqlutil.NowExpr).
 		From("next_job").
 		Where("jobs.id = next_job.next_id").
-		Suffix(db.Returning(db.PrefixColumns("jobs", jobColumns)...))
+		Suffix(sqlutil.Returning(sqlutil.PrefixColumns("jobs", jobColumns)...))
 }
 
 func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) (*Job, error) {
@@ -120,11 +120,11 @@ func (r *PGRepo) Claim(ctx context.Context, workerID string, jobTypes []string) 
 func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, attempts int) (bool, []*Job, error) {
 	var promoted []*Job
 	err := dbtx.Execute(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) error {
-		completeQ := db.Psql.Update("jobs").
+		completeQ := sqlutil.Psql.Update("jobs").
 			Set("status", StatusCompleted).
-			Set("completed_at", db.NowExpr).
+			Set("completed_at", sqlutil.NowExpr).
 			Set("lease_expires_at", nil).
-			Set("updated_at", db.NowExpr).
+			Set("updated_at", sqlutil.NowExpr).
 			Set("error", nil).
 			Set("error_class", nil).
 			Where(fencedRunningJobFilter(id, workerID, attempts))
@@ -141,13 +141,13 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 		depSub := sq.Select("d.job_id").
 			From("job_dependencies d").
 			Where(sq.Eq{"d.depends_on": id})
-		candQ := db.Psql.Select("j.id").
+		candQ := sqlutil.Psql.Select("j.id").
 			From("jobs j").
 			Where(sq.Eq{"j.status": StatusBlocked}).
-			Where(db.InSubquery("j.id", depSub)).
+			Where(sqlutil.InSubquery("j.id", depSub)).
 			OrderBy("j.id").
 			Suffix("FOR UPDATE")
-		candidateIDs, err := db.CollectRows(ctx, r.store, candQ, func(row db.Row) (uuid.UUID, error) {
+		candidateIDs, err := sqlutil.CollectRows(ctx, r.store, candQ, func(row sqlutil.Row) (uuid.UUID, error) {
 			var cid uuid.UUID
 			err := row.Scan(&cid)
 			return cid, err
@@ -157,14 +157,14 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 		}
 
 		if len(candidateIDs) > 0 {
-			promoQ := db.Psql.Update("jobs").
+			promoQ := sqlutil.Psql.Update("jobs").
 				Set("status", StatusPending).
-				Set("updated_at", db.NowExpr).
+				Set("updated_at", sqlutil.NowExpr).
 				Where(sq.Expr("id = ANY(?::uuid[])", candidateIDs)).
 				Where(sq.Eq{"status": StatusBlocked}).
-				Where(db.NotExistsExpr(uncompletedDepsSelect("jobs.id"))).
-				Suffix(db.Returning(jobColumns...))
-			promoted, err = db.CollectRows(ctx, r.store, promoQ, scanJob)
+				Where(sqlutil.NotExistsExpr(uncompletedDepsSelect("jobs.id"))).
+				Suffix(sqlutil.Returning(jobColumns...))
+			promoted, err = sqlutil.CollectRows(ctx, r.store, promoQ, scanJob)
 			if err != nil {
 				return fmt.Errorf("jobs: promote dependents of %s: %w", id, err)
 			}
@@ -179,13 +179,13 @@ func (r *PGRepo) Complete(ctx context.Context, id uuid.UUID, workerID string, at
 
 func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attempts int, errClass, errMsg string) ([]*Job, error) {
 	return dbtx.Do(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) ([]*Job, error) {
-		failQ := db.Psql.Update("jobs").
+		failQ := sqlutil.Psql.Update("jobs").
 			Set("status", StatusFailed).
 			Set("error_class", sq.Expr("NULLIF(?, '')", errClass)).
 			Set("error", errMsg).
 			Set("lease_expires_at", nil).
-			Set("completed_at", db.NowExpr).
-			Set("updated_at", db.NowExpr).
+			Set("completed_at", sqlutil.NowExpr).
+			Set("updated_at", sqlutil.NowExpr).
 			Where(fencedRunningJobFilter(id, workerID, attempts))
 		affected, err := r.store.Exec(ctx, failQ)
 		if err != nil {
@@ -196,10 +196,10 @@ func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attemp
 		}
 
 		cascQ := buildCascadeDescendantsUpdate(sq.Eq{"d.depends_on": id}, StatusFailed).
-			Set("error_class", ErrClassPermanent).
+			Set("error_class", ErrClassCascaded).
 			Set("error", cascadedFailureErrorMsg).
-			Suffix(db.Returning(jobColumns...))
-		cascaded, err := db.CollectRows(ctx, r.store, cascQ, scanJob)
+			Suffix(sqlutil.Returning(jobColumns...))
+		cascaded, err := sqlutil.CollectRows(ctx, r.store, cascQ, scanJob)
 		if err != nil {
 			return nil, fmt.Errorf("jobs: cascade fail descendants of %s: %w", id, err)
 		}
@@ -208,7 +208,7 @@ func (r *PGRepo) Fail(ctx context.Context, id uuid.UUID, workerID string, attemp
 }
 
 func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error {
-	q := db.Psql.Update("jobs").
+	q := sqlutil.Psql.Update("jobs").
 		Set("status", StatusPending).
 		Set("worker_id", nil).
 		Set("claimed_at", nil).
@@ -216,7 +216,7 @@ func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID stri
 		Set("error_class", ErrClassTransient).
 		Set("error", sq.Expr("NULLIF(?, '')", errMsg)).
 		Set("scheduled_at", scheduledAt).
-		Set("updated_at", db.NowExpr).
+		Set("updated_at", sqlutil.NowExpr).
 		Where(fencedRunningJobFilter(id, workerID, attempts))
 	affected, err := r.store.Exec(ctx, q)
 	if err != nil {
@@ -230,26 +230,31 @@ func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID stri
 
 const cascadedFailureErrorMsg = "upstream job failed"
 
-func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	j, err := dbtx.Do(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) (*Job, error) {
+func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, []*Job, error) {
+	var (
+		retried *Job
+		revived []*Job
+	)
+	err := dbtx.Execute(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) error {
 		q := buildRetryJobsUpdate().
 			Where(sq.Eq{"id": id, "status": []string{StatusFailed, StatusCancelled}}).
-			Suffix(db.Returning(jobColumns...))
-		retried, err := scanJob(r.store.QueryRow(ctx, q))
+			Suffix(sqlutil.Returning(jobColumns...))
+		j, err := scanJob(r.store.QueryRow(ctx, q))
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				return nil, ErrNotFound
+				return ErrNotFound
 			}
-			return nil, fmt.Errorf("jobs: retry job %s: %w", id, err)
+			return fmt.Errorf("jobs: retry job %s: %w", id, err)
 		}
+		retried = j
 
 		// Revive transitive descendants that only failed due to upstream cascade so they
 		// wait cleanly in 'blocked' until this retried root completes.
-		reviveQ := db.Psql.Update("jobs").
+		reviveQ := sqlutil.Psql.Update("jobs").
 			PrefixExpr(buildDescendantsCTE(sq.Eq{"d.depends_on": id})).
 			Set("status", StatusBlocked).
 			Set("attempts", 0).
-			Set("scheduled_at", db.NowExpr).
+			Set("scheduled_at", sqlutil.NowExpr).
 			Set("worker_id", nil).
 			Set("claimed_at", nil).
 			Set("lease_expires_at", nil).
@@ -257,29 +262,33 @@ func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, error) {
 			Set("error", nil).
 			Set("error_class", nil).
 			Set("progress", nil).
-			Set("updated_at", db.NowExpr).
-			Where(db.InSubquery("id", sq.Select("job_id").From("descendants"))).
-			Where(sq.Eq{"status": StatusFailed, "error": cascadedFailureErrorMsg})
-		if _, err := r.store.Exec(ctx, reviveQ); err != nil {
-			return nil, fmt.Errorf("jobs: revive cascaded descendants of %s: %w", id, err)
+			Set("updated_at", sqlutil.NowExpr).
+			Where(sqlutil.InSubquery("id", sq.Select("job_id").From("descendants"))).
+			Where(sq.Eq{"status": StatusFailed, "error_class": ErrClassCascaded}).
+			Suffix(sqlutil.Returning(jobColumns...))
+		revived, err = sqlutil.CollectRows(ctx, r.store, reviveQ, scanJob)
+		if err != nil {
+			return fmt.Errorf("jobs: revive cascaded descendants of %s: %w", id, err)
 		}
-
-		return retried, nil
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := r.attachDependencies(ctx, []*Job{j}); err != nil {
-		return nil, err
+	all := make([]*Job, 0, 1+len(revived))
+	all = append(all, retried)
+	all = append(all, revived...)
+	if err := r.attachDependencies(ctx, all); err != nil {
+		return nil, nil, err
 	}
-	return j, nil
+	return retried, revived, nil
 }
 
 func (r *PGRepo) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
 	q := buildRetryJobsUpdate().
 		Where(sq.Eq{"batch_id": batchID, "status": StatusFailed}).
-		Suffix(db.Returning(jobColumns...))
-	retried, err := db.CollectRows(ctx, r.store, q, scanJob)
+		Suffix(sqlutil.Returning(jobColumns...))
+	retried, err := sqlutil.CollectRows(ctx, r.store, q, scanJob)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: retry batch %s: %w", batchID, err)
 	}
@@ -289,59 +298,61 @@ func (r *PGRepo) RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, err
 	return retried, nil
 }
 
-func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (bool, []*Job, error) {
+func (r *PGRepo) CancelJob(ctx context.Context, id uuid.UUID) (*Job, []*Job, error) {
 	var (
-		cancelled bool
+		cancelled *Job
 		cascaded  []*Job
 	)
 	err := dbtx.Execute(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) error {
-		cancelQ := db.Psql.Update("jobs").
+		cancelQ := sqlutil.Psql.Update("jobs").
 			Set("status", StatusCancelled).
 			Set("lease_expires_at", nil).
-			Set("completed_at", db.NowExpr).
-			Set("updated_at", db.NowExpr).
-			Where(sq.Eq{"id": id, "status": []string{StatusPending, StatusBlocked, StatusRunning}})
-		affected, err := r.store.Exec(ctx, cancelQ)
+			Set("completed_at", sqlutil.NowExpr).
+			Set("updated_at", sqlutil.NowExpr).
+			Where(sq.Eq{"id": id, "status": []string{StatusPending, StatusBlocked, StatusRunning}}).
+			Suffix(sqlutil.Returning(jobColumns...))
+		j, err := scanJob(r.store.QueryRow(ctx, cancelQ))
 		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
 			return fmt.Errorf("jobs: cancel job %s: %w", id, err)
 		}
-		if affected == 0 {
-			return nil
-		}
-		cancelled = true
+		cancelled = j
 
 		cascQ := buildCascadeDescendantsUpdate(sq.Eq{"d.depends_on": id}, StatusCancelled).
-			Suffix(db.Returning(jobColumns...))
-		cascaded, err = db.CollectRows(ctx, r.store, cascQ, scanJob)
+			Suffix(sqlutil.Returning(jobColumns...))
+		cascaded, err = sqlutil.CollectRows(ctx, r.store, cascQ, scanJob)
 		if err != nil {
 			return fmt.Errorf("jobs: cascade cancel descendants of %s: %w", id, err)
 		}
 		return nil
 	})
 	if err != nil {
-		return false, nil, err
+		return nil, nil, err
 	}
 	return cancelled, cascaded, nil
 }
 
-func (r *PGRepo) CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error) {
-	q := db.Psql.Update("jobs").
+func (r *PGRepo) CancelBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
+	q := sqlutil.Psql.Update("jobs").
 		Set("status", StatusCancelled).
 		Set("lease_expires_at", nil).
-		Set("completed_at", db.NowExpr).
-		Set("updated_at", db.NowExpr).
-		Where(sq.Eq{"batch_id": batchID, "status": []string{StatusPending, StatusBlocked, StatusRunning}})
-	affected, err := r.store.Exec(ctx, q)
+		Set("completed_at", sqlutil.NowExpr).
+		Set("updated_at", sqlutil.NowExpr).
+		Where(sq.Eq{"batch_id": batchID, "status": []string{StatusPending, StatusBlocked, StatusRunning}}).
+		Suffix(sqlutil.Returning(jobColumns...))
+	cancelled, err := sqlutil.CollectRows(ctx, r.store, q, scanJob)
 	if err != nil {
-		return 0, fmt.Errorf("jobs: cancel batch %s: %w", batchID, err)
+		return nil, fmt.Errorf("jobs: cancel batch %s: %w", batchID, err)
 	}
-	return int(affected), nil
+	return cancelled, nil
 }
 
 func (r *PGRepo) Heartbeat(ctx context.Context, id uuid.UUID, workerID string, attempts int, progress *JobProgress) error {
-	q := db.Psql.Update("jobs").
-		Set("lease_expires_at", sq.Expr("NOW() + interval '120 seconds'")).
-		Set("updated_at", db.NowExpr).
+	q := sqlutil.Psql.Update("jobs").
+		Set("lease_expires_at", sq.Expr("NOW() + make_interval(secs => ?)", int(DefaultLeaseDuration.Seconds()))).
+		Set("updated_at", sqlutil.NowExpr).
 		Where(fencedRunningJobFilter(id, workerID, attempts))
 
 	if progress != nil {
@@ -390,48 +401,47 @@ func (r *PGRepo) ResetOrphanedJobs(ctx context.Context, workerPrefix string) (in
 	return int(affected), nil
 }
 
-func (r *PGRepo) ReapStale(ctx context.Context) (int, error) {
-	type reapedJob struct {
-		id     uuid.UUID
-		status string
-	}
-	return dbtx.Do(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) (int, error) {
-		reapQ := db.Psql.Update("jobs").
+func (r *PGRepo) ReapStale(ctx context.Context) (*ReapResult, error) {
+	return dbtx.Do(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) (*ReapResult, error) {
+		reapQ := sqlutil.Psql.Update("jobs").
 			Set("status", sq.Case().When("attempts < max_retries", sq.Expr("?", StatusPending)).Else(sq.Expr("?", StatusFailed))).
 			Set("worker_id", nil).
 			Set("claimed_at", nil).
 			Set("lease_expires_at", nil).
-			Set("completed_at", sq.Case().When("attempts < max_retries", sq.Expr("NULL")).Else(db.NowExpr)).
+			Set("completed_at", sq.Case().When("attempts < max_retries", sq.Expr("NULL")).Else(sqlutil.NowExpr)).
 			Set("error_class", ErrClassTransient).
 			Set("error", sq.Case().When("attempts < max_retries", sq.Expr("?", "job lease expired (retrying)")).Else(sq.Expr("?", "job timed out (stale lease)"))).
-			Set("updated_at", db.NowExpr).
+			Set("updated_at", sqlutil.NowExpr).
 			Where(sq.Eq{"status": StatusRunning}).
 			Where("COALESCE(lease_expires_at, updated_at + make_interval(secs => timeout_seconds)) < NOW()").
-			Suffix(db.Returning("id", "status"))
-		reapedRows, err := db.CollectRows(ctx, r.store, reapQ, func(row db.Row) (reapedJob, error) {
-			var rj reapedJob
-			err := row.Scan(&rj.id, &rj.status)
-			return rj, err
-		})
+			Suffix(sqlutil.Returning(jobColumns...))
+		reapedJobs, err := sqlutil.CollectRows(ctx, r.store, reapQ, scanJob)
 		if err != nil {
-			return 0, fmt.Errorf("jobs: reap stale jobs: %w", err)
+			return nil, fmt.Errorf("jobs: reap stale jobs: %w", err)
 		}
 
+		res := &ReapResult{}
 		var failedIDs []uuid.UUID
-		for _, rj := range reapedRows {
-			if rj.status == StatusFailed {
-				failedIDs = append(failedIDs, rj.id)
+		for _, rj := range reapedJobs {
+			if rj.Status == StatusFailed {
+				res.Failed = append(res.Failed, rj)
+				failedIDs = append(failedIDs, rj.ID)
+			} else {
+				res.Retried = append(res.Retried, rj)
 			}
 		}
 
 		if len(failedIDs) > 0 {
 			cascQ := buildCascadeDescendantsUpdate(sq.Expr("d.depends_on = ANY(?::uuid[])", failedIDs), StatusFailed).
-				Set("error_class", ErrClassPermanent).
-				Set("error", cascadedFailureErrorMsg)
-			if _, err := r.store.Exec(ctx, cascQ); err != nil {
-				return 0, fmt.Errorf("jobs: cascade reap stale failures: %w", err)
+				Set("error_class", ErrClassCascaded).
+				Set("error", cascadedFailureErrorMsg).
+				Suffix(sqlutil.Returning(jobColumns...))
+			cascaded, err := sqlutil.CollectRows(ctx, r.store, cascQ, scanJob)
+			if err != nil {
+				return nil, fmt.Errorf("jobs: cascade reap stale failures: %w", err)
 			}
+			res.Cascaded = cascaded
 		}
-		return len(reapedRows), nil
+		return res, nil
 	})
 }

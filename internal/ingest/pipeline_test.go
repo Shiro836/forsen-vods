@@ -20,6 +20,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
 
 // mockJobRepo is an in-memory jobs.Repository used to verify DAG batch construction
@@ -348,20 +349,20 @@ func (r *mockJobRepo) RetryScheduled(_ context.Context, id uuid.UUID, _ string, 
 	return nil
 }
 
-func (r *mockJobRepo) RetryJob(_ context.Context, _ uuid.UUID) (*jobs.Job, error) {
-	return nil, jobs.ErrNotFound
+func (r *mockJobRepo) RetryJob(_ context.Context, _ uuid.UUID) (*jobs.Job, []*jobs.Job, error) {
+	return nil, nil, jobs.ErrNotFound
 }
 
 func (r *mockJobRepo) RetryBatch(_ context.Context, _ uuid.UUID) ([]*jobs.Job, error) {
 	return nil, nil
 }
 
-func (r *mockJobRepo) CancelJob(_ context.Context, _ uuid.UUID) (bool, []*jobs.Job, error) {
-	return false, nil, nil
+func (r *mockJobRepo) CancelJob(_ context.Context, _ uuid.UUID) (*jobs.Job, []*jobs.Job, error) {
+	return nil, nil, nil
 }
 
-func (r *mockJobRepo) CancelBatch(_ context.Context, _ uuid.UUID) (int, error) {
-	return 0, nil
+func (r *mockJobRepo) CancelBatch(_ context.Context, _ uuid.UUID) ([]*jobs.Job, error) {
+	return nil, nil
 }
 
 func (r *mockJobRepo) Heartbeat(_ context.Context, id uuid.UUID, _ string, _ int, progress *jobs.JobProgress) error {
@@ -430,8 +431,10 @@ func (r *mockJobRepo) EnqueueBatchDedupTx(ctx context.Context, params *jobs.Crea
 }
 
 func (r *mockJobRepo) ResetOrphanedJobs(_ context.Context, _ string) (int, error) { return 0, nil }
-func (r *mockJobRepo) ReapStale(_ context.Context) (int, error)                   { return 0, nil }
-func (r *mockJobRepo) CountRunning(_ context.Context) (int, error)                { return 0, nil }
+func (r *mockJobRepo) ReapStale(_ context.Context) (*jobs.ReapResult, error) {
+	return &jobs.ReapResult{}, nil
+}
+func (r *mockJobRepo) CountRunning(_ context.Context) (int, error) { return 0, nil }
 
 func newTestPipelineManager(transcodeEnabled bool) (*Manager, *mockJobRepo, *events.Bus) {
 	return newTestPipelineManagerWithConfig(config.Config{TranscodeEnabled: transcodeEnabled})
@@ -900,7 +903,8 @@ func TestRegisterJobHandlers_TranscodeBatchExecutionOrder(t *testing.T) {
 	mgr.jobSvc.AttachPool(pool)
 
 	stubW := &stubTranscodeWorker{}
-	mgr.RegisterJobHandlers(pool, stubW)
+	mgr.RegisterJobHandlers(pool)
+	transcode.RegisterJobHandlers(pool, stubW)
 
 	done := make(chan struct{})
 	go func() {
@@ -1299,7 +1303,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 				ScanStatus:       db.LinksScanOK,
 			},
 		}
-		mgr.RegisterLinkExtractorHandler(pool, stubExt)
+		links.RegisterJobHandlers(pool, stubExt, bus)
 
 		done := make(chan struct{})
 		go func() {
@@ -1388,7 +1392,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 				ScanWarning:     warningMsg,
 			},
 		}
-		mgr.RegisterLinkExtractorHandler(pool, stubExt)
+		links.RegisterJobHandlers(pool, stubExt, bus)
 
 		done := make(chan struct{})
 		go func() {
@@ -1444,7 +1448,7 @@ func TestRegisterLinkExtractorHandler(t *testing.T) {
 		stubExt := &stubLinkExtractor{
 			err: fmt.Errorf("links: load archive %s: %w", archiveID, db.ErrNotFound),
 		}
-		mgr.RegisterLinkExtractorHandler(pool, stubExt)
+		links.RegisterJobHandlers(pool, stubExt, bus)
 
 		done := make(chan struct{})
 		go func() {
@@ -1500,11 +1504,11 @@ func TestClassifyExtractLinksError(t *testing.T) {
 		{"links.ErrVisionNotConfigured", fmt.Errorf("wrap: %w", links.ErrVisionNotConfigured)},
 	}
 	for _, tc := range permanentCases {
-		if !jobs.IsPermanent(classifyExtractLinksError(tc.err)) {
+		if !jobs.IsPermanent(links.ClassifyExtractError(tc.err)) {
 			t.Errorf("expected %s to be classified as permanent", tc.name)
 		}
 	}
-	if jobs.IsPermanent(classifyExtractLinksError(errors.New("links: load segment index for archive X: dial tcp 127.0.0.1:9000: i/o timeout"))) {
+	if jobs.IsPermanent(links.ClassifyExtractError(errors.New("links: load segment index for archive X: dial tcp 127.0.0.1:9000: i/o timeout"))) {
 		t.Error("expected transient storage timeout NOT to be classified as permanent")
 	}
 }
@@ -1670,7 +1674,7 @@ func TestEnqueueImportChatBatch_AndHandler(t *testing.T) {
 	})
 	pool.AddLane("io_ingest", 1, jobs.TypeImportChat)
 	svc.AttachPool(pool)
-	mgr.RegisterJobHandlers(pool, nil)
+	mgr.RegisterJobHandlers(pool)
 
 	done := make(chan struct{})
 	go func() {

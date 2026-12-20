@@ -27,11 +27,17 @@ type activeSession struct {
 
 func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream *twitch.Stream, resumeArchive *db.Archive) error {
 	m.activeMu.Lock()
-	if m.active != nil {
+	if m.active != nil || m.startingSession {
 		m.activeMu.Unlock()
 		return nil
 	}
+	m.startingSession = true
 	m.activeMu.Unlock()
+	defer func() {
+		m.activeMu.Lock()
+		m.startingSession = false
+		m.activeMu.Unlock()
+	}()
 
 	liveRec, err := NewLiveRecorder(LiveRecorderConfig{
 		Config:        m.cfg,
@@ -154,13 +160,6 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 	}
 
 	m.activeMu.Lock()
-	if m.active != nil {
-		m.activeMu.Unlock()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		stopChat(stopCtx)
-		stopCancel()
-		return nil
-	}
 	m.active = sess
 	m.activeMu.Unlock()
 

@@ -628,70 +628,6 @@ func TestGQLVODTokenChaptersAndComments(t *testing.T) {
 				},
 			})
 
-		case "VideoCommentsByOffsetOrCursor":
-			if cursor, ok := req.Variables["cursor"]; ok && cursor == "cur-1" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"data": map[string]any{
-						"video": map[string]any{
-							"id": "222333444",
-							"comments": map[string]any{
-								"edges": []map[string]any{
-									{
-										"cursor": "cur-2",
-										"node": map[string]any{
-											"id":                   "msg-2",
-											"commenter":            nil,
-											"contentOffsetSeconds": 90,
-											"createdAt":            "2026-12-15T18:01:30Z",
-											"message": map[string]any{
-												"fragments": []map[string]any{{"text": "deleted user msg"}},
-											},
-										},
-									},
-								},
-								"pageInfo": map[string]any{"hasNextPage": false},
-							},
-						},
-					},
-				})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{
-					"video": map[string]any{
-						"id": "222333444",
-						"comments": map[string]any{
-							"edges": []map[string]any{
-								{
-									"cursor": "cur-1",
-									"node": map[string]any{
-										"id": "msg-1",
-										"commenter": map[string]any{
-											"id":          "99",
-											"login":       "baj1",
-											"displayName": "Baj1",
-										},
-										"contentOffsetSeconds": 14,
-										"createdAt":            "2026-12-15T18:00:14Z",
-										"message": map[string]any{
-											"userColor": "#FF4500",
-											"userBadges": []map[string]any{
-												{"setID": "subscriber", "version": "36"},
-											},
-											"fragments": []map[string]any{
-												{"text": "forsenE", "emote": map[string]any{"emoteID": "521050", "from": 0}},
-												{"text": " LULE"},
-											},
-										},
-									},
-								},
-							},
-							"pageInfo": map[string]any{"hasNextPage": true},
-						},
-					},
-				},
-			})
-
 		default:
 			t.Fatalf("unexpected operation: %s", req.OperationName)
 		}
@@ -720,26 +656,6 @@ func TestGQLVODTokenChaptersAndComments(t *testing.T) {
 	}
 	if chapters[0].GameID != "509658" || chapters[0].GameName != "Just Chatting" || chapters[0].DurationMS != 3600000 {
 		t.Fatalf("unexpected chapter: %+v", chapters[0])
-	}
-
-	offset := 0
-	p1, err := client.GetVODCommentsPage(ctx, "222333444", &offset, "")
-	if err != nil {
-		t.Fatalf("GetVODCommentsPage #1: %v", err)
-	}
-	if !p1.HasNextPage || p1.NextCursor != "cur-1" || len(p1.Comments) != 1 {
-		t.Fatalf("unexpected page 1: %+v", p1)
-	}
-	if p1.Comments[0].Body != "forsenE LULE" || p1.Comments[0].OffsetMS != 14000 || p1.Comments[0].Fragments[0].EmoteID != "521050" {
-		t.Fatalf("unexpected comment 1: %+v", p1.Comments[0])
-	}
-
-	p2, err := client.GetVODCommentsPage(ctx, "222333444", nil, p1.NextCursor)
-	if err != nil {
-		t.Fatalf("GetVODCommentsPage #2: %v", err)
-	}
-	if p2.HasNextPage || p2.NextCursor != "" || len(p2.Comments) != 1 || p2.Comments[0].Body != "deleted user msg" {
-		t.Fatalf("unexpected page 2: %+v", p2)
 	}
 }
 

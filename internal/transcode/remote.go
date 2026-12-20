@@ -29,7 +29,6 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 const (
@@ -343,11 +342,11 @@ func RunRemoteTranscode(
 	if fps <= 0 {
 		fps = 60.0
 	}
-	entries := make([]storage.SegmentEntry, len(job.Segments))
+	entries := make([]mediautil.SegmentEntry, len(job.Segments))
 	var cursorMS int64
 	for i, seg := range job.Segments {
 		durMS := max(int64(0), seg.DurationMS)
-		entries[i] = storage.SegmentEntry{
+		entries[i] = mediautil.SegmentEntry{
 			Seq:           i,
 			Key:           localSegs[i],
 			StartMS:       cursorMS,
@@ -359,8 +358,8 @@ func RunRemoteTranscode(
 		}
 		cursorMS += durMS
 	}
-	srcIdx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	srcIdx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       job.ArchiveID,
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -442,43 +441,14 @@ func RunRemoteTranscode(
 	// 3. Package ordered chunks into CMAF HLS fMP4 and run mandatory ffprobe verification.
 	pkgStart := time.Now()
 	chunksConcatPath := filepath.Join(jobDir, "chunks_concat.txt")
-	if err := mediautil.WriteConcatList(chunksConcatPath, chunkOutputs); err != nil {
-		return nil, fmt.Errorf("transcode: write chunk concat list: %w", err)
-	}
-	playlistPath := filepath.Join(av1Dir, "playlist.m3u8")
-	segPattern := filepath.Join(av1Dir, "seg_%06d.m4s")
-	pkgArgs := []string{
-		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "concat", "-safe", "0", "-i", chunksConcatPath,
-		"-c", "copy",
-		"-f", "hls",
-		"-hls_time", strconv.Itoa(cfg.SVTAV1GOPSeconds),
-		"-hls_playlist_type", "vod",
-		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_flags", "independent_segments",
-		"-hls_segment_filename", segPattern,
-		playlistPath,
-	}
-	if err := mediautil.RunFFmpeg(ctx, cfg.FFmpegBin, pkgArgs); err != nil {
-		return nil, fmt.Errorf("transcode: remote CMAF packaging failed: %w", err)
+	_, av1Index, err := packageChunksToCMAF(
+		ctx, cfg.FFmpegBin, chunksConcatPath, chunkOutputs, av1Dir,
+		cfg.SVTAV1GOPSeconds, job.ArchiveID, job.Width, job.Height, fps,
+	)
+	if err != nil {
+		return nil, err
 	}
 	_ = os.RemoveAll(chunksDir)
-
-	playlistBytes, err := os.ReadFile(playlistPath)
-	if err != nil {
-		return nil, fmt.Errorf("transcode: read packaged playlist.m3u8: %w", err)
-	}
-	av1Index, err := ParsePackagedPlaylist(playlistBytes, job.ArchiveID, job.Width, job.Height, fps, func(filename string) (int64, error) {
-		st, statErr := os.Stat(filepath.Join(av1Dir, filename))
-		if statErr != nil {
-			return 0, statErr
-		}
-		return st.Size(), nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("transcode: parse packaged playlist.m3u8: %w", err)
-	}
 
 	expectedDurMS := cursorMS
 	if expectedDurMS <= 0 {
@@ -488,7 +458,7 @@ func RunRemoteTranscode(
 		return nil, fmt.Errorf("transcode: remote verification gate failed: %w", err)
 	}
 
-	segIdxBytes, err := storage.MarshalSegmentIndex(av1Index)
+	segIdxBytes, err := mediautil.MarshalSegmentIndex(av1Index)
 	if err != nil {
 		return nil, fmt.Errorf("transcode: marshal av1 segments.json: %w", err)
 	}
@@ -553,82 +523,44 @@ func (w *Worker) encodeChunksParallelLocal(
 	if len(gpuSlots) == 0 {
 		gpuSlots = []int{0}
 	}
-	workerCount := min(len(gpuSlots), len(chunks))
 	outputs := make([]string, len(chunks))
 	for i := range chunks {
 		outputs[i] = filepath.Join(chunksDir, fmt.Sprintf("chunk_%05d.mp4", i))
 	}
 
-	poolCtx, poolCancel := context.WithCancel(ctx)
-	defer poolCancel()
-
-	workCh := make(chan ChunkPlan, len(chunks))
-	for _, ch := range chunks {
-		workCh <- ch
-	}
-	close(workCh)
-
-	var (
-		wg          sync.WaitGroup
-		errOnce     sync.Once
-		firstErr    error
-		doneCounter atomic.Int64
-	)
+	var doneCounter atomic.Int64
 	logStep := max(1, len(chunks)/10)
 
-	for workerIdx := range workerCount {
-		wg.Add(1)
-		slotGPU := gpuSlots[workerIdx]
-		go func(gpuIdx int) {
-			defer wg.Done()
-			for ch := range workCh {
-				if poolCtx.Err() != nil {
-					return
-				}
-				chunkDir := filepath.Join(chunksDir, fmt.Sprintf("c_%05d", ch.Index))
-				if err := os.MkdirAll(chunkDir, 0o750); err != nil {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("mkdir chunk scratch %q: %w", chunkDir, err)
-						poolCancel()
-					})
-					return
-				}
+	err := mediautil.RunSlotPool(ctx, chunks, gpuSlots, func(slotCtx context.Context, _ int, gpuIdx int, _ int, ch ChunkPlan) error {
+		chunkDir := filepath.Join(chunksDir, fmt.Sprintf("c_%05d", ch.Index))
+		if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+			return fmt.Errorf("mkdir chunk scratch %q: %w", chunkDir, err)
+		}
+		defer func() { _ = os.RemoveAll(chunkDir) }()
 
-				localSegs := make([]string, len(ch.Segments))
-				durationsMS := make([]int64, len(ch.Segments))
-				for i, seg := range ch.Segments {
-					localSegs[i] = seg.Key
-					durationsMS[i] = seg.DurationMS
-				}
+		localSegs := make([]string, len(ch.Segments))
+		durationsMS := make([]int64, len(ch.Segments))
+		for i, seg := range ch.Segments {
+			localSegs[i] = seg.Key
+			durationsMS[i] = seg.DurationMS
+		}
 
-				err := w.encodeLocalMPEGTSSegments(poolCtx, ch.Index, chunkDir, localSegs, durationsMS, outputs[ch.Index], ch.Profile, 0, fps, gpuIdx)
-				_ = os.RemoveAll(chunkDir)
-				if err != nil {
-					if errors.Is(err, errChunkNoVideo) {
-						outputs[ch.Index] = ""
-						logger.Warn("remote: skipping AV1 chunk with no video packets", "chunk_index", ch.Index)
-					} else {
-						errOnce.Do(func() {
-							firstErr = fmt.Errorf("chunk %d (gpu=%d): %w", ch.Index, gpuIdx, err)
-							poolCancel()
-						})
-						return
-					}
-				}
-
-				done := int(doneCounter.Add(1))
-				if done%logStep == 0 || done == len(chunks) {
-					logger.Info("remote: encode progress", "done", done, "total", len(chunks))
-				}
+		if err := w.encodeLocalMPEGTSSegments(slotCtx, ch.Index, chunkDir, localSegs, durationsMS, outputs[ch.Index], ch.Profile, 0, fps, gpuIdx); err != nil {
+			if errors.Is(err, errChunkNoVideo) {
+				outputs[ch.Index] = ""
+				logger.Warn("remote: skipping AV1 chunk with no video packets", "chunk_index", ch.Index)
+			} else {
+				return fmt.Errorf("chunk %d (gpu=%d): %w", ch.Index, gpuIdx, err)
 			}
-		}(slotGPU)
-	}
+		}
 
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
+		done := int(doneCounter.Add(1))
+		if done%logStep == 0 || done == len(chunks) {
+			logger.Info("remote: encode progress", "done", done, "total", len(chunks))
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	valid := make([]string, 0, len(outputs))
@@ -646,7 +578,7 @@ func (w *Worker) encodeChunksParallelLocal(
 func (w *Worker) generateSpritesLocal(
 	ctx context.Context,
 	archiveID string,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	localSegs []string,
 	thumbsDir string,
 	logger *slog.Logger,
@@ -871,6 +803,7 @@ func uploadBundleWithRetrySleep(
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				_ = pr.Close()
 				return nil
 			}
 			err = fmt.Errorf("upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bytes.TrimSpace(body))))

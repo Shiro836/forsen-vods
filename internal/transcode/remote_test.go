@@ -21,6 +21,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -123,8 +124,8 @@ func (f *fakeBundleStore) PutBytes(_ context.Context, key string, data []byte, _
 	return nil
 }
 
-func (f *fakeBundleStore) PutSegmentIndex(_ context.Context, key string, idx *storage.SegmentIndex) error {
-	raw, err := storage.MarshalSegmentIndex(idx)
+func (f *fakeBundleStore) PutSegmentIndex(_ context.Context, key string, idx *mediautil.SegmentIndex) error {
+	raw, err := mediautil.MarshalSegmentIndex(idx)
 	if err != nil {
 		return err
 	}
@@ -202,9 +203,13 @@ func TestImportAV1BundleRoundTrip(t *testing.T) {
 		},
 	}
 	bstore := newFakeBundleStore()
-	imp := NewBundleImporter(config.Defaults(), bdb, bstore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	q1, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
+	imp := NewBundleImporter(config.Defaults(), bdb, bstore, q1, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	verified := false
-	imp.verifyFn = func(_ context.Context, _, pkgDir string, av1Index *storage.SegmentIndex, w, h int, expectedDurMS int64) error {
+	imp.verifyFn = func(_ context.Context, _, pkgDir string, av1Index *mediautil.SegmentIndex, w, h int, expectedDurMS int64) error {
 		verified = true
 		if w != 1920 || h != 1080 || expectedDurMS != 8000 || len(av1Index.Segments) != 2 {
 			t.Errorf("unexpected verify args: w=%d h=%d dur=%d segs=%d", w, h, expectedDurMS, len(av1Index.Segments))
@@ -271,7 +276,11 @@ func TestImportAV1BundleRejectsUnsafeEntries(t *testing.T) {
 					id: {ID: id, Status: db.StatusFailed, ActiveCodec: db.CodecH264, Width: 1920, Height: 1080, FPS: 60},
 				},
 			}
-			imp := NewBundleImporter(config.Defaults(), bdb, newFakeBundleStore(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			q2, err := storage.NewQuotaGuard(t.TempDir(), 1)
+			if err != nil {
+				t.Fatalf("NewQuotaGuard: %v", err)
+			}
+			imp := NewBundleImporter(config.Defaults(), bdb, newFakeBundleStore(), q2, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			if _, err := imp.ImportAV1Bundle(context.Background(), id, bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrInvalidPack) {
 				t.Fatalf("expected ErrInvalidPack, got %v", err)
 			}

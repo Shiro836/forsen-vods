@@ -1,0 +1,104 @@
+{{define "vod_chat"}}
+<aside id="chat-sidebar" class="chat-sidebar" aria-label="Chat replay">
+  <div id="chat-resize-handle" class="chat-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize chat panel" title="Drag to resize chat"></div>
+
+  <div class="chat-header">
+    <button id="btn-close-chat"
+            type="button"
+            class="ctrl-btn ctrl-btn-xs chat-collapse-btn"
+            aria-expanded="true"
+            aria-controls="chat-sidebar"
+            aria-label="Collapse chat"
+            title="Collapse chat (C)">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5 5v14"/>
+        <path d="M9 12h10"/>
+        <path d="M15 8l4 4-4 4"/>
+      </svg>
+    </button>
+
+    <div class="chat-heading-wrap">
+      <h2 class="chat-heading">Chat Replay</h2>
+      <button id="chat-offset-badge"
+              type="button"
+              class="chat-offset-badge tabular-nums"
+              commandfor="chat-settings-menu"
+              command="toggle-popover"
+              title="Active chat sync offset"
+              hidden>0s</button>
+    </div>
+
+    <div class="chat-settings-wrap">
+      <button id="btn-chat-settings"
+              type="button"
+              class="ctrl-btn ctrl-btn-xs chat-settings-btn"
+              commandfor="chat-settings-menu"
+              command="toggle-popover"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-label="Chat settings"
+              title="Chat settings">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+
+      <div id="chat-settings-menu" class="chat-settings-popover" popover="auto">
+        <div class="chat-settings-section">
+          <div class="chat-settings-label-row">
+            <label for="chat-offset-slider" class="chat-settings-label">Sync Offset</label>
+            <span id="chat-offset-value" class="chat-offset-value tabular-nums">0s</span>
+          </div>
+          <input id="chat-offset-slider" class="chat-offset-slider" type="range" min="-10" max="10" step="0.5" value="0" aria-label="Chat sync offset in seconds">
+          <div class="chat-offset-nudges">
+            <button type="button" class="btn btn-sm" data-chat-offset-delta="-500">-0.5s</button>
+            <button type="button" class="btn btn-sm" data-chat-offset-reset>Reset 0s</button>
+            <button type="button" class="btn btn-sm" data-chat-offset-delta="500">+0.5s</button>
+          </div>
+        </div>
+
+        <div class="chat-settings-section">
+          <label class="chat-settings-toggle">
+            <span>Show timestamps</span>
+            <input id="chat-pref-timestamps" type="checkbox" checked>
+          </label>
+          <label class="chat-settings-toggle">
+            <span>Show badges</span>
+            <input id="chat-pref-badges" type="checkbox" checked>
+          </label>
+        </div>
+
+        <div class="chat-settings-section">
+          <span class="chat-settings-label">Text Size</span>
+          <div class="chat-size-group" role="radiogroup" aria-label="Chat text size">
+            <button type="button" class="btn btn-sm chat-size-btn" data-chat-size="sm" aria-pressed="false">S</button>
+            <button type="button" class="btn btn-sm chat-size-btn is-active" data-chat-size="md" aria-pressed="true">M</button>
+            <button type="button" class="btn btn-sm chat-size-btn" data-chat-size="lg" aria-pressed="false">L</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="chat-loading-pill" class="chat-loading-pill" hidden role="status" aria-live="polite">
+    <span class="spinner" aria-hidden="true"></span> Loading chat&hellip;
+  </div>
+
+  <div id="chat-viewport" class="chat-viewport" tabindex="0" role="log" aria-live="off" aria-label="Chat messages">
+    <div id="chat-messages" class="chat-messages"></div>
+  </div>
+
+  <div id="chat-emote-preview" class="chat-emote-preview" hidden aria-hidden="true">
+    <img id="chat-emote-preview-img" class="chat-emote-preview-img" src="" alt="">
+    <div class="chat-emote-preview-meta">
+      <strong id="chat-emote-preview-code"></strong>
+      <span id="chat-emote-preview-provider"></span>
+    </div>
+  </div>
+
+  <button id="btn-chat-resume" type="button" class="chat-resume-pill" hidden>
+    Chat paused &middot; Resume
+  </button>
+</aside>
+{{end}}

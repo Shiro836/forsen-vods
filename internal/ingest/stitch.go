@@ -17,7 +17,9 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/dbtx"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -49,8 +51,8 @@ type stitchDB interface {
 
 type stitchStore interface {
 	chat.ChatObjectStore
-	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
-	PutSegmentIndex(ctx context.Context, key string, idx *storage.SegmentIndex) error
+	GetSegmentIndex(ctx context.Context, key string) (*mediautil.SegmentIndex, error)
+	PutSegmentIndex(ctx context.Context, key string, idx *mediautil.SegmentIndex) error
 }
 
 type stitchHelix interface {
@@ -67,6 +69,7 @@ type stitchGQL interface {
 type stitchDeps struct {
 	cfg           config.Config
 	db            stitchDB
+	tx            dbtx.Transact
 	store         stitchStore
 	quota         *storage.QuotaGuard
 	helix         stitchHelix
@@ -102,6 +105,7 @@ func (m *Manager) StitchArchiveGaps(
 	return stitchArchiveGaps(ctx, stitchDeps{
 		cfg:           m.cfg,
 		db:            m.db,
+		tx:            m.db,
 		store:         m.store,
 		quota:         m.quota,
 		helix:         m.helix,
@@ -306,7 +310,7 @@ func stitchArchiveGaps(
 		}
 
 		stitchedByGap[plan.gapIdx] = append(stitchedByGap[plan.gapIdx], timelineEntry{
-			entry: storage.SegmentEntry{
+			entry: mediautil.SegmentEntry{
 				Key:           plan.targetKey,
 				DurationMS:    actualDurMS,
 				Bytes:         int64(len(uploadBytes)),
@@ -371,8 +375,8 @@ func stitchArchiveGaps(
 	rebuilt, cursorMS, totalBytes := rebuildStitchedTimeline(combined)
 	chatOffsetShifts := computeChatOffsetShifts(combined, rebuilt)
 
-	newSegIdx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	newSegIdx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       archive.ID.String(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -462,51 +466,76 @@ func stitchArchiveGaps(
 	}
 
 	// 11. Commit DB timeline shifts (chapters, viewer samples, and archive_links),
-	// prefix chapters, and archive metadata BEFORE overwriting H.264 manifest/index.
-	if len(chatOffsetShifts) > 0 {
-		report(len(plans), len(plans), "Shifting chapter, viewer sample, and link offsets")
-		dbShifts := make([]db.OffsetShift, len(chatOffsetShifts))
-		for i, sh := range chatOffsetShifts {
-			dbShifts[i] = db.OffsetShift{
-				PreStitchOffsetMS: sh.PreStitchOffsetMS,
-				DeltaMS:           sh.DeltaMS,
-			}
-		}
-		if err := d.db.ShiftArchiveTimelineOffsets(ctx, archiveID, dbShifts); err != nil {
-			return nil, fmt.Errorf("ingest: shift archive timeline offsets: %w", err)
-		}
-	}
-	if prefixPrep != nil && len(prefixPrep.chapters) > 0 {
-		if err := persistPrefixVODChapters(ctx, d.db, archiveID, video.Title, prefixShiftMS, prefixPrep); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			logger.Warn("stitch: prefix VOD chapter persist failed; continuing",
-				"archive_id", archiveID,
-				"twitch_vod_id", video.ID,
-				"err", err,
-			)
-		}
-	}
+	// prefix chapters, and archive metadata atomically BEFORE overwriting H.264 manifest/index.
+	// Guard against double-shifting if a prior attempt committed DB state but failed during MinIO upload.
+	dbAlreadyCommitted := newSegIdx.TotalDurationMS > segIdx.TotalDurationMS &&
+		archive.DurationMS == newSegIdx.TotalDurationMS &&
+		archive.SourceSizeBytes == totalBytes &&
+		archive.StartedAt.UTC().Equal(newStartedAt)
 
 	finalMuted := collectMutedSegmentsFromIndex(rebuilt)
-	if err := d.db.UpdateArchiveAfterStitch(ctx, db.StitchArchiveUpdateParams{
-		ArchiveID:       archive.ID,
-		StartedAt:       newStartedAt,
-		EndedAt:         newEndedAt,
-		DurationMS:      newSegIdx.TotalDurationMS,
-		SourceSizeBytes: totalBytes,
-		ChatChunkCount:  chatRes.ChunkCount,
-		MutedSegments:   finalMuted,
-		HLSH264Key:      hlsKey,
-		SegmentIndexKey: segIdxKey,
-	}); err != nil {
-		logger.Error("stitch: DB archive update failed after timeline shifts; H.264 manifest was NOT overwritten",
+	if !dbAlreadyCommitted {
+		commitDB := func(txCtx context.Context) error {
+			if len(chatOffsetShifts) > 0 {
+				report(len(plans), len(plans), "Shifting chapter, viewer sample, and link offsets")
+				dbShifts := make([]db.OffsetShift, len(chatOffsetShifts))
+				for i, sh := range chatOffsetShifts {
+					dbShifts[i] = db.OffsetShift{
+						PreStitchOffsetMS: sh.PreStitchOffsetMS,
+						DeltaMS:           sh.DeltaMS,
+					}
+				}
+				if err := d.db.ShiftArchiveTimelineOffsets(txCtx, archiveID, dbShifts); err != nil {
+					return fmt.Errorf("ingest: shift archive timeline offsets: %w", err)
+				}
+			}
+			if prefixPrep != nil && len(prefixPrep.chapters) > 0 {
+				if err := persistPrefixVODChapters(txCtx, d.db, archiveID, video.Title, prefixShiftMS, prefixPrep); err != nil {
+					if txCtx.Err() != nil {
+						return txCtx.Err()
+					}
+					logger.Warn("stitch: prefix VOD chapter persist failed; continuing",
+						"archive_id", archiveID,
+						"twitch_vod_id", video.ID,
+						"err", err,
+					)
+				}
+			}
+			if err := d.db.UpdateArchiveAfterStitch(txCtx, db.StitchArchiveUpdateParams{
+				ArchiveID:       archive.ID,
+				StartedAt:       newStartedAt,
+				EndedAt:         newEndedAt,
+				DurationMS:      newSegIdx.TotalDurationMS,
+				SourceSizeBytes: totalBytes,
+				ChatChunkCount:  chatRes.ChunkCount,
+				MutedSegments:   finalMuted,
+				HLSH264Key:      hlsKey,
+				SegmentIndexKey: segIdxKey,
+			}); err != nil {
+				return fmt.Errorf("ingest: update archive %s after stitch: %w", archiveID, err)
+			}
+			return nil
+		}
+
+		var commitErr error
+		if d.tx != nil {
+			commitErr = dbtx.Execute(ctx, d.tx, dbtx.ReadCommitted, commitDB)
+		} else {
+			commitErr = commitDB(ctx)
+		}
+		if commitErr != nil {
+			logger.Error("stitch: DB commit failed; H.264 manifest was NOT overwritten",
+				"archive_id", archiveID,
+				"shifts_applied", len(chatOffsetShifts),
+				"err", commitErr,
+			)
+			return nil, commitErr
+		}
+	} else {
+		logger.Info("stitch: DB timeline shift already committed on prior attempt; retrying manifest upload only",
 			"archive_id", archiveID,
-			"shifts_applied", len(chatOffsetShifts),
-			"err", err,
+			"duration_ms", newSegIdx.TotalDurationMS,
 		)
-		return nil, fmt.Errorf("ingest: update archive %s after stitch: %w", archiveID, err)
 	}
 
 	if chatRes.ManifestKey != "" && archive.EmoteManifestKey == "" {
@@ -522,7 +551,7 @@ func stitchArchiveGaps(
 	// never leave a stitched manifest ahead of unshifted DB/chat state.
 	report(len(plans), len(plans), "Uploading stitched H.264 playlist and segment index")
 	m3u8 := RenderHLSPlaylist(newSegIdx, true)
-	if err := d.store.PutBytes(ctx, hlsKey, []byte(m3u8), "application/vnd.apple.mpegurl", ""); err != nil {
+	if err := putBytesWithRetry(ctx, d.store, hlsKey, []byte(m3u8), "application/vnd.apple.mpegurl"); err != nil {
 		logger.Error("stitch: failed uploading stitched H.264 playlist after DB commit",
 			"archive_id", archiveID,
 			"key", hlsKey,
@@ -530,13 +559,29 @@ func stitchArchiveGaps(
 		)
 		return nil, fmt.Errorf("ingest: upload stitched playlist %q: %w", hlsKey, err)
 	}
-	if err := d.store.PutSegmentIndex(ctx, segIdxKey, newSegIdx); err != nil {
+	var segIdxErr error
+	for attempt := 0; attempt < segmentDownloadAttempts; attempt++ {
+		segIdxErr = d.store.PutSegmentIndex(ctx, segIdxKey, newSegIdx)
+		if segIdxErr == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if attempt+1 < segmentDownloadAttempts {
+			if !sleepContext(ctx, segmentRetryBaseWait<<attempt) {
+				segIdxErr = ctx.Err()
+				break
+			}
+		}
+	}
+	if segIdxErr != nil {
 		logger.Error("stitch: failed uploading stitched H.264 segment index after DB commit",
 			"archive_id", archiveID,
 			"key", segIdxKey,
-			"err", err,
+			"err", segIdxErr,
 		)
-		return nil, fmt.Errorf("ingest: upload stitched segment index %q: %w", segIdxKey, err)
+		return nil, fmt.Errorf("ingest: upload stitched segment index %q: %w", segIdxKey, segIdxErr)
 	}
 
 	if d.publishFn != nil {

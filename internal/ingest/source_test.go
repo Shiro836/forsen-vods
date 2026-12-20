@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 func TestParseArchiveOrgTimestampAndVODID(t *testing.T) {
@@ -230,9 +232,14 @@ func TestArchiveOrgHLSSourceListAndResolve(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	quota, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
 	src := NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
 		BaseURL:    srv.URL,
 		HTTPClient: srv.Client(),
+		Quota:      quota,
 	})
 
 	cands, err := src.List(context.Background(), SourceListQuery{

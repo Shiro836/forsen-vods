@@ -2,15 +2,14 @@
 // zoomed local precision timeline (2m / 10m / Full), keyboard hotkeys ([ / ]),
 // smart presets, fine nudges, Preview Loop, and the HTMX /clips form.
 
-function readConfig() {
-  const el = document.getElementById('vod-config');
-  if (!el) return null;
-  try {
-    return JSON.parse(el.textContent || '{}');
-  } catch {
-    return null;
-  }
-}
+import {
+  VOD_EVENTS,
+  dispatchVodEvent,
+  formatCompactDuration,
+  formatHMS,
+  parseTimeToMS,
+  readVodConfig,
+} from './vod_shared.js';
 
 function readLatestChapters(fallback) {
   const el = document.getElementById('vod-chapters-data');
@@ -25,43 +24,8 @@ function readLatestChapters(fallback) {
   return Array.isArray(fallback) ? fallback : [];
 }
 
-function formatHMS(ms) {
-  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(h)}:${pad(m)}:${pad(s)}`;
-}
-
-function formatCompactDuration(ms) {
-  const totalSec = Math.max(0, Math.round((Number.isFinite(ms) ? ms : 0) / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m ${s}s`;
-  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
-  return `${s}s`;
-}
-
-function parseTimeToMS(raw) {
-  const s = (raw || '').trim();
-  if (!s) return null;
-  if (/^\d+(\.\d+)?$/.test(s)) {
-    return Math.round(Number(s) * 1000);
-  }
-  const parts = s.split(':');
-  if (parts.length < 2 || parts.length > 3) return null;
-  const nums = parts.map((p) => Number(p));
-  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
-  if (parts.length === 3) {
-    return Math.round((nums[0] * 3600 + nums[1] * 60 + nums[2]) * 1000);
-  }
-  return Math.round((nums[0] * 60 + nums[1]) * 1000);
-}
-
 function initCutter() {
-  const cfg = readConfig();
+  const cfg = readVodConfig();
   const drawer = document.getElementById('clip-studio-drawer');
   const form = document.getElementById('clip-form');
   const video = document.getElementById('vod-video');
@@ -305,7 +269,7 @@ function initCutter() {
 
   function openStudioWithRange(sMs, eMs) {
     hasUserEditedRange = true;
-    window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+    dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
     startMs = Math.max(0, Math.round(sMs));
     endMs = Math.max(startMs + 1000, Math.round(eMs));
     setStudioOpen(true);
@@ -330,7 +294,7 @@ function initCutter() {
   document.addEventListener('click', (evt) => {
     const opener = evt.target instanceof Element ? evt.target.closest('[data-open-clip-studio]') : null;
     if (!opener) return;
-    window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+    dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
     if (!hasUserEditedRange || endMs <= startMs) {
       centerSelectionAroundPlayhead('around30');
     }
@@ -338,7 +302,7 @@ function initCutter() {
     drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
 
-  window.addEventListener('vod:openclip', (evt) => {
+  window.addEventListener(VOD_EVENTS.OPENCLIP, (evt) => {
     const detail = evt.detail || {};
     if (Number.isFinite(detail.startMs) && Number.isFinite(detail.endMs) && detail.endMs > detail.startMs) {
       openStudioWithRange(detail.startMs, detail.endMs);
@@ -355,7 +319,7 @@ function initCutter() {
     const presetBtn = evt.target instanceof Element ? evt.target.closest('[data-clip-preset]') : null;
     if (presetBtn) {
       const preset = presetBtn.getAttribute('data-clip-preset');
-      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+      dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
       hasUserEditedRange = true;
       if (preset === 'last30' || preset === 'around30') {
         centerSelectionAroundPlayhead(preset);
@@ -404,7 +368,7 @@ function initCutter() {
       const delta = Number(rawDelta) || 0;
       const dur = effectiveDurationMs();
       hasUserEditedRange = true;
-      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+      dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
       if (which === 'start') {
         startMs = Math.max(0, Math.min(Math.max(0, endMs - 1000), startMs + delta));
       } else if (which === 'end') {
@@ -434,13 +398,13 @@ function initCutter() {
   });
 
   btnJumpStart?.addEventListener('click', (evt) => {
-    window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+    dispatchVodEvent(VOD_EVENTS.SEEKTO, { timeMs: startMs });
     if (evt.detail > 0) btnJumpStart.blur();
   });
 
   btnJumpEnd?.addEventListener('click', (evt) => {
     const verifyMs = Math.max(startMs, endMs - 3000);
-    window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: verifyMs } }));
+    dispatchVodEvent(VOD_EVENTS.SEEKTO, { timeMs: verifyMs });
     video.play().catch(() => {});
     if (evt.detail > 0) btnJumpEnd.blur();
   });
@@ -449,7 +413,7 @@ function initCutter() {
     const dur = effectiveDurationMs();
     if (dur <= 0) return;
     hasUserEditedRange = true;
-    window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+    dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
     startMs = 0;
     endMs = dur;
     setZoomScale(0);
@@ -467,7 +431,7 @@ function initCutter() {
       }
       if (endMs > startMs) {
         setPreviewLoop(true);
-        window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+        dispatchVodEvent(VOD_EVENTS.SEEKTO, { timeMs: startMs });
         video.play().catch(() => {});
       }
     }
@@ -478,14 +442,14 @@ function initCutter() {
     if (isPreviewLooping) setPreviewLoop(false);
   });
 
-  window.addEventListener('vod:timeupdate', (evt) => {
+  window.addEventListener(VOD_EVENTS.TIMEUPDATE, (evt) => {
     const ms = evt.detail?.currentTimeMs;
     if (studioOpen && Number.isFinite(ms)) {
       syncZoomTimeline(ms);
     }
     if (!isPreviewLooping) return;
     if (Number.isFinite(ms) && endMs > startMs && ms >= endMs) {
-      window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: startMs } }));
+      dispatchVodEvent(VOD_EVENTS.SEEKTO, { timeMs: startMs });
     }
   });
 
@@ -493,7 +457,7 @@ function initCutter() {
     const parsed = parseTimeToMS(startInput.value);
     if (parsed !== null) {
       hasUserEditedRange = true;
-      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+      dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
       startMs = parsed;
       setStudioOpen(true);
     } else {
@@ -505,7 +469,7 @@ function initCutter() {
     const parsed = parseTimeToMS(endInput.value);
     if (parsed !== null) {
       hasUserEditedRange = true;
-      window.dispatchEvent(new CustomEvent('vod:exitsegmentfocus'));
+      dispatchVodEvent(VOD_EVENTS.EXITSEGMENTFOCUS);
       endMs = parsed;
       setStudioOpen(true);
     } else {
@@ -517,14 +481,14 @@ function initCutter() {
     radio.addEventListener('change', () => syncUI(true));
   });
 
-  window.addEventListener('vod:cliphotkey', (evt) => {
+  window.addEventListener(VOD_EVENTS.CLIPHOTKEY, (evt) => {
     const { which, timeMs } = evt.detail || {};
     if (!Number.isFinite(timeMs)) return;
     if (which === 'start') setStartFromMs(timeMs);
     if (which === 'end') setEndFromMs(timeMs);
   });
 
-  window.addEventListener('vod:durationchange', (evt) => {
+  window.addEventListener(VOD_EVENTS.DURATIONCHANGE, (evt) => {
     const nextDur = evt.detail?.durationMs;
     if (Number.isFinite(nextDur) && nextDur > 0) {
       durationMs = nextDur;
@@ -600,7 +564,7 @@ function initCutter() {
     if (rect.width <= 0 || span <= 0) return;
     const ratio = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
     const targetMs = Math.round(zoomWindow.startMs + ratio * span);
-    window.dispatchEvent(new CustomEvent('vod:seekto', { detail: { timeMs: targetMs } }));
+    dispatchVodEvent(VOD_EVENTS.SEEKTO, { timeMs: targetMs });
   });
 
   form.addEventListener('htmx:configRequest', (evt) => {

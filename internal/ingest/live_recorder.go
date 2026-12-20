@@ -15,6 +15,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
@@ -44,8 +45,8 @@ const (
 
 type liveSegmentStore interface {
 	Exists(ctx context.Context, key string) (bool, error)
-	GetSegmentIndex(ctx context.Context, key string) (*storage.SegmentIndex, error)
-	PutSegmentIndex(ctx context.Context, key string, idx *storage.SegmentIndex) error
+	GetSegmentIndex(ctx context.Context, key string) (*mediautil.SegmentIndex, error)
+	PutSegmentIndex(ctx context.Context, key string, idx *mediautil.SegmentIndex) error
 	PutBytes(ctx context.Context, key string, data []byte, contentType string, contentEncoding string) error
 }
 
@@ -126,7 +127,7 @@ type LiveRecorder struct {
 	segmentIndexKey        string
 	mediaPlaylistURL       string
 	tokenExpiry            time.Time
-	segIdx                 *storage.SegmentIndex
+	segIdx                 *mediautil.SegmentIndex
 	sourceSizeBytes        int64
 	nextSeq                int
 	forceNextDiscontinuity bool
@@ -421,15 +422,15 @@ func (r *LiveRecorder) Prepare(ctx context.Context) (*db.Archive, error) {
 	r.segmentIndexKey = segIdxKey
 	r.mediaPlaylistURL = variant.URL
 	r.tokenExpiry = expiry
-	r.segIdx = &storage.SegmentIndex{
-		Version:   storage.SegmentIndexVersion,
+	r.segIdx = &mediautil.SegmentIndex{
+		Version:   mediautil.SegmentIndexVersion,
 		ArchiveID: archive.ID.String(),
 		Codec:     db.CodecH264,
 		Container: "mpegts",
 		Width:     variant.Width,
 		Height:    variant.Height,
 		FPS:       fps,
-		Segments:  []storage.SegmentEntry{},
+		Segments:  []mediautil.SegmentEntry{},
 	}
 	r.nextSeq = 0
 	r.sourceSizeBytes = 0

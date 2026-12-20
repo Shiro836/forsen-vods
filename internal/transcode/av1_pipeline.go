@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,7 +32,7 @@ const (
 func (w *Worker) TranscodeArchiveAV1(
 	ctx context.Context,
 	archive *db.Archive,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	chapters []db.ArchiveChapter,
 ) error {
 	if archive == nil {
@@ -133,60 +132,17 @@ func (w *Worker) TranscodeArchiveAV1(
 	}
 
 	chunksConcatPath := filepath.Join(jobDir, "chunks_concat.txt")
-	if err := mediautil.WriteConcatList(chunksConcatPath, chunkOutputs); err != nil {
-		return fmt.Errorf("transcode: write chunk concat list: %w", err)
-	}
-
-	gopSec := w.cfg.SVTAV1GOPSeconds
-	if gopSec <= 0 {
-		gopSec = 4
-	}
-	playlistPath := filepath.Join(pkgDir, "playlist.m3u8")
-	segPattern := filepath.Join(pkgDir, "seg_%06d.m4s")
-
-	pkgArgs := []string{
-		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "concat", "-safe", "0", "-i", chunksConcatPath,
-		"-c", "copy",
-		"-f", "hls",
-		"-hls_time", strconv.Itoa(gopSec),
-		"-hls_playlist_type", "vod",
-		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_flags", "independent_segments",
-		"-hls_segment_filename", segPattern,
-		playlistPath,
-	}
-	if err := mediautil.RunFFmpeg(ctx, w.cfg.FFmpegBin, pkgArgs); err != nil {
-		return fmt.Errorf("transcode: CMAF fMP4 packaging failed: %w", err)
+	playlistPath, av1Index, err := packageChunksToCMAF(
+		ctx, w.cfg.FFmpegBin, chunksConcatPath, chunkOutputs, pkgDir,
+		w.cfg.SVTAV1GOPSeconds, archive.ID.String(), archive.Width, archive.Height, fps,
+	)
+	if err != nil {
+		return err
 	}
 
 	// Purge intermediate chunk MP4s immediately to reclaim tmpfs before upload.
 	for _, cp := range chunkOutputs {
 		_ = os.Remove(cp)
-	}
-
-	playlistBytes, err := os.ReadFile(playlistPath)
-	if err != nil {
-		return fmt.Errorf("transcode: read packaged playlist.m3u8: %w", err)
-	}
-
-	av1Index, err := ParsePackagedPlaylist(
-		playlistBytes,
-		archive.ID.String(),
-		archive.Width,
-		archive.Height,
-		fps,
-		func(filename string) (int64, error) {
-			st, statErr := os.Stat(filepath.Join(pkgDir, filename))
-			if statErr != nil {
-				return 0, statErr
-			}
-			return st.Size(), nil
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("transcode: parse packaged playlist.m3u8: %w", err)
 	}
 
 	// Mandatory Verification Gate: ffprobe init.mp4 + seg_000000.m4s (and last segment) + total duration parity.
@@ -333,7 +289,7 @@ func (w *Worker) verifyPackagedCMAF(
 	ctx context.Context,
 	jobDir string,
 	pkgDir string,
-	av1Index *storage.SegmentIndex,
+	av1Index *mediautil.SegmentIndex,
 	expectedWidth int,
 	expectedHeight int,
 	expectedTotalDurationMS int64,
@@ -395,14 +351,14 @@ func (w *Worker) verifyPackagedCMAF(
 func (w *Worker) uploadSegments(
 	ctx context.Context,
 	pkgDir string,
-	segs []storage.SegmentEntry,
+	segs []mediautil.SegmentEntry,
 	concurrency int,
 ) (int64, error) {
 	if len(segs) == 0 {
 		return 0, nil
 	}
 	var totalBytes atomic.Int64
-	err := mediautil.RunPool(ctx, segs, concurrency, func(ctx context.Context, seg storage.SegmentEntry) error {
+	err := mediautil.RunPool(ctx, segs, concurrency, func(ctx context.Context, seg mediautil.SegmentEntry) error {
 		localPath := filepath.Join(pkgDir, filepath.Base(seg.Key))
 		n, putErr := w.storage.PutFile(ctx, seg.Key, localPath, "video/iso.segment")
 		if putErr != nil {
@@ -423,8 +379,8 @@ func (w *Worker) samplePackagedVMAF(
 	ctx context.Context,
 	jobDir string,
 	pkgDir string,
-	av1Index *storage.SegmentIndex,
-	srcIdx *storage.SegmentIndex,
+	av1Index *mediautil.SegmentIndex,
+	srcIdx *mediautil.SegmentIndex,
 	isFMP4Source bool,
 	sourceInitPath string,
 ) (float64, error) {
@@ -463,7 +419,10 @@ func (w *Worker) samplePackagedVMAF(
 	} else {
 		refInput = filepath.Join(sampleDir, "ref.mp4")
 		refArgs := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y"}
-		runs := groupSegmentsForConcat(srcFiles, nil, inspectMPEGTSSegment)
+		runs, _ := filterVideoRuns(groupSegmentsForConcat(srcFiles, nil, inspectMPEGTSSegment))
+		if len(runs) == 0 || len(runs[0].Paths) == 0 {
+			return 0, fmt.Errorf("no video segments available for VMAF reference sample")
+		}
 		if len(runs[0].Paths) == 1 {
 			refArgs = append(refArgs, "-i", runs[0].Paths[0])
 		} else {

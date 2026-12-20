@@ -19,7 +19,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -27,8 +27,8 @@ import (
 var _ chat.OffsetClock = (*LiveRecorder)(nil)
 
 func TestRenderHLSPlaylist_EventAndVOD(t *testing.T) {
-	idx := &storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	idx := &mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       "550e8400-e29b-41d4-a716-446655440000",
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -36,7 +36,7 @@ func TestRenderHLSPlaylist_EventAndVOD(t *testing.T) {
 		Height:          1080,
 		FPS:             60.0,
 		TotalDurationMS: 6150,
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{
 				Seq:           0,
 				Key:           "archives/550e8400-e29b-41d4-a716-446655440000/h264/seg_000000.ts",
@@ -141,7 +141,7 @@ func TestRenderHLSPlaylist_EventAndVOD(t *testing.T) {
 	})
 
 	t.Run("empty index emits valid minimal playlist", func(t *testing.T) {
-		got := RenderHLSPlaylist(&storage.SegmentIndex{}, false)
+		got := RenderHLSPlaylist(&mediautil.SegmentIndex{}, false)
 		if !strings.Contains(got, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n") {
 			t.Fatalf("unexpected minimal playlist:\n%s", got)
 		}
@@ -455,11 +455,11 @@ func (f *fakeLiveStore) Exists(_ context.Context, key string) (bool, error) {
 	return ok, nil
 }
 
-func (f *fakeLiveStore) GetSegmentIndex(_ context.Context, _ string) (*storage.SegmentIndex, error) {
+func (f *fakeLiveStore) GetSegmentIndex(_ context.Context, _ string) (*mediautil.SegmentIndex, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (f *fakeLiveStore) PutSegmentIndex(_ context.Context, _ string, _ *storage.SegmentIndex) error {
+func (f *fakeLiveStore) PutSegmentIndex(_ context.Context, _ string, _ *mediautil.SegmentIndex) error {
 	return nil
 }
 
@@ -495,7 +495,7 @@ func TestLiveRecorder_DiscontinuityAfterFailedSegment(t *testing.T) {
 			httpClient: srv.Client(),
 			logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 			archive:    &db.Archive{ID: archiveID},
-			segIdx:     &storage.SegmentIndex{ArchiveID: archiveID.String()},
+			segIdx:     &mediautil.SegmentIndex{ArchiveID: archiveID.String()},
 			deduper:    NewSegmentDeduper(64),
 		}
 
@@ -546,7 +546,7 @@ func TestLiveRecorder_DiscontinuityAfterFailedSegment(t *testing.T) {
 			httpClient: srv.Client(),
 			logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 			archive:    &db.Archive{ID: archiveID},
-			segIdx:     &storage.SegmentIndex{ArchiveID: archiveID.String()},
+			segIdx:     &mediautil.SegmentIndex{ArchiveID: archiveID.String()},
 			deduper:    NewSegmentDeduper(64),
 		}
 

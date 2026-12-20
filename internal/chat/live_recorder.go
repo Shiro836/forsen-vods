@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/storage"
@@ -26,6 +25,7 @@ const (
 	defaultLiveFlushInterval    = 120 * time.Millisecond
 	defaultLiveBatchMax         = 25
 	ircReadLimitBytes           = 1 << 20 // 1 MiB
+	ircReadTimeout              = 6 * time.Minute
 	ircWriteTimeout             = 10 * time.Second
 	ircDialTimeout              = 15 * time.Second
 	ircInitialBackoff           = 1 * time.Second
@@ -132,9 +132,10 @@ type LiveRecorder struct {
 	flushMu    sync.Mutex
 	rolloverWG sync.WaitGroup
 
-	stateMu   sync.Mutex
-	started   bool
-	finalized bool
+	stateMu    sync.Mutex
+	finalizeMu sync.Mutex
+	started    bool
+	finalized  bool
 	stopOnce  sync.Once
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -215,31 +216,6 @@ func NewLiveRecorder(cfg LiveRecorderConfig) (*LiveRecorder, error) {
 		r.store = cfg.Store
 	}
 	return r, nil
-}
-
-// NewLiveRecorderFromConfig is a convenience constructor wiring LiveRecorder from application config.Config.
-func NewLiveRecorderFromConfig(
-	appCfg config.Config,
-	archiveID uuid.UUID,
-	clock OffsetClock,
-	database *db.Store,
-	store *storage.Client,
-	mirror *EmoteMirror,
-	logger *slog.Logger,
-) (*LiveRecorder, error) {
-	return NewLiveRecorder(LiveRecorderConfig{
-		ArchiveID:     archiveID,
-		ChannelLogin:  appCfg.TwitchChannelLogin,
-		BroadcasterID: appCfg.TwitchBroadcasterID,
-		Clock:         clock,
-		BucketMS:      appCfg.ChatChunkDurationMS,
-		TailFlush:     appCfg.ChatTailFlush(),
-		EmoteRefresh:  appCfg.EmoteRefreshInterval(),
-		DB:            database,
-		Store:         store,
-		Mirror:        mirror,
-		Logger:        logger,
-	})
 }
 
 // ChunkCount returns the number of chat chunks committed to storage so far.
@@ -388,6 +364,9 @@ func (r *LiveRecorder) Stop(ctx context.Context) error {
 }
 
 func (r *LiveRecorder) finalizeOnce(ctx context.Context) error {
+	r.finalizeMu.Lock()
+	defer r.finalizeMu.Unlock()
+
 	r.stateMu.Lock()
 	if r.finalized {
 		r.stateMu.Unlock()

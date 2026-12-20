@@ -10,8 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -25,6 +28,7 @@ type ArchiveOrgHLSSourceConfig struct {
 	Uploader        string // e.g. "internetchonker@pm.me"
 	QueryFilter     string // e.g. "forsen"
 	HTTPClient      *http.Client
+	Quota           *storage.QuotaGuard
 	FFprobeBin      string
 	MinSourceHeight int
 }
@@ -35,6 +39,7 @@ type ArchiveOrgHLSSource struct {
 	uploader        string
 	queryFilter     string
 	httpClient      *http.Client
+	quota           *storage.QuotaGuard
 	ffprobeBin      string
 	minSourceHeight int
 }
@@ -70,6 +75,7 @@ func NewArchiveOrgHLSSource(cfg ArchiveOrgHLSSourceConfig) *ArchiveOrgHLSSource 
 		uploader:        uploader,
 		queryFilter:     queryFilter,
 		httpClient:      client,
+		quota:           cfg.Quota,
 		ffprobeBin:      ffprobeBin,
 		minSourceHeight: minH,
 	}
@@ -312,13 +318,16 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 }
 
 func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURL string) (int, int, float64, error) {
+	if s.quota == nil {
+		return 0, 0, 0, fmt.Errorf("ingest: archive_org_hls probe requires QuotaGuard")
+	}
 	dlCtx, cancel := context.WithTimeout(ctx, backfillSegmentTimeout)
 	data, err := downloadSegmentWithRetry(dlCtx, s.httpClient, segURL, maxSegmentBytes, segmentDownloadAttempts)
 	cancel()
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	tmpDir, err := os.MkdirTemp("", "forsen-probe-*")
+	tmpDir, err := s.quota.EnsureDir(filepath.Join("ingest", "probe_"+uuid.NewString()))
 	if err != nil {
 		return 0, 0, 0, err
 	}

@@ -18,7 +18,23 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
-const fullVODCopyBufSize = 256 * 1024
+const (
+	fullVODCopyBufSize      = 256 * 1024
+	vodDownloadWriteTimeout = 60 * time.Second
+)
+
+type rollingDeadlineWriter struct {
+	w       io.Writer
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (dw *rollingDeadlineWriter) Write(p []byte) (int, error) {
+	if dw.rc != nil && dw.timeout > 0 {
+		_ = dw.rc.SetWriteDeadline(time.Now().Add(dw.timeout))
+	}
+	return dw.w.Write(p)
+}
 
 type vodDownloadPart struct {
 	Key    string
@@ -220,9 +236,11 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Clear write deadline so multi-GB VOD downloads never time out mid-stream.
+	// Use rolling write deadlines per chunk so active multi-GB downloads succeed
+	// while stalled clients time out cleanly.
 	rcCtrl := http.NewResponseController(w)
-	_ = rcCtrl.SetWriteDeadline(time.Time{})
+	_ = rcCtrl.SetWriteDeadline(time.Now().Add(vodDownloadWriteTimeout))
+	dstWriter := &rollingDeadlineWriter{w: w, rc: rcCtrl, timeout: vodDownloadWriteTimeout}
 
 	w.WriteHeader(statusCode)
 
@@ -251,7 +269,7 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 				dlResult = "aborted"
 				return
 			}
-			written, err := s.streamVODDownloadPart(ctx, w, part.Key, 0, -1, buf)
+			written, err := s.streamVODDownloadPart(ctx, dstWriter, part.Key, 0, -1, buf)
 			if written > 0 {
 				metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
 			}
@@ -286,7 +304,7 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		if toWrite <= 0 {
 			continue
 		}
-		written, err := s.streamVODDownloadPart(ctx, w, part.Key, partStartOffset, toWrite, buf)
+		written, err := s.streamVODDownloadPart(ctx, dstWriter, part.Key, partStartOffset, toWrite, buf)
 		if written > 0 {
 			metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
 		}

@@ -16,7 +16,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 func setupVODDownloadFixtures(t *testing.T) (*Server, *fakeDB, *fakeStore, uuid.UUID, uuid.UUID, uuid.UUID) {
@@ -44,8 +44,8 @@ func setupVODDownloadFixtures(t *testing.T) (*Server, *fakeDB, *fakeStore, uuid.
 	tsSeg0Key := "archives/" + tsID.String() + "/h264/seg_000000.ts"
 	tsSeg1Key := "archives/" + tsID.String() + "/h264/seg_000001.ts"
 
-	av1IdxJSON, err := storage.MarshalSegmentIndex(&storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	av1IdxJSON, err := mediautil.MarshalSegmentIndex(&mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       av1ID.String(),
 		Codec:           db.CodecAV1,
 		Container:       "fmp4",
@@ -54,7 +54,7 @@ func setupVODDownloadFixtures(t *testing.T) (*Server, *fakeDB, *fakeStore, uuid.
 		FPS:             60,
 		InitKey:         av1InitKey,
 		TotalDurationMS: 8000,
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{Seq: 0, Key: av1Seg0Key, StartMS: 0, DurationMS: 4000, Bytes: int64(len(seg0Bytes))},
 			{Seq: 1, Key: av1Seg1Key, StartMS: 4000, DurationMS: 4000, Bytes: int64(len(seg1Bytes))},
 		},
@@ -63,8 +63,8 @@ func setupVODDownloadFixtures(t *testing.T) (*Server, *fakeDB, *fakeStore, uuid.
 		t.Fatalf("MarshalSegmentIndex av1: %v", err)
 	}
 
-	tsIdxJSON, err := storage.MarshalSegmentIndex(&storage.SegmentIndex{
-		Version:         storage.SegmentIndexVersion,
+	tsIdxJSON, err := mediautil.MarshalSegmentIndex(&mediautil.SegmentIndex{
+		Version:         mediautil.SegmentIndexVersion,
 		ArchiveID:       tsID.String(),
 		Codec:           db.CodecH264,
 		Container:       "mpegts",
@@ -72,7 +72,7 @@ func setupVODDownloadFixtures(t *testing.T) (*Server, *fakeDB, *fakeStore, uuid.
 		Height:          1080,
 		FPS:             60,
 		TotalDurationMS: 4000,
-		Segments: []storage.SegmentEntry{
+		Segments: []mediautil.SegmentEntry{
 			{Seq: 0, Key: tsSeg0Key, StartMS: 0, DurationMS: 2000, Bytes: int64(len(ts0Bytes))},
 			{Seq: 1, Key: tsSeg1Key, StartMS: 2000, DurationMS: 2000, Bytes: int64(len(ts1Bytes))},
 		},

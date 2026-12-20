@@ -10,12 +10,33 @@ export function createChatRenderer({
   currentUserId = '',
 }) {
   const ownUserId = core.normalizeUserId(currentUserId);
-  function isLightTheme() {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const content = meta ? meta.content : 'light dark';
+  const schemeMeta = typeof document !== 'undefined' ? document.querySelector('meta[name="color-scheme"]') : null;
+  const darkMediaQuery =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+
+  function computeLightTheme() {
+    const content = schemeMeta ? schemeMeta.content : 'light dark';
     if (content === 'light') return true;
     if (content === 'dark') return false;
-    return Boolean(window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches);
+    return Boolean(darkMediaQuery && !darkMediaQuery.matches);
+  }
+
+  let cachedLightTheme = computeLightTheme();
+  const refreshThemeCache = () => {
+    cachedLightTheme = computeLightTheme();
+  };
+  if (schemeMeta && typeof MutationObserver === 'function') {
+    const mo = new MutationObserver(refreshThemeCache);
+    mo.observe(schemeMeta, { attributes: true, attributeFilter: ['content'] });
+  }
+  if (darkMediaQuery && typeof darkMediaQuery.addEventListener === 'function') {
+    darkMediaQuery.addEventListener('change', refreshThemeCache);
+  }
+
+  function isLightTheme() {
+    return cachedLightTheme;
   }
 
   function createEmoteImg(url, code, provider, width, height, isZeroWidth) {

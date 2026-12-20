@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -41,7 +40,7 @@ type h264CutChunk struct {
 // planH264CutChunks partitions [firstIdx..lastIdx] on exact segment boundaries
 // so interior chunks start on native keyframes with zero seek drift and all
 // configured NVENC slots stay saturated across multi-GPU heads.
-func planH264CutChunks(segIdx *storage.SegmentIndex, firstIdx, lastIdx int, clipStartMS, clipEndMS int64, slotCount int) []h264CutChunk {
+func planH264CutChunks(segIdx *mediautil.SegmentIndex, firstIdx, lastIdx int, clipStartMS, clipEndMS int64, slotCount int) []h264CutChunk {
 	segCount := lastIdx - firstIdx + 1
 	if segIdx == nil || segCount <= 0 || slotCount <= 1 || segCount < minParallelH264Segments {
 		return nil
@@ -429,7 +428,7 @@ func (s *Service) processH264Parallel(
 	ctx context.Context,
 	clip *db.Clip,
 	archive *db.Archive,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	loopback *loopbackServer,
 	fullPlaylistPath string,
 	workDir string,
@@ -475,12 +474,6 @@ func (s *Service) processH264Parallel(
 		}
 	}()
 
-	workCh := make(chan h264CutChunk, len(chunks))
-	for _, ch := range chunks {
-		workCh <- ch
-	}
-	close(workCh)
-
 	workerCount := min(len(s.nvencSlots), len(chunks))
 	s.logger.Info("running parallel multi-GPU mode h264 nvenc cut",
 		"clip_id", clip.ID,
@@ -491,41 +484,30 @@ func (s *Service) processH264Parallel(
 		"stream_out", streamOut,
 	)
 
-	for i := 0; i < workerCount; i++ {
-		gpuIdx := s.nvencSlots[i]
-		wg.Add(1)
-		go func(gpu int) {
-			defer wg.Done()
-			for ch := range workCh {
-				if poolCtx.Err() != nil {
-					return
-				}
-				if err := s.quota.RequireFree(s.minFreeGiB()); err != nil {
-					recordErr(fmt.Errorf("cutter: scratch quota check before chunk %d: %w", ch.Index, err))
-					return
-				}
-				chunkPlaylist := filepath.Join(workDir, fmt.Sprintf("chunk_%05d.m3u8", ch.Index))
-				if err := loopback.WriteRangePlaylist(chunkPlaylist, ch.PrimeStart, ch.RangeEnd); err != nil {
-					recordErr(fmt.Errorf("cutter: write chunk %d playlist: %w", ch.Index, err))
-					return
-				}
-				args, err := buildH264VideoChunkFFmpegArgs(
-					segIdx.Container,
-					chunkPlaylist,
-					chunkOutputs[ch.Index],
-					float64(ch.RelStartMS)/1000.0,
-					float64(ch.DurationMS)/1000.0,
-				)
-				if err != nil {
-					recordErr(jobs.NewPermanentError(err))
-					return
-				}
-				if err := mediautil.RunFFmpeg(poolCtx, s.ffmpegBin(), args, "CUDA_VISIBLE_DEVICES="+strconv.Itoa(gpu)); err != nil {
-					recordErr(fmt.Errorf("cutter: mode h264 nvenc(gpu=%d) chunk %d failed: %w", gpu, ch.Index, err))
-					return
-				}
-			}
-		}(gpuIdx)
+	if err := mediautil.RunSlotPool(poolCtx, chunks, s.nvencSlots, func(slotCtx context.Context, _ int, gpu int, _ int, ch h264CutChunk) error {
+		if err := s.quota.RequireFree(s.minFreeGiB()); err != nil {
+			return fmt.Errorf("cutter: scratch quota check before chunk %d: %w", ch.Index, err)
+		}
+		chunkPlaylist := filepath.Join(workDir, fmt.Sprintf("chunk_%05d.m3u8", ch.Index))
+		if err := loopback.WriteRangePlaylist(chunkPlaylist, ch.PrimeStart, ch.RangeEnd); err != nil {
+			return fmt.Errorf("cutter: write chunk %d playlist: %w", ch.Index, err)
+		}
+		args, err := buildH264VideoChunkFFmpegArgs(
+			segIdx.Container,
+			chunkPlaylist,
+			chunkOutputs[ch.Index],
+			float64(ch.RelStartMS)/1000.0,
+			float64(ch.DurationMS)/1000.0,
+		)
+		if err != nil {
+			return jobs.NewPermanentError(err)
+		}
+		if err := mediautil.RunFFmpeg(slotCtx, s.ffmpegBin(), args, "CUDA_VISIBLE_DEVICES="+strconv.Itoa(gpu)); err != nil {
+			return fmt.Errorf("cutter: mode h264 nvenc(gpu=%d) chunk %d failed: %w", gpu, ch.Index, err)
+		}
+		return nil
+	}); err != nil {
+		recordErr(err)
 	}
 
 	wg.Wait()
@@ -598,45 +580,15 @@ func (s *Service) runFFmpegToStorage(
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	bin := s.ffmpegBin()
-	cmd := exec.CommandContext(runCtx, bin, args...)
-	if len(extraEnv) > 0 {
-		env := os.Environ()
-		for _, kv := range extraEnv {
-			if k, v, ok := strings.Cut(kv, "="); ok {
-				env = mediautil.SetEnvVar(env, k, v)
-			} else if strings.TrimSpace(kv) != "" {
-				env = append(env, kv)
-			}
-		}
-		cmd.Env = env
-	}
-
-	stderr := &stderrTailBuffer{limit: mediautil.DefaultStderrLimit}
 	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
-		_ = pr.Close()
-		_ = pw.Close()
-		return 0, fmt.Errorf("cutter: start %s: %w", bin, err)
-	}
-
 	var (
 		waitErr  error
 		waitDone = make(chan struct{})
 	)
 	go func() {
 		defer close(waitDone)
-		err := cmd.Wait()
-		if err != nil {
-			msg := strings.TrimSpace(stderr.String())
-			if msg != "" {
-				waitErr = fmt.Errorf("%s failed: %w: %s", bin, err, msg)
-			} else {
-				waitErr = fmt.Errorf("%s failed: %w", bin, err)
-			}
+		if err := mediautil.RunFFmpegToWriter(runCtx, s.ffmpegBin(), args, pw, extraEnv...); err != nil {
+			waitErr = err
 			_ = pw.CloseWithError(waitErr)
 			cancel()
 			return

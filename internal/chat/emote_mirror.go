@@ -14,7 +14,6 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
-	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -32,23 +31,27 @@ const (
 	emoteDownloadTimeout     = 20 * time.Second
 )
 
-// emoteAssetDB abstracts the subset of *db.Store used by EmoteMirror.
-type emoteAssetDB interface {
+// EmoteAssetDB abstracts the subset of *db.Store used by EmoteMirror.
+type EmoteAssetDB interface {
 	GetEmoteAsset(ctx context.Context, provider, externalID, scale string) (*db.EmoteAsset, error)
 	UpsertEmoteAsset(ctx context.Context, asset db.EmoteAsset) error
 	ListExistingEmoteKeys(ctx context.Context, provider, scale string, externalIDs []string) (map[string]db.EmoteAsset, error)
 }
 
-// objectWriter abstracts the subset of *storage.Client used by the chat package.
-type objectWriter interface {
+// ObjectWriter abstracts the subset of *storage.Client used by the chat package.
+type ObjectWriter interface {
 	PutBytes(ctx context.Context, key string, data []byte, contentType, contentEncoding string) error
 }
 
-// helixBadgeClient abstracts the subset of *twitch.HelixClient used by EmoteMirror.
-type helixBadgeClient interface {
+// HelixBadgeClient abstracts the subset of *twitch.HelixClient used by EmoteMirror.
+type HelixBadgeClient interface {
 	GetGlobalChatBadges(ctx context.Context) ([]twitch.BadgeSet, error)
 	GetChannelChatBadges(ctx context.Context, broadcasterID string) ([]twitch.BadgeSet, error)
 }
+
+type emoteAssetDB = EmoteAssetDB
+type objectWriter = ObjectWriter
+type helixBadgeClient = HelixBadgeClient
 
 type assetCacheKey struct {
 	provider   string
@@ -87,9 +90,9 @@ type EmoteMirror struct {
 
 // NewEmoteMirror constructs an EmoteMirror with production provider endpoints and safe defaults.
 func NewEmoteMirror(
-	database *db.Store,
-	store *storage.Client,
-	helix *twitch.HelixClient,
+	database EmoteAssetDB,
+	store ObjectWriter,
+	helix HelixBadgeClient,
 	httpClient *http.Client,
 	logger *slog.Logger,
 ) *EmoteMirror {

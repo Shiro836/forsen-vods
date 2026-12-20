@@ -6,7 +6,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 // Chapter-adaptive SVT-AV1 profile names.
@@ -27,7 +27,7 @@ type Profile struct {
 // ChunkPlan describes one contiguous transcode work unit split strictly on segment boundaries.
 type ChunkPlan struct {
 	Index               int
-	Segments            []storage.SegmentEntry
+	Segments            []mediautil.SegmentEntry
 	StartMS             int64
 	EndMS               int64
 	Profile             Profile
@@ -177,7 +177,7 @@ func SelectProfileForChapter(gameName string, cfg config.Config) Profile {
 // BuildChunkPlan partitions idx.Segments into ~targetSec work chunks split strictly on
 // segment boundaries, splitting cleanly at chapter transitions and #EXT-X-DISCONTINUITY
 // markers so no chunk ever straddles two different chapter profiles or a discontinuity.
-func BuildChunkPlan(idx *storage.SegmentIndex, chapters []db.ArchiveChapter, targetSec int, cfg config.Config) []ChunkPlan {
+func BuildChunkPlan(idx *mediautil.SegmentIndex, chapters []db.ArchiveChapter, targetSec int, cfg config.Config) []ChunkPlan {
 	if idx == nil || len(idx.Segments) == 0 {
 		return nil
 	}
@@ -198,7 +198,7 @@ func BuildChunkPlan(idx *storage.SegmentIndex, chapters []db.ArchiveChapter, tar
 
 	var (
 		plans      []ChunkPlan
-		curSegs    []storage.SegmentEntry
+		curSegs    []mediautil.SegmentEntry
 		curDurMS   int64
 		curChapIdx = -2
 		curProfile Profile
@@ -209,7 +209,7 @@ func BuildChunkPlan(idx *storage.SegmentIndex, chapters []db.ArchiveChapter, tar
 		if len(curSegs) == 0 {
 			return
 		}
-		segsCopy := make([]storage.SegmentEntry, len(curSegs))
+		segsCopy := make([]mediautil.SegmentEntry, len(curSegs))
 		copy(segsCopy, curSegs)
 		plans = append(plans, ChunkPlan{
 			Index:               len(plans),

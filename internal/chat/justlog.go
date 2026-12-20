@@ -79,9 +79,6 @@ func (v *VODImporter) ImportFromJustLog(
 	endEpochMS := endUTC.UnixMilli()
 
 	httpClient := &http.Client{Timeout: 60 * time.Second}
-	if v.mirror != nil && v.mirror.httpClient != nil {
-		httpClient = v.mirror.httpClient
-	}
 
 	chunks := make(map[int][]Message)
 	seenTwitchEmotes := make(map[string]string) // emoteID -> emote code
@@ -96,14 +93,7 @@ func (v *VODImporter) ImportFromJustLog(
 			return "", 0, err
 		}
 
-		dayURL := fmt.Sprintf(
-			"%s/channel/%s/%04d/%02d/%02d?raw=1",
-			baseURL,
-			url.PathEscape(channel),
-			dayCursor.Year(),
-			int(dayCursor.Month()),
-			dayCursor.Day(),
-		)
+		dayURL := justLogDayURL(baseURL, channel, dayCursor)
 
 		dayCount, fetchErr := v.consumeJustLogDay(
 			ctx,
@@ -202,6 +192,66 @@ func (v *VODImporter) ImportFromJustLog(
 	return manifestKey, chunkCount, nil
 }
 
+func justLogDayURL(baseURL, channel string, day time.Time) string {
+	dayUTC := day.UTC()
+	return fmt.Sprintf(
+		"%s/channel/%s/%04d/%02d/%02d?raw=1",
+		baseURL,
+		url.PathEscape(channel),
+		dayUTC.Year(),
+		int(dayUTC.Month()),
+		dayUTC.Day(),
+	)
+}
+
+func scanJustLogDay(
+	ctx context.Context,
+	httpClient *http.Client,
+	dayURL string,
+	onMessage func(ircMsg *IRCMessage),
+) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dayURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "forsen-vods/1.0")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), justLogMaxLineBytes)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		ircMsg := ParseIRCLine(line)
+		if ircMsg == nil || (ircMsg.Command != "PRIVMSG" && ircMsg.Command != "USERNOTICE") {
+			continue
+		}
+		onMessage(ircMsg)
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan lines: %w", err)
+	}
+	return nil
+}
+
 func (v *VODImporter) consumeJustLogDay(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -211,61 +261,21 @@ func (v *VODImporter) consumeJustLogDay(
 	seenTwitchEmotes map[string]string,
 	maxChunkIdx *int,
 ) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dayURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", "forsen-vods/1.0")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return 0, nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), justLogMaxLineBytes)
-
 	count := 0
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		ircMsg := ParseIRCLine(line)
-		if ircMsg == nil {
-			continue
-		}
-		if ircMsg.Command != "PRIVMSG" && ircMsg.Command != "USERNOTICE" {
-			continue
-		}
+	err := scanJustLogDay(ctx, httpClient, dayURL, func(ircMsg *IRCMessage) {
 		tsRaw := strings.TrimSpace(ircMsg.Tags["tmi-sent-ts"])
 		if tsRaw == "" {
-			continue
+			return
 		}
 		tsMS, parseErr := strconv.ParseInt(tsRaw, 10, 64)
-		if parseErr != nil {
-			continue
-		}
-		if tsMS < startEpochMS || tsMS > endEpochMS {
-			continue
+		if parseErr != nil || tsMS < startEpochMS || tsMS > endEpochMS {
+			return
 		}
 
 		offsetMS := tsMS - startEpochMS
 		msg, ok := IRCMessageToChatMessage(ircMsg, offsetMS)
 		if !ok {
-			continue
+			return
 		}
 
 		idx := ChunkIndexForOffset(offsetMS, bucketMS)
@@ -275,16 +285,12 @@ func (v *VODImporter) consumeJustLogDay(
 		}
 		for _, te := range msg.TwitchEmotes {
 			if _, exists := seenTwitchEmotes[te.ID]; !exists {
-				code := ExtractEmoteCode(msg.Text, te.Start, te.End)
-				if code != "" {
+				if code := ExtractEmoteCode(msg.Text, te.Start, te.End); code != "" {
 					seenTwitchEmotes[te.ID] = code
 				}
 			}
 		}
 		count++
-	}
-	if err := scanner.Err(); err != nil {
-		return count, fmt.Errorf("scan lines: %w", err)
-	}
-	return count, nil
+	})
+	return count, err
 }

@@ -57,8 +57,9 @@ func (u *SessionUser) HasAdmin() bool {
 }
 
 type oauthStatePayload struct {
-	State string `json:"s"`
-	Next  string `json:"n"`
+	State     string `json:"s"`
+	Next      string `json:"n"`
+	ExpiresAt int64  `json:"exp"`
 }
 
 func (s *Server) oauthAuthorizeURL() string {
@@ -227,7 +228,11 @@ func (s *Server) handleTwitchLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	next := sanitizeNextPath(r.URL.Query().Get("next"))
-	stateJSON, err := json.Marshal(oauthStatePayload{State: state, Next: next})
+	stateJSON, err := json.Marshal(oauthStatePayload{
+		State:     state,
+		Next:      next,
+		ExpiresAt: time.Now().UTC().Add(oauthStateTTL).Unix(),
+	})
 	if err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
@@ -259,19 +264,16 @@ func (s *Server) handleTwitchLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
-	// Always clear the one-time OAuth state cookie.
-	clearStateCookie := func() {
-		http.SetCookie(w, &http.Cookie{
-			Name:     oauthStateCookieName,
-			Value:    "",
-			Path:     "/auth/twitch/callback",
-			HttpOnly: true,
-			Secure:   s.cookieSecure(),
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   -1,
-		})
-	}
-	defer clearStateCookie()
+	// Clear the one-time OAuth state cookie immediately BEFORE writing any response headers.
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    "",
+		Path:     "/auth/twitch/callback",
+		HttpOnly: true,
+		Secure:   s.cookieSecure(),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
 
 	if errCode := strings.TrimSpace(r.URL.Query().Get("error")); errCode != "" {
 		desc := strings.TrimSpace(r.URL.Query().Get("error_description"))
@@ -300,6 +302,10 @@ func (s *Server) handleTwitchCallback(w http.ResponseWriter, r *http.Request) {
 	var st oauthStatePayload
 	if err := json.Unmarshal(stateRaw, &st); err != nil || subtle.ConstantTimeCompare([]byte(gotState), []byte(st.State)) != 1 {
 		http.Error(w, "OAuth state mismatch; please try logging in again", http.StatusBadRequest)
+		return
+	}
+	if st.ExpiresAt <= 0 || time.Now().UTC().Unix() >= st.ExpiresAt {
+		http.Error(w, "OAuth session state expired; please try logging in again", http.StatusBadRequest)
 		return
 	}
 
@@ -504,9 +510,8 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderPage(w, "login", http.StatusOK, loginViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "login",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "login",
 		},
 		Next: next,
 	})

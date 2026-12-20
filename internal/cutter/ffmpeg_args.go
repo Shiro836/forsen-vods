@@ -1,7 +1,6 @@
 package cutter
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -250,31 +249,4 @@ func buildH264ConcatMuxArgs(videoConcatListPath, audioPath, outPath string, stre
 		), nil
 	}
 	return append(args, "-movflags", "+faststart+write_colr", outPath), nil
-}
-
-type stderrTailBuffer struct {
-	limit int
-	buf   bytes.Buffer
-}
-
-func (t *stderrTailBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	if t.limit <= 0 {
-		return n, nil
-	}
-	if len(p) >= t.limit {
-		t.buf.Reset()
-		_, _ = t.buf.Write(p[len(p)-t.limit:])
-		return n, nil
-	}
-	excess := t.buf.Len() + len(p) - t.limit
-	if excess > 0 {
-		t.buf.Next(excess)
-	}
-	_, _ = t.buf.Write(p)
-	return n, nil
-}
-
-func (t *stderrTailBuffer) String() string {
-	return t.buf.String()
 }

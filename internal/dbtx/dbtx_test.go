@@ -86,7 +86,7 @@ func TestDoNestedReusesActiveTransaction(t *testing.T) {
 		}
 		outerID = tx.id
 
-		return Execute(ctx, tr, Serializable, func(ctx context.Context) error {
+		return Execute(ctx, tr, ReadCommitted, func(ctx context.Context) error {
 			innerTx, ok := CurrentTx[*fakeTx](ctx, tr)
 			if !ok {
 				t.Fatal("missing inner tx")
@@ -106,6 +106,38 @@ func TestDoNestedReusesActiveTransaction(t *testing.T) {
 	}
 	if !tr.txs[0].committed || tr.txs[0].rolledBack {
 		t.Fatalf("tx state: committed=%v rolledBack=%v", tr.txs[0].committed, tr.txs[0].rolledBack)
+	}
+}
+
+type nonComparableTransact struct {
+	tags []string
+}
+
+func (nonComparableTransact) Begin(context.Context, IsoLevel) (Tx, error) {
+	return &fakeTx{}, nil
+}
+
+func TestDoGuardsNestedIsoMismatchAndNonComparableKey(t *testing.T) {
+	tr := &fakeTransact{}
+	err := Execute(context.Background(), tr, ReadCommitted, func(ctx context.Context) error {
+		return Execute(ctx, tr, Serializable, func(ctx context.Context) error {
+			t.Fatal("mismatched nested callback should not execute")
+			return nil
+		})
+	})
+	if !errors.Is(err, ErrIsolationLevelMismatch) {
+		t.Fatalf("err = %v, want ErrIsolationLevelMismatch", err)
+	}
+	if tr.txs[0].committed || !tr.txs[0].rolledBack {
+		t.Fatalf("outer tx should roll back on nested iso mismatch")
+	}
+
+	var nc nonComparableTransact
+	if err := Execute(context.Background(), nc, ReadCommitted, func(context.Context) error { return nil }); !errors.Is(err, ErrNonComparableTransact) {
+		t.Fatalf("non-comparable err = %v, want ErrNonComparableTransact", err)
+	}
+	if tx, ok := CurrentTx[*fakeTx](context.Background(), nc); ok || tx != nil {
+		t.Fatalf("CurrentTx(non-comparable) = (%v, %v), want (nil, false)", tx, ok)
 	}
 }
 
@@ -170,8 +202,7 @@ func TestDoPropagatesBeginAndCommitErrors(t *testing.T) {
 			return &fakeTx{id: 1, commitErr: commitErr}
 		},
 	}
-	txRunner := Transaction{Transact: tr2, IsoLevel: Serializable}
-	if err := txRunner.Execute(context.Background(), func(context.Context) error { return nil }); !errors.Is(err, commitErr) {
+	if err := Execute(context.Background(), tr2, Serializable, func(context.Context) error { return nil }); !errors.Is(err, commitErr) {
 		t.Fatalf("err = %v, want commitErr", err)
 	}
 	if !tr2.txs[0].committed || tr2.txs[0].rolledBack {

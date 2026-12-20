@@ -16,7 +16,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 type goldenManifest struct {
@@ -221,7 +221,7 @@ func TestGoldenLinks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("fixture missing %q (run: python3 scripts/fetch_links_golden.py %s): %v", segIdxPath, vod.ArchiveID[:8], err)
 			}
-			var segIdx storage.SegmentIndex
+			var segIdx mediautil.SegmentIndex
 			if err := json.Unmarshal(rawIdx, &segIdx); err != nil {
 				t.Fatalf("parse %q: %v", segIdxPath, err)
 			}

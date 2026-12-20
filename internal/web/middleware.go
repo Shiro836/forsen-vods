@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -79,6 +80,15 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 		}
 	}
 
+	isLoopbackHost := func(hostport string) bool {
+		h := strings.TrimSpace(hostport)
+		if parsed, _, err := net.SplitHostPort(h); err == nil {
+			h = parsed
+		}
+		h = strings.Trim(strings.ToLower(h), "[]")
+		return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	}
+
 	originAllowed := func(rawOrigin string, reqHost string) bool {
 		u, err := url.Parse(strings.TrimSpace(rawOrigin))
 		if err != nil || u.Host == "" {
@@ -95,8 +105,8 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			if host == publicHost {
 				return scheme == publicScheme
 			}
-			// Allow exact r.Host match only when serving on a different local/test host.
-			if reqHostLower != "" && reqHostLower != publicHost && host == reqHostLower {
+			// Allow exact r.Host match only for local loopback dev/test servers.
+			if reqHostLower != "" && isLoopbackHost(reqHostLower) && host == reqHostLower {
 				return true
 			}
 			return false
@@ -133,6 +143,10 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 						http.Error(w, "Forbidden: referer mismatch", http.StatusForbidden)
 						return
 					}
+				} else if _, cookieErr := r.Cookie(sessionCookieName); cookieErr == nil {
+					metrics.HTTPCSRFRejectedTotal.Inc()
+					http.Error(w, "Forbidden: missing origin or fetch metadata", http.StatusForbidden)
+					return
 				}
 			}
 		}
@@ -242,9 +256,8 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 
 	s.renderPage(w, "error", status, errorViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "error",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "error",
 			Live:         s.ingest.LiveState(),
 			User:         user,
 		},

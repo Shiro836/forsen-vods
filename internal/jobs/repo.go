@@ -9,15 +9,15 @@ import (
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 
-	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/dbtx"
+	"github.com/Shiro836/forsen-vods/internal/sqlutil"
 )
 
 type SQLStore interface {
 	dbtx.Transact
 	Exec(ctx context.Context, b sq.Sqlizer) (int64, error)
-	Query(ctx context.Context, b sq.Sqlizer) (db.Rows, error)
-	QueryRow(ctx context.Context, b sq.Sqlizer) db.Row
+	Query(ctx context.Context, b sq.Sqlizer) (sqlutil.Rows, error)
+	QueryRow(ctx context.Context, b sq.Sqlizer) sqlutil.Row
 }
 
 type Repository interface {
@@ -48,11 +48,11 @@ type Repository interface {
 	// (fenced on workerID & attempts).
 	RetryScheduled(ctx context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error
 
-	RetryJob(ctx context.Context, id uuid.UUID) (*Job, error)
+	RetryJob(ctx context.Context, id uuid.UUID) (retried *Job, revived []*Job, err error)
 	RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error)
 
-	CancelJob(ctx context.Context, id uuid.UUID) (cancelled bool, cascaded []*Job, err error)
-	CancelBatch(ctx context.Context, batchID uuid.UUID) (int, error)
+	CancelJob(ctx context.Context, id uuid.UUID) (cancelled *Job, cascaded []*Job, err error)
+	CancelBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error)
 
 	// Heartbeat refreshes lease_expires_at and optional progress fenced on workerID & attempts.
 	Heartbeat(ctx context.Context, id uuid.UUID, workerID string, attempts int, progress *JobProgress) error
@@ -61,8 +61,23 @@ type Repository interface {
 	Unclaim(ctx context.Context, id uuid.UUID, workerID string, attempts int) error
 
 	ResetOrphanedJobs(ctx context.Context, workerPrefix string) (int, error)
-	ReapStale(ctx context.Context) (int, error)
+	ReapStale(ctx context.Context) (*ReapResult, error)
 	CountRunning(ctx context.Context) (int, error)
+}
+
+// ReapResult reports jobs reclaimed by ReapStale.
+type ReapResult struct {
+	Retried  []*Job
+	Failed   []*Job
+	Cascaded []*Job
+}
+
+// TotalReaped returns the number of stale running jobs reclaimed (retried + failed).
+func (r *ReapResult) TotalReaped() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.Retried) + len(r.Failed)
 }
 
 type PGRepo struct {
@@ -85,7 +100,7 @@ func buildActiveArchiveJobsExistsQuery(archiveID uuid.UUID, jobTypes []string) s
 	if len(jobTypes) > 0 {
 		q = q.Where(sq.Expr("job_type = ANY(?::text[])", jobTypes))
 	}
-	return db.ExistsQuery(q)
+	return sqlutil.ExistsQuery(q)
 }
 
 func (r *PGRepo) EnqueueBatchTx(ctx context.Context, params *CreateBatchParams) (*JobBatch, []*Job, error) {
@@ -128,7 +143,7 @@ func (r *PGRepo) EnqueueBatchDedupTx(ctx context.Context, params *CreateBatchPar
 	err := dbtx.Execute(ctx, r.store, dbtx.ReadCommitted, func(ctx context.Context) error {
 		if params.ArchiveID != nil {
 			// Serialize concurrent triggers for the same archive without blocking other archives.
-			lockQ := db.Psql.Select().Column("pg_advisory_xact_lock(hashtextextended(?, 0))", params.ArchiveID.String())
+			lockQ := sqlutil.Psql.Select().Column("pg_advisory_xact_lock(hashtextextended(?, 0))", params.ArchiveID.String())
 			if _, err := r.store.Exec(ctx, lockQ); err != nil {
 				return fmt.Errorf("jobs: enqueue batch dedup lock archive %s: %w", *params.ArchiveID, err)
 			}
@@ -161,10 +176,10 @@ func (r *PGRepo) HasActiveArchiveJobs(ctx context.Context, archiveID uuid.UUID, 
 }
 
 func (r *PGRepo) insertBatch(ctx context.Context, params *CreateBatchParams) (*JobBatch, []*Job, error) {
-	batchQ := db.Psql.Insert("job_batches").
+	batchQ := sqlutil.Psql.Insert("job_batches").
 		Columns("name", "archive_id", "created_by").
 		Values(params.Name, params.ArchiveID, params.CreatedBy).
-		Suffix(db.Returning(batchColumns...))
+		Suffix(sqlutil.Returning(batchColumns...))
 	batch, err := scanBatch(r.store.QueryRow(ctx, batchQ))
 	if err != nil {
 		return nil, nil, fmt.Errorf("jobs: insert job_batches: %w", err)
@@ -195,13 +210,13 @@ func (r *PGRepo) insertBatch(ctx context.Context, params *CreateBatchParams) (*J
 			scheduledAt = createdAt
 		}
 
-		jobQ := db.Psql.Insert("jobs").
+		jobQ := sqlutil.Psql.Insert("jobs").
 			Columns(append(jobInsertColumns, "created_at")...).
 			Values(
 				batch.ID, archiveID, jp.JobType, jp.Label, sq.Expr("?::jsonb", payloadBytes), status,
 				jp.Priority, maxRetries, timeoutSeconds, scheduledAt, createdAt,
 			).
-			Suffix(db.Returning(jobColumns...))
+			Suffix(sqlutil.Returning(jobColumns...))
 		j, err := scanJob(r.store.QueryRow(ctx, jobQ))
 		if err != nil {
 			return nil, nil, fmt.Errorf("jobs: insert batch job %d: %w", i, err)
@@ -220,7 +235,7 @@ func (r *PGRepo) insertBatch(ctx context.Context, params *CreateBatchParams) (*J
 			}
 			seen[depIdx] = struct{}{}
 			depID := created[depIdx].ID
-			depQ := db.Psql.Insert("job_dependencies").
+			depQ := sqlutil.Psql.Insert("job_dependencies").
 				Columns("job_id", "depends_on").
 				Values(created[i].ID, depID)
 			if _, err := r.store.Exec(ctx, depQ); err != nil {
@@ -243,13 +258,13 @@ func (r *PGRepo) CreateJob(ctx context.Context, p *CreateJobParams, batchID *uui
 	}
 	maxRetries, timeoutSeconds, scheduledAt := normalizeJobDefaults(p)
 
-	q := db.Psql.Insert("jobs").
+	q := sqlutil.Psql.Insert("jobs").
 		Columns(jobInsertColumns...).
 		Values(
 			batchID, p.ArchiveID, p.JobType, p.Label, sq.Expr("?::jsonb", payloadBytes), StatusPending,
 			p.Priority, maxRetries, timeoutSeconds, scheduledAt,
 		).
-		Suffix(db.Returning(jobColumns...))
+		Suffix(sqlutil.Returning(jobColumns...))
 	j, err := scanJob(r.store.QueryRow(ctx, q))
 	if err != nil {
 		return nil, fmt.Errorf("jobs: create job: %w", err)
@@ -258,7 +273,7 @@ func (r *PGRepo) CreateJob(ctx context.Context, p *CreateJobParams, batchID *uui
 }
 
 func (r *PGRepo) GetJob(ctx context.Context, id uuid.UUID) (*Job, error) {
-	q := db.Psql.Select(jobColumns...).From("jobs").Where(sq.Eq{"id": id})
+	q := sqlutil.Psql.Select(jobColumns...).From("jobs").Where(sq.Eq{"id": id})
 	j, err := scanJob(r.store.QueryRow(ctx, q))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -274,9 +289,9 @@ func (r *PGRepo) GetJob(ctx context.Context, id uuid.UUID) (*Job, error) {
 
 func (r *PGRepo) GetJobStatus(ctx context.Context, id uuid.UUID) (string, error) {
 	var status string
-	q := db.Psql.Select("status").From("jobs").Where(sq.Eq{"id": id})
+	q := sqlutil.Psql.Select("status").From("jobs").Where(sq.Eq{"id": id})
 	if err := r.store.QueryRow(ctx, q).Scan(&status); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, sqlutil.ErrNotFound) {
 			return "", ErrNotFound
 		}
 		return "", fmt.Errorf("jobs: get job status %s: %w", id, err)
@@ -285,7 +300,7 @@ func (r *PGRepo) GetJobStatus(ctx context.Context, id uuid.UUID) (string, error)
 }
 
 func (r *PGRepo) GetBatch(ctx context.Context, id uuid.UUID) (*JobBatch, error) {
-	q := db.Psql.Select(batchColumns...).From("job_batches").Where(sq.Eq{"id": id})
+	q := sqlutil.Psql.Select(batchColumns...).From("job_batches").Where(sq.Eq{"id": id})
 	b, err := scanBatch(r.store.QueryRow(ctx, q))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -301,7 +316,7 @@ func buildListBatchSummariesQuery(limit int) sq.SelectBuilder {
 		From("job_batches").
 		OrderBy("created_at DESC").
 		Limit(uint64(limit))
-	return db.Psql.Select(
+	return sqlutil.Psql.Select(
 		"b.id", "b.name", "b.archive_id", "b.created_by", "b.created_at",
 		"COUNT(j.id)::int AS total",
 		"COUNT(*) FILTER (WHERE j.status = 'pending')::int AS pending",
@@ -310,7 +325,7 @@ func buildListBatchSummariesQuery(limit int) sq.SelectBuilder {
 		"COUNT(*) FILTER (WHERE j.status = 'completed')::int AS completed",
 		"COUNT(*) FILTER (WHERE j.status = 'failed')::int AS failed",
 		"COUNT(*) FILTER (WHERE j.status = 'cancelled')::int AS cancelled",
-	).PrefixExpr(db.WithCTE("recent_batches", recentBatches)).
+	).PrefixExpr(sqlutil.WithCTE("recent_batches", recentBatches)).
 		From("recent_batches b").
 		LeftJoin("jobs j ON j.batch_id = b.id").
 		GroupBy("b.id", "b.name", "b.archive_id", "b.created_by", "b.created_at").
@@ -321,7 +336,7 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 	if limit <= 0 {
 		limit = 50
 	}
-	summaries, err := db.CollectRows(ctx, r.store, buildListBatchSummariesQuery(limit), scanBatchSummary)
+	summaries, err := sqlutil.CollectRows(ctx, r.store, buildListBatchSummariesQuery(limit), scanBatchSummary)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list batch summaries: %w", err)
 	}
@@ -329,11 +344,11 @@ func (r *PGRepo) ListBatchSummaries(ctx context.Context, limit int) ([]*BatchSum
 }
 
 func (r *PGRepo) ListJobsByBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error) {
-	q := db.Psql.Select(jobColumns...).
+	q := sqlutil.Psql.Select(jobColumns...).
 		From("jobs").
 		Where(sq.Eq{"batch_id": batchID}).
 		OrderBy("created_at ASC", "id ASC")
-	result, err := db.CollectRows(ctx, r.store, q, scanJob)
+	result, err := sqlutil.CollectRows(ctx, r.store, q, scanJob)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list jobs by batch %s: %w", batchID, err)
 	}
@@ -347,11 +362,11 @@ func (r *PGRepo) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error) 
 	if limit <= 0 {
 		limit = 100
 	}
-	q := db.Psql.Select(jobColumns...).
+	q := sqlutil.Psql.Select(jobColumns...).
 		From("jobs").
 		OrderBy("created_at DESC", "id DESC").
 		Limit(uint64(limit))
-	result, err := db.CollectRows(ctx, r.store, q, scanJob)
+	result, err := sqlutil.CollectRows(ctx, r.store, q, scanJob)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list recent jobs: %w", err)
 	}
@@ -363,7 +378,7 @@ func (r *PGRepo) ListRecentJobs(ctx context.Context, limit int) ([]*Job, error) 
 
 func (r *PGRepo) CountRunning(ctx context.Context) (int, error) {
 	var count int
-	q := db.Psql.Select("COUNT(*)").From("jobs").Where(sq.Eq{"status": StatusRunning})
+	q := sqlutil.Psql.Select("COUNT(*)").From("jobs").Where(sq.Eq{"status": StatusRunning})
 	if err := r.store.QueryRow(ctx, q).Scan(&count); err != nil {
 		return 0, fmt.Errorf("jobs: count running jobs: %w", err)
 	}

@@ -12,7 +12,13 @@
   {{end}}
   <link rel="icon" type="image/png" href="{{asset "/static/img/logo.png"}}">
   <link rel="apple-touch-icon" href="{{asset "/static/img/logo.png"}}">
-  <link rel="stylesheet" href="{{asset "/static/style.css"}}">
+  <link rel="stylesheet" href="{{asset "/static/css/shell.css"}}">
+  {{block "page_styles" .}}
+  <link rel="stylesheet" href="{{asset "/static/css/catalog.css"}}">
+  {{if or (and .User (or .User.IsMod .User.IsAdmin)) (eq .ActiveNav "metrics") (eq .ActiveNav "mod") (eq .ActiveNav "jobs") (eq .ActiveNav "admin")}}
+  <link rel="stylesheet" href="{{asset "/static/css/admin.css"}}">
+  {{end}}
+  {{end}}
   <script defer fetchpriority="high" src="{{asset "/static/vendor/htmx.min.js"}}"></script>
   <script defer src="{{asset "/static/vendor/htmx-ext-sse.js"}}"></script>
   <script defer src="{{asset "/static/js/app.js"}}"></script>
@@ -92,35 +98,7 @@
            hx-swap="outerHTML"
            hx-push-url="true"
            hx-sync="#tabs:abort">
-        <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "home"}} tab-active{{end}}" href="/" hx-get="/"{{if eq .ActiveNav "home"}} aria-current="page"{{end}}>Home</a>
-        </div>
-        <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "vods"}} tab-active{{end}}" href="/vods" hx-get="/vods"{{if eq .ActiveNav "vods"}} aria-current="page"{{end}}>VODs</a>
-        </div>
-        <div class="side-tab-item">
-          <a class="side-tab{{if eq .ActiveNav "links"}} tab-active{{end}}" href="/links" hx-get="/links"{{if eq .ActiveNav "links"}} aria-current="page"{{end}}>Links</a>
-        </div>
-        {{if and .User (or .User.IsMod .User.IsAdmin)}}
-        <div class="side-tabs-section">
-          <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "metrics"}} tab-active{{end}}" href="/metrics" hx-get="/metrics"{{if eq .ActiveNav "metrics"}} aria-current="page"{{end}}>Metrics</a>
-          </div>
-          {{if .User.IsMod}}
-          <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "mod"}} tab-active{{end}}" href="/mod" hx-get="/mod"{{if eq .ActiveNav "mod"}} aria-current="page"{{end}}>Mod Page</a>
-          </div>
-          {{end}}
-          {{if .User.IsAdmin}}
-          <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "jobs"}} tab-active{{end}}" href="/jobs" hx-get="/jobs"{{if eq .ActiveNav "jobs"}} aria-current="page"{{end}}>Jobs</a>
-          </div>
-          <div class="side-tab-item">
-            <a class="side-tab{{if eq .ActiveNav "admin"}} tab-active{{end}}" href="/admin" hx-get="/admin"{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin Page</a>
-          </div>
-          {{end}}
-        </div>
-        {{end}}
+        {{template "nav_sidebar_links" .}}
       </nav>
 
       <main id="main-content"

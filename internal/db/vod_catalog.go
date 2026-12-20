@@ -8,8 +8,6 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
-
-	"github.com/Shiro836/forsen-vods/internal/dbtx"
 )
 
 type VODCatalogEntry struct {
@@ -105,7 +103,7 @@ func vodCatalogArchiveLateralJoin() sq.Sqlizer {
 		Where(sq.Or{
 			sq.Expr("(c.canonical_id <> '' AND a.external_id = c.canonical_id)"),
 			sq.Expr("(c.twitch_vod_id <> '' AND a.twitch_vod_id = c.twitch_vod_id)"),
-			sq.Expr("ABS(EXTRACT(EPOCH FROM (a.started_at - c.started_at))) <= 5400"),
+			sq.Expr("(a.started_at BETWEEN c.started_at - INTERVAL '90 minutes' AND c.started_at + INTERVAL '90 minutes')"),
 			sq.Expr("(a.ended_at IS NOT NULL AND c.started_at >= a.started_at - INTERVAL '5 minutes' AND c.started_at <= a.ended_at)"),
 		}).
 		OrderBy(
@@ -197,39 +195,110 @@ func (s *Store) UpsertVODCatalogBatch(ctx context.Context, entries []VODCatalogE
 		return 0, nil
 	}
 
-	return dbtx.Do(ctx, s, dbtx.ReadCommitted, func(ctx context.Context) (int, error) {
-		upserted := 0
-		for _, e := range entries {
-			src := strings.TrimSpace(e.SourceName)
-			extID := strings.TrimSpace(e.ExternalID)
-			if src == "" || extID == "" || e.StartedAt.IsZero() {
-				continue
-			}
-			q := Psql.Insert("vod_catalog").
-				Columns(
-					"source_name", "external_id", "canonical_id", "twitch_vod_id",
-					"title", "source_url", "started_at", "duration_ms", "size_bytes", "chapter_count",
-				).
-				Values(
-					src,
-					extID,
-					strings.TrimSpace(e.CanonicalID),
-					strings.TrimSpace(e.TwitchVODID),
-					strings.TrimSpace(e.Title),
-					strings.TrimSpace(e.SourceURL),
-					e.StartedAt.UTC(),
-					max(int64(0), e.DurationMS),
-					max(int64(0), e.SizeBytes),
-					max(0, e.ChapterCount),
-				).
-				Suffix(vodCatalogUpsertConflict)
-			if _, err := s.Exec(ctx, q); err != nil {
-				return upserted, fmt.Errorf("db: upsert vod_catalog %s/%s: %w", src, extID, err)
-			}
-			upserted++
+	// Deduplicate by (source_name, external_id) keeping the last entry so a single
+	// INSERT ... ON CONFLICT DO UPDATE never attempts to update the same row twice.
+	type key struct {
+		src   string
+		extID string
+	}
+	dedupIdx := make(map[key]int, len(entries))
+	cleaned := make([]VODCatalogEntry, 0, len(entries))
+	for _, e := range entries {
+		src := strings.TrimSpace(e.SourceName)
+		extID := strings.TrimSpace(e.ExternalID)
+		if src == "" || extID == "" || e.StartedAt.IsZero() {
+			continue
 		}
-		return upserted, nil
-	})
+		e.SourceName = src
+		e.ExternalID = extID
+		e.CanonicalID = strings.TrimSpace(e.CanonicalID)
+		e.TwitchVODID = strings.TrimSpace(e.TwitchVODID)
+		e.Title = strings.TrimSpace(e.Title)
+		e.SourceURL = strings.TrimSpace(e.SourceURL)
+		e.StartedAt = e.StartedAt.UTC()
+		e.DurationMS = max(int64(0), e.DurationMS)
+		e.SizeBytes = max(int64(0), e.SizeBytes)
+		e.ChapterCount = max(0, e.ChapterCount)
+
+		k := key{src: src, extID: extID}
+		if idx, exists := dedupIdx[k]; exists {
+			cleaned[idx] = e
+		} else {
+			dedupIdx[k] = len(cleaned)
+			cleaned = append(cleaned, e)
+		}
+	}
+	if len(cleaned) == 0 {
+		return 0, nil
+	}
+
+	n := len(cleaned)
+	sources := make([]string, n)
+	extIDs := make([]string, n)
+	canonIDs := make([]string, n)
+	twitchIDs := make([]string, n)
+	titles := make([]string, n)
+	urls := make([]string, n)
+	startedAts := make([]time.Time, n)
+	durMS := make([]int64, n)
+	sizeBytes := make([]int64, n)
+	chapCounts := make([]int32, n)
+	for i, e := range cleaned {
+		sources[i] = e.SourceName
+		extIDs[i] = e.ExternalID
+		canonIDs[i] = e.CanonicalID
+		twitchIDs[i] = e.TwitchVODID
+		titles[i] = e.Title
+		urls[i] = e.SourceURL
+		startedAts[i] = e.StartedAt
+		durMS[i] = e.DurationMS
+		sizeBytes[i] = e.SizeBytes
+		chapCounts[i] = int32(e.ChapterCount)
+	}
+
+	q := Psql.Insert("vod_catalog").
+		PrefixExpr(UnnestCTE("v",
+			UnnestColumn{Name: "source_name", PGType: "text[]", Values: sources},
+			UnnestColumn{Name: "external_id", PGType: "text[]", Values: extIDs},
+			UnnestColumn{Name: "canonical_id", PGType: "text[]", Values: canonIDs},
+			UnnestColumn{Name: "twitch_vod_id", PGType: "text[]", Values: twitchIDs},
+			UnnestColumn{Name: "title", PGType: "text[]", Values: titles},
+			UnnestColumn{Name: "source_url", PGType: "text[]", Values: urls},
+			UnnestColumn{Name: "started_at", PGType: "timestamptz[]", Values: startedAts},
+			UnnestColumn{Name: "duration_ms", PGType: "bigint[]", Values: durMS},
+			UnnestColumn{Name: "size_bytes", PGType: "bigint[]", Values: sizeBytes},
+			UnnestColumn{Name: "chapter_count", PGType: "int[]", Values: chapCounts},
+		)).
+		Columns(
+			"source_name", "external_id", "canonical_id", "twitch_vod_id",
+			"title", "source_url", "started_at", "duration_ms", "size_bytes", "chapter_count",
+		).
+		Select(sq.Select(
+			"source_name", "external_id", "canonical_id", "twitch_vod_id",
+			"title", "source_url", "started_at", "duration_ms", "size_bytes", "chapter_count",
+		).From("v")).
+		Suffix(vodCatalogUpsertConflict)
+	if _, err := s.Exec(ctx, q); err != nil {
+		return 0, fmt.Errorf("db: bulk upsert %d vod_catalog rows: %w", n, err)
+	}
+	return n, nil
+}
+
+// HasVODCatalogEntries reports whether vod_catalog contains at least one entry for source.
+func (s *Store) HasVODCatalogEntries(ctx context.Context, source string) (bool, error) {
+	src := strings.ToLower(strings.TrimSpace(source))
+	inner := sq.Select("1").From("vod_catalog")
+	switch {
+	case src == "archive_org":
+		inner = inner.Where(sq.Eq{"source_name": []string{"archive_org_hls", "archive_org_ts"}})
+	case src != "":
+		inner = inner.Where(sq.Eq{"source_name": src})
+	}
+	var exists bool
+	if err := s.QueryRow(ctx, ExistsQuery(inner)).Scan(&exists); err != nil {
+		return false, fmt.Errorf("db: check vod_catalog entries for %q: %w", source, err)
+	}
+	return exists, nil
 }
 
 func (s *Store) GetVODCatalogMap(ctx context.Context) (map[string]VODCatalogEntry, error) {
@@ -266,7 +335,7 @@ func applyVODCatalogFilter(b sq.SelectBuilder, f VODCatalogFilter, includeState 
 		b = b.Where(sq.GtOrEq{"c.started_at": start}).Where(sq.Lt{"c.started_at": start.AddDate(1, 0, 0)})
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + q + "%"
+		like := "%" + EscapeLike(q) + "%"
 		b = b.Where(sq.Or{
 			sq.ILike{"c.title": like},
 			sq.ILike{"c.external_id": like},
@@ -324,27 +393,34 @@ func (s *Store) ListVODCatalog(ctx context.Context, filter VODCatalogFilter) (*V
 		PerPage: perPage,
 	}
 
+	stateTotalExpr := "COUNT(*)"
+	switch strings.ToLower(strings.TrimSpace(filter.State)) {
+	case "missing":
+		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.id IS NULL)"
+	case "archived":
+		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.id IS NOT NULL)"
+	case "ready":
+		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status = 'ready')"
+	case "importing":
+		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status IN ('importing', 'recorded', 'transcoding', 'recording'))"
+	case "failed":
+		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status = 'failed')"
+	}
+
 	summaryQ := applyVODCatalogFilter(
 		Psql.Select(
 			"COUNT(*)",
 			"COUNT(*) FILTER (WHERE ma.id IS NULL)",
 			"COUNT(*) FILTER (WHERE ma.id IS NOT NULL)",
 			"MAX(c.updated_at)",
+			stateTotalExpr,
 		).From("vod_catalog c").JoinClause(lateralJoin),
 		filter, false,
 	)
 	if err := s.QueryRow(ctx, summaryQ).Scan(
-		&res.TotalCatalogCount, &res.MissingCount, &res.ArchivedCount, &res.LastSyncedAt,
+		&res.TotalCatalogCount, &res.MissingCount, &res.ArchivedCount, &res.LastSyncedAt, &res.Total,
 	); err != nil {
 		return nil, fmt.Errorf("db: vod_catalog summary query: %w", err)
-	}
-
-	countQ := applyVODCatalogFilter(
-		Psql.Select("COUNT(*)").From("vod_catalog c").JoinClause(lateralJoin),
-		filter, true,
-	)
-	if err := s.QueryRow(ctx, countQ).Scan(&res.Total); err != nil {
-		return nil, fmt.Errorf("db: vod_catalog count query: %w", err)
 	}
 	res.TotalPages = CalcTotalPages(res.Total, perPage)
 	if res.TotalPages > 0 && page > res.TotalPages {

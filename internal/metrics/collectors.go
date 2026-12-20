@@ -2,11 +2,10 @@ package metrics
 
 import (
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-
-	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
 var (
@@ -316,7 +315,7 @@ var (
 	// Extended point-in-time DB & tmpfs gauges populated by UpdateSnapshot.
 	ArchivesByStatus = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "baj_vods_archives_by_status",
-		Help: "Current count of archives in PostgreSQL by status (recording, recorded, transcoding, ready, failed).",
+		Help: "Current count of archives in PostgreSQL by status (recording, importing, recorded, transcoding, ready, failed).",
 	}, []string{"status"})
 
 	ArchivesFeatureCount = promauto.NewGaugeVec(prometheus.GaugeOpts{
@@ -425,8 +424,24 @@ func ClassifyMediaKey(key string) (kind, codec string) {
 	return "other", "none"
 }
 
+// PoolStats holds PostgreSQL connection pool counters reported to Prometheus.
+type PoolStats struct {
+	AcquiredConns           int32
+	IdleConns               int32
+	ConstructingConns       int32
+	TotalConns              int32
+	MaxConns                int32
+	AcquireCount            int64
+	AcquireDuration         time.Duration
+	EmptyAcquireCount       int64
+	CanceledAcquireCount    int64
+	NewConnsCount           int64
+	MaxLifetimeDestroyCount int64
+	MaxIdleDestroyCount     int64
+}
+
 type DBPoolStatsProvider interface {
-	PoolStats() db.PoolStats
+	PoolStats() PoolStats
 }
 
 type dbPoolCollector struct {

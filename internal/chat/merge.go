@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -123,9 +122,6 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 	}
 
 	httpClient := cfg.HTTPClient
-	if httpClient == nil && cfg.EmoteMirror != nil && cfg.EmoteMirror.httpClient != nil {
-		httpClient = cfg.EmoteMirror.httpClient
-	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 60 * time.Second}
 	}
@@ -169,14 +165,7 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 			if err := ctx.Err(); err != nil {
 				return MergeChatResult{}, err
 			}
-			dayURL := fmt.Sprintf(
-				"%s/channel/%s/%04d/%02d/%02d?raw=1",
-				baseURL,
-				url.PathEscape(channel),
-				day.Year(),
-				int(day.Month()),
-				day.Day(),
-			)
+			dayURL := justLogDayURL(baseURL, channel, day)
 			dayMsgs, err := fetchJustLogDayForWindows(ctx, httpClient, dayURL, newStartEpochMS, validWindows, seenTwitchEmotes)
 			if err != nil {
 				return MergeChatResult{}, fmt.Errorf("chat: fetch justlog gap day %s: %w", dayURL, err)

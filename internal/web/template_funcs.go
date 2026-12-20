@@ -93,6 +93,41 @@ func vodCardStartMS(item db.ArchiveSummary, gameFilter string) int64 {
 	return 0
 }
 
+type navLinkItem struct {
+	Key        string
+	Href       string
+	Label      string
+	ShortLabel string
+}
+
+type navLinksGroup struct {
+	Primary []navLinkItem
+	Staff   []navLinkItem
+}
+
+func navItems(user *SessionUser) navLinksGroup {
+	g := navLinksGroup{
+		Primary: []navLinkItem{
+			{Key: "home", Href: "/", Label: "Home", ShortLabel: "Home"},
+			{Key: "vods", Href: "/vods", Label: "VODs", ShortLabel: "VODs"},
+			{Key: "links", Href: "/links", Label: "Links", ShortLabel: "Links"},
+		},
+	}
+	if user != nil && (user.IsMod || user.IsAdmin) {
+		g.Staff = append(g.Staff, navLinkItem{Key: "metrics", Href: "/metrics", Label: "Metrics", ShortLabel: "Metrics"})
+		if user.IsMod {
+			g.Staff = append(g.Staff, navLinkItem{Key: "mod", Href: "/mod", Label: "Mod Page", ShortLabel: "Mod"})
+		}
+		if user.IsAdmin {
+			g.Staff = append(g.Staff,
+				navLinkItem{Key: "jobs", Href: "/jobs", Label: "Jobs", ShortLabel: "Jobs"},
+				navLinkItem{Key: "admin", Href: "/admin", Label: "Admin Page", ShortLabel: "Admin"},
+			)
+		}
+	}
+	return g
+}
+
 type streamGamesSummary struct {
 	Visible  []string
 	Overflow int
@@ -122,16 +157,6 @@ func streamDisplayGames(names []string, max int) streamGamesSummary {
 	}
 }
 
-func calcPercent(cur, total int) int {
-	if total <= 0 || cur <= 0 {
-		return 0
-	}
-	if cur >= total {
-		return 100
-	}
-	return (cur * 100) / total
-}
-
 func calcPctFloat(cur, total int) string {
 	if total <= 0 || cur <= 0 {
 		return "0%"
@@ -148,32 +173,6 @@ func shortID(id uuid.UUID) string {
 		return ""
 	}
 	return id.String()[:8]
-}
-
-func shortIDPtr(id *uuid.UUID) string {
-	if id == nil {
-		return ""
-	}
-	return shortID(*id)
-}
-
-func statusBadgeClass(status string) string {
-	switch status {
-	case jobs.StatusCompleted, db.ClipReady:
-		return "badge-success"
-	case jobs.StatusRunning:
-		return "badge-accent"
-	case jobs.StatusPending, db.ClipQueued:
-		return "badge-info"
-	case jobs.StatusBlocked:
-		return "badge-warn"
-	case jobs.StatusFailed:
-		return "badge-danger"
-	case jobs.StatusCancelled:
-		return "badge-neutral"
-	default:
-		return "badge-neutral"
-	}
 }
 
 func statusLabel(status string) string {
@@ -198,27 +197,10 @@ func statusLabel(status string) string {
 	}
 }
 
-func jobDepLabels(job *jobs.Job, jobMap map[uuid.UUID]*jobs.Job) []string {
-	if job == nil || len(job.DependsOn) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(job.DependsOn))
-	for _, depID := range job.DependsOn {
-		if parent, ok := jobMap[depID]; ok && parent != nil && strings.TrimSpace(parent.Label) != "" {
-			out = append(out, parent.Label)
-		} else {
-			out = append(out, shortID(depID))
-		}
-	}
-	return out
-}
-
 func formatJobType(jobType string) string {
 	switch jobType {
 	case jobs.TypeDownloadVOD:
 		return "Download VOD"
-	case jobs.TypeBackfillVOD:
-		return "Backfill VOD"
 	case jobs.TypeSyncVODCatalog:
 		return "Sync Catalog"
 	case jobs.TypeReconcileVOD:

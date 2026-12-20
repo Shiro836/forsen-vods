@@ -6,6 +6,7 @@ import { formatTime } from './player_core.js';
 import { saveSegmentAutoplay } from './player_storage.js';
 import { blurOnPointerClick } from './player_controls.js';
 import { onSharedSseOpen } from './player_sse.js';
+import { VOD_EVENTS } from './vod_shared.js';
 
 function formatCompactClockMs(ms) {
   const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
@@ -89,7 +90,7 @@ export function createSegmentsController({
     if (!link) return;
     if (core.isZoomedState(controller.getState())) exitSegmentFocusUI();
     window.dispatchEvent(
-      new CustomEvent('vod:openclip', {
+      new CustomEvent(VOD_EVENTS.OPENCLIP, {
         detail: {
           startMs: Math.max(0, Number(link.start_ms) || 0),
           endMs: Math.max(1000, Number(link.end_ms) || 0),
@@ -529,6 +530,15 @@ export function createSegmentsController({
     }
   });
 
+  // Avoid wiping an open mod segment edit form when an SSE links.updated refresh arrives.
+  document.addEventListener('htmx:beforeRequest', (evt) => {
+    const elt = evt.detail?.elt;
+    if (!(elt instanceof Element) || elt.id !== 'vod-links-dynamic') return;
+    if (elt.querySelector('.vod-link-edit-panel:not([hidden])')) {
+      evt.preventDefault();
+    }
+  });
+
   // Sync links, chapters, and clips counts when HTMX/SSE swaps partials.
   document.addEventListener('htmx:afterSwap', (evt) => {
     const target = evt.target;
@@ -618,7 +628,7 @@ export function createSegmentsController({
       true,
     );
   });
-  window.addEventListener('vod:exitsegmentfocus', () => exitSegmentFocusUI());
+  window.addEventListener(VOD_EVENTS.EXITSEGMENTFOCUS, () => exitSegmentFocusUI());
 
   // Delegated "Use current time" buttons (works for both Add Segment & swapped Edit Segment forms).
   document.addEventListener('click', (evt) => {

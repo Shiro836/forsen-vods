@@ -14,8 +14,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
-
-	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
 func metricValue(t *testing.T, m prometheus.Metric) float64 {
@@ -185,6 +183,17 @@ func TestMiddlewareServeMuxPatternExtraction(t *testing.T) {
 		{http.MethodGet, "/does-not-exist", http.StatusNotFound, "/other"},
 	}
 
+	// Verify bare catch-all "/" pattern never attributes 404 probes to route="/".
+	if got := normalizePattern("/"); got != "" {
+		t.Fatalf("normalizePattern(\"/\") = %q, want empty fallback", got)
+	}
+	if got := normalizeRequestRoute("/", "/wp-login.php"); got != "/other" {
+		t.Fatalf("normalizeRequestRoute(\"/\", \"/wp-login.php\") = %q, want /other", got)
+	}
+	if got := normalizeRequestRoute("/", "/"); got != "/" {
+		t.Fatalf("normalizeRequestRoute(\"/\", \"/\") = %q, want /", got)
+	}
+
 	for _, tc := range cases {
 		statusLabel := strconv.Itoa(tc.wantCode)
 		before := metricValue(t, HTTPRequestsTotal.WithLabelValues(tc.method, tc.wantRoute, statusLabel))
@@ -204,7 +213,7 @@ func TestMiddlewareServeMuxPatternExtraction(t *testing.T) {
 }
 
 func TestUpdateSnapshotAndMetricsServerExposition(t *testing.T) {
-	stats := &db.PublicStats{
+	stats := &SnapshotStats{
 		TotalArchives:      42,
 		ReadyArchives:      40,
 		AV1Archives:        38,
@@ -304,9 +313,9 @@ func TestStartSnapshotCollectorRunsImmediatelyAndStopsOnCancel(t *testing.T) {
 		defer close(done)
 		StartSnapshotCollector(
 			ctx,
-			func(_ context.Context) (*db.PublicStats, error) {
+			func(_ context.Context) (*SnapshotStats, error) {
 				calls.Add(1)
-				return &db.PublicStats{TotalArchives: 7, AV1Archives: 5}, nil
+				return &SnapshotStats{TotalArchives: 7, AV1Archives: 5}, nil
 			},
 			func() (float64, error) { return 50.0, nil },
 			func() (bool, int, int64) { return false, 0, 0 },
@@ -415,7 +424,7 @@ func TestMiddlewareResponseBytesAndStreamingLatencyExclusion(t *testing.T) {
 }
 
 func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
-	stats := &db.PublicStats{
+	stats := &SnapshotStats{
 		TotalArchives:        10,
 		ReadyArchives:        8,
 		AV1Archives:          7,
@@ -488,7 +497,7 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 
 	// Non-nil provider emits all 12 pool metrics.
 	fakeProv := fakePoolStatsProvider{
-		stats: db.PoolStats{
+		stats: PoolStats{
 			AcquiredConns: 2,
 			IdleConns:     3,
 			TotalConns:    5,
@@ -506,9 +515,9 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 }
 
 type fakePoolStatsProvider struct {
-	stats db.PoolStats
+	stats PoolStats
 }
 
-func (f fakePoolStatsProvider) PoolStats() db.PoolStats {
+func (f fakePoolStatsProvider) PoolStats() PoolStats {
 	return f.stats
 }

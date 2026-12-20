@@ -59,7 +59,7 @@ func TestPostgres_TransactionsListenAndPoolStats(t *testing.T) {
 	// 1. Rollback on error leaves zero rows committed.
 	var rolledBackID uuid.UUID
 	sentinel := errors.New("abort tx")
-	err := store.InTx(ctx, func(txCtx context.Context) error {
+	err := dbtx.Execute(ctx, store, dbtx.ReadCommitted, func(txCtx context.Context) error {
 		arch, err := store.CreateArchive(txCtx, db.CreateArchiveParams{
 			Source:    db.SourceVODBackfill,
 			Status:    db.StatusRecorded,
@@ -121,7 +121,7 @@ func TestPostgres_TransactionsListenAndPoolStats(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		err = store.InTx(txCtx, func(innerCtx context.Context) error {
+		err = dbtx.Execute(txCtx, store, dbtx.ReadCommitted, func(innerCtx context.Context) error {
 			return store.UpdateArchiveTitle(innerCtx, arch.ID, "Nested Updated")
 		})
 		return arch, err
@@ -176,7 +176,23 @@ func TestPostgres_TransactionsListenAndPoolStats(t *testing.T) {
 	if st.MaxConns <= 0 || st.AcquireCount == 0 {
 		t.Fatalf("unexpected PoolStats: %+v", st)
 	}
-	col := metrics.NewDBPoolCollector(store)
+	col := metrics.NewDBPoolCollector(poolStatsFunc(func() metrics.PoolStats {
+		s := store.PoolStats()
+		return metrics.PoolStats{
+			AcquiredConns:           s.AcquiredConns,
+			IdleConns:               s.IdleConns,
+			ConstructingConns:       s.ConstructingConns,
+			TotalConns:              s.TotalConns,
+			MaxConns:                s.MaxConns,
+			AcquireCount:            s.AcquireCount,
+			AcquireDuration:         s.AcquireDuration,
+			EmptyAcquireCount:       s.EmptyAcquireCount,
+			CanceledAcquireCount:    s.CanceledAcquireCount,
+			NewConnsCount:           s.NewConnsCount,
+			MaxLifetimeDestroyCount: s.MaxLifetimeDestroyCount,
+			MaxIdleDestroyCount:     s.MaxIdleDestroyCount,
+		}
+	}))
 	mCh := make(chan prometheus.Metric, 16)
 	col.Collect(mCh)
 	close(mCh)
@@ -184,6 +200,10 @@ func TestPostgres_TransactionsListenAndPoolStats(t *testing.T) {
 		t.Fatalf("DBPoolCollector emitted %d metrics, want 12", len(mCh))
 	}
 }
+
+type poolStatsFunc func() metrics.PoolStats
+
+func (f poolStatsFunc) PoolStats() metrics.PoolStats { return f() }
 
 func TestPostgres_ArchivesLifecycleAndCatalogQueries(t *testing.T) {
 	store := openTestStore(t)
@@ -529,22 +549,34 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 	archStart := time.Date(2026, 7, 15, 17, 0, 0, 0, time.UTC)
 	arch := createTestArchive(t, store, "Clip & Catalog Stream", archStart)
 
-	// Clips lifecycle.
-	clip, err := store.CreateClipWithJob(ctx, db.CreateClipWithJobParams{
-		ArchiveID:      arch.ID,
-		CreatedBy:      "baj1",
-		StartMS:        10_000,
-		EndMS:          40_000,
-		Format:         db.ClipModeCopy,
-		ExpiresAt:      time.Now().UTC().Add(24 * time.Hour),
-		JobType:        jobs.TypeCutClipCopy,
-		JobLabel:       "Cut clip test",
-		Priority:       10,
-		MaxRetries:     2,
-		TimeoutSeconds: 300,
+	// Clips lifecycle (atomic clip + DAG job via jobs.PGRepo inside dbtx).
+	jobRepo := jobs.NewPGRepo(store)
+	clipID := uuid.New()
+	clip, err := dbtx.Do(ctx, store, dbtx.ReadCommitted, func(txCtx context.Context) (*db.Clip, error) {
+		j, err := jobRepo.CreateJob(txCtx, &jobs.CreateJobParams{
+			ArchiveID:      &arch.ID,
+			JobType:        jobs.TypeCutClipCopy,
+			Label:          "Cut clip test",
+			Priority:       10,
+			MaxRetries:     2,
+			TimeoutSeconds: 300,
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		return store.CreateClip(txCtx, db.CreateClipParams{
+			ID:        clipID,
+			ArchiveID: arch.ID,
+			JobID:     j.ID,
+			CreatedBy: "baj1",
+			StartMS:   10_000,
+			EndMS:     40_000,
+			Format:    db.ClipModeCopy,
+			ExpiresAt: time.Now().UTC().Add(24 * time.Hour),
+		})
 	})
 	if err != nil || clip.JobID == nil {
-		t.Fatalf("CreateClipWithJob = (%+v, %v)", clip, err)
+		t.Fatalf("CreateClip = (%+v, %v)", clip, err)
 	}
 	t.Cleanup(func() {
 		_, _ = store.Exec(context.Background(), db.Psql.Delete("jobs").Where(sq.Eq{"id": *clip.JobID}))
@@ -591,9 +623,6 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 	}
 	if err := store.DeleteClip(ctx, clip.ID); err != nil {
 		t.Fatalf("DeleteClip: %v", err)
-	}
-	if _, _, err := store.CountRunningJobs(ctx); err != nil {
-		t.Fatalf("CountRunningJobs: %v", err)
 	}
 
 	// Emotes.

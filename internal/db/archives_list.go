@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
@@ -11,7 +12,7 @@ import (
 
 func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuilder {
 	if q := strings.TrimSpace(filter.Query); q != "" {
-		pat := "%" + q + "%"
+		pat := "%" + EscapeLike(q) + "%"
 		chapterMatch := sq.Select("1").
 			From("archive_chapters c").
 			Where("c.archive_id = a.id").
@@ -191,7 +192,7 @@ func (s *Store) ListDistinctGames(ctx context.Context, query string, limit int) 
 	).From("archive_chapters").
 		Where(sq.NotEq{"game_name": ""})
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
-		q = q.Where(sq.ILike{"game_name": "%" + trimmed + "%"})
+		q = q.Where(sq.ILike{"game_name": "%" + EscapeLike(trimmed) + "%"})
 	}
 	q = q.GroupBy("game_name").
 		OrderBy("archive_count DESC", "lower(game_name) ASC")
@@ -269,4 +270,44 @@ func distinctGameNames(chapters []ArchiveChapter) []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// IterateArchives walks all non-importing archives in deterministic keyset order
+// (started_at DESC, id DESC) without offset-pagination drift or O(N^2) skips.
+func (s *Store) IterateArchives(ctx context.Context, batchSize int, fn func([]Archive) error) error {
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+	var (
+		hasCursor    bool
+		lastStarted  time.Time
+		lastID       uuid.UUID
+	)
+	for {
+		q := Psql.Select(archiveColumns...).
+			From("archives").
+			Where(sq.NotEq{"status": StatusImporting}).
+			OrderBy("started_at DESC", "id DESC").
+			Limit(uint64(batchSize))
+		if hasCursor {
+			q = q.Where(sq.Expr("(started_at, id) < (?, ?)", lastStarted, lastID))
+		}
+		batch, err := CollectRows(ctx, s, q, scanArchiveValue)
+		if err != nil {
+			return fmt.Errorf("db: iterate archives: %w", err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := fn(batch); err != nil {
+			return err
+		}
+		if len(batch) < batchSize {
+			return nil
+		}
+		last := batch[len(batch)-1]
+		lastStarted = last.StartedAt
+		lastID = last.ID
+		hasCursor = true
+	}
 }

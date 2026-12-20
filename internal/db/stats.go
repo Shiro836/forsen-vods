@@ -10,6 +10,7 @@ type PublicStats struct {
 	ReadyArchives        int
 	AV1Archives          int
 	RecordingArchives    int
+	ImportingArchives    int
 	RecordedArchives     int
 	TranscodingArchives  int
 	FailedArchives       int
@@ -61,6 +62,7 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		countFilterInt("status = 'ready'"),
 		countFilterInt("active_codec = 'av1'"),
 		countFilterInt("status = 'recording'"),
+		countFilterInt("status = 'importing'"),
 		countFilterInt("status = 'recorded'"),
 		countFilterInt("status = 'transcoding'"),
 		countFilterInt("status = 'failed'"),
@@ -77,6 +79,7 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		&stats.ReadyArchives,
 		&stats.AV1Archives,
 		&stats.RecordingArchives,
+		&stats.ImportingArchives,
 		&stats.RecordedArchives,
 		&stats.TranscodingArchives,
 		&stats.FailedArchives,

@@ -1,0 +1,151 @@
+{{define "vod_cutter"}}
+<section id="clip-studio-drawer" class="clip-studio-drawer" hidden aria-labelledby="cutter-heading">
+  <div class="clip-studio-head">
+    <div class="clip-studio-title-wrap">
+      <h2 id="cutter-heading" class="panel-title">Clip Studio</h2>
+      <strong id="clip-duration-readout" class="clip-duration-badge tabular-nums">30s</strong>
+      <span id="clip-range-summary" class="clip-snap-hint tabular-nums"></span>
+    </div>
+    <div class="clip-studio-presets">
+      <button type="button" class="btn btn-sm" data-clip-preset="last30">Last 30s</button>
+      <button type="button" class="btn btn-sm" data-clip-preset="around30">&plusmn;15s</button>
+      <button id="btn-preset-active-link" type="button" class="btn btn-sm" data-clip-preset="active-link" hidden>Active Link</button>
+      <button id="btn-preset-chapter" type="button" class="btn btn-sm" data-clip-preset="chapter">Chapter</button>
+      <button id="btn-full-vod-range" type="button" class="btn btn-sm">Full VOD</button>
+      <button id="btn-preview-range" type="button" class="btn btn-sm" aria-pressed="false">Preview Loop</button>
+      <button id="btn-close-clip-studio" type="button" class="btn btn-sm clip-studio-close" aria-label="Close Clip Studio">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="cutter-zoom-wrap" class="cutter-zoom-wrap">
+    <div class="cutter-zoom-bar-head">
+      <span id="cutter-zoom-start-label" class="cutter-zoom-label tabular-nums">00:00:00</span>
+      <div class="cutter-zoom-scales" role="group" aria-label="Clip timeline zoom">
+        <button type="button" class="cutter-scale-btn is-active" data-zoom-sec="120">2m</button>
+        <button type="button" class="cutter-scale-btn" data-zoom-sec="600">10m</button>
+        <button type="button" class="cutter-scale-btn" data-zoom-sec="0">Full</button>
+      </div>
+      <span id="cutter-zoom-end-label" class="cutter-zoom-label tabular-nums">00:02:00</span>
+    </div>
+    <div id="cutter-zoom-track" class="cutter-zoom-track" role="group" aria-label="Precision clip range scrubber">
+      <div id="cutter-zoom-playhead" class="cutter-zoom-playhead"></div>
+      <div id="cutter-zoom-range" class="cutter-zoom-range">
+        <button id="zoom-handle-in" type="button" class="clip-handle clip-handle-in" aria-label="Fine clip start handle"></button>
+        <button id="zoom-handle-out" type="button" class="clip-handle clip-handle-out" aria-label="Fine clip end handle"></button>
+      </div>
+    </div>
+  </div>
+
+  <form id="clip-form"
+        class="cutter-form"
+        action="/clips"
+        method="POST"
+        hx-post="/clips"
+        hx-target="#clip-result"
+        hx-swap="innerHTML">
+    <input type="hidden" name="archive_id" value="{{.Archive.ID}}">
+    <input id="clip-start-ms" type="hidden" name="start_ms" value="0">
+    <input id="clip-end-ms" type="hidden" name="end_ms" value="{{if gt .Archive.DurationMS 30000}}30000{{else}}{{.Archive.DurationMS}}{{end}}">
+
+    <div class="cutter-bounds-grid">
+      <div class="bound-group">
+        <div class="bound-label-row">
+          <label class="label" for="clip-start-input">Start</label>
+          <button id="btn-jump-start" type="button" class="bound-jump-link" title="Seek video to clip start">
+            <span>Jump</span>
+            <svg class="icon-ext" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+          </button>
+        </div>
+        <div class="bound-input-row">
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="start:-5000" title="-5s">-5</button>
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="start:-1000" title="-1s">-1</button>
+          <input id="clip-start-input"
+                 class="input tabular-nums"
+                 type="text"
+                 name="start_time"
+                 value="00:00:00"
+                 placeholder="HH:MM:SS"
+                 inputmode="numeric"
+                 aria-describedby="clip-range-summary">
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="start:1000" title="+1s">+1</button>
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="start:5000" title="+5s">+5</button>
+          <button id="btn-set-start" type="button" class="btn btn-sm" title="Set start to current time ([)">Set [</button>
+        </div>
+      </div>
+
+      <div class="bound-group">
+        <div class="bound-label-row">
+          <label class="label" for="clip-end-input">End</label>
+          <button id="btn-jump-end" type="button" class="bound-jump-link" title="Seek video 3s before clip end">
+            <span>Verify end</span>
+            <svg class="icon-ext" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5"/></svg>
+          </button>
+        </div>
+        <div class="bound-input-row">
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="end:-5000" title="-5s">-5</button>
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="end:-1000" title="-1s">-1</button>
+          <input id="clip-end-input"
+                 class="input tabular-nums"
+                 type="text"
+                 name="end_time"
+                 value="{{if gt .Archive.DurationMS 30000}}00:00:30{{else}}{{formatTimeHMS .Archive.DurationMS}}{{end}}"
+                 placeholder="HH:MM:SS"
+                 inputmode="numeric"
+                 aria-describedby="clip-range-summary">
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="end:1000" title="+1s">+1</button>
+          <button type="button" class="btn btn-sm bound-nudge" data-nudge="end:5000" title="+5s">+5</button>
+          <button id="btn-set-end" type="button" class="btn btn-sm" title="Set end to current time (])">Set ]</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="cutter-footer-row">
+      <fieldset class="mode-fieldset">
+        <legend class="sr-only">Format</legend>
+        <div class="mode-grid">
+          <label class="mode-option">
+            <input type="radio" name="mode" value="copy" checked>
+            <span class="mode-body">
+              <span class="mode-title">
+                Instant Copy
+                <span class="badge badge-av1">{{upper .Archive.ActiveCodec}}</span>
+              </span>
+              <span class="mode-desc">Lossless stream copy (Chrome, Firefox, VLC, Discord).</span>
+            </span>
+          </label>
+
+          <label class="mode-option">
+            <input type="radio" name="mode" value="h264">
+            <span class="mode-body">
+              <span class="mode-title">
+                Universal H.264
+                <span class="badge badge-h264">H.264</span>
+              </span>
+              <span class="mode-desc">Frame-accurate 1080p re-encode (Safari, iOS, X, editors).</span>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="cutter-submit-row">
+        {{if .User}}
+        <button id="btn-submit-clip" type="submit" class="btn btn-primary" {{if eq .Archive.SegmentIndexKey ""}}disabled{{end}}>
+          Export Clip
+        </button>
+        {{if eq .Archive.SegmentIndexKey ""}}
+        <span class="text-muted">Indexing segments&hellip;</span>
+        {{end}}
+        {{else}}
+        <a class="btn btn-primary" href="/login?next=/vod/{{.Archive.ID}}">Login with Twitch to Export Clip</a>
+        {{end}}
+      </div>
+    </div>
+
+    <p id="clip-validation-error" class="form-error" hidden role="alert"></p>
+  </form>
+
+  <div id="clip-result" class="clip-result-slot"></div>
+</section>
+{{end}}

@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -10,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -393,57 +391,15 @@ func FetchJustLogDayUserIDs(ctx context.Context, httpClient *http.Client, baseUR
 		httpClient = &http.Client{Timeout: 60 * time.Second}
 	}
 
-	dayUTC := day.UTC()
-	dayURL := fmt.Sprintf(
-		"%s/channel/%s/%04d/%02d/%02d?raw=1",
-		baseURL,
-		url.PathEscape(channel),
-		dayUTC.Year(),
-		int(dayUTC.Month()),
-		dayUTC.Day(),
-	)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dayURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "forsen-vods/1.0")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-	}()
-
+	dayURL := justLogDayURL(baseURL, channel, day)
 	out := &JustLogDayUserIDs{
 		ByMsgID: make(map[string]string),
 		ByUser:  make(map[string]string),
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return out, nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("chat: fetch justlog %s HTTP %d: %s", dayURL, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), justLogMaxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		ircMsg := ParseIRCLine(line)
-		if ircMsg == nil || (ircMsg.Command != "PRIVMSG" && ircMsg.Command != "USERNOTICE") {
-			continue
-		}
+	if err := scanJustLogDay(ctx, httpClient, dayURL, func(ircMsg *IRCMessage) {
 		uid := NormalizeUserID(ircMsg.Tags["user-id"])
 		if uid == "" {
-			continue
+			return
 		}
 		if id := strings.TrimSpace(ircMsg.Tags["id"]); id != "" {
 			out.ByMsgID[id] = uid
@@ -457,9 +413,8 @@ func FetchJustLogDayUserIDs(ctx context.Context, httpClient *http.Client, baseUR
 		if login := strings.ToLower(strings.TrimSpace(ircMsg.Tags["login"])); login != "" {
 			out.ByUser[login] = uid
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("chat: scan justlog %s: %w", dayURL, err)
+	}); err != nil {
+		return nil, fmt.Errorf("chat: fetch justlog %s: %w", dayURL, err)
 	}
 	return out, nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
@@ -43,8 +44,11 @@ type TwitchSource struct {
 
 	// videosByID caches full Helix Video payloads returned by List so Resolve avoids
 	// a redundant Helix lookup during the same backfill run.
+	videosMu   sync.RWMutex
 	videosByID map[string]twitch.Video
 }
+
+const maxCachedTwitchVideos = 512
 
 // NewTwitchSource constructs a TwitchSource using explicit dependencies.
 func NewTwitchSource(cfg TwitchSourceConfig) *TwitchSource {
@@ -99,12 +103,18 @@ func (s *TwitchSource) List(ctx context.Context, q SourceListQuery) ([]VODCandid
 	}
 
 	out := make([]VODCandidate, 0, len(videos))
+	s.videosMu.Lock()
+	if len(s.videosByID)+len(videos) > maxCachedTwitchVideos {
+		s.videosByID = make(map[string]twitch.Video, min(len(videos), maxCachedTwitchVideos))
+	}
 	for _, v := range videos {
 		startedAt := v.CreatedAt.UTC()
 		if !q.MatchesTimeWindow(startedAt) {
 			continue
 		}
-		s.videosByID[v.ID] = v
+		if len(s.videosByID) < maxCachedTwitchVideos {
+			s.videosByID[v.ID] = v
+		}
 		out = append(out, VODCandidate{
 			SourceName:    TwitchSourceName,
 			ArchiveSource: db.SourceVODBackfill,
@@ -117,6 +127,7 @@ func (s *TwitchSource) List(ctx context.Context, q SourceListQuery) ([]VODCandid
 			SourceURL:     strings.TrimSpace(v.URL),
 		})
 	}
+	s.videosMu.Unlock()
 
 	if q.SortAsc {
 		sortCandidates(out, true)
@@ -137,7 +148,9 @@ func (s *TwitchSource) Resolve(ctx context.Context, c VODCandidate) (*ResolvedVO
 		return nil, fmt.Errorf("%w: empty twitch vod id", ErrSourceNotFound)
 	}
 
+	s.videosMu.RLock()
 	video, ok := s.videosByID[vodID]
+	s.videosMu.RUnlock()
 	if !ok {
 		v, err := s.helix.GetVideoByID(ctx, vodID)
 		if err != nil {

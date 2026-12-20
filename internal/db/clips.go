@@ -2,15 +2,12 @@ package db
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
-
-	"github.com/Shiro836/forsen-vods/internal/dbtx"
 )
 
 var clipColumns = []string{
@@ -19,18 +16,15 @@ var clipColumns = []string{
 	"error_message", "created_at", "updated_at", "expires_at",
 }
 
-type CreateClipWithJobParams struct {
-	ArchiveID      uuid.UUID
-	CreatedBy      string
-	StartMS        int64
-	EndMS          int64
-	Format         string
-	ExpiresAt      time.Time
-	JobType        string
-	JobLabel       string
-	Priority       int
-	MaxRetries     int
-	TimeoutSeconds int
+type CreateClipParams struct {
+	ID        uuid.UUID
+	ArchiveID uuid.UUID
+	JobID     uuid.UUID
+	CreatedBy string
+	StartMS   int64
+	EndMS     int64
+	Format    string
+	ExpiresAt time.Time
 }
 
 func scanClip(row Row) (*Clip, error) {
@@ -81,60 +75,26 @@ func buildFindReusableClipQuery(archiveID uuid.UUID, startMS, endMS int64, forma
 		Limit(1)
 }
 
-func (s *Store) CountRunningJobs(ctx context.Context) (transcodeRunning int, clipsRunning int, err error) {
-	transcodeSub := sq.Select("COUNT(*)::int").From("jobs").Where(sq.Eq{"status": "running", "job_type": "transcode_av1"})
-	clipsSub := sq.Select("COUNT(*)::int").From("jobs").Where(sq.Eq{"status": "running", "job_type": []string{"cut_clip_copy", "cut_clip_h264"}})
-	q := Psql.Select().
-		Column(sq.Alias(transcodeSub, "transcode_running")).
-		Column(sq.Alias(clipsSub, "clips_running"))
-	if err := s.QueryRow(ctx, q).Scan(&transcodeRunning, &clipsRunning); err != nil {
-		return 0, 0, fmt.Errorf("db: count running jobs: %w", err)
+func (s *Store) CreateClip(ctx context.Context, p CreateClipParams) (*Clip, error) {
+	if p.ArchiveID == uuid.Nil {
+		return nil, fmt.Errorf("db: create clip: archive_id is required")
 	}
-	return transcodeRunning, clipsRunning, nil
-}
-
-func (s *Store) CreateClipWithJob(ctx context.Context, p CreateClipWithJobParams) (*Clip, error) {
-	if strings.TrimSpace(p.JobType) == "" {
-		return nil, fmt.Errorf("db: create clip with job: job_type is required")
+	if p.JobID == uuid.Nil {
+		return nil, fmt.Errorf("db: create clip: job_id is required")
 	}
-	maxRetries := max(1, p.MaxRetries)
-	timeoutSec := p.TimeoutSeconds
-	if timeoutSec <= 0 {
-		timeoutSec = 300
+	clipID := p.ID
+	if clipID == uuid.Nil {
+		clipID = uuid.New()
 	}
-
-	clipID := uuid.New()
-	payloadBytes, err := json.Marshal(struct {
-		ClipID    uuid.UUID `json:"clip_id"`
-		ArchiveID uuid.UUID `json:"archive_id"`
-	}{
-		ClipID:    clipID,
-		ArchiveID: p.ArchiveID,
-	})
+	clipQ := Psql.Insert("clips").
+		Columns("id", "archive_id", "job_id", "created_by", "start_ms", "end_ms", "format", "status", "expires_at").
+		Values(clipID, p.ArchiveID, p.JobID, strings.TrimSpace(p.CreatedBy), p.StartMS, p.EndMS, p.Format, ClipQueued, p.ExpiresAt.UTC()).
+		Suffix(Returning(clipColumns...))
+	clip, err := scanClip(s.QueryRow(ctx, clipQ))
 	if err != nil {
-		return nil, fmt.Errorf("db: marshal clip job payload: %w", err)
+		return nil, fmt.Errorf("db: insert clip: %w", err)
 	}
-
-	return dbtx.Do(ctx, s, dbtx.ReadCommitted, func(ctx context.Context) (*Clip, error) {
-		jobQ := Psql.Insert("jobs").
-			Columns("archive_id", "job_type", "label", "payload", "status", "priority", "max_retries", "timeout_seconds", "scheduled_at").
-			Values(p.ArchiveID, p.JobType, p.JobLabel, sq.Expr("?::jsonb", payloadBytes), "pending", p.Priority, maxRetries, timeoutSec, NowExpr).
-			Suffix(Returning("id"))
-		var jobID uuid.UUID
-		if err := s.QueryRow(ctx, jobQ).Scan(&jobID); err != nil {
-			return nil, fmt.Errorf("db: insert clip dag job: %w", err)
-		}
-
-		clipQ := Psql.Insert("clips").
-			Columns("id", "archive_id", "job_id", "created_by", "start_ms", "end_ms", "format", "status", "expires_at").
-			Values(clipID, p.ArchiveID, jobID, strings.TrimSpace(p.CreatedBy), p.StartMS, p.EndMS, p.Format, ClipQueued, p.ExpiresAt.UTC()).
-			Suffix(Returning(clipColumns...))
-		clip, err := scanClip(s.QueryRow(ctx, clipQ))
-		if err != nil {
-			return nil, fmt.Errorf("db: insert clip: %w", err)
-		}
-		return clip, nil
-	})
+	return clip, nil
 }
 
 func (s *Store) GetClip(ctx context.Context, id uuid.UUID) (*Clip, error) {

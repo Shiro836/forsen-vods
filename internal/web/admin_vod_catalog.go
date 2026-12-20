@@ -32,6 +32,9 @@ type adminVODCatalogViewData struct {
 func parseVODCatalogFilter(r *http.Request) (db.VODCatalogFilter, string) {
 	q := r.URL.Query()
 	source := strings.ToLower(strings.TrimSpace(q.Get("source")))
+	if !q.Has("source") {
+		source = "archive_org"
+	}
 	state := strings.ToLower(strings.TrimSpace(q.Get("state")))
 	if !q.Has("state") {
 		state = "missing"
@@ -175,7 +178,5 @@ func (s *Server) handleAdminSyncVODCatalog(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
-		Message: batchNoticeHTML(fmt.Sprintf("Catalog sync queued for %s.", source), batch),
-	})
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(fmt.Sprintf("Catalog sync queued for %s.", source), batch))
 }

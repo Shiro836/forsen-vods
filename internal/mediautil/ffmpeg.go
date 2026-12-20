@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -18,6 +19,12 @@ const DefaultStderrLimit = 8192
 // ("KEY=VALUE") are merged via SetEnvVar so keys like CUDA_VISIBLE_DEVICES are
 // never duplicated.
 func RunFFmpeg(ctx context.Context, bin string, args []string, extraEnv ...string) error {
+	return RunFFmpegToWriter(ctx, bin, args, nil, extraEnv...)
+}
+
+// RunFFmpegToWriter executes an FFmpeg command streaming stdout into out (when non-nil)
+// and returning a wrapped error containing the bounded final 8 KiB of stderr on failure.
+func RunFFmpegToWriter(ctx context.Context, bin string, args []string, out io.Writer, extraEnv ...string) error {
 	if strings.TrimSpace(bin) == "" {
 		bin = "ffmpeg"
 	}
@@ -32,6 +39,9 @@ func RunFFmpeg(ctx context.Context, bin string, args []string, extraEnv ...strin
 			}
 		}
 		cmd.Env = env
+	}
+	if out != nil {
+		cmd.Stdout = out
 	}
 
 	stderr := &tailBuffer{limit: DefaultStderrLimit}

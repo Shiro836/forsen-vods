@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 func (r *LiveRecorder) loadResumeSegmentIndex(ctx context.Context, archive *db.Archive) error {
@@ -16,15 +16,15 @@ func (r *LiveRecorder) loadResumeSegmentIndex(ctx context.Context, archive *db.A
 	}
 
 	if !exists {
-		r.segIdx = &storage.SegmentIndex{
-			Version:   storage.SegmentIndexVersion,
+		r.segIdx = &mediautil.SegmentIndex{
+			Version:   mediautil.SegmentIndexVersion,
 			ArchiveID: archive.ID.String(),
 			Codec:     db.CodecH264,
 			Container: "mpegts",
 			Width:     archive.Width,
 			Height:    archive.Height,
 			FPS:       sanitizeFPS(archive.FPS),
-			Segments:  []storage.SegmentEntry{},
+			Segments:  []mediautil.SegmentEntry{},
 		}
 		r.resetOffsetClock(archive.DurationMS)
 		r.sourceSizeBytes = archive.SourceSizeBytes

@@ -1342,6 +1342,17 @@ export function reducePlayerState(state, action) {
       return { state: nextState, effects };
     }
 
+    case 'TOUCH_TAP_TOGGLE_CONTROLS': {
+      const event = isControlsVisible(state) ? 'leave' : 'activity';
+      const nextState = transitionControls(
+        state,
+        state.controlsState,
+        event,
+        effects,
+      );
+      return { state: nextState, effects };
+    }
+
     case 'CONTROLS_FOCUS_IN': {
       const controlsHolds = addControlsHold(state.controlsHolds, CONTROLS_HOLD.FOCUS);
       const nextState = transitionControls(

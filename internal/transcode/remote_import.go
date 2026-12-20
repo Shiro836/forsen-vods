@@ -22,6 +22,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -55,7 +56,7 @@ type BundleDB interface {
 // Satisfied directly by *storage.Client.
 type BundleObjectStore interface {
 	PutBytes(ctx context.Context, key string, data []byte, contentType, contentEncoding string) error
-	PutSegmentIndex(ctx context.Context, key string, idx *storage.SegmentIndex) error
+	PutSegmentIndex(ctx context.Context, key string, idx *mediautil.SegmentIndex) error
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
 	DeletePrefix(ctx context.Context, prefix string) (int, error)
 }
@@ -82,7 +83,7 @@ type BundleImporter struct {
 	store    BundleObjectStore
 	quota    *storage.QuotaGuard
 	logger   *slog.Logger
-	verifyFn func(ctx context.Context, jobDir, pkgDir string, av1Index *storage.SegmentIndex, w, h int, expectedDurMS int64) error
+	verifyFn func(ctx context.Context, jobDir, pkgDir string, av1Index *mediautil.SegmentIndex, w, h int, expectedDurMS int64) error
 }
 
 // NewBundleImporter constructs a BundleImporter wired to serv2's DB, MinIO, and scratch quota.
@@ -122,20 +123,15 @@ func (b *BundleImporter) ImportAV1Bundle(ctx context.Context, archiveID uuid.UUI
 		return nil, fmt.Errorf("%w: archive %s is already promoted to AV1", ErrInvalidPack, archiveID)
 	}
 
-	var verifyBaseDir string
-	if b.quota != nil {
-		if err := b.quota.RequireFree(b.cfg.TmpMinFreeGiB); err != nil {
-			return nil, fmt.Errorf("transcode: scratch quota check: %w", err)
-		}
-		verifyBaseDir, err = b.quota.EnsureDir(filepath.Join("transcode", "remote_verify_"+archiveID.String()))
-		if err != nil {
-			return nil, fmt.Errorf("transcode: create verify dir: %w", err)
-		}
-	} else {
-		verifyBaseDir, err = os.MkdirTemp("", "forsen-remote-verify-*")
-		if err != nil {
-			return nil, fmt.Errorf("transcode: create temp verify dir: %w", err)
-		}
+	if b.quota == nil {
+		return nil, errors.New("transcode: QuotaGuard is required for remote bundle verification")
+	}
+	if err := b.quota.RequireFree(b.cfg.TmpMinFreeGiB); err != nil {
+		return nil, fmt.Errorf("transcode: scratch quota check: %w", err)
+	}
+	verifyBaseDir, err := b.quota.EnsureDir(filepath.Join("transcode", "remote_verify_"+archiveID.String()))
+	if err != nil {
+		return nil, fmt.Errorf("transcode: create verify dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(verifyBaseDir) }()
 
@@ -322,6 +318,7 @@ func (b *BundleImporter) ImportAV1Bundle(ctx context.Context, archiveID uuid.UUI
 			}
 		}
 		if readErr != nil {
+			cancelUp()
 			break
 		}
 	}

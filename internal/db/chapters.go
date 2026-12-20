@@ -273,6 +273,7 @@ func (s *Store) shiftLinkOffsets(ctx context.Context, archiveID uuid.UUID, shift
 	q := Psql.Select("id", "start_ms", "end_ms").
 		From("archive_links").
 		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("id ASC").
 		Suffix("FOR UPDATE")
 	rows, err := CollectRows(ctx, s, q, func(r Row) (linkBounds, error) {
 		var row linkBounds
@@ -319,14 +320,55 @@ func (s *Store) ReplaceArchiveChapters(ctx context.Context, archiveID uuid.UUID,
 		if _, err := s.Exec(ctx, Psql.Delete("archive_chapters").Where(sq.Eq{"archive_id": archiveID})); err != nil {
 			return fmt.Errorf("db: delete existing chapters for archive %s: %w", archiveID, err)
 		}
+		if len(chapters) == 0 {
+			return nil
+		}
+
+		// Deduplicate by offset_ms (last-write-wins) so bulk INSERT ... ON CONFLICT DO UPDATE is valid.
+		dedupIdx := make(map[int64]int, len(chapters))
+		cleaned := make([]ArchiveChapter, 0, len(chapters))
 		for _, ch := range chapters {
-			q := Psql.Insert("archive_chapters").
-				Columns(archiveChapterInsertColumns...).
-				Values(archiveID, ch.OffsetMS, ch.DurationMS, ch.GameID, ch.GameName, ch.Title, ch.BoxArtURL).
-				Suffix(archiveChapterUpsertConflict)
-			if _, err := s.Exec(ctx, q); err != nil {
-				return fmt.Errorf("db: insert backfill chapter offset=%d for archive %s: %w", ch.OffsetMS, archiveID, err)
+			if idx, exists := dedupIdx[ch.OffsetMS]; exists {
+				cleaned[idx] = ch
+			} else {
+				dedupIdx[ch.OffsetMS] = len(cleaned)
+				cleaned = append(cleaned, ch)
 			}
+		}
+
+		n := len(cleaned)
+		archiveIDs := make([]uuid.UUID, n)
+		offsets := make([]int64, n)
+		durations := make([]int64, n)
+		gameIDs := make([]string, n)
+		gameNames := make([]string, n)
+		titles := make([]string, n)
+		boxArts := make([]string, n)
+		for i, ch := range cleaned {
+			archiveIDs[i] = archiveID
+			offsets[i] = ch.OffsetMS
+			durations[i] = ch.DurationMS
+			gameIDs[i] = ch.GameID
+			gameNames[i] = ch.GameName
+			titles[i] = ch.Title
+			boxArts[i] = ch.BoxArtURL
+		}
+
+		q := Psql.Insert("archive_chapters").
+			PrefixExpr(UnnestCTE("v",
+				UnnestColumn{Name: "archive_id", PGType: "uuid[]", Values: archiveIDs},
+				UnnestColumn{Name: "offset_ms", PGType: "bigint[]", Values: offsets},
+				UnnestColumn{Name: "duration_ms", PGType: "bigint[]", Values: durations},
+				UnnestColumn{Name: "game_id", PGType: "text[]", Values: gameIDs},
+				UnnestColumn{Name: "game_name", PGType: "text[]", Values: gameNames},
+				UnnestColumn{Name: "title", PGType: "text[]", Values: titles},
+				UnnestColumn{Name: "box_art_url", PGType: "text[]", Values: boxArts},
+			)).
+			Columns(archiveChapterInsertColumns...).
+			Select(sq.Select(archiveChapterInsertColumns...).From("v")).
+			Suffix(archiveChapterUpsertConflict)
+		if _, err := s.Exec(ctx, q); err != nil {
+			return fmt.Errorf("db: bulk insert %d chapters for archive %s: %w", n, archiveID, err)
 		}
 		return nil
 	})

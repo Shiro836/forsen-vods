@@ -82,9 +82,8 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 
 	view := homeViewData{
 		baseViewData: baseViewData{
-			AssetVersion: s.assetVersion,
-			ColorScheme:  themeColorScheme(r),
-			ActiveNav:    "home",
+			ColorScheme: themeColorScheme(r),
+			ActiveNav:   "home",
 			Live:         s.ingest.LiveState(),
 			User:         s.currentUser(r),
 		},

@@ -365,6 +365,18 @@ func TestSecurityCSRFCSPHSTSAndErrorPages(t *testing.T) {
 	if rr := makeClipPost("vods.forsen.fun", "", "", "https://evil.example/page"); rr.Code != http.StatusForbidden {
 		t.Errorf("cross-origin Referer POST = %d, want 403", rr.Code)
 	}
+	// Headerless cookie-authenticated POST rejected 403
+	if rr := makeClipPost("vods.forsen.fun", "", "", ""); rr.Code != http.StatusForbidden {
+		t.Errorf("headerless cookie POST = %d, want 403", rr.Code)
+	}
+	// Spoofed non-loopback Host + matching Origin when PublicBaseURL is configured -> 403
+	if rr := makeClipPost("evil.example", "", "https://evil.example", ""); rr.Code != http.StatusForbidden {
+		t.Errorf("spoofed non-loopback Host POST = %d, want 403", rr.Code)
+	}
+	// Loopback Host + matching Origin allowed for local dev/testing
+	if rr := makeClipPost("127.0.0.1:8080", "", "http://127.0.0.1:8080", ""); rr.Code != http.StatusOK {
+		t.Errorf("loopback Host POST = %d, want 200", rr.Code)
+	}
 
 	// 3. Styled 404 & 403 HTML pages
 	rec = httptest.NewRecorder()
@@ -400,6 +412,7 @@ func TestClipRateLimitAndActiveCap(t *testing.T) {
 		}
 		req := httptest.NewRequest(http.MethodPost, "/clips", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -564,6 +577,7 @@ func TestSSETopicScopeLimiterAndLiveAdminRevocation(t *testing.T) {
 	}
 	revReq := httptest.NewRequest(http.MethodPost, "/admin/permissions/revoke", strings.NewReader(revokeForm.Encode()))
 	revReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	revReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	revReq.AddCookie(bossCookie)
 	revRec := httptest.NewRecorder()
 	srv.ServeHTTP(revRec, revReq)
@@ -706,6 +720,7 @@ func TestModEditSegmentDeleteOrphanThumbAndArchiveOptions(t *testing.T) {
 	}
 	req = httptest.NewRequest(http.MethodPost, "/mod/segments/"+segID.String()+"/edit", strings.NewReader(editStartForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(modCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -729,6 +744,7 @@ func TestModEditSegmentDeleteOrphanThumbAndArchiveOptions(t *testing.T) {
 	}
 	req = httptest.NewRequest(http.MethodPost, "/mod/segments/"+segID.String()+"/edit", strings.NewReader(editForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("HX-Target", "vod-links-dynamic")
 	req.AddCookie(modCookie)
 	rec = httptest.NewRecorder()
@@ -744,8 +760,32 @@ func TestModEditSegmentDeleteOrphanThumbAndArchiveOptions(t *testing.T) {
 		t.Errorf("expected replaced custom thumb %q deleted on YT URL edit, got %v", customThumb2, fstore.deletedKeys)
 	}
 
+	// 3b. Validation error on VOD page edit retargets inline error container without wiping #vod-links-dynamic
+	badEditForm := url.Values{
+		"title":      {"Bad Range"},
+		"start_time": {"00:05:00"},
+		"end_time":   {"00:02:00"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/mod/segments/"+segID.String()+"/edit", strings.NewReader(badEditForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("HX-Target", "vod-links-dynamic")
+	req.AddCookie(modCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad edit range status = %d, want 400", rec.Code)
+	}
+	if got := rec.Header().Get("HX-Retarget"); got != "#edit-error-"+segID.String() {
+		t.Errorf("bad edit HX-Retarget = %q, want #edit-error-%s", got, segID)
+	}
+	if got := rec.Header().Get("HX-Reswap"); got != "innerHTML" {
+		t.Errorf("bad edit HX-Reswap = %q, want innerHTML", got)
+	}
+
 	// 4. Deleting the YT-linked segment does NOT delete shared assets/yt/*.jpg
 	req = httptest.NewRequest(http.MethodPost, "/mod/segments/"+segID.String()+"/delete", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(modCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -758,6 +798,7 @@ func TestModEditSegmentDeleteOrphanThumbAndArchiveOptions(t *testing.T) {
 
 	// 5. POST /mod/segments/{id}/delete removes orphan custom thumbnail from MinIO
 	req = httptest.NewRequest(http.MethodPost, "/mod/segments/"+segDeleteID.String()+"/delete", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.AddCookie(modCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -816,6 +857,7 @@ func TestAdminArchiveAndClipManagementActions(t *testing.T) {
 		if form != nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.AddCookie(adminCookie)
 		rr := httptest.NewRecorder()
 		srv.ServeHTTP(rr, req)
@@ -840,17 +882,10 @@ func TestAdminArchiveAndClipManagementActions(t *testing.T) {
 		t.Fatalf("POST /admin/archives/{id}/extract-links failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 4. Admin delete clip removes MinIO file + DB row
-	clipPath := fdb.clips[clipReadyID].FilePath
+	// 4. Removed orphaned POST /admin/clips/{id}/delete returns 404
 	rec = adminPost("/admin/clips/"+clipReadyID.String()+"/delete", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /admin/clips/{id}/delete status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if _, exists := fdb.clips[clipReadyID]; exists {
-		t.Errorf("clip %s still exists in DB after delete", clipReadyID)
-	}
-	if len(fstore.deletedKeys) != 1 || fstore.deletedKeys[0] != clipPath {
-		t.Errorf("expected clip object %q deleted, got %v", clipPath, fstore.deletedKeys)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("removed POST /admin/clips/{id}/delete status=%d, want 404", rec.Code)
 	}
 
 	// 5. Reject deleting an actively recording archive (409 Conflict)
@@ -1016,5 +1051,74 @@ func TestAdminManageArchiveHTMXPartials(t *testing.T) {
 		!strings.Contains(filterBody, `id="admin-archive-controls"`) ||
 		!strings.Contains(filterBody, `hx-swap-oob="outerHTML"`) {
 		t.Fatalf("filtered-out archive-options partial should OOB-reset controls: status=%d body=%s", filterRec.Code, filterBody)
+	}
+}
+
+func TestPhaseA3WebHardening(t *testing.T) {
+	_, _, fdb := sampleFixtures()
+	cfg := config.Defaults()
+	cfg.PublicBaseURL = "https://vods.forsen.fun"
+	cfg.TwitchClientID = "test-client-id"
+	cfg.TwitchClientSecret = "test-client-secret"
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, &fakeIngest{state: LiveState{State: "idle"}}, &fakeTranscode{})
+
+	// 1. Expired OAuth state cookie is rejected and cleared in response headers.
+	rawState, err := json.Marshal(oauthStatePayload{
+		State:     "stale-state",
+		Next:      "/admin",
+		ExpiresAt: time.Now().Add(-1 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("marshal oauthStatePayload: %v", err)
+	}
+	expiredState, err := srv.signToken(rawState)
+	if err != nil {
+		t.Fatalf("signToken: %v", err)
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/twitch/callback?code=abc&state=stale-state", nil)
+	cbReq.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: expiredState})
+	cbRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusBadRequest {
+		t.Fatalf("expired OAuth state status = %d, want 400", cbRec.Code)
+	}
+	var clearedState bool
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == oauthStateCookieName && c.MaxAge < 0 {
+			clearedState = true
+		}
+	}
+	if !clearedState {
+		t.Errorf("expected expired %s cookie to be cleared in response headers", oauthStateCookieName)
+	}
+
+	// 2. isMutableMediaKey only falls back to DB for recording archives during startupDBCheckWin.
+	recID := uuid.New()
+	fdb.archives[recID] = &db.Archive{ID: recID, Status: db.StatusRecording, StartedAt: time.Now().UTC()}
+	key := "archives/" + recID.String() + "/h264/playlist.m3u8"
+	srv.startedAt = time.Now()
+	if mut, cc := srv.isMutableMediaKey(context.Background(), key); !mut || cc != "no-store" {
+		t.Errorf("during startup window expected mutable=true no-store, got mut=%v cc=%q", mut, cc)
+	}
+	srv.startedAt = time.Now().Add(-2 * time.Minute)
+	if mut, cc := srv.isMutableMediaKey(context.Background(), key); !mut || cc != "no-cache" {
+		t.Errorf("after startup window expected h264 fallback no-cache (no DB live check), got mut=%v cc=%q", mut, cc)
+	}
+	chatKey := "archives/" + recID.String() + "/chat/chunk_0000.json.gz"
+	if mut, _ := srv.isMutableMediaKey(context.Background(), chatKey); mut {
+		t.Errorf("after startup window expected chat chunk mutable=false, got true")
+	}
+
+	// 3. responseETagMiddleware skips buffering Cache-Control: no-store responses.
+	h := srv.responseETagMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("secret-no-store-body"))
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/test", nil))
+	if got := rec.Header().Get("ETag"); got != "" {
+		t.Errorf("expected empty ETag for Cache-Control: no-store, got %q", got)
 	}
 }

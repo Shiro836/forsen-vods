@@ -233,9 +233,12 @@ func (r *LiveRecorder) flushActiveTail(ctx context.Context) error {
 
 	if hasChunk {
 		if err := r.uploadChunk(ctx, chunk); err != nil {
-			// Restore dirty flag so next tick retries.
+			// Restore dirty flag and roll back chunkCount if we were the ones who advanced it.
 			r.mu.Lock()
 			r.activeDirty = true
+			if r.chunkCount == chunk.ChunkIndex+1 && prevChunkCount < r.chunkCount {
+				r.chunkCount = prevChunkCount
+			}
 			r.mu.Unlock()
 			return err
 		}

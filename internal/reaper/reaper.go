@@ -1,4 +1,4 @@
-package cutter
+package reaper
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
@@ -24,6 +26,28 @@ const (
 
 var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench", "ingest"}
 
+// DB is the narrow database contract required by Reaper.
+type DB interface {
+	ListExpiredClips(ctx context.Context, now time.Time) ([]db.Clip, error)
+	DeleteClip(ctx context.Context, id uuid.UUID) error
+	ListFailedClipsWithFilePath(ctx context.Context) ([]db.Clip, error)
+	ClearClipFilePath(ctx context.Context, id uuid.UUID) error
+	ListH264EligibleForCleanup(ctx context.Context, retention time.Duration) ([]db.Archive, error)
+	MarkH264Deleted(ctx context.Context, id uuid.UUID) error
+}
+
+// Store is the narrow object storage contract required by Reaper.
+type Store interface {
+	DeleteObject(ctx context.Context, key string) error
+	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
+	DeletePrefix(ctx context.Context, prefix string) (int, error)
+}
+
+var (
+	_ DB    = (*db.Store)(nil)
+	_ Store = (*storage.Client)(nil)
+)
+
 // ReapStats summarizes objects and scratch directories cleaned during one ReapOnce pass.
 type ReapStats struct {
 	ExpiredClipsDeleted int
@@ -35,27 +59,27 @@ type ReapStats struct {
 
 // Reaper performs periodic and one-shot storage cleanup:
 //  1. Deletes expired clips and orphaned failed clip objects from MinIO and PostgreSQL.
-//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs,stitch,links,bench}/*.
+//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs,stitch,links,bench,ingest}/*.
 //  3. Deletes raw H.264 source objects past retention once AV1 objects are verified via HEAD.
 type Reaper struct {
 	cfg           config.Config
-	db            *db.Store
-	store         *storage.Client
+	db            DB
+	store         Store
 	logger        *slog.Logger
 	interval      time.Duration
 	scratchMaxAge time.Duration
 	now           func() time.Time
 }
 
-// NewReaper constructs a storage and scratch cleanup Reaper.
-func NewReaper(cfg config.Config, database *db.Store, store *storage.Client, logger *slog.Logger) *Reaper {
+// New constructs a storage and scratch cleanup Reaper.
+func New(cfg config.Config, database DB, objStore Store, logger *slog.Logger) *Reaper {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Reaper{
 		cfg:           cfg,
 		db:            database,
-		store:         store,
+		store:         objStore,
 		logger:        logger,
 		interval:      defaultReapInterval,
 		scratchMaxAge: defaultScratchMaxAge,
@@ -64,7 +88,7 @@ func NewReaper(cfg config.Config, database *db.Store, store *storage.Client, log
 }
 
 // CleanAllScratchOnStartup unconditionally removes all leftover scratch entries
-// under <TmpDir>/cuts/*, <TmpDir>/transcode/*, and <TmpDir>/thumbs/*.
+// under managed scratch subdirectories.
 // It MUST be called during daemon startup BEFORE transcode/cutter workers start.
 func (r *Reaper) CleanAllScratchOnStartup() (int, error) {
 	removed, err := r.SweepOrphanScratch(0)
@@ -139,7 +163,6 @@ func (r *Reaper) ReapOnce(ctx context.Context) (ReapStats, error) {
 		errs  []error
 	)
 
-	// 1. Delete expired clips and clean up orphaned objects from failed clips.
 	if r.db != nil && r.store != nil {
 		clipsDeleted, err := r.reapExpiredClips(ctx)
 		stats.ExpiredClipsDeleted = clipsDeleted
@@ -154,14 +177,12 @@ func (r *Reaper) ReapOnce(ctx context.Context) (ReapStats, error) {
 		}
 	}
 
-	// 2. Sweep orphaned scratch directories older than scratchMaxAge (30m).
 	scratchRemoved, err := r.SweepOrphanScratch(r.scratchMaxAge)
 	stats.ScratchDirsRemoved = scratchRemoved
 	if err != nil {
 		errs = append(errs, err)
 	}
 
-	// 3. Delete raw H.264 sources for AV1-ready archives past retention, after HEAD verification.
 	if r.cfg.DeleteH264AfterAV1 && r.db != nil && r.store != nil {
 		archivesCleaned, objectsDeleted, err := r.reapEligibleH264(ctx)
 		stats.H264ArchivesCleaned = archivesCleaned
@@ -274,9 +295,8 @@ func (r *Reaper) reapOrphanFailedClipObjects(ctx context.Context) (int, error) {
 	return cleaned, errors.Join(errs...)
 }
 
-// SweepOrphanScratch removes entries under <TmpDir>/cuts/*, <TmpDir>/transcode/*,
-// and <TmpDir>/thumbs/* whose most recent modification time is older than maxAge.
-// If maxAge <= 0, all entries under those three subdirectories are removed.
+// SweepOrphanScratch removes entries under managed scratch subdirectories whose most
+// recent modification time is older than maxAge. If maxAge <= 0, all entries are removed.
 func (r *Reaper) SweepOrphanScratch(maxAge time.Duration) (int, error) {
 	if strings.TrimSpace(r.cfg.TmpDir) == "" {
 		return 0, fmt.Errorf("reaper: TMP_DIR is empty")
@@ -336,8 +356,6 @@ func (r *Reaper) SweepOrphanScratch(maxAge time.Duration) (int, error) {
 	return removed, errors.Join(errs...)
 }
 
-// latestTreeModTime walks root to return the newest modification timestamp
-// among root and its descendants, protecting active long-running work dirs.
 func latestTreeModTime(root string, initial time.Time) time.Time {
 	latest := initial
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
@@ -368,8 +386,6 @@ func (r *Reaper) reapEligibleH264(ctx context.Context) (archivesCleaned int, obj
 			return archivesCleaned, objectsDeleted, ctx.Err()
 		}
 
-		// Safety double-check: NEVER delete raw H.264 unless the archive is AV1-ready
-		// and BOTH its AV1 playlist and active segments.json are verifiably intact in MinIO.
 		if archive.ActiveCodec != db.CodecAV1 || archive.Status != db.StatusReady {
 			r.logger.Warn("reaper skipping h264 cleanup: archive not in ready av1 state",
 				"archive_id", archive.ID,

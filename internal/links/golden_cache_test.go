@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/Shiro836/forsen-vods/internal/storage"
+	"github.com/Shiro836/forsen-vods/internal/mediautil"
 )
 
 const goldenCacheSchemaVersion = "v1"
@@ -118,9 +118,9 @@ func (s *cacheStats) Summary() string {
 
 // --- chunkSampler lazy disk cache ---
 
-type chunkSamplerFunc func(ctx context.Context, workDir string, chunkIdx int, segIdx *storage.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error)
+type chunkSamplerFunc func(ctx context.Context, workDir string, chunkIdx int, segIdx *mediautil.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error)
 
-func (f chunkSamplerFunc) SampleChunk(ctx context.Context, workDir string, chunkIdx int, segIdx *storage.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error) {
+func (f chunkSamplerFunc) SampleChunk(ctx context.Context, workDir string, chunkIdx int, segIdx *mediautil.SegmentIndex, chunk scanWindow, layout StripLayout) (chunkSampleResult, error) {
 	return f(ctx, workDir, chunkIdx, segIdx, chunk, layout)
 }
 
@@ -144,7 +144,7 @@ type cachingChunkSampler struct {
 	stats    cacheStats
 }
 
-func (c *cachingChunkSampler) key(segIdx *storage.SegmentIndex, chunk scanWindow, layout StripLayout) string {
+func (c *cachingChunkSampler) key(segIdx *mediautil.SegmentIndex, chunk scanWindow, layout StripLayout) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s|scan|%s|%d|%d|%v|%v|%v|%d|%d|%s|%s|",
 		goldenCacheSchemaVersion, c.coreHash,
@@ -163,7 +163,7 @@ func (c *cachingChunkSampler) SampleChunk(
 	ctx context.Context,
 	workDir string,
 	chunkIdx int,
-	segIdx *storage.SegmentIndex,
+	segIdx *mediautil.SegmentIndex,
 	chunk scanWindow,
 	layout StripLayout,
 ) (chunkSampleResult, error) {
@@ -504,10 +504,10 @@ func TestGoldenCacheWrappers(t *testing.T) {
 
 	t.Run("cachingChunkSampler hits, isolates stripBuf, invalidates on coreHash and refresh", func(t *testing.T) {
 		dir := t.TempDir()
-		segIdx := &storage.SegmentIndex{
+		segIdx := &mediautil.SegmentIndex{
 			Codec:   "av1",
 			InitKey: "init.mp4",
-			Segments: []storage.SegmentEntry{
+			Segments: []mediautil.SegmentEntry{
 				{Seq: 0, Key: "seg_000000.m4s", StartMS: 0, DurationMS: 2000, Bytes: 100},
 			},
 		}
@@ -515,7 +515,7 @@ func TestGoldenCacheWrappers(t *testing.T) {
 		chunk := scanWindow{StartMS: 0, EndMS: 2000}
 
 		var calls atomic.Int32
-		upstream := chunkSamplerFunc(func(_ context.Context, _ string, _ int, _ *storage.SegmentIndex, _ scanWindow, _ StripLayout) (chunkSampleResult, error) {
+		upstream := chunkSamplerFunc(func(_ context.Context, _ string, _ int, _ *mediautil.SegmentIndex, _ scanWindow, _ StripLayout) (chunkSampleResult, error) {
 			calls.Add(1)
 			return chunkSampleResult{
 				points:        []visionSamplePoint{{frameIdx: 0, offsetMS: 0, stripBuf: []byte{1, 2, 3, 4}}},

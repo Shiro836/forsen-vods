@@ -154,6 +154,7 @@ func (s *Store) RevokeRole(ctx context.Context, twitchUserID, role, revokedBy st
 			lockQ := Psql.Select("twitch_user_id").
 				From("permissions").
 				Where(sq.Eq{"role": RoleAdmin, "status": PermissionStatusGranted}).
+				OrderBy("id ASC").
 				Suffix("FOR UPDATE")
 			adminIDs, err := CollectRows(ctx, s, lockQ, scanString)
 			if err != nil {

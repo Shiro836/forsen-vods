@@ -1,0 +1,1 @@
+{{define "admin_archive_options"}}<option value="">Select an archive&hellip;</option>{{range .Items}}<option value="{{.ID}}"{{if eq $.Selected .ID.String}} selected{{end}}>{{formatDate .StartedAt}} &mdash; {{if .Title}}{{truncate .Title 64}}{{else}}{{shortID .ID}}{{end}}</option>{{end}}{{end}}

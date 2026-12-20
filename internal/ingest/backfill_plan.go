@@ -243,7 +243,7 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 		// If the catalog already has entries for this source and no specific ID was asked,
 		// all matching VODs are genuinely already archived/importing.
 		if payload.VODID == "" {
-			if existing, mapErr := m.db.GetVODCatalogMap(ctx); mapErr == nil && hasCatalogEntriesForSource(existing, payload.Source) {
+			if hasEntries, err := m.db.HasVODCatalogEntries(ctx, payload.Source); err == nil && hasEntries {
 				return nil, nil
 			}
 		}
@@ -320,19 +320,6 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 		})
 	}
 	return planned, nil
-}
-
-func hasCatalogEntriesForSource(m map[string]db.VODCatalogEntry, source string) bool {
-	for _, e := range m {
-		if source == ArchiveOrgCompositeSourceName {
-			if e.SourceName == ArchiveOrgHLSSourceName || e.SourceName == ArchiveOrgTSSourceName {
-				return true
-			}
-		} else if e.SourceName == source {
-			return true
-		}
-	}
-	return false
 }
 
 // dedupCatalogCandidates collapses duplicate archive_org_hls / archive_org_ts catalog

@@ -23,6 +23,7 @@ const (
 const (
 	ErrClassTransient = "transient"
 	ErrClassPermanent = "permanent"
+	ErrClassCascaded  = "cascaded"
 )
 
 // Canonical job types for forsen-vods pipelines.
@@ -30,7 +31,6 @@ const (
 	TypeReconcileVOD    = "reconcile_vod"
 	TypeStitchGaps      = "stitch_gaps"
 	TypeDownloadVOD     = "download_vod"
-	TypeBackfillVOD     = "backfill_vod"
 	TypeSyncVODCatalog  = "sync_vod_catalog"
 	TypeImportChat      = "import_chat"
 	TypeGenerateSprites = "generate_sprites"
