@@ -457,14 +457,66 @@ func parseMPEGTSStreamSignature(buf []byte) string {
 }
 
 // ParseMPEGTSFirstPTSSec scans raw MPEG-TS bytes (finding 0x47 sync automatically)
-// and returns the first audio/video PES PTS in seconds (90 kHz clock).
+// and returns the first valid audio/video PES PTS in seconds (90 kHz clock).
+// Unlike parseMPEGTSInfo, it does not require a PAT/PMT inside the slice so it works
+// reliably on small mid-GOP HTTP Range probes of monolithic .ts files.
 func ParseMPEGTSFirstPTSSec(buf []byte) (float64, bool) {
-	info := parseMPEGTSInfo(buf)
-	if info.HasAudioPTS {
+	if info := parseMPEGTSInfo(buf); info.HasAudioPTS {
 		return float64(info.FirstAudioPTS) / float64(ptsClockHz), true
-	}
-	if info.HasVideoPTS {
+	} else if info.HasVideoPTS {
 		return float64(info.FirstVideoPTS) / float64(ptsClockHz), true
+	}
+
+	start := findTSSyncOffset(buf)
+	if start < 0 {
+		return 0, false
+	}
+	for off := start; off+tsPacketSize <= len(buf); off += tsPacketSize {
+		if buf[off] != tsSyncByte {
+			nextSync := findTSSyncOffset(buf[off:])
+			if nextSync < 0 {
+				break
+			}
+			off += nextSync
+			if off+tsPacketSize > len(buf) {
+				break
+			}
+		}
+		pkt := buf[off : off+tsPacketSize]
+		if pkt[1]&0x80 != 0 { // transport_error_indicator
+			continue
+		}
+		if pkt[1]&0x40 == 0 { // PUSI must be 1 for PES start
+			continue
+		}
+		pid := uint16(pkt[1]&0x1F)<<8 | uint16(pkt[2])
+		if pid == 0 || pid == 0x1FFF {
+			continue
+		}
+		afc := (pkt[3] >> 4) & 0x03
+		if afc == 0 || afc == 2 { // no payload
+			continue
+		}
+		pos := 4
+		if afc == 3 {
+			afLen := int(pkt[4])
+			pos = 5 + afLen
+			if pos >= tsPacketSize {
+				continue
+			}
+		}
+		payload := pkt[pos:]
+		// Check PES packet_start_code_prefix (0x000001) + audio/video stream_id (0xC0..0xEF).
+		if len(payload) < 14 || payload[0] != 0x00 || payload[1] != 0x00 || payload[2] != 0x01 {
+			continue
+		}
+		streamID := payload[3]
+		if streamID < 0xC0 || streamID > 0xEF {
+			continue
+		}
+		if pts, ok := parsePESFirstPTS(payload); ok {
+			return float64(pts) / float64(ptsClockHz), true
+		}
 	}
 	return 0, false
 }

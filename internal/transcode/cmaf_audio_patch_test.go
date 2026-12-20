@@ -205,3 +205,39 @@ func runTestFFmpeg(t *testing.T, args ...string) {
 		t.Fatalf("ffmpeg %v failed: %v\n%s", args, err, string(out))
 	}
 }
+
+func TestParseMPEGTSFirstPTSSecWithoutPAT(t *testing.T) {
+	// Build a minimal 3-packet buffer (no PAT/PMT) with an audio PES packet at 1234.5s (111,105,000 ticks).
+	pts := int64(1234.5 * 90000)
+	buf := make([]byte, tsPacketSize*3)
+	for i := 0; i < 3; i++ {
+		off := i * tsPacketSize
+		buf[off] = tsSyncByte
+		if i == 0 {
+			buf[off+1] = 0x41 // PUSI=1, PID=0x0100
+			buf[off+2] = 0x00
+			buf[off+3] = 0x10 // payload only
+			p := buf[off+4:]
+			p[0], p[1], p[2], p[3] = 0x00, 0x00, 0x01, 0xC0 // audio PES
+			p[6] = 0x80
+			p[7] = 0x80 // PTS flag
+			p[8] = 5
+			p[9] = byte(0x21 | (((pts >> 30) & 0x07) << 1))
+			p[10] = byte((pts >> 22) & 0xFF)
+			p[11] = byte(0x01 | (((pts >> 15) & 0x7F) << 1))
+			p[12] = byte((pts >> 7) & 0xFF)
+			p[13] = byte(0x01 | ((pts & 0x7F) << 1))
+		} else {
+			buf[off+1] = 0x1F // null packet
+			buf[off+2] = 0xFF
+			buf[off+3] = 0x10
+		}
+	}
+	got, ok := ParseMPEGTSFirstPTSSec(buf)
+	if !ok {
+		t.Fatalf("expected ParseMPEGTSFirstPTSSec to find PTS without PAT/PMT")
+	}
+	if diff := got - 1234.5; diff < -0.01 || diff > 0.01 {
+		t.Fatalf("ParseMPEGTSFirstPTSSec = %.4f, want 1234.5", got)
+	}
+}
