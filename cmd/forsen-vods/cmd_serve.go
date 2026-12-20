@@ -95,11 +95,32 @@ func (a *ingestWebAdapter) LiveUserMessages(archiveID uuid.UUID, twitchUserID st
 	return a.mgr.LiveUserMessages(archiveID, twitchUserID)
 }
 
-func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+func (a *ingestWebAdapter) TriggerBackfillBatch(ctx context.Context, req web.BackfillRequest) (*jobs.JobBatch, error) {
 	if a.isClosed() {
 		return nil, errors.New("daemon is shutting down")
 	}
-	return a.mgr.EnqueueBackfillBatch(ctx, vodID, limit, createdBy)
+	return a.mgr.EnqueueBackfillSourceBatch(ctx, ingest.BackfillVODPayload{
+		Source:         req.Source,
+		VODID:          req.VODID,
+		From:           req.From,
+		To:             req.To,
+		Limit:          req.Limit,
+		SortAsc:        req.SortAsc,
+		MaxPendingH264: req.MaxPendingH264,
+		CreatedBy:      req.CreatedBy,
+	})
+}
+
+func (a *ingestWebAdapter) TriggerSyncVODCatalogBatch(ctx context.Context, req web.SyncVODCatalogRequest) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	return a.mgr.EnqueueSyncVODCatalogBatch(ctx, ingest.SyncVODCatalogPayload{
+		Source:    req.Source,
+		From:      req.From,
+		To:        req.To,
+		CreatedBy: req.CreatedBy,
+	})
 }
 
 func (a *ingestWebAdapter) TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
@@ -213,7 +234,7 @@ func runServe(args []string) error {
 		WorkerPrefix: workerPrefix,
 		NotifyPool:   store.Pool(),
 	})
-	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeBackfillVOD, jobs.TypeImportChat, jobs.TypeExtractLinks)
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeBackfillVOD, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeExtractLinks)
 	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
 	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
 	jobPool.AddLane("clip_copy", cfg.CutMaxConcurrentCopy, jobs.TypeCutClipCopy)

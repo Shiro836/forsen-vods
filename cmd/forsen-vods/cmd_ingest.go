@@ -162,6 +162,71 @@ func runBackfill(args []string) error {
 	return nil
 }
 
+func runSyncCatalog(args []string) error {
+	fs := flag.NewFlagSet("sync-catalog", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	source := fs.String("source", ingest.ArchiveOrgCompositeSourceName, "VOD source name (archive_org, archive_org_hls, archive_org_ts, twitch)")
+	fromStr := fs.String("from", "", "Inclusive UTC start date filter (YYYY-MM-DD or RFC3339)")
+	toStr := fs.String("to", "", "Exclusive UTC end date filter (YYYY-MM-DD or RFC3339)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	fromTime, err := parseBackfillDateFlag(*fromStr)
+	if err != nil {
+		return fmt.Errorf("sync-catalog: --from: %w", err)
+	}
+	toTime, err := parseBackfillDateFlag(*toStr)
+	if err != nil {
+		return fmt.Errorf("sync-catalog: --to: %w", err)
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, _, err := openDBAndStorage(ctx, "sync-catalog", cfg, false)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	twitchHTTP, helixClient, gqlClient, err := newTwitchClients("sync-catalog", cfg, false)
+	if err != nil {
+		return err
+	}
+
+	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
+		Config:     cfg,
+		DB:         store,
+		Helix:      helixClient,
+		GQL:        gqlClient,
+		HTTPClient: twitchHTTP,
+		Logger:     logger,
+	})
+
+	rep, err := ingestMgr.SyncVODCatalog(ctx, ingest.SyncCatalogOptions{
+		Source: *source,
+		From:   fromTime,
+		To:     toTime,
+	}, func(cur, total int, msg string) {
+		logger.Info("sync-catalog progress", "current", cur, "total", total, "message", msg)
+	})
+	if err != nil {
+		return fmt.Errorf("sync-catalog: %w", err)
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(rep)
+	return nil
+}
+
 func runStitch(args []string) error {
 	fs := flag.NewFlagSet("stitch", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)

@@ -16,7 +16,7 @@
 
     <div class="admin-actions-grid">
       <section class="panel" aria-labelledby="backfill-heading">
-        <h2 id="backfill-heading" class="panel-title">Backfill Twitch VODs</h2>
+        <h2 id="backfill-heading" class="panel-title">Backfill VODs</h2>
 
         <form class="admin-form"
               hx-post="/admin/backfill"
@@ -24,15 +24,45 @@
               hx-swap="innerHTML">
           <div class="form-row">
             <div class="form-group">
-              <label class="label" for="backfill-vod-id">Twitch VOD ID (optional)</label>
-              <input id="backfill-vod-id" class="input" type="text" name="vod_id" placeholder="e.g. 2345678901">
+              <label class="label" for="backfill-source">Source</label>
+              <select id="backfill-source" class="select" name="source">
+                <option value="archive_org" selected>Archive.org (HLS + TS)</option>
+                <option value="archive_org_hls">Archive.org HLS (@internetchonker)</option>
+                <option value="archive_org_ts">Archive.org TS (@forsenarchive)</option>
+                <option value="twitch">Twitch VODs</option>
+              </select>
             </div>
             <div class="form-group form-group-sm">
               <label class="label" for="backfill-limit">Max VODs</label>
               <input id="backfill-limit" class="input tabular-nums" type="number" name="limit" value="5" min="1" max="50">
             </div>
+            <div class="form-group form-group-sm">
+              <label class="label" for="backfill-sort">Order</label>
+              <select id="backfill-sort" class="select" name="sort">
+                <option value="desc" selected>Newest first</option>
+                <option value="asc">Oldest first</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="label" for="backfill-from">From (UTC)</label>
+              <input id="backfill-from" class="input tabular-nums" type="date" name="from" value="2026-01-01">
+            </div>
+            <div class="form-group">
+              <label class="label" for="backfill-to">To (UTC)</label>
+              <input id="backfill-to" class="input tabular-nums" type="date" name="to">
+            </div>
+            <div class="form-group">
+              <label class="label" for="backfill-vod-id">Specific ID (optional)</label>
+              <input id="backfill-vod-id" class="input" type="text" name="vod_id" placeholder="forsen-20261031-150024 or VOD ID">
+            </div>
+            <div class="form-group form-group-sm">
+              <label class="label" for="backfill-max-pending">H.264 Cap</label>
+              <input id="backfill-max-pending" class="input tabular-nums" type="number" name="max_pending_h264" value="6" min="0" max="50">
+            </div>
             <div class="form-group form-group-btn">
-              <button type="submit" class="btn btn-primary">Start Backfill</button>
+              <button type="submit" class="btn btn-primary">Backfill VODs</button>
             </div>
           </div>
         </form>
@@ -64,6 +94,96 @@
         <div id="admin-stitch-result"></div>
       </section>
     </div>
+
+    <section id="admin-vod-catalog-panel" class="panel" aria-labelledby="vod-catalog-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="vod-catalog-heading" class="panel-title">VOD Source Map</h2>
+        </div>
+        <div class="vod-catalog-head-actions">
+          <button type="button"
+                  class="btn btn-primary btn-sm"
+                  hx-post="/admin/backfill"
+                  hx-include="#vod-catalog-filter-form"
+                  hx-vals='{"limit":"5","max_pending_h264":"6","default_source":"archive_org"}'
+                  hx-target="#admin-vod-catalog-notice"
+                  hx-swap="innerHTML">
+            Backfill 5 Missing
+          </button>
+          <button type="button"
+                  class="btn btn-secondary btn-sm"
+                  hx-post="/admin/backfill/sync"
+                  hx-include="#vod-catalog-filter-form"
+                  hx-target="#admin-vod-catalog-notice"
+                  hx-swap="innerHTML">
+            Sync Catalog
+          </button>
+        </div>
+      </div>
+
+      <form id="vod-catalog-filter-form"
+            class="vod-catalog-filters"
+            hx-get="/admin/partials/vod-catalog"
+            hx-target="#admin-vod-catalog-body"
+            hx-swap="outerHTML"
+            hx-trigger="change, submit">
+        <div class="form-group form-group-sm">
+          <label class="label" for="vc-state">Status</label>
+          <select id="vc-state" class="select" name="state">
+            <option value="missing" selected>Missing</option>
+            <option value="all">All</option>
+            <option value="archived">Archived</option>
+            <option value="importing">Importing / Queued</option>
+            <option value="failed">Failed</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="label" for="vc-source">Source</label>
+          <select id="vc-source" class="select" name="source">
+            <option value="archive_org" selected>Archive.org (HLS + TS)</option>
+            <option value="">All Sources</option>
+            <option value="archive_org_hls">Archive.org HLS</option>
+            <option value="archive_org_ts">Archive.org TS</option>
+            <option value="twitch">Twitch</option>
+          </select>
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="vc-year">Year</label>
+          <select id="vc-year" class="select" name="year">
+            <option value="">All years</option>
+            {{if .VODCatalog.Result}}
+            {{range .VODCatalog.Result.Years}}
+            <option value="{{.}}">{{.}}</option>
+            {{end}}
+            {{end}}
+          </select>
+        </div>
+        <div class="form-group form-group-sm">
+          <label class="label" for="vc-sort">Date Order</label>
+          <select id="vc-sort" class="select" name="sort">
+            <option value="desc" selected>Newest first</option>
+            <option value="asc">Oldest first</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="label" for="vc-search">Search</label>
+          <input id="vc-search"
+                 class="input"
+                 type="search"
+                 name="q"
+                 placeholder="Title, ID, or VOD ID..."
+                 hx-get="/admin/partials/vod-catalog"
+                 hx-include="#vod-catalog-filter-form"
+                 hx-trigger="input changed delay:250ms, search"
+                 hx-target="#admin-vod-catalog-body"
+                 hx-swap="outerHTML">
+        </div>
+      </form>
+
+      <div id="admin-vod-catalog-notice"></div>
+
+      {{template "admin_vod_catalog" .VODCatalog}}
+    </section>
 
     <section id="admin-archive-manage-panel" class="panel" aria-labelledby="manage-archive-heading">
       <div class="panel-head">

@@ -58,6 +58,14 @@ type BackfillVODPayload struct {
 	CreatedBy      string     `json:"created_by,omitempty"`
 }
 
+// SyncVODCatalogPayload is the JSON payload for sync_vod_catalog jobs.
+type SyncVODCatalogPayload struct {
+	Source    string     `json:"source,omitempty"`
+	From      *time.Time `json:"from,omitempty"`
+	To        *time.Time `json:"to,omitempty"`
+	CreatedBy string     `json:"created_by,omitempty"`
+}
+
 // EnqueuePostStreamBatch enqueues the post-stream DAG pipeline for a finalized live recording:
 //
 //	reconcile_vod -> stitch_gaps [-> generate_sprites -> transcode_av1]
@@ -130,44 +138,125 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 	return batch, nil
 }
 
-// EnqueueBackfillBatch enqueues a tracked backfill_vod job in a named DAG batch.
-// When the backfill job imports archives and transcoding or link extraction is enabled,
-// each imported archive automatically enqueues its own follow-up batch.
+// EnqueueBackfillBatch enqueues a tracked native Twitch backfill_vod job in a named DAG batch.
 func (m *Manager) EnqueueBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+	return m.EnqueueBackfillSourceBatch(ctx, BackfillVODPayload{
+		Source:    TwitchSourceName,
+		VODID:     vodID,
+		Limit:     limit,
+		CreatedBy: createdBy,
+	})
+}
+
+// EnqueueBackfillSourceBatch enqueues a tracked backfill_vod job for any registered VODSource.
+// Each imported archive automatically enqueues its own sprites -> AV1 / extract_links follow-up batch.
+func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload BackfillVODPayload) (*jobs.JobBatch, error) {
 	if m.jobSvc == nil {
 		return nil, errors.New("ingest: job service is not configured")
 	}
 
-	vodID = strings.TrimSpace(vodID)
-	createdBy = strings.TrimSpace(createdBy)
-	if createdBy == "" {
-		createdBy = "system"
+	payload.Source = strings.ToLower(strings.TrimSpace(payload.Source))
+	if payload.Source == "" {
+		payload.Source = TwitchSourceName
+	}
+	if payload.Source != TwitchSourceName && m.sources != nil {
+		if _, ok := m.sources.Get(payload.Source); !ok {
+			return nil, fmt.Errorf("%w: %q", ErrUnknownSource, payload.Source)
+		}
+	}
+	payload.VODID = strings.TrimSpace(payload.VODID)
+	payload.CreatedBy = strings.TrimSpace(payload.CreatedBy)
+	if payload.CreatedBy == "" {
+		payload.CreatedBy = "system"
 	}
 
-	batchName := "Backfill Twitch VODs"
-	jobLabel := "Download & import recent Twitch VODs"
-	if vodID != "" {
-		batchName = fmt.Sprintf("Backfill Twitch VOD %s", vodID)
-		jobLabel = fmt.Sprintf("Download & import Twitch VOD %s", vodID)
-	} else if limit > 0 {
-		batchName = fmt.Sprintf("Backfill Twitch VODs (limit %d)", limit)
-		jobLabel = fmt.Sprintf("Download & import up to %d Twitch VODs", limit)
+	srcLabel := payload.Source
+	switch payload.Source {
+	case TwitchSourceName:
+		srcLabel = "Twitch"
+	case ArchiveOrgCompositeSourceName:
+		srcLabel = "Archive.org"
+	case ArchiveOrgHLSSourceName:
+		srcLabel = "Archive.org HLS"
+	case ArchiveOrgTSSourceName:
+		srcLabel = "Archive.org TS"
 	}
 
-	b := jobs.NewBatch(batchName).WithCreatedBy(createdBy)
+	batchName := fmt.Sprintf("Backfill %s VODs", srcLabel)
+	jobLabel := fmt.Sprintf("Download & import %s VODs", srcLabel)
+	if payload.VODID != "" {
+		if payload.Source == TwitchSourceName {
+			batchName = fmt.Sprintf("Backfill Twitch VOD %s", payload.VODID)
+			jobLabel = fmt.Sprintf("Download & import Twitch VOD %s", payload.VODID)
+		} else {
+			batchName = fmt.Sprintf("Backfill %s %s", srcLabel, payload.VODID)
+			jobLabel = fmt.Sprintf("Download & import %s (%s)", payload.VODID, srcLabel)
+		}
+	} else if payload.Limit > 0 {
+		if payload.Source == TwitchSourceName {
+			batchName = fmt.Sprintf("Backfill Twitch VODs (limit %d)", payload.Limit)
+			jobLabel = fmt.Sprintf("Download & import up to %d Twitch VODs", payload.Limit)
+		} else {
+			batchName = fmt.Sprintf("Backfill %d %s VOD(s)", payload.Limit, srcLabel)
+			jobLabel = fmt.Sprintf("Download & import up to %d %s VOD(s)", payload.Limit, srcLabel)
+		}
+	}
+
+	timeoutSec := 7200
+	if payload.Source != TwitchSourceName {
+		// External Archive.org multi-VOD batches take ~25m per VOD; scale timeout generously.
+		n := max(payload.Limit, 1)
+		if payload.VODID != "" {
+			n = 1
+		}
+		timeoutSec = min(max(n*3600, 7200), 43200)
+	}
+
+	b := jobs.NewBatch(batchName).WithCreatedBy(payload.CreatedBy)
 	b.Add(
 		jobs.TypeBackfillVOD,
 		jobLabel,
-		BackfillVODPayload{
-			VODID:     vodID,
-			Limit:     limit,
-			CreatedBy: createdBy,
-		},
-	).WithRetries(2).WithTimeout(7200)
+		payload,
+	).WithRetries(2).WithTimeout(timeoutSec)
 
 	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
 	if err != nil {
 		return nil, fmt.Errorf("ingest: enqueue backfill batch: %w", err)
+	}
+	return batch, nil
+}
+
+// EnqueueSyncVODCatalogBatch enqueues a tracked sync_vod_catalog job to refresh the vod_catalog map.
+func (m *Manager) EnqueueSyncVODCatalogBatch(ctx context.Context, payload SyncVODCatalogPayload) (*jobs.JobBatch, error) {
+	if m.jobSvc == nil {
+		return nil, errors.New("ingest: job service is not configured")
+	}
+
+	payload.Source = strings.ToLower(strings.TrimSpace(payload.Source))
+	if payload.Source == "" {
+		payload.Source = ArchiveOrgCompositeSourceName
+	}
+	if m.sources != nil {
+		if _, ok := m.sources.Get(payload.Source); !ok {
+			return nil, fmt.Errorf("%w: %q", ErrUnknownSource, payload.Source)
+		}
+	}
+	payload.CreatedBy = strings.TrimSpace(payload.CreatedBy)
+	if payload.CreatedBy == "" {
+		payload.CreatedBy = "system"
+	}
+
+	batchName := fmt.Sprintf("Sync VOD catalog (%s)", payload.Source)
+	b := jobs.NewBatch(batchName).WithCreatedBy(payload.CreatedBy)
+	b.Add(
+		jobs.TypeSyncVODCatalog,
+		fmt.Sprintf("Discover & enrich VOD map from %s", payload.Source),
+		payload,
+	).WithRetries(2).WithTimeout(1800)
+
+	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
+	if err != nil {
+		return nil, fmt.Errorf("ingest: enqueue sync_vod_catalog batch: %w", err)
 	}
 	return batch, nil
 }

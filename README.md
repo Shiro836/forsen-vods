@@ -36,6 +36,7 @@ Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets 
 | `migrate` | Apply embedded PostgreSQL migrations (`internal/db/migrations/`) |
 | `grant-role` / `revoke-role` | Grant or revoke DB-backed `admin` or `mod` roles |
 | `backfill` | Import past VODs from pluggable sources (`twitch`, `archive_org`, `archive_org_hls`, `archive_org_ts`), chapters, and JustLog chat |
+| `sync-catalog` | Discover and store the date-sorted external VOD source map in PostgreSQL for `/admin` |
 | `stitch` | Splice missing Twitch VOD gaps (`>= 15s`) and chat into an archive |
 | `extract-links` | Scan Just Chatting (or full VOD) for YouTube links via Vision LLM + YouTube API |
 | `backfill-link-views` | Fetch and store YouTube view counts for existing archive links (`--all` to refresh) |

@@ -50,8 +50,10 @@ type fakeDB struct {
 	linkChannels   []db.LinkChannelOption
 	lastLinkFilter db.LinkFilter
 	retriedIDs    []uuid.UUID
-	users         map[string]*db.User
-	permissions   map[string]map[string]*db.PermissionEntry
+	users             map[string]*db.User
+	permissions       map[string]map[string]*db.PermissionEntry
+	vodCatalogRes     *db.VODCatalogListResult
+	lastCatalogFilter db.VODCatalogFilter
 }
 
 func (f *fakeDB) Ping(_ context.Context) error {
@@ -527,6 +529,22 @@ func (f *fakeDB) ListArchivesWithLinkWarnings(_ context.Context, limit int) ([]d
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeDB) ListVODCatalog(_ context.Context, filter db.VODCatalogFilter) (*db.VODCatalogListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastCatalogFilter = filter
+	if f.vodCatalogRes != nil {
+		cp := *f.vodCatalogRes
+		cp.Page = max(filter.Page, 1)
+		cp.PerPage = max(filter.PerPage, 25)
+		return &cp, nil
+	}
+	return &db.VODCatalogListResult{
+		Page:    max(filter.Page, 1),
+		PerPage: max(filter.PerPage, 25),
+	}, nil
 }
 
 func (f *fakeDB) UpsertUser(_ context.Context, twitchUserID, login, displayName, avatarURL string) (*db.User, error) {
@@ -1968,11 +1986,14 @@ func (f *fakeJobController) CountRunning(_ context.Context) (int, error) {
 type fakePipelineController struct {
 	mu               sync.Mutex
 	backfillBatch    *jobs.JobBatch
+	syncCatalogBatch *jobs.JobBatch
 	stitchBatch      *jobs.JobBatch
 	transcodeBatch   *jobs.JobBatch
 	extractLinkBatch *jobs.JobBatch
 	importChatBatch  *jobs.JobBatch
 	triggerErr       error
+	lastBackfillReq  BackfillRequest
+	lastSyncReq      SyncVODCatalogRequest
 	lastVODID        string
 	lastLimit        int
 	lastArchive      uuid.UUID
@@ -1980,16 +2001,28 @@ type fakePipelineController struct {
 	lastBy           string
 }
 
-func (f *fakePipelineController) TriggerBackfillBatch(_ context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error) {
+func (f *fakePipelineController) TriggerBackfillBatch(_ context.Context, req BackfillRequest) (*jobs.JobBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.lastVODID = vodID
-	f.lastLimit = limit
-	f.lastBy = createdBy
+	f.lastBackfillReq = req
+	f.lastVODID = req.VODID
+	f.lastLimit = req.Limit
+	f.lastBy = req.CreatedBy
 	if f.triggerErr != nil {
 		return nil, f.triggerErr
 	}
 	return f.backfillBatch, nil
+}
+
+func (f *fakePipelineController) TriggerSyncVODCatalogBatch(_ context.Context, req SyncVODCatalogRequest) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastSyncReq = req
+	f.lastBy = req.CreatedBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
+	return f.syncCatalogBatch, nil
 }
 
 func (f *fakePipelineController) TriggerStitchBatch(_ context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
@@ -3636,5 +3669,152 @@ func TestVODWatchGridLayoutOrder(t *testing.T) {
 	}
 	if !strings.Contains(body, `/vod/`+prevID.String()) || !strings.Contains(body, `/vod/`+nextID.String()) {
 		t.Errorf("vod page missing adjacent prev/next VOD navigation links")
+	}
+}
+
+func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
+	_, _, fdb := sampleFixtures()
+	if err := fdb.GrantRole(context.Background(), "777", "shirogopher", db.RoleAdmin, "cli"); err != nil {
+		t.Fatalf("GrantRole failed: %v", err)
+	}
+
+	syncTime := time.Date(2026, 12, 20, 0, 15, 0, 0, time.UTC)
+	fdb.vodCatalogRes = &db.VODCatalogListResult{
+		Items: []db.VODCatalogRow{
+			{
+				VODCatalogEntry: db.VODCatalogEntry{
+					ID:           uuid.New(),
+					SourceName:   "archive_org_hls",
+					ExternalID:   "forsen-20261031-150024",
+					TwitchVODID:  "2915802505",
+					Title:        "Games and shit!",
+					SourceURL:    "https://archive.org/details/forsen-20261031-150024",
+					StartedAt:    time.Date(2026, 10, 31, 15, 0, 24, 0, time.UTC),
+					SizeBytes:    14 * 1024 * 1024 * 1024,
+					ChapterCount: 5,
+				},
+			},
+		},
+		Total:             1,
+		MissingCount:      287,
+		ArchivedCount:     50,
+		TotalCatalogCount: 337,
+		Page:              1,
+		PerPage:           25,
+		TotalPages:        1,
+		Sources:           []string{"archive_org_hls", "archive_org_ts"},
+		Years:             []int{2026},
+		LastSyncedAt:      &syncTime,
+	}
+
+	bfBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Backfill 5 Archive.org VOD(s)"}
+	syncBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Sync VOD catalog (archive_org)"}
+	fpc := &fakePipelineController{
+		backfillBatch:    bfBatch,
+		syncCatalogBatch: syncBatch,
+	}
+
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	srv, err := NewServer(Deps{
+		Config:    cfg,
+		DB:        fdb,
+		Store:     &fakeStore{},
+		Quota:     &fakeQuota{freeGiB: 60, minGiB: 15},
+		Cutter:    &fakeCutter{},
+		Ingest:    &fakeIngest{},
+		Transcode: &fakeTranscode{},
+		Pipeline:  fpc,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	// Unauthenticated requests are rejected.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/admin/partials/vod-catalog"},
+		{http.MethodPost, "/admin/backfill/sync"},
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusFound {
+			t.Fatalf("%s %s without auth = %d, want 401/302", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	token, err := srv.signSession(SessionUser{
+		TwitchID:    "777",
+		Login:       "shirogopher",
+		DisplayName: "ShiroGopher",
+		ExpiresAt:   time.Now().UTC().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("signSession failed: %v", err)
+	}
+	adminCookie := &http.Cookie{Name: sessionCookieName, Value: token}
+
+	// GET /admin renders VOD Source Map panel & Backfill 5 Missing button.
+	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.AddCookie(adminCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"VOD Source Map", "Backfill 5 Missing", "Sync Catalog", "forsen-20261031-150024", "https://archive.org/details/forsen-20261031-150024"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /admin missing %q", want)
+		}
+	}
+
+	// GET /admin/partials/vod-catalog passes filters cleanly.
+	req = httptest.NewRequest(http.MethodGet, "/admin/partials/vod-catalog?state=missing&source=archive_org&year=2026&sort=asc&q=Games", nil)
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/partials/vod-catalog status = %d, want 200", rec.Code)
+	}
+	if fdb.lastCatalogFilter.Source != "archive_org" || fdb.lastCatalogFilter.State != "missing" || fdb.lastCatalogFilter.Year != 2026 || !fdb.lastCatalogFilter.SortAsc || fdb.lastCatalogFilter.Query != "Games" {
+		t.Fatalf("unexpected catalog filter: %+v", fdb.lastCatalogFilter)
+	}
+
+	// POST /admin/backfill with modular Archive.org params.
+	bfForm := url.Values{
+		"source":           {"archive_org"},
+		"limit":            {"5"},
+		"sort":             {"asc"},
+		"year":             {"2026"},
+		"max_pending_h264": {"6"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/admin/backfill", strings.NewReader(bfForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), bfBatch.ID.String()) {
+		t.Fatalf("POST /admin/backfill status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastBackfillReq.Source != "archive_org" || fpc.lastBackfillReq.Limit != 5 || !fpc.lastBackfillReq.SortAsc || fpc.lastBackfillReq.MaxPendingH264 != 6 || fpc.lastBackfillReq.From == nil || fpc.lastBackfillReq.From.Year() != 2026 {
+		t.Fatalf("unexpected BackfillRequest: %+v", fpc.lastBackfillReq)
+	}
+
+	// POST /admin/backfill/sync queues catalog sync batch.
+	syncForm := url.Values{"source": {"archive_org"}, "year": {"2026"}}
+	req = httptest.NewRequest(http.MethodPost, "/admin/backfill/sync", strings.NewReader(syncForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), syncBatch.ID.String()) {
+		t.Fatalf("POST /admin/backfill/sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastSyncReq.Source != "archive_org" || fpc.lastSyncReq.From == nil || fpc.lastSyncReq.From.Year() != 2026 {
+		t.Fatalf("unexpected SyncVODCatalogRequest: %+v", fpc.lastSyncReq)
 	}
 }

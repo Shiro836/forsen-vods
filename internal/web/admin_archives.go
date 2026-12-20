@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -28,6 +29,7 @@ type adminManageArchiveViewData struct {
 type adminViewData struct {
 	baseViewData
 	Permissions    permissionsViewData
+	VODCatalog     adminVODCatalogViewData
 	BatchesView    adminBatchesViewData
 	Batches        []*jobs.BatchSummary
 	RecentArchives []db.ArchiveSummary
@@ -67,6 +69,11 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			User:         user,
 		},
 		Permissions: s.buildPermissionsView(ctx, user, nil),
+		VODCatalog: s.buildAdminVODCatalogView(ctx, db.VODCatalogFilter{
+			State:   "missing",
+			Page:    1,
+			PerPage: defaultVODCatalogPerPage,
+		}, "desc"),
 		BatchesView: batchesView,
 		Batches:     batchesView.Batches,
 		HasPipeline: s.pipeline != nil,
@@ -169,6 +176,13 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	source := strings.ToLower(strings.TrimSpace(r.FormValue("source")))
+	if source == "" {
+		source = strings.ToLower(strings.TrimSpace(r.FormValue("default_source")))
+	}
+	if source == "" {
+		source = "twitch"
+	}
 	vodID := strings.TrimSpace(r.FormValue("vod_id"))
 	limit := 5
 	if rawLimit := strings.TrimSpace(r.FormValue("limit")); rawLimit != "" {
@@ -178,6 +192,32 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 	}
 	if limit > 50 {
 		limit = 50
+	}
+	maxPendingH264 := 0
+	if rawMaxPending := strings.TrimSpace(r.FormValue("max_pending_h264")); rawMaxPending != "" {
+		if parsed, err := strconv.Atoi(rawMaxPending); err == nil && parsed > 0 {
+			maxPendingH264 = parsed
+		}
+	}
+	sortAsc := strings.EqualFold(strings.TrimSpace(r.FormValue("sort")), "asc")
+
+	var fromPtr, toPtr *time.Time
+	if rawYr := strings.TrimSpace(r.FormValue("year")); rawYr != "" && r.FormValue("from") == "" && r.FormValue("to") == "" {
+		if yr, err := strconv.Atoi(rawYr); err == nil && yr >= 2013 && yr <= 2100 {
+			f := time.Date(yr, 1, 1, 0, 0, 0, 0, time.UTC)
+			t := f.AddDate(1, 0, 0)
+			fromPtr, toPtr = &f, &t
+		}
+	} else {
+		var err error
+		if fromPtr, err = parseOptionalDateParam(r.FormValue("from")); err != nil {
+			s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid from date.")
+			return
+		}
+		if toPtr, err = parseOptionalDateParam(r.FormValue("to")); err != nil {
+			s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid to date.")
+			return
+		}
 	}
 
 	if s.pipeline == nil {
@@ -189,18 +229,27 @@ func (s *Server) handleAdminBackfill(w http.ResponseWriter, r *http.Request) {
 	if u := s.currentUser(r); u != nil {
 		adminLogin = u.Login
 	}
-	batch, err := s.pipeline.TriggerBackfillBatch(r.Context(), vodID, limit, adminLogin)
+	batch, err := s.pipeline.TriggerBackfillBatch(r.Context(), BackfillRequest{
+		Source:         source,
+		VODID:          vodID,
+		From:           fromPtr,
+		To:             toPtr,
+		Limit:          limit,
+		SortAsc:        sortAsc,
+		MaxPendingH264: maxPendingH264,
+		CreatedBy:      adminLogin,
+	})
 	if err != nil {
-		s.logger.Error("admin pipeline backfill trigger failed", "vod_id", vodID, "limit", limit, "error", err)
+		s.logger.Error("admin pipeline backfill trigger failed", "source", source, "vod_id", vodID, "limit", limit, "error", err)
 		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 			IsError: true,
 			Message: pipelineUserError(err, "Failed to queue backfill batch."),
 		})
 		return
 	}
-	prefix := fmt.Sprintf("Backfill batch queued for up to %d recent Twitch VOD(s).", limit)
+	prefix := fmt.Sprintf("Backfill batch queued for up to %d %s VOD(s).", limit, source)
 	if vodID != "" {
-		prefix = fmt.Sprintf("Backfill batch queued for Twitch VOD %s.", vodID)
+		prefix = fmt.Sprintf("Backfill batch queued for %s (%s).", vodID, source)
 	}
 	s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
 		Message: batchNoticeHTML(prefix, batch),

@@ -126,6 +126,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/live_banner.html",
 			"templates/partials/admin_notice.html",
 			"templates/partials/admin_permissions.html",
+			"templates/partials/admin_vod_catalog.html",
 			"templates/partials/admin_batches.html",
 			"templates/partials/admin_failed_archives.html",
 			"templates/partials/admin_manage_archive_controls.html",
@@ -169,6 +170,7 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"admin_batches":         "templates/partials/admin_batches.html",
 		"admin_batch_jobs":              "templates/partials/admin_batch_jobs.html",
 		"admin_failed_archives":         "templates/partials/admin_failed_archives.html",
+		"admin_vod_catalog":             "templates/partials/admin_vod_catalog.html",
 		"admin_manage_archive_controls": "templates/partials/admin_manage_archive_controls.html",
 		"mod_link_warnings":             "templates/partials/mod_link_warnings.html",
 	}

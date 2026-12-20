@@ -1,0 +1,127 @@
+{{define "admin_vod_catalog"}}
+<div id="admin-vod-catalog-body"
+     hx-get="/admin/partials/vod-catalog"
+     hx-include="#vod-catalog-filter-form,#vod-catalog-page-state"
+     hx-trigger="sse:archive.updated delay:300ms, sse:job.status_changed delay:400ms"
+     hx-swap="outerHTML">
+  <input id="vod-catalog-page-state" type="hidden" name="page" value="{{.Page}}">
+
+  {{- if .Error -}}
+  <div class="admin-notice is-error" role="alert"><strong>Error:</strong> {{.Error}}</div>
+  {{- else if or (not .Result) (eq .Result.TotalCatalogCount 0) -}}
+  <p class="panel-copy">No external VODs indexed yet. Click <strong>Sync Catalog</strong> to scan Archive.org and populate the date-sorted download map.</p>
+  {{- else -}}
+  <div class="vod-catalog-summary tabular-nums">
+    <span><strong>{{.Result.MissingCount}}</strong> missing</span>
+    <span>&middot;</span>
+    <span><strong>{{.Result.ArchivedCount}}</strong> archived</span>
+    <span>&middot;</span>
+    <span><strong>{{.Result.TotalCatalogCount}}</strong> mapped</span>
+    {{- if .Result.LastSyncedAt -}}
+    <span class="vod-catalog-sync-ts">&middot; synced <time datetime="{{.Result.LastSyncedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTimePtr .Result.LastSyncedAt}}</time></span>
+    {{- end -}}
+  </div>
+
+  {{- if eq (len .Result.Items) 0 -}}
+  <p class="panel-copy">No VODs match the active filter.</p>
+  {{- else -}}
+  <div tabindex="0" role="region" aria-labelledby="vod-catalog-heading" class="table-wrap vod-catalog-table-wrap">
+    <table class="data-table vod-catalog-table">
+      <thead>
+        <tr>
+          <th scope="col">Date</th>
+          <th scope="col">Title</th>
+          <th scope="col">Source &amp; Download</th>
+          <th scope="col">Size</th>
+          <th scope="col">Status</th>
+          <th scope="col">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Result.Items}}
+        <tr>
+          <th scope="row" class="tabular-nums vod-catalog-date">
+            <time datetime="{{.StartedAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-fmt="datetime">{{formatDateTime .StartedAt}}</time>
+          </th>
+          <td class="cell-title" data-label="Title">
+            <div class="vod-catalog-title-main">{{if .Title}}{{.Title}}{{else}}{{.ExternalID}}{{end}}</div>
+            <div class="vod-catalog-title-sub cell-mono tabular-nums">
+              {{- if .TwitchVODID -}}VOD {{.TwitchVODID}}{{- else -}}{{.ExternalID}}{{- end -}}
+              {{- if gt .ChapterCount 0 -}} &middot; {{.ChapterCount}} ch{{- end -}}
+            </div>
+          </td>
+          <td data-label="Source">
+            <div class="vod-catalog-src">
+              <span class="badge badge-neutral">{{.SourceName}}</span>
+              {{- if .SourceURL -}}
+              <a class="vod-catalog-ext-link cell-mono" href="{{.SourceURL}}" target="_blank" rel="noopener noreferrer">{{truncate .ExternalID 32}} &nearr;</a>
+              {{- else -}}
+              <span class="cell-mono">{{truncate .ExternalID 32}}</span>
+              {{- end -}}
+            </div>
+          </td>
+          <td class="tabular-nums" data-label="Size">
+            {{- if gt .SizeBytes 0 -}}{{formatBytes .SizeBytes}}{{- else -}}&mdash;{{- end -}}
+          </td>
+          <td data-label="Status">
+            {{- if eq .State "ready" -}}
+              <a class="badge badge-success" href="/vod/{{.ArchiveID}}">Ready{{if .ArchiveCodec}} &middot; {{.ArchiveCodec}}{{end}}</a>
+            {{- else if eq .State "importing" -}}
+              <a class="badge badge-info" href="/vod/{{.ArchiveID}}">Importing</a>
+            {{- else if eq .State "queued" -}}
+              <a class="badge badge-accent" href="/vod/{{.ArchiveID}}">{{.ArchiveStatus}}</a>
+            {{- else if eq .State "failed" -}}
+              <a class="badge badge-danger" href="/vod/{{.ArchiveID}}">Failed</a>
+            {{- else -}}
+              <span class="badge badge-warn">Missing</span>
+            {{- end -}}
+          </td>
+          <td data-label="Action">
+            {{- if .CanImport -}}
+            <button type="button"
+                    class="btn btn-secondary btn-sm"
+                    hx-post="/admin/backfill"
+                    hx-vals='{"source":"{{.SourceName}}","vod_id":"{{.ExternalID}}","limit":"1"}'
+                    hx-target="#admin-vod-catalog-notice"
+                    hx-swap="innerHTML">
+              {{if eq .State "failed"}}Retry{{else}}Import{{end}}
+            </button>
+            {{- else if .ArchiveID -}}
+            <a class="btn btn-secondary btn-sm" href="/vod/{{.ArchiveID}}">Watch</a>
+            {{- end -}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  {{- if gt .Result.TotalPages 1 -}}
+  <nav class="vod-catalog-pager tabular-nums" aria-label="VOD Source Map pages">
+    <button type="button"
+            class="btn btn-secondary btn-sm"
+            {{if not .HasPrev}}disabled{{end}}
+            hx-get="/admin/partials/vod-catalog"
+            hx-include="#vod-catalog-filter-form"
+            hx-vals='{"page":"{{.PrevPage}}"}'
+            hx-target="#admin-vod-catalog-body"
+            hx-swap="outerHTML">
+      &larr; Previous
+    </button>
+    <span class="vod-catalog-page-info">Page {{.Result.Page}} of {{.Result.TotalPages}} ({{.Result.Total}} shown)</span>
+    <button type="button"
+            class="btn btn-secondary btn-sm"
+            {{if not .HasNext}}disabled{{end}}
+            hx-get="/admin/partials/vod-catalog"
+            hx-include="#vod-catalog-filter-form"
+            hx-vals='{"page":"{{.NextPage}}"}'
+            hx-target="#admin-vod-catalog-body"
+            hx-swap="outerHTML">
+      Next &rarr;
+    </button>
+  </nav>
+  {{- end -}}
+  {{- end -}}
+  {{- end -}}
+</div>
+{{end}}

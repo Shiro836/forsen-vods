@@ -8,7 +8,11 @@ import (
 	"time"
 )
 
-const defaultCompositeDedupWindow = 90 * time.Minute
+const (
+	// ArchiveOrgCompositeSourceName is the priority-ordered Archive.org source merging HLS + TS.
+	ArchiveOrgCompositeSourceName = "archive_org"
+	defaultCompositeDedupWindow   = 90 * time.Minute
+)
 
 // CompositeSource merges multiple ordered VODSources under a single registry name.
 // Earlier sources have higher priority when two sources hold the same broadcast

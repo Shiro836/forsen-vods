@@ -30,6 +30,7 @@ const (
 	TypeReconcileVOD    = "reconcile_vod"
 	TypeStitchGaps      = "stitch_gaps"
 	TypeBackfillVOD     = "backfill_vod"
+	TypeSyncVODCatalog  = "sync_vod_catalog"
 	TypeImportChat      = "import_chat"
 	TypeGenerateSprites = "generate_sprites"
 	TypeTranscodeAV1    = "transcode_av1"

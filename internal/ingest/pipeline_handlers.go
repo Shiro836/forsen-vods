@@ -31,6 +31,7 @@ func (m *Manager) RegisterJobHandlers(
 	pool.Handle(jobs.TypeReconcileVOD, m.handleReconcileVODJob)
 	pool.Handle(jobs.TypeStitchGaps, m.handleStitchGapsJob)
 	pool.Handle(jobs.TypeBackfillVOD, m.handleBackfillVODJob)
+	pool.Handle(jobs.TypeSyncVODCatalog, m.handleSyncVODCatalogJob)
 	pool.Handle(jobs.TypeImportChat, m.handleImportChatJob)
 
 	pool.Handle(jobs.TypeGenerateSprites, func(ctx context.Context, job *jobs.Job) error {
@@ -278,17 +279,15 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 		opts.To = payload.To.UTC()
 	}
 
-	hbProgress := makeHeartbeatProgressFunc(ctx)
-	report, err := m.BackfillSource(ctx, opts, hbProgress)
-
-	// Enqueue follow-up processing batches (sprites -> AV1 and/or extract_links) for every imported archive.
-	if (m.cfg.TranscodeEnabled || m.cfg.LinksExtractEnabled) && m.jobSvc != nil && len(report.ImportedIDs) > 0 && ctx.Err() == nil {
+	// Enqueue follow-up processing batches (sprites -> AV1 and/or extract_links) immediately
+	// as each archive imports so GPU transcoding overlaps with subsequent Archive.org downloads.
+	if (m.cfg.TranscodeEnabled || m.cfg.LinksExtractEnabled) && m.jobSvc != nil {
 		createdBy := strings.TrimSpace(payload.CreatedBy)
 		if createdBy == "" {
 			createdBy = "system"
 		}
-		for _, archiveID := range report.ImportedIDs {
-			if _, bErr := m.EnqueueBackfillPostProcessBatch(ctx, archiveID, createdBy); bErr != nil {
+		opts.OnImported = func(cbCtx context.Context, archiveID uuid.UUID) {
+			if _, bErr := m.EnqueueBackfillPostProcessBatch(cbCtx, archiveID, createdBy); bErr != nil {
 				m.logger.Error("backfill DAG job failed to enqueue follow-up batch",
 					"archive_id", archiveID,
 					"err", bErr,
@@ -296,6 +295,9 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 			}
 		}
 	}
+
+	hbProgress := makeHeartbeatProgressFunc(ctx)
+	report, err := m.BackfillSource(ctx, opts, hbProgress)
 
 	if err != nil {
 		if errors.Is(err, ErrBackfillInProgress) {
@@ -317,6 +319,40 @@ func (m *Manager) handleBackfillVODJob(ctx context.Context, job *jobs.Job) error
 			Total:   max(report.Checked, 1),
 			Pct:     100,
 			Message: fmt.Sprintf("Backfill complete (source=%s, imported=%d, skipped=%d, failed=%d)", opts.Source, report.Imported, report.Skipped, report.Failed),
+		})
+	}
+	return nil
+}
+
+func (m *Manager) handleSyncVODCatalogJob(ctx context.Context, job *jobs.Job) error {
+	var payload SyncVODCatalogPayload
+	if err := job.DecodePayload(&payload); err != nil {
+		return jobs.NewPermanentError(err)
+	}
+	opts := SyncCatalogOptions{
+		Source: strings.TrimSpace(payload.Source),
+	}
+	if payload.From != nil {
+		opts.From = payload.From.UTC()
+	}
+	if payload.To != nil {
+		opts.To = payload.To.UTC()
+	}
+
+	hbProgress := makeHeartbeatProgressFunc(ctx)
+	rep, err := m.SyncVODCatalog(ctx, opts, hbProgress)
+	if err != nil {
+		if errors.Is(err, ErrUnknownSource) {
+			return jobs.NewPermanentError(err)
+		}
+		return err
+	}
+	if hb, ok := jobs.HeartbeatFromContext(ctx); ok && rep != nil {
+		_ = hb(&jobs.JobProgress{
+			Current: rep.Upserted,
+			Total:   max(rep.Discovered, 1),
+			Pct:     100,
+			Message: fmt.Sprintf("Synced %d VODs from %s (%d enriched, %d reused)", rep.Upserted, rep.Source, rep.Enriched, rep.Reused),
 		})
 	}
 	return nil

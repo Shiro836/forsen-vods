@@ -65,9 +65,30 @@ type JobController interface {
 	CountRunning(ctx context.Context) (int, error)
 }
 
+// BackfillRequest configures an admin-triggered modular VOD backfill DAG batch.
+type BackfillRequest struct {
+	Source         string
+	VODID          string
+	From           *time.Time
+	To             *time.Time
+	Limit          int
+	SortAsc        bool
+	MaxPendingH264 int
+	CreatedBy      string
+}
+
+// SyncVODCatalogRequest configures an admin-triggered VOD source map sync DAG batch.
+type SyncVODCatalogRequest struct {
+	Source    string
+	From      *time.Time
+	To        *time.Time
+	CreatedBy string
+}
+
 // PipelineController decouples internal/web from the pipeline DAG orchestrator.
 type PipelineController interface {
-	TriggerBackfillBatch(ctx context.Context, vodID string, limit int, createdBy string) (*jobs.JobBatch, error)
+	TriggerBackfillBatch(ctx context.Context, req BackfillRequest) (*jobs.JobBatch, error)
+	TriggerSyncVODCatalogBatch(ctx context.Context, req SyncVODCatalogRequest) (*jobs.JobBatch, error)
 	TriggerStitchBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
 	TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
 	TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error)
@@ -120,6 +141,7 @@ type ArchiveDB interface {
 	GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, grantedBy string) error
 	RevokeRole(ctx context.Context, twitchUserID, role, revokedBy string) error
 	ListGrantedRoles(ctx context.Context, role string) ([]db.PermissionEntry, error)
+	ListVODCatalog(ctx context.Context, filter db.VODCatalogFilter) (*db.VODCatalogListResult, error)
 }
 
 // ObjectStore is the narrow object storage contract required by the web layer.
