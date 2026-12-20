@@ -271,6 +271,77 @@ func TestArchiveOrgHLSSourceListAndResolve(t *testing.T) {
 	}
 }
 
+func TestArchiveOrgHLSSourcePrefersUnmutedSiblings(t *testing.T) {
+	seg1080 := makeSyntheticTS(t, 1920, 1080)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metadata/forsen-20261214-150243":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"identifier": "forsen-20261214-150243", "date": "2026-12-14"},
+				"files": []map[string]any{
+					{"name": "twitch-chunked/index.m3u8", "source": "original"},
+					{"name": "twitch-chunked/0.ts", "source": "original"},
+					{"name": "twitch-chunked/1-muted.ts", "source": "original"},
+					{"name": "twitch-chunked/1.ts", "source": "original"},
+					{"name": "twitch-chunked/2-muted.ts", "source": "original"},
+					{"name": "twitch-chunked/3.ts", "source": "original"},
+				},
+			})
+		case "/download/forsen-20261214-150243/twitch-chunked/index.m3u8":
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.000,\n0.ts\n#EXTINF:10.000,\n1-muted.ts\n#EXTINF:10.000,\n2-muted.ts\n#EXTINF:10.000,\n3.ts\n#EXT-X-ENDLIST\n")
+		case "/download/forsen-20261214-150243/twitch-chunked/0.ts":
+			_, _ = w.Write(seg1080)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	quota, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
+	src := NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+		Quota:      quota,
+	})
+
+	plan, err := src.ResolvePlan(context.Background(), "forsen-20261214-150243", time.Time{})
+	if err != nil {
+		t.Fatalf("ResolvePlan failed: %v", err)
+	}
+	if len(plan.Segments) != 4 {
+		t.Fatalf("len(Segments) = %d, want 4", len(plan.Segments))
+	}
+	// Segment 1 had an unmuted sibling 1.ts -> rewritten and unmuted!
+	if !strings.HasSuffix(plan.Segments[1].URL, "/twitch-chunked/1.ts") || plan.Segments[1].Muted || !plan.Segments[1].RawMuted {
+		t.Errorf("seg[1] = %+v, want rewritten to 1.ts with Muted=false RawMuted=true", plan.Segments[1])
+	}
+	// Segment 2 has no unmuted sibling -> remains muted.
+	if !strings.HasSuffix(plan.Segments[2].URL, "/twitch-chunked/2-muted.ts") || !plan.Segments[2].Muted || !plan.Segments[2].RawMuted {
+		t.Errorf("seg[2] = %+v, want 2-muted.ts with Muted=true RawMuted=true", plan.Segments[2])
+	}
+	if len(plan.RawMutedSegments) != 1 || plan.RawMutedSegments[0].OffsetMS != 10_000 || plan.RawMutedSegments[0].DurationMS != 20_000 {
+		t.Errorf("RawMutedSegments = %+v, want [{10000 20000}]", plan.RawMutedSegments)
+	}
+	if len(plan.MutedSegments) != 1 || plan.MutedSegments[0].OffsetMS != 20_000 || plan.MutedSegments[0].DurationMS != 10_000 {
+		t.Errorf("MutedSegments = %+v, want [{20000 10000}]", plan.MutedSegments)
+	}
+
+	res, err := src.Resolve(context.Background(), VODCandidate{ExternalID: "forsen-20261214-150243"})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if len(res.MutedSegments) != 1 || res.MutedSegments[0].OffsetMS != 20_000 || res.MutedSegments[0].DurationMS != 10_000 {
+		t.Errorf("ResolvedVOD.MutedSegments = %+v, want [{20000 10000}]", res.MutedSegments)
+	}
+	if !strings.HasSuffix(res.Segments[1].URL, "/twitch-chunked/1.ts") || res.Segments[1].Muted {
+		t.Errorf("ResolvedVOD.Segments[1] = %+v, want unmuted 1.ts", res.Segments[1])
+	}
+}
+
 func TestArchiveOrgTSSourceListAndResolve(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

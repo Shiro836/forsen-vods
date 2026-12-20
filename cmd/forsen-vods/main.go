@@ -37,6 +37,8 @@ func run(args []string) int {
 		return exitOnErr(runRemoteTranscode(args[1:]))
 	case "stitch":
 		return exitOnErr(runStitch(args[1:]))
+	case "unmute-from-archive":
+		return exitOnErr(runUnmuteFromArchive(args[1:]))
 	case "extract-links":
 		return exitOnErr(runExtractLinks(args[1:]))
 	case "import-chat":
@@ -91,6 +93,7 @@ Commands:
   prepare-remote   Resolve VOD playlists + chat into signed remote-transcode job manifests
   remote-transcode Standalone worker: download .ts, encode AV1 + sprites, upload tar bundle
   stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
+  unmute-from-archive Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS streams
   extract-links    Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
   import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   index-chat-users Build packed per-user chat indexes (users.idx.gz + users.dat) for existing archives

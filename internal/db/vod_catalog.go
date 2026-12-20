@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -467,4 +468,47 @@ func (s *Store) ListVODCatalog(ctx context.Context, filter VODCatalogFilter) (*V
 	}
 	res.Items = items
 	return res, nil
+}
+
+// FindArchiveOrgHLSMatch finds the Archive.org HLS identifier matching archive from either
+// archive.ExternalID (for archive_org_hls imports) or vod_catalog (by twitch_vod_id or started_at).
+// Returns ("", nil) when no matching archive_org_hls entry exists.
+func (s *Store) FindArchiveOrgHLSMatch(ctx context.Context, archive *Archive) (string, error) {
+	if archive == nil {
+		return "", nil
+	}
+	if strings.EqualFold(strings.TrimSpace(archive.ExternalSource), "archive_org_hls") && archive.ExternalID != nil {
+		raw := strings.TrimSpace(*archive.ExternalID)
+		raw = strings.TrimPrefix(raw, "archive_org_hls:")
+		if raw != "" {
+			return raw, nil
+		}
+	}
+
+	conds := sq.Or{
+		sq.Expr("ABS(EXTRACT(EPOCH FROM (started_at - ?))) < 7200", archive.StartedAt.UTC()),
+	}
+	q := Psql.Select("external_id").
+		From("vod_catalog").
+		Where(sq.Eq{"source_name": "archive_org_hls"})
+
+	if archive.TwitchVODID != nil && strings.TrimSpace(*archive.TwitchVODID) != "" {
+		vodID := strings.TrimSpace(*archive.TwitchVODID)
+		conds = append(conds, sq.Eq{"twitch_vod_id": vodID})
+		q = q.Where(conds).
+			OrderByClause(sq.Expr("(twitch_vod_id = ?) DESC, ABS(EXTRACT(EPOCH FROM (started_at - ?))) ASC", vodID, archive.StartedAt.UTC()))
+	} else {
+		q = q.Where(conds).
+			OrderByClause(sq.Expr("ABS(EXTRACT(EPOCH FROM (started_at - ?))) ASC", archive.StartedAt.UTC()))
+	}
+	q = q.Limit(1)
+
+	var extID string
+	if err := s.QueryRow(ctx, q).Scan(&extID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", nil
+		}
+		return "", fmt.Errorf("db: find archive_org_hls match for archive %s: %w", archive.ID, err)
+	}
+	return strings.TrimSpace(extID), nil
 }

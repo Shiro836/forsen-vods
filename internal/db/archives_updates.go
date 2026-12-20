@@ -208,3 +208,15 @@ func (s *Store) UpdateArchiveLinksScanStatus(ctx context.Context, archiveID uuid
 		Set("links_scan_warning", warning)
 	return s.execArchiveUpdate(ctx, archiveID, "update archive links scan status", q)
 }
+
+func (s *Store) UpdateArchiveMutedAndSize(ctx context.Context, archiveID uuid.UUID, muted []MutedSegment, archivedSizeBytes int64) error {
+	mutedJSON, err := marshalMutedSegments(muted)
+	if err != nil {
+		return err
+	}
+	q := updateArchiveByID(archiveID).Set("muted_segments", mutedJSON)
+	if archivedSizeBytes > 0 {
+		q = q.Set("archived_size_bytes", archivedSizeBytes)
+	}
+	return s.execArchiveUpdate(ctx, archiveID, "update archive muted segments", q)
+}

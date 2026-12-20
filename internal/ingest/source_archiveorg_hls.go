@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -194,8 +195,35 @@ func (s *ArchiveOrgHLSSource) List(ctx context.Context, q SourceListQuery) ([]VO
 	return out, nil
 }
 
-func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*ResolvedVOD, error) {
-	id := strings.TrimSpace(c.ExternalID)
+// ArchiveOrgHLSSegment describes one playable segment resolved from an Archive.org HLS item.
+type ArchiveOrgHLSSegment struct {
+	Index         int
+	StartMS       int64
+	DurationMS    int64
+	URL           string
+	FallbackURL   string
+	Discontinuity bool
+	RawMuted      bool // true when index.m3u8 referenced a -muted.ts segment
+	Muted         bool // true only when no unmuted .ts sibling exists in Archive.org metadata
+	ProgramDate   time.Time
+}
+
+// ArchiveOrgHLSPlan holds the resolved segment timeline for an Archive.org HLS item,
+// preferring unmuted sibling .ts files whenever present alongside -muted.ts entries.
+type ArchiveOrgHLSPlan struct {
+	Identifier       string
+	StartedAt        time.Time
+	TotalDurationMS  int64
+	MirrorCount      int
+	Segments         []ArchiveOrgHLSSegment
+	MutedSegments    []db.MutedSegment
+	RawMutedSegments []db.MutedSegment
+}
+
+// ResolvePlan fetches Archive.org item metadata + HLS playlist and resolves all playable
+// segments, rewriting -muted.ts entries to their unmuted .ts siblings whenever present.
+func (s *ArchiveOrgHLSSource) ResolvePlan(ctx context.Context, identifier string, hintStartedAt time.Time) (*ArchiveOrgHLSPlan, error) {
+	id := strings.TrimSpace(identifier)
 	if id == "" {
 		return nil, fmt.Errorf("%w: empty archive.org identifier", ErrSourceNotFound)
 	}
@@ -237,6 +265,22 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, fmt.Errorf("ingest: parse archive.org playlist %s: %w", playlistURL, err)
 	}
 
+	// Build original file lookup so -muted.ts playlist entries can be upgraded to unmuted .ts
+	// siblings when @internetchonker archived both live unmuted and post-VOD muted files.
+	origFiles := make(map[string]struct{}, len(meta.Files))
+	for _, f := range meta.Files {
+		if f.Source != "" && f.Source != "original" {
+			continue
+		}
+		if name := strings.TrimSpace(f.Name); name != "" {
+			origFiles[name] = struct{}{}
+		}
+	}
+	playlistDir := path.Dir(strings.TrimLeft(playlistFile, "/"))
+	if playlistDir == "." {
+		playlistDir = ""
+	}
+
 	// Build secondary mirror playlist segment URLs when Archive.org exposes both d1 and d2 so
 	// downloads stripe evenly across both storage nodes and fail over cleanly on retry.
 	var mirrorPlaylists []*twitch.MediaPlaylist
@@ -250,9 +294,9 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		}
 	}
 
-	segs := make([]MediaSegment, 0, len(pl.Segments))
+	segs := make([]ArchiveOrgHLSSegment, 0, len(pl.Segments))
 	var totalMS int64
-	startedAt := c.StartedAt.UTC()
+	startedAt := hintStartedAt.UTC()
 	for segIdx, seg := range pl.Segments {
 		if seg.IsAd {
 			continue
@@ -272,12 +316,26 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 			primaryURL = mirrorPlaylists[mPrimary].Segments[segIdx].URL
 			fallbackURL = mirrorPlaylists[mFallback].Segments[segIdx].URL
 		}
-		segs = append(segs, MediaSegment{
+
+		rawMuted := seg.Muted
+		effectiveMuted := seg.Muted
+		if rawMuted {
+			if unmutedPrimary, unmutedFallback, ok := resolveUnmutedSiblingURLs(origFiles, playlistDir, primaryURL, fallbackURL); ok {
+				primaryURL = unmutedPrimary
+				fallbackURL = unmutedFallback
+				effectiveMuted = false
+			}
+		}
+
+		segs = append(segs, ArchiveOrgHLSSegment{
+			Index:         len(segs),
+			StartMS:       totalMS,
+			DurationMS:    durMS,
 			URL:           primaryURL,
 			FallbackURL:   fallbackURL,
-			DurationMS:    durMS,
 			Discontinuity: seg.Discontinuity,
-			Muted:         seg.Muted,
+			RawMuted:      rawMuted,
+			Muted:         effectiveMuted,
 			ProgramDate:   seg.ProgramDate,
 		})
 		totalMS += durMS
@@ -286,18 +344,47 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, fmt.Errorf("ingest: archive.org playlist %s has 0 playable segments", playlistURL)
 	}
 
+	return &ArchiveOrgHLSPlan{
+		Identifier:       id,
+		StartedAt:        startedAt,
+		TotalDurationMS:  totalMS,
+		MirrorCount:      max(1, len(mirrorPlaylists)),
+		Segments:         segs,
+		MutedSegments:    collectArchiveOrgMutedRanges(segs, false),
+		RawMutedSegments: collectArchiveOrgMutedRanges(segs, true),
+	}, nil
+}
+
+func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*ResolvedVOD, error) {
+	plan, err := s.ResolvePlan(ctx, c.ExternalID, c.StartedAt)
+	if err != nil {
+		return nil, err
+	}
+
+	segs := make([]MediaSegment, len(plan.Segments))
+	for i, seg := range plan.Segments {
+		segs[i] = MediaSegment{
+			URL:           seg.URL,
+			FallbackURL:   seg.FallbackURL,
+			DurationMS:    seg.DurationMS,
+			Discontinuity: seg.Discontinuity,
+			Muted:         seg.Muted,
+			ProgramDate:   seg.ProgramDate,
+		}
+	}
+
 	// Probe the first .ts segment so width, height, and fps reflect actual video metadata
 	// and strictly enforce the >=1920x1080 archival invariant.
 	width, height, fps, err := s.probeSegmentZero(ctx, segs[0].URL)
 	if err != nil {
-		return nil, fmt.Errorf("ingest: probe archive.org %s segment 0: %w", id, err)
+		return nil, fmt.Errorf("ingest: probe archive.org %s segment 0: %w", plan.Identifier, err)
 	}
-	if err := validateArchivalResolution(id, width, height, s.minSourceHeight); err != nil {
+	if err := validateArchivalResolution(plan.Identifier, width, height, s.minSourceHeight); err != nil {
 		return nil, err
 	}
 
 	// Stripe 6 workers per Archive.org storage node (12 across d1+d2, 6 on single mirror).
-	concurrency := 6 * len(mirrorPlaylists)
+	concurrency := 6 * plan.MirrorCount
 	if concurrency < 6 {
 		concurrency = 6
 	}
@@ -307,14 +394,85 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		Width:               width,
 		Height:              height,
 		FPS:                 sanitizeFPS(fps),
-		StartedAt:           startedAt,
-		DurationMS:          totalMS,
-		TwitchVODID:         extractTwitchVODIDFromIdentifier(id),
+		StartedAt:           plan.StartedAt,
+		DurationMS:          plan.TotalDurationMS,
+		TwitchVODID:         extractTwitchVODIDFromIdentifier(plan.Identifier),
 		Segments:            segs,
 		HTTPClient:          s.httpClient,
 		DownloadConcurrency: concurrency,
 		SegmentTimeout:      90 * time.Second,
+		MutedSegments:       plan.MutedSegments,
 	}, nil
+}
+
+func resolveUnmutedSiblingURLs(origFiles map[string]struct{}, playlistDir, primaryURL, fallbackURL string) (string, string, bool) {
+	u, err := url.Parse(primaryURL)
+	if err != nil {
+		return primaryURL, fallbackURL, false
+	}
+	base := path.Base(u.Path)
+	low := strings.ToLower(base)
+	if !strings.HasSuffix(low, "-muted.ts") {
+		return primaryURL, fallbackURL, false
+	}
+	unmutedBase := base[:len(base)-len("-muted.ts")] + ".ts"
+	relPath := unmutedBase
+	if playlistDir != "" {
+		relPath = playlistDir + "/" + unmutedBase
+	}
+	if _, exists := origFiles[relPath]; !exists {
+		return primaryURL, fallbackURL, false
+	}
+
+	rewrite := func(rawURL string) string {
+		if rawURL == "" {
+			return ""
+		}
+		pu, pErr := url.Parse(rawURL)
+		if pErr != nil {
+			return rawURL
+		}
+		if strings.HasSuffix(strings.ToLower(pu.Path), "-muted.ts") {
+			pu.Path = pu.Path[:len(pu.Path)-len("-muted.ts")] + ".ts"
+		}
+		return pu.String()
+	}
+
+	return rewrite(primaryURL), rewrite(fallbackURL), true
+}
+
+func collectArchiveOrgMutedRanges(segs []ArchiveOrgHLSSegment, raw bool) []db.MutedSegment {
+	var out []db.MutedSegment
+	inRun := false
+	var runStartMS, runEndMS int64
+	for _, seg := range segs {
+		muted := seg.Muted
+		if raw {
+			muted = seg.RawMuted
+		}
+		if muted {
+			if !inRun {
+				inRun = true
+				runStartMS = seg.StartMS
+			}
+			runEndMS = seg.StartMS + seg.DurationMS
+			continue
+		}
+		if inRun {
+			out = append(out, db.MutedSegment{
+				OffsetMS:   runStartMS,
+				DurationMS: runEndMS - runStartMS,
+			})
+			inRun = false
+		}
+	}
+	if inRun {
+		out = append(out, db.MutedSegment{
+			OffsetMS:   runStartMS,
+			DurationMS: runEndMS - runStartMS,
+		})
+	}
+	return out
 }
 
 func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURL string) (int, int, float64, error) {

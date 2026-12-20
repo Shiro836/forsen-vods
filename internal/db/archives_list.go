@@ -311,3 +311,25 @@ func (s *Store) IterateArchives(ctx context.Context, batchSize int, fn func([]Ar
 		hasCursor = true
 	}
 }
+
+// ListReadyAV1ArchivesForUnmute returns all ready AV1 archives that either have recorded
+// muted_segments or were imported from archive_org_hls (whose playlists may have listed -muted.ts
+// even when unmuted .ts siblings exist on Archive.org).
+func (s *Store) ListReadyAV1ArchivesForUnmute(ctx context.Context) ([]Archive, error) {
+	q := Psql.Select(archiveColumns...).
+		From("archives").
+		Where(sq.Eq{
+			"status":       StatusReady,
+			"active_codec": CodecAV1,
+		}).
+		Where(sq.Or{
+			sq.Expr("jsonb_array_length(muted_segments) > 0"),
+			sq.Eq{"external_source": "archive_org_hls"},
+		}).
+		OrderBy("started_at DESC", "id DESC")
+	out, err := CollectRows(ctx, s, q, scanArchiveValue)
+	if err != nil {
+		return nil, fmt.Errorf("db: list ready av1 archives for unmute: %w", err)
+	}
+	return out, nil
+}

@@ -476,3 +476,92 @@ func runIndexChatUsers(args []string) error {
 	}
 	return nil
 }
+
+func runUnmuteFromArchive(args []string) error {
+	fs := flag.NewFlagSet("unmute-from-archive", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Specific archive UUID to unmute (optional; scans all ready AV1 candidates if omitted)")
+	limit := fs.Int("limit", 0, "Maximum number of candidate archives to process when --archive-id is omitted (0 = all)")
+	dryRun := fs.Bool("dry-run", false, "Inspect matching Archive.org playlists and print plan without modifying MinIO or DB")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var targetID uuid.UUID
+	if raw := strings.TrimSpace(*archiveIDStr); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("unmute-from-archive: invalid --archive-id: %w", err)
+		}
+		targetID = parsed
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, minioClient, err := openDBAndStorage(ctx, "unmute-from-archive", cfg, false)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	quota, err := storage.NewQuotaGuard(cfg.TmpDir, cfg.TmpMinFreeGiB)
+	if err != nil {
+		return fmt.Errorf("unmute-from-archive: init scratch quota guard: %w", err)
+	}
+
+	aoSource := ingest.NewArchiveOrgHLSSource(ingest.ArchiveOrgHLSSourceConfig{
+		Quota:           quota,
+		FFprobeBin:      cfg.FFprobeBin,
+		MinSourceHeight: cfg.TwitchMinSourceHeight,
+	})
+
+	unmuter, err := ingest.NewUnmuter(ingest.UnmuteDeps{
+		DB:         store,
+		Store:      minioClient,
+		Quota:      quota,
+		ArchiveOrg: aoSource,
+		FFmpegBin:  cfg.FFmpegBin,
+		FFprobeBin: cfg.FFprobeBin,
+		MinFreeGiB: cfg.TmpMinFreeGiB,
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	started := time.Now()
+	report, runErr := unmuter.Run(ctx, ingest.UnmuteOptions{
+		ArchiveID: targetID,
+		Limit:     *limit,
+		DryRun:    *dryRun,
+	})
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if encErr := enc.Encode(report); encErr != nil {
+		logger.Warn("failed to write unmute report JSON", "err", encErr)
+	}
+
+	logger.Info("unmute-from-archive finished",
+		"dry_run", report.DryRun,
+		"checked", report.Checked,
+		"patched", report.Patched,
+		"metadata_updated", report.MetadataUpdated,
+		"skipped", report.Skipped,
+		"failed", report.Failed,
+		"segments_patched", report.SegmentsPatched,
+		"recovered_seconds", report.RecoveredSeconds,
+		"elapsed", time.Since(started).Round(time.Second),
+	)
+	if runErr != nil {
+		return fmt.Errorf("unmute-from-archive: %w", runErr)
+	}
+	return nil
+}
