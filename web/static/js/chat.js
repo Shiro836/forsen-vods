@@ -75,6 +75,8 @@ function initChat(core) {
   let boundSseSource = null;
   let liveTickTimer = 0;
   let manifestIntervalId = 0;
+  let manifestRetryTimer = 0;
+  let manifestOfflineRetries = 0;
 
   let currentTimeMs = 0;
   let isUserScrolledUp = false;
@@ -142,13 +144,31 @@ function initChat(core) {
       const res = await fetch(manifestUrl, {
         cache: isLive || forceNoStore ? 'no-store' : 'default',
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!isLive && !manifestLoaded && res.status >= 500 && manifestOfflineRetries < 3) {
+          manifestOfflineRetries += 1;
+          window.clearTimeout(manifestRetryTimer);
+          manifestRetryTimer = window.setTimeout(() => {
+            manifestRetryTimer = 0;
+            fetchManifest(true);
+          }, 2000 * manifestOfflineRetries);
+        }
+        return;
+      }
       const data = await res.json();
+      manifestOfflineRetries = 0;
       indexManifest(data);
       myChat.rerenderIfLoaded();
       scheduleRender();
     } catch {
-      // Manifest may not exist yet for a newly started stream.
+      if (!isLive && !manifestLoaded && manifestOfflineRetries < 3) {
+        manifestOfflineRetries += 1;
+        window.clearTimeout(manifestRetryTimer);
+        manifestRetryTimer = window.setTimeout(() => {
+          manifestRetryTimer = 0;
+          fetchManifest(true);
+        }, 2000 * manifestOfflineRetries);
+      }
     }
   }
 
@@ -400,9 +420,14 @@ function initChat(core) {
 
   function cleanup() {
     stopLiveTicker();
+    myChat.cleanup();
     if (manifestIntervalId) {
       window.clearInterval(manifestIntervalId);
       manifestIntervalId = 0;
+    }
+    if (manifestRetryTimer) {
+      window.clearTimeout(manifestRetryTimer);
+      manifestRetryTimer = 0;
     }
     if (viewportResizeObserver) {
       viewportResizeObserver.disconnect();
@@ -532,6 +557,12 @@ function initChat(core) {
       }
       startLiveManifestPoll();
       fetchManifest(true);
+    } else if (!manifestLoaded) {
+      manifestOfflineRetries = 0;
+      fetchManifest(true);
+    }
+    if (Number(cfg.myChatCount || 0) > 0 || isLive) {
+      myChat.ensureLoaded({ background: true });
     }
     scheduleRender();
   });
