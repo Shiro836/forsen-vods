@@ -50,8 +50,8 @@ func Defaults() Config {
 			AutoMigrate:         true,
 		},
 		DBConfig: DBConfig{
-			DBMaxConns: 20,
-			DBMinConns: 2,
+			DBMaxConns: 100,
+			DBMinConns: 8,
 		},
 		StorageConfig: StorageConfig{
 			MinIOEndpoint:           "127.0.0.1:9000",

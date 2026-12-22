@@ -3,6 +3,7 @@ services:
     image: postgres:17-alpine
     container_name: forsen-vods-postgres
     restart: unless-stopped
+    shm_size: 4gb
     ports:
       - "127.0.0.1:5440:5432"
     environment:
@@ -12,13 +13,53 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=2GB
+      - shared_buffers=4GB
       - -c
-      - effective_cache_size=6GB
+      - effective_cache_size=16GB
       - -c
-      - max_connections=100
+      - max_connections=200
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - min_wal_size=1GB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_completion_target=0.9
       - -c
       - wal_compression=lz4
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - maintenance_io_concurrency=200
+      - -c
+      - max_worker_processes=16
+      - -c
+      - max_parallel_workers=16
+      - -c
+      - max_parallel_workers_per_gather=4
+      - -c
+      - max_parallel_maintenance_workers=4
+      - -c
+      - jit=off
+      - -c
+      - autovacuum_naptime=15s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      - -c
+      - idle_in_transaction_session_timeout=60000
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - track_io_timing=on
     volumes:
       - forsen_vods_pgdata:/var/lib/postgresql/data
     healthcheck:

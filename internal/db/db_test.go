@@ -478,3 +478,27 @@ func TestSQLHelpersAndBuilders(t *testing.T) {
 		t.Error("UnnestCTE with 0 columns expected error")
 	}
 }
+
+func TestBuildPoolConfig(t *testing.T) {
+	cfg, err := buildPoolConfig("postgres://u:p@127.0.0.1:5440/forsen_vods?sslmode=disable", 8, 100)
+	if err != nil {
+		t.Fatalf("buildPoolConfig: %v", err)
+	}
+	if cfg.MinConns != 8 || cfg.MaxConns != 100 {
+		t.Errorf("pool conns = (%d, %d), want (8, 100)", cfg.MinConns, cfg.MaxConns)
+	}
+	if cfg.MaxConnLifetime != 30*time.Minute || cfg.MaxConnLifetimeJitter != 5*time.Minute {
+		t.Errorf("lifetime/jitter = (%v, %v), want (30m, 5m)", cfg.MaxConnLifetime, cfg.MaxConnLifetimeJitter)
+	}
+	if got := cfg.ConnConfig.RuntimeParams["application_name"]; got != "forsen-vods" {
+		t.Errorf("application_name = %q, want forsen-vods", got)
+	}
+
+	custom, err := buildPoolConfig("postgres://u:p@127.0.0.1:5440/forsen_vods?sslmode=disable&application_name=custom-cli", 2, 10)
+	if err != nil {
+		t.Fatalf("buildPoolConfig custom: %v", err)
+	}
+	if got := custom.ConnConfig.RuntimeParams["application_name"]; got != "custom-cli" {
+		t.Errorf("custom application_name = %q, want custom-cli", got)
+	}
+}

@@ -43,6 +43,12 @@ func TestDefaultsAndServeValidation(t *testing.T) {
 	if cfg.HTTPAddr != "127.0.0.1:8180" {
 		t.Errorf("HTTPAddr = %q, want 127.0.0.1:8180", cfg.HTTPAddr)
 	}
+	if cfg.DBMaxConns != 100 {
+		t.Errorf("DBMaxConns = %d, want 100", cfg.DBMaxConns)
+	}
+	if cfg.DBMinConns != 8 {
+		t.Errorf("DBMinConns = %d, want 8", cfg.DBMinConns)
+	}
 	if cfg.MetricsAddr != ":8188" {
 		t.Errorf("MetricsAddr = %q, want :8188", cfg.MetricsAddr)
 	}

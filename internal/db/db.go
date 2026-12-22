@@ -57,7 +57,7 @@ type Store struct {
 
 var _ dbtx.Transact = (*Store)(nil)
 
-func Open(ctx context.Context, databaseURL string, minConns, maxConns int32) (*Store, error) {
+func buildPoolConfig(databaseURL string, minConns, maxConns int32) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("db: parse DATABASE_URL: %w", err)
@@ -69,8 +69,23 @@ func Open(ctx context.Context, databaseURL string, minConns, maxConns int32) (*S
 		cfg.MaxConns = maxConns
 	}
 	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnLifetimeJitter = 5 * time.Minute
 	cfg.MaxConnIdleTime = 5 * time.Minute
 	cfg.HealthCheckPeriod = 30 * time.Second
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if _, ok := cfg.ConnConfig.RuntimeParams["application_name"]; !ok {
+		cfg.ConnConfig.RuntimeParams["application_name"] = "forsen-vods"
+	}
+	return cfg, nil
+}
+
+func Open(ctx context.Context, databaseURL string, minConns, maxConns int32) (*Store, error) {
+	cfg, err := buildPoolConfig(databaseURL, minConns, maxConns)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
