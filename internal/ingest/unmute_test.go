@@ -3,7 +3,9 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
@@ -627,5 +630,185 @@ func TestBackfillMaybeUpgradeMutedCandidate(t *testing.T) {
 	}
 	if len(gotRes.MutedSegments) != 0 || gotRes.Title != "Games and shit!" || gotRes.TwitchVODID != "2955657315" || len(gotRes.Chapters) != 1 {
 		t.Fatalf("upgraded resolved VOD lost metadata or remained muted: %+v", gotRes)
+	}
+}
+
+type fakeArchiveFailureMarker struct {
+	mu     sync.Mutex
+	failed map[uuid.UUID]string
+}
+
+func (f *fakeArchiveFailureMarker) MarkArchiveFailed(_ context.Context, id uuid.UUID, errMsg string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failed == nil {
+		f.failed = make(map[uuid.UUID]string)
+	}
+	f.failed[id] = errMsg
+	return nil
+}
+
+func TestBackfillFallbackArchiveOrgHLSToTS(t *testing.T) {
+	start := time.Date(2026, 7, 21, 13, 0, 31, 0, time.UTC)
+	fullDur := int64(21_619_000)
+
+	reg := NewSourceRegistry()
+	tsFake := &fakeTSSourceWithMatcher{
+		fakeVODSource: &fakeVODSource{
+			name: ArchiveOrgTSSourceName,
+			resolved: map[string]*ResolvedVOD{
+				"Jul21_2026_13_00_36": {
+					Kind:       MediaKindSingleFile,
+					StartedAt:  start.Add(5 * time.Second),
+					DurationMS: 21_615_000,
+					FileURL:    "https://example.invalid/Jul21_2026_13_00_36.ts",
+				},
+			},
+		},
+		items: []ArchiveOrgTSItem{
+			{Identifier: "Jul21_2026_13_00_36_short", StartedAt: start, DurationMS: 3_000_000},
+			{Identifier: "Jul21_2026_13_00_36", StartedAt: start.Add(5 * time.Second), DurationMS: 21_615_000, SourceURL: "https://archive.org/details/Jul21_2026_13_00_36"},
+		},
+	}
+	reg.Register(tsFake)
+
+	mgr := &Manager{
+		sources: reg,
+		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	origCand := VODCandidate{
+		SourceName:  ArchiveOrgHLSSourceName,
+		ExternalID:  "forsen-20260721-130031",
+		TwitchVODID: "2825348536",
+		Title:       "Games and shit!",
+		StartedAt:   start,
+		DurationMS:  fullDur,
+		SourceURL:   "https://archive.org/details/forsen-20260721-130031",
+	}
+	enriched := &EnrichedMetadata{
+		TwitchVODID: "2825348536",
+		Title:       "Games and shit!",
+		StartedAt:   start,
+		DurationMS:  fullDur,
+		Chapters:    []ChapterSpec{{GameName: "Just Chatting"}},
+	}
+
+	t.Run("missing m3u8 falls back to matching archive_org_ts", func(t *testing.T) {
+		missingErr := fmt.Errorf("%w: archive.org item %q has no HLS .m3u8 playlist", ErrSourceNotFound, origCand.ExternalID)
+		gotCand, gotRes, ok := mgr.maybeFallbackArchiveOrgHLS(context.Background(), origCand, enriched, missingErr)
+		if !ok {
+			t.Fatal("expected fallback to archive_org_ts to succeed")
+		}
+		if gotCand.SourceName != ArchiveOrgTSSourceName || gotCand.ExternalID != "Jul21_2026_13_00_36" {
+			t.Fatalf("unexpected fallback candidate: %+v", gotCand)
+		}
+		if gotCand.SourceURL != "https://archive.org/details/Jul21_2026_13_00_36" || gotCand.TwitchVODID != "2825348536" {
+			t.Fatalf("fallback candidate metadata mismatch: %+v", gotCand)
+		}
+		if gotRes.Kind != MediaKindSingleFile || gotRes.FileURL != "https://example.invalid/Jul21_2026_13_00_36.ts" {
+			t.Fatalf("unexpected fallback resolved VOD: %+v", gotRes)
+		}
+	})
+
+	t.Run("transient error does not switch sources", func(t *testing.T) {
+		_, _, ok := mgr.maybeFallbackArchiveOrgHLS(context.Background(), origCand, enriched, errors.New("http 503"))
+		if ok {
+			t.Fatal("expected transient error not to trigger archive_org_ts fallback")
+		}
+	})
+
+	t.Run("no full ts match returns false", func(t *testing.T) {
+		shortReg := NewSourceRegistry()
+		shortReg.Register(&fakeTSSourceWithMatcher{
+			fakeVODSource: &fakeVODSource{name: ArchiveOrgTSSourceName},
+			items: []ArchiveOrgTSItem{
+				{Identifier: "Jul21_2026_13_00_36_short", StartedAt: start, DurationMS: 3_000_000},
+			},
+		})
+		shortMgr := &Manager{sources: shortReg, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		missingErr := fmt.Errorf("%w: no m3u8", ErrSourceNotFound)
+		if _, _, ok := shortMgr.maybeFallbackArchiveOrgHLS(context.Background(), origCand, enriched, missingErr); ok {
+			t.Fatal("expected short TS fragment (<90%) to be rejected")
+		}
+	})
+
+	t.Run("truncated HLS upgrades to full archive_org_ts", func(t *testing.T) {
+		truncRes := &ResolvedVOD{
+			Kind:        MediaKindHLS,
+			Title:       "Games and shit!",
+			TwitchVODID: "2825348536",
+			StartedAt:   start,
+			DurationMS:  10_110_000, // ~47% of 21_619_000
+			Chapters:    []ChapterSpec{{GameName: "Just Chatting"}},
+		}
+		gotCand, gotRes := mgr.maybeUpgradeTruncatedArchiveOrgHLS(context.Background(), origCand, enriched, truncRes)
+		if gotCand.SourceName != ArchiveOrgTSSourceName || gotCand.ExternalID != "Jul21_2026_13_00_36" {
+			t.Fatalf("expected truncated HLS to upgrade to archive_org_ts, got %+v", gotCand)
+		}
+		if gotRes.Title != "Games and shit!" || gotRes.TwitchVODID != "2825348536" || len(gotRes.Chapters) != 1 {
+			t.Fatalf("upgraded resolved VOD lost metadata: %+v", gotRes)
+		}
+	})
+}
+
+func TestImportCandidateMarksPrecreatedArchiveFailedOnResolveError(t *testing.T) {
+	ctx := context.Background()
+	bus := events.NewBus()
+	defer bus.Close()
+	archiveCh := bus.Subscribe(ctx, events.TopicArchives)
+
+	failer := &fakeArchiveFailureMarker{}
+	mgr := &Manager{
+		archiveFailer: failer,
+		eventBus:      bus,
+		logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	hlsErr := fmt.Errorf("%w: archive.org item \"forsen-20260721-130031\" has no HLS .m3u8 playlist", ErrSourceNotFound)
+	src := &fakeVODSource{
+		name:       ArchiveOrgHLSSourceName,
+		resolveErr: hlsErr,
+	}
+	stubID := uuid.New()
+	stub := &db.Archive{
+		ID:     stubID,
+		Status: db.StatusImporting,
+	}
+	cand := VODCandidate{
+		SourceName: ArchiveOrgHLSSourceName,
+		ExternalID: "forsen-20260721-130031",
+		StartedAt:  time.Date(2026, 7, 21, 13, 0, 31, 0, time.UTC),
+	}
+
+	_, err := mgr.importCandidate(ctx, src, "", cand, nil, stub, stubID, false, nil)
+	if !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("expected ErrSourceNotFound, got %v", err)
+	}
+	if msg, ok := failer.failed[stubID]; !ok || !strings.Contains(msg, "no HLS .m3u8 playlist") {
+		t.Fatalf("expected pre-created importing stub %s to be marked failed, got ok=%v msg=%q", stubID, ok, msg)
+	}
+	select {
+	case evt := <-archiveCh:
+		data, _ := evt.Data.(map[string]any)
+		if data["status"] != db.StatusFailed || data["reason"] != "download_failed" {
+			t.Fatalf("unexpected archive event: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected ArchiveUpdated SSE event when pre-created stub fails")
+	}
+
+	// Context cancellation must leave empty importing stubs untouched for cancel cleanup.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelStubID := uuid.New()
+	cancelStub := &db.Archive{ID: cancelStubID, Status: db.StatusImporting}
+	cancelSrc := &fakeVODSource{name: ArchiveOrgHLSSourceName, resolveErr: context.Canceled}
+	_, err = mgr.importCandidate(cancelCtx, cancelSrc, "", cand, nil, cancelStub, cancelStubID, false, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, marked := failer.failed[cancelStubID]; marked {
+		t.Fatalf("cancelled import should not mark importing stub %s as failed", cancelStubID)
 	}
 }

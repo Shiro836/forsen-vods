@@ -52,6 +52,11 @@ type archiveReader interface {
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 }
 
+// archiveFailureMarker abstracts marking a pre-created or active archive row as failed.
+type archiveFailureMarker interface {
+	MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg string) error
+}
+
 // ManagerDeps bundles all dependencies for constructing an ingest Manager.
 type ManagerDeps struct {
 	Config           config.Config
@@ -78,6 +83,7 @@ type Manager struct {
 	cfg           config.Config
 	db            *db.Store
 	archiveReader archiveReader
+	archiveFailer archiveFailureMarker
 	store         *storage.Client
 	quota         *storage.QuotaGuard
 	helix         *twitch.HelixClient
@@ -150,6 +156,7 @@ func NewManager(deps ManagerDeps) *Manager {
 	}
 	if deps.DB != nil {
 		m.archiveReader = deps.DB
+		m.archiveFailer = deps.DB
 	}
 	if m.sources == nil {
 		m.sources = m.defaultSourceRegistry()

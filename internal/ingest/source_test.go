@@ -69,6 +69,7 @@ type fakeVODSource struct {
 	name       string
 	candidates []VODCandidate
 	resolved   map[string]*ResolvedVOD
+	resolveErr error
 	resolveCnt atomic.Int32
 }
 
@@ -94,6 +95,9 @@ func (f *fakeVODSource) List(_ context.Context, q SourceListQuery) ([]VODCandida
 
 func (f *fakeVODSource) Resolve(_ context.Context, c VODCandidate) (*ResolvedVOD, error) {
 	f.resolveCnt.Add(1)
+	if f.resolveErr != nil {
+		return nil, f.resolveErr
+	}
 	if r, ok := f.resolved[c.ExternalID]; ok {
 		return r, nil
 	}

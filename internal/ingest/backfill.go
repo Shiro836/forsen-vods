@@ -482,6 +482,13 @@ func (m *Manager) importCandidate(
 
 	resolved, err := src.Resolve(ctx, cand)
 	if err != nil {
+		if altCand, altRes, ok := m.maybeFallbackArchiveOrgHLS(ctx, cand, enriched, err); ok {
+			cand = altCand
+			resolved = altRes
+			err = nil
+		}
+	}
+	if err != nil {
 		if errors.Is(err, twitch.ErrNo1080pSource) || errors.Is(err, ErrResolutionTooSmall) {
 			m.logger.Error("backfill: REFUSING source below >=1080p archival invariant",
 				"source", cand.SourceName,
@@ -489,9 +496,13 @@ func (m *Manager) importCandidate(
 				"err", err,
 			)
 		}
+		if retryArchive != nil {
+			m.markArchiveFailed(retryArchive.ID, err)
+		}
 		return uuid.Nil, err
 	}
 
+	cand, resolved = m.maybeUpgradeTruncatedArchiveOrgHLS(ctx, cand, enriched, resolved)
 	if len(resolved.MutedSegments) > 0 {
 		cand, resolved = m.maybeUpgradeMutedCandidate(ctx, cand, resolved)
 	}
@@ -564,10 +575,27 @@ func (m *Manager) importCandidate(
 	if retryArchive != nil {
 		archive = retryArchive
 		if twitchVODID != "" {
-			_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, twitchVODID, resolved.MutedSegments)
+			if linkErr := m.db.UpdateArchiveVODLink(ctx, archive.ID, twitchVODID, resolved.MutedSegments); linkErr != nil {
+				m.logger.Warn("backfill: update archive VOD link on retry failed",
+					"archive_id", archive.ID,
+					"twitch_vod_id", twitchVODID,
+					"err", linkErr,
+				)
+			}
 		}
-		_ = m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, initWidth, initHeight, initFPS, startedAt, resolved.MutedSegments)
-		_ = m.db.MarkArchiveImporting(ctx, archive.ID)
+		if metaErr := m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, initWidth, initHeight, initFPS, startedAt, resolved.MutedSegments); metaErr != nil {
+			m.logger.Warn("backfill: update archive metadata on retry failed",
+				"archive_id", archive.ID,
+				"external_source", cand.SourceName,
+				"err", metaErr,
+			)
+		}
+		if impErr := m.db.MarkArchiveImporting(ctx, archive.ID); impErr != nil {
+			m.logger.Warn("backfill: mark archive importing on retry failed",
+				"archive_id", archive.ID,
+				"err", impErr,
+			)
+		}
 	} else {
 		created, cErr := m.db.CreateArchive(ctx, db.CreateArchiveParams{
 			ID:             presetArchiveID,
@@ -592,13 +620,7 @@ func (m *Manager) importCandidate(
 	}
 
 	failArchive := func(cause error) (uuid.UUID, error) {
-		msg := cause.Error()
-		if len(msg) > maxBackfillErrLen {
-			msg = msg[:maxBackfillErrLen]
-		}
-		markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.db.MarkArchiveFailed(markCtx, archive.ID, msg)
-		cancel()
+		m.markArchiveFailed(archive.ID, cause)
 		return uuid.Nil, cause
 	}
 
@@ -1163,50 +1185,184 @@ func (m *Manager) maybeUpgradeMutedCandidate(
 	// 2. If muted segments still remain (e.g. archive_org_hls had unrecoverable -muted.ts),
 	// try archive_org_ts (@forsenarchive live monolithic capture) when it covers >=90% of the stream.
 	if !strings.EqualFold(cand.SourceName, ArchiveOrgTSSourceName) {
-		if tsSrc, ok := m.sources.Get(ArchiveOrgTSSourceName); ok {
-			var items []ArchiveOrgTSItem
-			if matcher, ok := tsSrc.(unmuteTSMatcher); ok {
-				if matched, err := matcher.FindMatchingItems(ctx, refStart, refDurMS); err == nil {
-					items = matched
-				}
-			}
-			for _, item := range items {
-				if abs64(item.StartedAt.Sub(refStart).Milliseconds()) > int64(20*time.Minute/time.Millisecond) {
-					continue
-				}
-				if refDurMS > 0 && (item.DurationMS <= 0 || item.DurationMS*100 < refDurMS*90) {
-					continue
-				}
-				altCand := VODCandidate{
-					SourceName:    ArchiveOrgTSSourceName,
-					ArchiveSource: db.SourceExternalImport,
-					ExternalID:    item.Identifier,
-					TwitchVODID:   cand.TwitchVODID,
-					Title:         cand.Title,
-					StartedAt:     item.StartedAt,
-					DurationMS:    item.DurationMS,
-					SizeBytes:     item.SizeBytes,
-					SourceURL:     item.SourceURL,
-				}
-				altRes, rErr := tsSrc.Resolve(ctx, altCand)
-				if rErr != nil {
-					continue
-				}
-				mergePreservedMeta(resolved, altRes)
-				m.logger.Info("backfill: upgrading muted VOD to unmuted archive_org_ts",
-					"from_source", cand.SourceName,
-					"from_external_id", cand.ExternalID,
-					"to_external_id", altCand.ExternalID,
-					"avoided_muted_s", curMutedMS/1000,
-				)
-				cand.SourceName = ArchiveOrgTSSourceName
-				cand.ArchiveSource = db.SourceExternalImport
-				cand.ExternalID = altCand.ExternalID
-				cand.SourceURL = altCand.SourceURL
-				return cand, altRes
-			}
+		if altCand, altRes, ok := m.findArchiveOrgTSReplacement(ctx, cand, refStart, refDurMS); ok {
+			mergePreservedMeta(resolved, altRes)
+			m.logger.Info("backfill: upgrading muted VOD to unmuted archive_org_ts",
+				"from_source", cand.SourceName,
+				"from_external_id", cand.ExternalID,
+				"to_external_id", altCand.ExternalID,
+				"avoided_muted_s", curMutedMS/1000,
+			)
+			return altCand, altRes
 		}
 	}
 
 	return cand, resolved
+}
+
+func (m *Manager) markArchiveFailed(archiveID uuid.UUID, cause error) {
+	if archiveID == uuid.Nil || cause == nil || errors.Is(cause, context.Canceled) {
+		return
+	}
+	failer := m.archiveFailer
+	if failer == nil && m.db != nil {
+		failer = m.db
+	}
+	if failer == nil {
+		return
+	}
+	msg := cause.Error()
+	if len(msg) > maxBackfillErrLen {
+		msg = msg[:maxBackfillErrLen]
+	}
+	markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := failer.MarkArchiveFailed(markCtx, archiveID, msg); err != nil {
+		m.logger.Warn("backfill: mark archive failed error",
+			"archive_id", archiveID,
+			"err", err,
+		)
+		return
+	}
+	m.publishArchiveUpdated(archiveID, map[string]any{
+		"status": db.StatusFailed,
+		"reason": "download_failed",
+	})
+}
+
+// maybeFallbackArchiveOrgHLS recovers when an archive_org_hls item is missing its
+// .m3u8 playlist (e.g. an incomplete @internetchonker upload) by checking archive_org_ts
+// (@forsenarchive) for a complete >=90% recording of the same broadcast.
+func (m *Manager) maybeFallbackArchiveOrgHLS(
+	ctx context.Context,
+	cand VODCandidate,
+	enriched *EnrichedMetadata,
+	resolveErr error,
+) (VODCandidate, *ResolvedVOD, bool) {
+	if !strings.EqualFold(cand.SourceName, ArchiveOrgHLSSourceName) || !errors.Is(resolveErr, ErrSourceNotFound) {
+		return cand, nil, false
+	}
+	refStart := cand.StartedAt.UTC()
+	if refStart.IsZero() && enriched != nil {
+		refStart = enriched.StartedAt.UTC()
+	}
+	refDurMS := cand.DurationMS
+	if enriched != nil && enriched.DurationMS > refDurMS {
+		refDurMS = enriched.DurationMS
+	}
+	altCand, altRes, ok := m.findArchiveOrgTSReplacement(ctx, cand, refStart, refDurMS)
+	if !ok {
+		return cand, nil, false
+	}
+	m.logger.Info("backfill: falling back from broken archive_org_hls to archive_org_ts",
+		"from_external_id", cand.ExternalID,
+		"to_external_id", altCand.ExternalID,
+		"resolve_err", resolveErr,
+	)
+	return altCand, altRes, true
+}
+
+// maybeUpgradeTruncatedArchiveOrgHLS upgrades a truncated archive_org_hls upload
+// (<90% of expected broadcast duration) to a complete archive_org_ts recording when available.
+func (m *Manager) maybeUpgradeTruncatedArchiveOrgHLS(
+	ctx context.Context,
+	cand VODCandidate,
+	enriched *EnrichedMetadata,
+	resolved *ResolvedVOD,
+) (VODCandidate, *ResolvedVOD) {
+	if resolved == nil || !strings.EqualFold(cand.SourceName, ArchiveOrgHLSSourceName) {
+		return cand, resolved
+	}
+	expectedDurMS := cand.DurationMS
+	if enriched != nil && enriched.DurationMS > expectedDurMS {
+		expectedDurMS = enriched.DurationMS
+	}
+	if expectedDurMS <= 0 || resolved.DurationMS <= 0 || resolved.DurationMS*100 >= expectedDurMS*90 {
+		return cand, resolved
+	}
+	refStart := resolved.StartedAt.UTC()
+	if refStart.IsZero() {
+		refStart = cand.StartedAt.UTC()
+	}
+	altCand, altRes, ok := m.findArchiveOrgTSReplacement(ctx, cand, refStart, expectedDurMS)
+	if !ok {
+		return cand, resolved
+	}
+	if strings.TrimSpace(altRes.Title) == "" {
+		altRes.Title = resolved.Title
+	}
+	if strings.TrimSpace(altRes.TwitchVODID) == "" {
+		altRes.TwitchVODID = resolved.TwitchVODID
+	}
+	if len(altRes.Chapters) == 0 {
+		altRes.Chapters = resolved.Chapters
+	}
+	m.logger.Info("backfill: upgrading truncated archive_org_hls to archive_org_ts",
+		"from_external_id", cand.ExternalID,
+		"hls_duration_s", resolved.DurationMS/1000,
+		"expected_duration_s", expectedDurMS/1000,
+		"to_external_id", altCand.ExternalID,
+		"ts_duration_s", altRes.DurationMS/1000,
+	)
+	return altCand, altRes
+}
+
+func (m *Manager) findArchiveOrgTSReplacement(
+	ctx context.Context,
+	cand VODCandidate,
+	refStart time.Time,
+	refDurMS int64,
+) (VODCandidate, *ResolvedVOD, bool) {
+	if m.sources == nil || refStart.IsZero() {
+		return cand, nil, false
+	}
+	tsSrc, ok := m.sources.Get(ArchiveOrgTSSourceName)
+	if !ok {
+		return cand, nil, false
+	}
+	matcher, ok := tsSrc.(unmuteTSMatcher)
+	if !ok {
+		return cand, nil, false
+	}
+	items, err := matcher.FindMatchingItems(ctx, refStart, refDurMS)
+	if err != nil || len(items) == 0 {
+		return cand, nil, false
+	}
+
+	matching := make([]ArchiveOrgTSItem, 0, len(items))
+	for _, item := range items {
+		if abs64(item.StartedAt.Sub(refStart).Milliseconds()) > int64(20*time.Minute/time.Millisecond) {
+			continue
+		}
+		if refDurMS > 0 && (item.DurationMS <= 0 || item.DurationMS*100 < refDurMS*90) {
+			continue
+		}
+		matching = append(matching, item)
+	}
+	sort.SliceStable(matching, func(i, j int) bool {
+		if matching[i].DurationMS != matching[j].DurationMS {
+			return matching[i].DurationMS > matching[j].DurationMS
+		}
+		return matching[i].SizeBytes > matching[j].SizeBytes
+	})
+
+	for _, item := range matching {
+		altCand := VODCandidate{
+			SourceName:    ArchiveOrgTSSourceName,
+			ArchiveSource: db.SourceExternalImport,
+			ExternalID:    item.Identifier,
+			TwitchVODID:   cand.TwitchVODID,
+			Title:         cand.Title,
+			StartedAt:     item.StartedAt,
+			DurationMS:    item.DurationMS,
+			SizeBytes:     item.SizeBytes,
+			SourceURL:     item.SourceURL,
+		}
+		altRes, rErr := tsSrc.Resolve(ctx, altCand)
+		if rErr != nil {
+			continue
+		}
+		return altCand, altRes, true
+	}
+	return cand, nil, false
 }
