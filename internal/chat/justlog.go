@@ -33,6 +33,23 @@ func (v *VODImporter) ImportFromJustLog(
 	startedAt, endedAt time.Time,
 	baseURL string,
 ) (manifestKey string, chunkCount int, err error) {
+	tl := NewLinearTimeline(startedAt, endedAt)
+	if !tl.Valid() {
+		return "", 0, fmt.Errorf("chat: invalid VOD window [%s, %s]", startedAt, endedAt)
+	}
+	return v.ImportFromJustLogTimeline(ctx, archiveID, channel, broadcasterID, tl, baseURL)
+}
+
+// ImportFromJustLogTimeline imports historical VOD chat from JustLog using a piecewise
+// UTC -> media-offset Timeline so mid-stream disconnect gaps and pre-roll ad slates stay
+// accurately synchronized with playback.
+func (v *VODImporter) ImportFromJustLogTimeline(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	channel, broadcasterID string,
+	timeline *Timeline,
+	baseURL string,
+) (manifestKey string, chunkCount int, err error) {
 	if archiveID == uuid.Nil {
 		return "", 0, errors.New("chat: archiveID is required")
 	}
@@ -40,8 +57,8 @@ func (v *VODImporter) ImportFromJustLog(
 	if channel == "" {
 		return "", 0, errors.New("chat: channel is required")
 	}
-	if startedAt.IsZero() || endedAt.IsZero() || !endedAt.After(startedAt) {
-		return "", 0, fmt.Errorf("chat: invalid VOD window [%s, %s]", startedAt, endedAt)
+	if !timeline.Valid() {
+		return "", 0, errors.New("chat: valid chat timeline is required")
 	}
 
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -72,11 +89,9 @@ func (v *VODImporter) ImportFromJustLog(
 		}
 	}
 
-	// 2. Iterate UTC calendar days covering [startedAt, endedAt].
-	startUTC := startedAt.UTC()
-	endUTC := endedAt.UTC()
-	startEpochMS := startUTC.UnixMilli()
-	endEpochMS := endUTC.UnixMilli()
+	// 2. Iterate UTC calendar days covering [timeline.StartUTC(), timeline.EndUTC()].
+	startUTC := timeline.StartUTC()
+	endUTC := timeline.EndUTC()
 
 	httpClient := &http.Client{Timeout: 60 * time.Second}
 
@@ -95,12 +110,11 @@ func (v *VODImporter) ImportFromJustLog(
 
 		dayURL := justLogDayURL(baseURL, channel, dayCursor)
 
-		dayCount, fetchErr := v.consumeJustLogDay(
+		dayCount, fetchErr := v.consumeJustLogDayTimeline(
 			ctx,
 			httpClient,
 			dayURL,
-			startEpochMS,
-			endEpochMS,
+			timeline,
 			bucketMS,
 			chunks,
 			seenTwitchEmotes,
@@ -184,6 +198,7 @@ func (v *VODImporter) ImportFromJustLog(
 		"archive_id", archiveID,
 		"channel", channel,
 		"base_url", baseURL,
+		"timeline_spans", len(timeline.Spans),
 		"messages", totalMessages,
 		"chunks", chunkCount,
 		"emotes", len(manifest.Emotes),
@@ -252,11 +267,12 @@ func scanJustLogDay(
 	return nil
 }
 
-func (v *VODImporter) consumeJustLogDay(
+func (v *VODImporter) consumeJustLogDayTimeline(
 	ctx context.Context,
 	httpClient *http.Client,
 	dayURL string,
-	startEpochMS, endEpochMS, bucketMS int64,
+	timeline *Timeline,
+	bucketMS int64,
 	chunks map[int][]Message,
 	seenTwitchEmotes map[string]string,
 	maxChunkIdx *int,
@@ -268,11 +284,13 @@ func (v *VODImporter) consumeJustLogDay(
 			return
 		}
 		tsMS, parseErr := strconv.ParseInt(tsRaw, 10, 64)
-		if parseErr != nil || tsMS < startEpochMS || tsMS > endEpochMS {
+		if parseErr != nil {
 			return
 		}
-
-		offsetMS := tsMS - startEpochMS
+		offsetMS, ok := timeline.OffsetForUTC(tsMS)
+		if !ok {
+			return
+		}
 		msg, ok := IRCMessageToChatMessage(ircMsg, offsetMS)
 		if !ok {
 			return

@@ -574,3 +574,95 @@ func TestFFmpeg_EncodeLocalMPEGTSSegments_SkipsAudioOnlyTrailingSegment(t *testi
 		t.Fatalf("expected errChunkNoVideo for audio-only chunk, got %v", err)
 	}
 }
+
+func TestEncodeLocalMPEGTSSegmentsNoConcatDurationDrift(t *testing.T) {
+	ffmpegPath, err1 := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err1 != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	monoTS := filepath.Join(dir, "mono.ts")
+	segDir := filepath.Join(dir, "segs")
+	if err := os.MkdirAll(segDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a 12-second audio-first H.264+AAC MPEG-TS stream and segment it into 2s HLS chunks
+	// identically to single_file.go (-map 0 -dn -c copy -f hls).
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=12",
+		"-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=12",
+		"-map", "0:a:0", "-map", "1:v:0",
+		"-c:a", "aac", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+		"-shortest", "-f", "mpegts", monoTS,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate monolithic ts: %v (%s)", err, string(out))
+	}
+
+	m3u8Path := filepath.Join(segDir, "index.m3u8")
+	if out, err := exec.Command(ffmpegPath,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-i", monoTS, "-map", "0", "-dn", "-c", "copy",
+		"-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
+		"-hls_playlist_type", "vod", "-hls_segment_type", "mpegts",
+		"-hls_segment_filename", filepath.Join(segDir, "seg_%06d.ts"),
+		m3u8Path,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("segment monolithic ts: %v (%s)", err, string(out))
+	}
+
+	rawM3U8, err := os.ReadFile(m3u8Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segPaths []string
+	var dursMS []int64
+	for _, line := range strings.Split(string(rawM3U8), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		segPaths = append(segPaths, filepath.Join(segDir, line))
+		dursMS = append(dursMS, 2000)
+	}
+	if len(segPaths) < 5 {
+		t.Fatalf("expected >=5 HLS segments, got %d", len(segPaths))
+	}
+
+	origProbe, err := ProbeFile(ctx, ffprobePath, monoTS)
+	if err != nil {
+		t.Fatalf("ProbeFile(mono.ts): %v", err)
+	}
+
+	cfg := config.Defaults()
+	cfg.FFmpegBin = ffmpegPath
+	cfg.FFprobeBin = ffprobePath
+	worker := &Worker{cfg: cfg}
+	outMP4 := filepath.Join(dir, "encoded.mp4")
+	chunkDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(chunkDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := worker.encodeLocalMPEGTSSegments(ctx, 300, chunkDir, segPaths, dursMS, outMP4, Profile{Name: ProfileNameReact, SCM: 1, CRF: 35}, 12, 30.0, -1); err != nil {
+		t.Fatalf("encodeLocalMPEGTSSegments failed: %v", err)
+	}
+
+	encProbe, err := ProbeFile(ctx, ffprobePath, outMP4)
+	if err != nil {
+		t.Fatalf("ProbeFile(encoded.mp4): %v", err)
+	}
+	diffMS := encProbe.DurationMS - origProbe.DurationMS
+	if diffMS < 0 {
+		diffMS = -diffMS
+	}
+	// Binary MPEG-TS concat must preserve original duration tightly (<=100ms across 6 segments,
+	// avoiding the ~23ms/seg = +140ms inflation of -f concat without duration directives).
+	if diffMS > 100 {
+		t.Fatalf("duration drifted across %d segments: orig=%dms encoded=%dms diff=%dms", len(segPaths), origProbe.DurationMS, encProbe.DurationMS, diffMS)
+	}
+}

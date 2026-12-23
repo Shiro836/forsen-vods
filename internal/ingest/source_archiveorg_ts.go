@@ -202,6 +202,18 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 		concurrency = 6
 	}
 
+	// Probe leading .ts bytes for Twitch's authoritative in-band ID3v2.4 TDEN timestamp so
+	// uploader clock skew (e.g. @forsenarchive filename 10-24m fast) is corrected upfront.
+	if ext == ".ts" && len(fileURLs) > 0 {
+		fallbackURL := ""
+		if len(fileURLs) > 1 {
+			fallbackURL = fileURLs[1]
+		}
+		if id3Start, ok, _ := probeRemoteSegmentID3WallTime(ctx, s.httpClient, fileURLs[0], fallbackURL); ok && !id3Start.IsZero() {
+			startedAt = id3Start
+		}
+	}
+
 	return &ResolvedVOD{
 		Kind:                MediaKindSingleFile,
 		StartedAt:           startedAt,

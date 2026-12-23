@@ -323,11 +323,16 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 }
 
 // dedupCatalogCandidates collapses duplicate archive_org_hls / archive_org_ts catalog
-// rows for the same broadcast within 90m (rows are already ordered with HLS before TS).
+// rows for the same broadcast within 90m or overlapping an already-planned broadcast
+// interval [start, end] (rows are already ordered with HLS before TS).
 func dedupCatalogCandidates(rows []db.VODCatalogRow, limit int) []plannedBackfillVOD {
+	type plannedSpan struct {
+		start time.Time
+		end   time.Time
+	}
 	out := make([]plannedBackfillVOD, 0, min(limit, len(rows)))
 	seenVODIDs := make(map[string]struct{}, len(rows))
-	var seenTimes []time.Time
+	var seenSpans []plannedSpan
 
 	for _, r := range rows {
 		if len(out) >= limit {
@@ -339,12 +344,25 @@ func dedupCatalogCandidates(rows []db.VODCatalogRow, limit int) []plannedBackfil
 			}
 		}
 		overlaps := false
-		for _, prev := range seenTimes {
-			d := r.StartedAt.Sub(prev)
+		rStart := r.StartedAt.UTC()
+		rEnd := rStart
+		if r.DurationMS > 0 {
+			rEnd = rStart.Add(time.Duration(r.DurationMS) * time.Millisecond)
+		}
+		for _, prev := range seenSpans {
+			d := rStart.Sub(prev.start)
 			if d < 0 {
 				d = -d
 			}
 			if d <= dbBroadcastDedupWindow {
+				overlaps = true
+				break
+			}
+			if !prev.end.Equal(prev.start) && !rStart.Before(prev.start.Add(-5*time.Minute)) && !rStart.After(prev.end) {
+				overlaps = true
+				break
+			}
+			if !rEnd.Equal(rStart) && !prev.start.Before(rStart.Add(-5*time.Minute)) && !prev.start.After(rEnd) {
 				overlaps = true
 				break
 			}
@@ -355,8 +373,8 @@ func dedupCatalogCandidates(rows []db.VODCatalogRow, limit int) []plannedBackfil
 		if r.TwitchVODID != "" {
 			seenVODIDs[r.TwitchVODID] = struct{}{}
 		}
-		if !r.StartedAt.IsZero() {
-			seenTimes = append(seenTimes, r.StartedAt)
+		if !rStart.IsZero() {
+			seenSpans = append(seenSpans, plannedSpan{start: rStart, end: rEnd})
 		}
 
 		var retryID uuid.UUID

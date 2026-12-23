@@ -203,11 +203,15 @@ func (w *Worker) encodeLocalMPEGTSSegments(
 		if len(runs[0].Paths) == 1 {
 			return w.encodeChunkInput(ctx, runs[0].Paths[0], outMP4, false, false, prof, preset, fps, nvencGPU)
 		}
-		inputPath := filepath.Join(chunkDir, "list.txt")
-		if err := mediautil.WriteConcatList(inputPath, runs[0].Paths); err != nil {
-			return fmt.Errorf("write chunk concat list: %w", err)
+		// Binary-concatenate uniform monotonic MPEG-TS runs into a single continuous transport
+		// stream so FFmpeg preserves exact 90 kHz PTS/PCR continuity without -f concat
+		// container-span inflation (~23.5ms AAC overhang per 10s segment = +50s on 6h VODs).
+		joinedTS := filepath.Join(chunkDir, "run.ts")
+		if err := mediautil.ConcatFilesBinary(joinedTS, runs[0].Paths...); err != nil {
+			return fmt.Errorf("binary concat uniform MPEG-TS run: %w", err)
 		}
-		return w.encodeChunkInput(ctx, inputPath, outMP4, false, true, prof, preset, fps, nvencGPU)
+		defer func() { _ = os.Remove(joinedTS) }()
+		return w.encodeChunkInput(ctx, joinedTS, outMP4, false, false, prof, preset, fps, nvencGPU)
 	}
 
 	w.logger.Info("chunk contains mixed MPEG-TS stream layouts or PTS discontinuities; encoding uniform runs separately",
@@ -223,12 +227,14 @@ func (w *Worker) encodeLocalMPEGTSSegments(
 				return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
 			}
 		} else {
-			listPath := filepath.Join(chunkDir, fmt.Sprintf("list_part_%03d.txt", i))
-			if err := mediautil.WriteConcatList(listPath, run.Paths); err != nil {
-				return fmt.Errorf("write chunk part %d concat list: %w", i, err)
+			joinedTS := filepath.Join(chunkDir, fmt.Sprintf("part_%03d.ts", i))
+			if err := mediautil.ConcatFilesBinary(joinedTS, run.Paths...); err != nil {
+				return fmt.Errorf("binary concat chunk part %d: %w", i, err)
 			}
-			if err := w.encodeChunkInput(ctx, listPath, partMP4, false, true, prof, preset, fps, nvencGPU); err != nil {
-				return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), err)
+			encErr := w.encodeChunkInput(ctx, joinedTS, partMP4, false, false, prof, preset, fps, nvencGPU)
+			_ = os.Remove(joinedTS)
+			if encErr != nil {
+				return fmt.Errorf("encode chunk part %d/%d: %w", i+1, len(runs), encErr)
 			}
 		}
 		partMP4s[i] = partMP4

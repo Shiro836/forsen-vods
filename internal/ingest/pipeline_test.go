@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
@@ -1625,6 +1626,21 @@ func (s *stubChatImporter) ImportFromJustLog(
 	s.endedAt = endedAt
 	s.baseURL = baseURL
 	return s.manifestKey, s.chunks, s.err
+}
+
+func (s *stubChatImporter) ImportFromJustLogTimeline(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	channel, broadcasterID string,
+	timeline *chat.Timeline,
+	baseURL string,
+) (string, int, error) {
+	var startAt, endAt time.Time
+	if timeline != nil {
+		startAt = timeline.StartUTC()
+		endAt = timeline.EndUTC()
+	}
+	return s.ImportFromJustLog(ctx, archiveID, channel, broadcasterID, startAt, endAt, baseURL)
 }
 
 func TestEnqueueImportChatBatch_AndHandler(t *testing.T) {

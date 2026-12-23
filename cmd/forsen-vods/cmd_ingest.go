@@ -357,6 +357,7 @@ func runImportChat(args []string) error {
 	fs := flag.NewFlagSet("import-chat", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	archiveIDStr := fs.String("archive-id", "", "Archive UUID to import JustLog chat for (required)")
+	syncArchiveTimeline := fs.Bool("sync-archive-timeline", false, "Resolve piecewise ID3v2.4 TDEN gap timeline from matching Archive.org HLS stream")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -385,8 +386,42 @@ func runImportChat(args []string) error {
 		return fmt.Errorf("import-chat: load archive %s: %w", archiveID, err)
 	}
 	endedAt := archive.StartedAt.Add(time.Duration(archive.DurationMS) * time.Millisecond)
-	if archive.EndedAt != nil && archive.EndedAt.After(archive.StartedAt) {
+	if archive.DurationMS <= 0 && archive.EndedAt != nil && archive.EndedAt.After(archive.StartedAt) {
 		endedAt = *archive.EndedAt
+	}
+
+	var timeline *chat.Timeline
+	if *syncArchiveTimeline {
+		extID, matchErr := store.FindArchiveOrgHLSMatch(ctx, archive)
+		if matchErr != nil {
+			return fmt.Errorf("import-chat: find archive.org HLS match: %w", matchErr)
+		}
+		if extID == "" {
+			return fmt.Errorf("import-chat: no matching archive_org_hls entry found for archive %s", archive.ID)
+		}
+		hlsSrc := ingest.NewArchiveOrgHLSSource(ingest.ArchiveOrgHLSSourceConfig{
+			FFprobeBin:      cfg.FFprobeBin,
+			MinSourceHeight: cfg.TwitchMinSourceHeight,
+		})
+		tl, tlErr := hlsSrc.ResolveArchiveOrgHLSTimeline(ctx, extID, archive.StartedAt)
+		if tlErr != nil {
+			return fmt.Errorf("import-chat: resolve Archive.org ID3 timeline for %s: %w", extID, tlErr)
+		}
+		timeline = tl
+		logger.Info("import-chat: resolved piecewise ID3 timeline from Archive.org",
+			"archive_id", archive.ID,
+			"external_id", extID,
+			"spans", len(tl.Spans),
+			"start_utc", tl.StartUTC().Format(time.RFC3339),
+			"end_utc", tl.EndUTC().Format(time.RFC3339),
+		)
+	} else {
+		if segIdx, sErr := minioClient.GetSegmentIndex(ctx, fmt.Sprintf("archives/%s/h264/segments.json", archive.ID)); sErr == nil && segIdx != nil {
+			timeline = chat.BuildTimelineFromSegments(segIdx.Segments)
+		}
+	}
+	if !timeline.Valid() {
+		timeline = chat.NewLinearTimeline(archive.StartedAt, endedAt)
 	}
 
 	_, helixClient, _, err := newTwitchClients("import-chat", cfg, false)
@@ -396,19 +431,18 @@ func runImportChat(args []string) error {
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	importer := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
-	manifestKey, chunks, err := importer.ImportFromJustLog(
+	manifestKey, chunks, err := importer.ImportFromJustLogTimeline(
 		ctx,
 		archive.ID,
 		cfg.TwitchChannelLogin,
 		cfg.TwitchBroadcasterID,
-		archive.StartedAt,
-		endedAt,
+		timeline,
 		cfg.JustLogBaseURL,
 	)
 	if err != nil {
 		return err
 	}
-	logger.Info("import-chat complete", "archive_id", archive.ID, "manifest_key", manifestKey, "chunks", chunks)
+	logger.Info("import-chat complete", "archive_id", archive.ID, "manifest_key", manifestKey, "chunks", chunks, "spans", len(timeline.Spans))
 	return nil
 }
 

@@ -174,7 +174,7 @@ func (m *Manager) BackfillSource(
 				if enriched.Title != "" && (cand.Title == "" || cand.Title == cand.ExternalID) {
 					cand.Title = enriched.Title
 				}
-				if cand.StartedAt.IsZero() && !enriched.StartedAt.IsZero() {
+				if !enriched.StartedAt.IsZero() && (cand.StartedAt.IsZero() || strings.EqualFold(cand.SourceName, ArchiveOrgTSSourceName)) {
 					cand.StartedAt = enriched.StartedAt
 				}
 				if cand.DurationMS <= 0 && enriched.DurationMS > 0 {
@@ -538,6 +538,19 @@ func (m *Manager) importCandidate(
 		startedAt = time.Now().UTC()
 	}
 
+	// If in-band ID3 TDEN revealed a significantly different start time than the coarse
+	// filename (e.g. uploader clock skew on a reconnect tail fragment), re-check proximity
+	// dedup before creating an archive row or downloading media.
+	if retryArchive == nil && cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() &&
+		abs64(startedAt.Sub(cand.StartedAt.UTC()).Milliseconds()) > int64(2*time.Minute/time.Millisecond) {
+		if near, nErr := m.db.FindArchiveNearStart(ctx, startedAt, dbBroadcastDedupWindow); nErr == nil && near != nil {
+			if near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "" {
+				return uuid.Nil, fmt.Errorf("ingest: resolved ID3 start time %s overlaps existing archive %s (%s)",
+					startedAt.Format(time.RFC3339), near.ID, near.Status)
+			}
+		}
+	}
+
 	chapters := resolved.Chapters
 	if len(chapters) == 0 && enriched != nil && len(enriched.Chapters) > 0 {
 		chapters = enriched.Chapters
@@ -584,11 +597,7 @@ func (m *Manager) importCandidate(
 			}
 		}
 		if metaErr := m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, initWidth, initHeight, initFPS, startedAt, resolved.MutedSegments); metaErr != nil {
-			m.logger.Warn("backfill: update archive metadata on retry failed",
-				"archive_id", archive.ID,
-				"external_source", cand.SourceName,
-				"err", metaErr,
-			)
+			return uuid.Nil, fmt.Errorf("ingest: update archive metadata on retry for %s: %w", archive.ID, metaErr)
 		}
 		if impErr := m.db.MarkArchiveImporting(ctx, archive.ID); impErr != nil {
 			m.logger.Warn("backfill: mark archive importing on retry failed",
@@ -643,7 +652,7 @@ func (m *Manager) importCandidate(
 			segClient = m.httpClient
 		}
 		reportProgress(0, len(resolved.Segments), fmt.Sprintf("Downloading %s segments (0/%d)", label, len(resolved.Segments)))
-		segBytes, dlErr := m.downloadSegmentsToMinIO(
+		segBytes, segID3, dlErr := m.downloadSegmentsToMinIO(
 			ctx,
 			archive.ID,
 			segClient,
@@ -660,10 +669,19 @@ func (m *Manager) importCandidate(
 		}
 
 		entries = make([]mediautil.SegmentEntry, len(resolved.Segments))
+		var firstAuthStart time.Time
 		for i, seg := range resolved.Segments {
 			durMS := max(int64(0), seg.DurationMS)
 			pdtStr := ""
-			if !seg.ProgramDate.IsZero() {
+			if i < len(segID3) && !segID3[i].IsAd {
+				if wt := segID3[i].WallTime(); !wt.IsZero() {
+					pdtStr = wt.Format(time.RFC3339Nano)
+					if firstAuthStart.IsZero() {
+						firstAuthStart = wt.Add(-time.Duration(cursorMS) * time.Millisecond)
+					}
+				}
+			}
+			if pdtStr == "" && !seg.ProgramDate.IsZero() {
 				pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
 			}
 			muted := seg.Muted || overlapsMutedRange(cursorMS, cursorMS+durMS, resolved.MutedSegments)
@@ -680,6 +698,9 @@ func (m *Manager) importCandidate(
 			cursorMS += durMS
 			totalBytes += segBytes[i]
 		}
+		if !firstAuthStart.IsZero() {
+			startedAt = firstAuthStart.UTC()
+		}
 
 	case MediaKindSingleFile:
 		sfRes, sfErr := m.ingestSingleFileToMinIO(ctx, archive.ID, resolved, startedAt, reportProgress)
@@ -692,7 +713,10 @@ func (m *Manager) importCandidate(
 		width = sfRes.Width
 		height = sfRes.Height
 		fps = sfRes.FPS
-		// Update archive row with real ffprobe-verified dimensions & FPS.
+		if !sfRes.AuthoritativeStartedAt.IsZero() {
+			startedAt = sfRes.AuthoritativeStartedAt.UTC()
+		}
+		// Update archive row with real ffprobe-verified dimensions, FPS, and authoritative ID3 started_at.
 		if err := m.db.UpdateArchiveMetadata(ctx, archive.ID, title, cand.SourceName, extIDPtr, cand.SourceURL, width, height, fps, startedAt, resolved.MutedSegments); err != nil {
 			return failArchive(fmt.Errorf("ingest: update probed metadata for %s: %w", archive.ID, err))
 		}
@@ -737,6 +761,10 @@ func (m *Manager) importCandidate(
 	}
 
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
+	chatTL := chat.BuildTimelineFromSegments(entries)
+	if !chatTL.Valid() {
+		chatTL = chat.NewLinearTimeline(startedAt, endedAt)
+	}
 	chatChunks := 0
 	if includeChat {
 		reportProgress(len(entries), len(entries), fmt.Sprintf("Importing JustLog chat for %s", label))
@@ -744,7 +772,7 @@ func (m *Manager) importCandidate(
 		if importer == nil {
 			importer = chat.NewVODImporter(m.cfg, m.db, m.store, m.emoteMirror, m.logger)
 		}
-		if _, chunks, chatErr := importer.ImportFromJustLog(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, startedAt, endedAt, m.cfg.JustLogBaseURL); chatErr != nil {
+		if _, chunks, chatErr := importer.ImportFromJustLogTimeline(ctx, archive.ID, m.cfg.TwitchChannelLogin, broadcasterID, chatTL, m.cfg.JustLogBaseURL); chatErr != nil {
 			if ctx.Err() != nil {
 				return failArchive(ctx.Err())
 			}
@@ -761,6 +789,7 @@ func (m *Manager) importCandidate(
 
 	if err := m.db.FinalizeRecording(ctx, db.FinalizeRecordingParams{
 		ArchiveID:       archive.ID,
+		StartedAt:       startedAt,
 		EndedAt:         endedAt,
 		DurationMS:      cursorMS,
 		SourceSizeBytes: totalBytes,
@@ -803,7 +832,7 @@ func (m *Manager) downloadSegmentsToMinIO(
 	attemptTimeout time.Duration,
 	resumeExisting bool,
 	onProgress func(done, total int),
-) ([]int64, error) {
+) ([]int64, []mediautil.TwitchID3Tag, error) {
 	if client == nil {
 		client = m.httpClient
 	}
@@ -836,6 +865,7 @@ func (m *Manager) downloadSegmentsToMinIO(
 
 	jobsCh := make(chan segJob, concurrency*2)
 	segBytes := make([]int64, len(segments))
+	segID3 := make([]mediautil.TwitchID3Tag, len(segments))
 
 	var (
 		errOnce  sync.Once
@@ -886,6 +916,9 @@ func (m *Manager) downloadSegmentsToMinIO(
 					recordErr(fmt.Errorf("segment %d (%s): %w", job.index, job.url, err))
 					return
 				}
+				if tag, ok := mediautil.ExtractFirstTwitchID3(data); ok {
+					segID3[job.index] = tag
+				}
 
 				upCtx, cancelUp := context.WithTimeout(workCtx, backfillSegmentTimeout)
 				err = putBytesWithRetry(upCtx, m.store, key, data, "video/mp2t")
@@ -919,12 +952,12 @@ enqueueLoop:
 	wg.Wait()
 
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, nil, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return segBytes, nil
+	return segBytes, segID3, nil
 }
 
 func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, video twitch.Video, totalDurationMS int64) error {

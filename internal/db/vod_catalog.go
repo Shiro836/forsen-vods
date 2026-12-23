@@ -105,7 +105,7 @@ func vodCatalogArchiveLateralJoin() sq.Sqlizer {
 			sq.Expr("(c.canonical_id <> '' AND a.external_id = c.canonical_id)"),
 			sq.Expr("(c.twitch_vod_id <> '' AND a.twitch_vod_id = c.twitch_vod_id)"),
 			sq.Expr("(a.started_at BETWEEN c.started_at - INTERVAL '90 minutes' AND c.started_at + INTERVAL '90 minutes')"),
-			sq.Expr("(a.ended_at IS NOT NULL AND c.started_at >= a.started_at - INTERVAL '5 minutes' AND c.started_at <= a.ended_at)"),
+			sq.Expr("(c.started_at >= a.started_at - INTERVAL '5 minutes' AND c.started_at <= COALESCE(a.ended_at, a.started_at + (a.duration_ms * INTERVAL '1 millisecond')))"),
 		}).
 		OrderBy(
 			"(c.canonical_id <> '' AND a.external_id = c.canonical_id) DESC",

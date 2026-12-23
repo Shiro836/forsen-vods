@@ -8,7 +8,8 @@ import {
   safeStorageSet,
 } from './vod_shared.js';
 
-const STORAGE_KEY_OFFSET = 'forsen_vods_chat_offset_ms';
+const LEGACY_GLOBAL_KEY_OFFSET = 'forsen_vods_chat_offset_ms';
+const STORAGE_KEY_OFFSET_PREFIX = 'forsen_vods_chat_offset_ms:';
 const STORAGE_KEY_COLLAPSED = 'forsen_vods_chat_collapsed';
 const STORAGE_KEY_WIDTH = 'forsen_vods_chat_width';
 const STORAGE_KEY_TIMESTAMPS = 'forsen_vods_chat_timestamps';
@@ -29,7 +30,7 @@ function formatOffsetLabel(ms) {
   return `${sign}${sec.toFixed(1)}s`;
 }
 
-export function createChatUIController({ core, shell, sidebar, viewport, listEl }) {
+export function createChatUIController({ core, shell, sidebar, viewport, listEl, archiveId = '' }) {
   const expandChatBtn = document.getElementById('btn-expand-chat');
   const closeChatBtn = document.getElementById('btn-close-chat');
   const resizeHandle = document.getElementById('chat-resize-handle');
@@ -202,9 +203,14 @@ export function createChatUIController({ core, shell, sidebar, viewport, listEl 
     viewport.addEventListener('scroll', hidePreview, { passive: true });
   }
 
-  // --- Sync offset persistence & controls ---
+  // --- Per-VOD sync offset persistence & controls ---
+  // Clear legacy global offset key so an adjustment on one VOD never silently shifts others.
+  safeStorageRemove(LEGACY_GLOBAL_KEY_OFFSET);
+  const offsetStorageKey = archiveId ? `${STORAGE_KEY_OFFSET_PREFIX}${archiveId}` : '';
+
   let syncOffsetMs = (() => {
-    const raw = safeStorageGet(STORAGE_KEY_OFFSET);
+    if (!offsetStorageKey) return 0;
+    const raw = safeStorageGet(offsetStorageKey);
     return raw === null ? 0 : core.clampChatOffsetMs(Number(raw));
   })();
 
@@ -223,7 +229,13 @@ export function createChatUIController({ core, shell, sidebar, viewport, listEl 
     const applySyncOffset = (nextMs) => {
       syncOffsetMs = core.clampChatOffsetMs(nextMs);
       syncOffsetUI();
-      safeStorageSet(STORAGE_KEY_OFFSET, syncOffsetMs);
+      if (offsetStorageKey) {
+        if (syncOffsetMs === 0) {
+          safeStorageRemove(offsetStorageKey);
+        } else {
+          safeStorageSet(offsetStorageKey, syncOffsetMs);
+        }
+      }
       onChange?.(syncOffsetMs);
     };
 

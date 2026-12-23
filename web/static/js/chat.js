@@ -25,7 +25,7 @@ function initChat(core) {
 
   if (!cfg || !viewport || !listEl || !core) return;
 
-  const ui = createChatUIController({ core, shell, sidebar, viewport, listEl });
+  const ui = createChatUIController({ core, shell, sidebar, viewport, listEl, archiveId: cfg.archiveId || '' });
 
   let isLive = Boolean(cfg.isLive);
   const manifestUrl = core.resolveManifestUrl(cfg);

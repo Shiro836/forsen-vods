@@ -206,7 +206,7 @@ func ValidateAV1Probe(res *ProbeResult, expectedWidth, expectedHeight int, expec
 	return nil
 }
 
-// ValidateDurationParity checks that actualMS matches expectedMS within max(2000ms, 0.5% of expectedMS).
+// ValidateDurationParity checks that actualMS matches expectedMS within max(2000ms, 0.1% of expectedMS).
 func ValidateDurationParity(actualMS, expectedMS int64) error {
 	if expectedMS <= 0 {
 		return nil
@@ -223,9 +223,9 @@ func ValidateDurationParity(actualMS, expectedMS int64) error {
 	return nil
 }
 
-// DurationToleranceMS returns max(2000ms, 0.5% of expectedMS).
+// DurationToleranceMS returns max(2000ms, 0.1% of expectedMS).
 func DurationToleranceMS(expectedMS int64) int64 {
-	pctTol := int64(math.Round(float64(expectedMS) * 0.005))
+	pctTol := int64(math.Round(float64(expectedMS) * 0.001))
 	if pctTol > 2000 {
 		return pctTol
 	}

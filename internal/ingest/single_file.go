@@ -29,12 +29,13 @@ const (
 )
 
 type singleFileIngestResult struct {
-	Entries         []mediautil.SegmentEntry
-	TotalDurationMS int64
-	TotalBytes      int64
-	Width           int
-	Height          int
-	FPS             float64
+	Entries                []mediautil.SegmentEntry
+	TotalDurationMS        int64
+	TotalBytes             int64
+	Width                  int
+	Height                 int
+	FPS                    float64
+	AuthoritativeStartedAt time.Time
 }
 
 // ingestSingleFileToMinIO downloads a monolithic HTTP video file into QuotaGuard-protected
@@ -98,6 +99,40 @@ func (m *Manager) ingestSingleFileToMinIO(
 	}
 	if err := validateArchivalResolution(archiveID.String(), info.Width, info.Height, m.cfg.TwitchMinSourceHeight); err != nil {
 		return nil, err
+	}
+
+	// Extract authoritative Twitch in-band ID3v2.4 TDEN timestamps BEFORE FFmpeg -dn strips timed_id3.
+	var (
+		id3TL       *mediautil.MPEGTSID3Timeline
+		authStart   time.Time
+		preRollMS   int64
+		hasAuthTime bool
+	)
+	if ext == ".ts" {
+		if scanned, scanErr := mediautil.ScanFileTwitchID3Timeline(srcPath); scanErr != nil {
+			m.logger.Warn("ingest: scan single-file MPEG-TS ID3 timeline failed; falling back to metadata start time",
+				"archive_id", archiveID,
+				"err", scanErr,
+			)
+		} else if scanned != nil {
+			id3TL = scanned
+			if sUTC, prMS, ok := scanned.AuthoritativeStartTime(); ok {
+				authStart = sUTC
+				preRollMS = prMS
+				hasAuthTime = true
+				m.logger.Info("ingest: extracted authoritative in-band ID3 start time from monolithic .ts",
+					"archive_id", archiveID,
+					"hint_started_at", startedAt.UTC().Format(time.RFC3339),
+					"id3_started_at", authStart.Format(time.RFC3339Nano),
+					"preroll_ad_ms", preRollMS,
+					"id3_tags", len(scanned.Tags),
+				)
+			}
+		}
+	}
+	effectiveStart := startedAt.UTC()
+	if hasAuthTime {
+		effectiveStart = authStart
 	}
 
 	// Ensure tmpfs has enough room for the segmented copy alongside source before running FFmpeg.
@@ -174,8 +209,14 @@ func (m *Manager) ingestSingleFileToMinIO(
 	for i, seg := range parsed.Segments {
 		durMS := max(int64(0), seg.DurationMS)
 		pdtStr := ""
-		if !startedAt.IsZero() {
-			pdtStr = startedAt.UTC().Add(time.Duration(cursorMS) * time.Millisecond).Format(time.RFC3339Nano)
+		if id3TL != nil {
+			if cursorMS >= preRollMS {
+				if wt, ok := id3TL.WallTimeAtMediaOffsetMS(cursorMS); ok {
+					pdtStr = wt.Format(time.RFC3339Nano)
+				}
+			}
+		} else if !effectiveStart.IsZero() {
+			pdtStr = effectiveStart.Add(time.Duration(cursorMS) * time.Millisecond).Format(time.RFC3339Nano)
 		}
 		muted := overlapsMutedRange(cursorMS, cursorMS+durMS, resolved.MutedSegments)
 		entries[i] = mediautil.SegmentEntry{
@@ -192,13 +233,28 @@ func (m *Manager) ingestSingleFileToMinIO(
 		totalBytes += segBytes[i]
 	}
 
+	// If the leading bytes were a 30fps pre-roll Twitch ad slate, re-probe segment past preRollMS
+	// so the archive records the real 60fps stream framerate.
+	fps := sanitizeFPS(info.FPS)
+	if preRollMS > 0 && fps < 50 && len(localPaths) > 1 {
+		for i, e := range entries {
+			if e.StartMS >= preRollMS && i < len(localPaths) {
+				if postInfo, pErr := mediautil.ProbeVideoStream(ctx, ffprobeBin, localPaths[i]); pErr == nil && postInfo.FPS > fps {
+					fps = sanitizeFPS(postInfo.FPS)
+				}
+				break
+			}
+		}
+	}
+
 	return &singleFileIngestResult{
-		Entries:         entries,
-		TotalDurationMS: cursorMS,
-		TotalBytes:      totalBytes,
-		Width:           info.Width,
-		Height:          info.Height,
-		FPS:             sanitizeFPS(info.FPS),
+		Entries:                entries,
+		TotalDurationMS:        cursorMS,
+		TotalBytes:             totalBytes,
+		Width:                  info.Width,
+		Height:                 info.Height,
+		FPS:                    fps,
+		AuthoritativeStartedAt: authStart,
 	}, nil
 }
 

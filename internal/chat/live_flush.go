@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
@@ -409,6 +410,26 @@ func (r *LiveRecorder) sealFinal(ctx context.Context) error {
 func (r *LiveRecorder) uploadChunk(ctx context.Context, c Chunk) error {
 	if r.store == nil {
 		return nil
+	}
+	// Guarantee ascending OffsetMS order before encoding (a live daemon restart can briefly
+	// append post-restart messages earlier than pre-restart +6s-interpolated tail messages,
+	// which would otherwise break chat_core.js binary search).
+	if len(c.Messages) > 1 {
+		sorted := true
+		for i := 1; i < len(c.Messages); i++ {
+			if c.Messages[i].OffsetMS < c.Messages[i-1].OffsetMS {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			cp := make([]Message, len(c.Messages))
+			copy(cp, c.Messages)
+			sort.SliceStable(cp, func(i, j int) bool {
+				return cp[i].OffsetMS < cp[j].OffsetMS
+			})
+			c.Messages = cp
+		}
 	}
 	gzBytes, err := EncodeChunkGzip(c)
 	if err != nil {

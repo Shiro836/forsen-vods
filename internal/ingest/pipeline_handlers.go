@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/storage"
@@ -343,11 +344,24 @@ func (m *Manager) handleImportChatJob(ctx context.Context, job *jobs.Job) error 
 	}
 
 	endedAt := archive.StartedAt.Add(time.Duration(archive.DurationMS) * time.Millisecond)
-	if archive.EndedAt != nil && archive.EndedAt.After(archive.StartedAt) {
+	if archive.DurationMS <= 0 && archive.EndedAt != nil && archive.EndedAt.After(archive.StartedAt) {
 		endedAt = *archive.EndedAt
 	}
 	if archive.StartedAt.IsZero() || !endedAt.After(archive.StartedAt) {
 		return jobs.NewPermanentError(fmt.Errorf("ingest: import_chat archive %s has invalid time window", payload.ArchiveID))
+	}
+
+	// Prefer piecewise segment PDT timeline (populated from authoritative in-band Twitch ID3v2.4 TDEN)
+	// so mid-stream disconnect gaps and pre-roll ad slates remain exact.
+	var timeline *chat.Timeline
+	if m.store != nil {
+		segIdxKey := h264SegmentIndexKey(archive.ID)
+		if segIdx, sErr := m.store.GetSegmentIndex(ctx, segIdxKey); sErr == nil && segIdx != nil {
+			timeline = chat.BuildTimelineFromSegments(segIdx.Segments)
+		}
+	}
+	if !timeline.Valid() {
+		timeline = chat.NewLinearTimeline(archive.StartedAt, endedAt)
 	}
 
 	broadcasterID := strings.TrimSpace(m.cfg.TwitchBroadcasterID)
@@ -366,13 +380,12 @@ func (m *Manager) handleImportChatJob(ctx context.Context, job *jobs.Job) error 
 		})
 	}
 
-	manifestKey, chunks, err := m.chatImporter.ImportFromJustLog(
+	manifestKey, chunks, err := m.chatImporter.ImportFromJustLogTimeline(
 		ctx,
 		archive.ID,
 		m.cfg.TwitchChannelLogin,
 		broadcasterID,
-		archive.StartedAt,
-		endedAt,
+		timeline,
 		m.cfg.JustLogBaseURL,
 	)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 
 type FinalizeRecordingParams struct {
 	ArchiveID       uuid.UUID
+	StartedAt       time.Time
 	EndedAt         time.Time
 	DurationMS      int64
 	SourceSizeBytes int64
@@ -106,6 +107,9 @@ func (s *Store) FinalizeRecording(ctx context.Context, p FinalizeRecordingParams
 		Set("segment_index_key", p.SegmentIndexKey).
 		Set("chat_chunk_count", sq.Expr("GREATEST(chat_chunk_count, ?)", p.ChatChunkCount)).
 		Set("error_message", "")
+	if !p.StartedAt.IsZero() {
+		q = q.Set("started_at", p.StartedAt.UTC())
+	}
 	return s.execArchiveUpdate(ctx, p.ArchiveID, "finalize archive", q)
 }
 

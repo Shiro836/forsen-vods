@@ -43,6 +43,13 @@ type ChatImporter interface {
 		startedAt, endedAt time.Time,
 		baseURL string,
 	) (manifestKey string, chunkCount int, err error)
+	ImportFromJustLogTimeline(
+		ctx context.Context,
+		archiveID uuid.UUID,
+		channel, broadcasterID string,
+		timeline *chat.Timeline,
+		baseURL string,
+	) (manifestKey string, chunkCount int, err error)
 }
 
 var _ ChatImporter = (*chat.VODImporter)(nil)

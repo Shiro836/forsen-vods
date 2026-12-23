@@ -370,8 +370,8 @@ func TestVerifyAV1Output(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects excessive duration drift and respects 0.5% tolerance on long VODs", func(t *testing.T) {
-		// Short clip: 60s expected -> tolerance = max(2000ms, 300ms) = 2000ms.
+	t.Run("rejects excessive duration drift and respects 0.1% tolerance on long VODs", func(t *testing.T) {
+		// Short clip: 60s expected -> tolerance = max(2000ms, 60ms) = 2000ms.
 		// 55s actual -> diff 5000ms > 2000ms -> reject.
 		shortFail := makeFakeFFprobe(`{
 			"streams": [
@@ -384,12 +384,12 @@ func TestVerifyAV1Output(t *testing.T) {
 			t.Fatal("expected 5s duration mismatch on 60s clip to be rejected")
 		}
 
-		// Long 6h VOD: 21,600,000ms -> 0.5% = 108,000ms. 30s drift is within 0.5%.
-		if err := ValidateDurationParity(21_630_000, 21_600_000); err != nil {
-			t.Errorf("expected 30s drift on 6h VOD to be within 0.5%% tolerance: %v", err)
+		// Long 6h VOD: 21,600,000ms -> 0.1% = 21,600ms. 10s drift passes, 45s concat drift is rejected.
+		if err := ValidateDurationParity(21_610_000, 21_600_000); err != nil {
+			t.Errorf("expected 10s drift on 6h VOD to be within 0.1%% tolerance: %v", err)
 		}
-		if err := ValidateDurationParity(21_800_000, 21_600_000); err == nil {
-			t.Errorf("expected 200s drift on 6h VOD to exceed 0.5%% tolerance")
+		if err := ValidateDurationParity(21_645_000, 21_600_000); err == nil {
+			t.Errorf("expected 45s drift on 6h VOD to exceed 0.1%% tolerance")
 		}
 	})
 }
