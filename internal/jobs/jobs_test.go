@@ -545,6 +545,31 @@ func (m *memRepo) RetryScheduled(_ context.Context, id uuid.UUID, workerID strin
 	return nil
 }
 
+func (m *memRepo) Defer(_ context.Context, id uuid.UUID, workerID string, attempts int, scheduledAt time.Time, progress *JobProgress) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok || !m.holdsLeaseLocked(j, workerID, attempts) {
+		return ErrLeaseLost
+	}
+	j.Status = StatusPending
+	j.WorkerID = nil
+	j.ClaimedAt = nil
+	j.LeaseExpiresAt = nil
+	j.Error = nil
+	j.ErrorClass = nil
+	if j.Attempts > 0 {
+		j.Attempts--
+	}
+	if progress != nil {
+		cp := *progress
+		j.Progress = &cp
+	}
+	j.ScheduledAt = scheduledAt
+	j.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
 func (m *memRepo) RetryJob(_ context.Context, id uuid.UUID) (*Job, []*Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1759,5 +1784,123 @@ func TestResetOrphanedJobsWorkerPrefixAndBatchDedupAndCancelBatchErr(t *testing.
 	repo.cancelBatchErr = errors.New("db connection dropped")
 	if _, err := svc.CancelBatch(ctx, uuid.New()); err == nil {
 		t.Fatal("CancelBatch must return repository error instead of swallowing it")
+	}
+}
+
+func TestPoolDeferParksJobAndFreesWorkerForOtherJobs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	repo := newMemRepo()
+	pool := NewPool(repo, nil, nil, PoolConfig{
+		PollInterval: 30 * time.Millisecond,
+		ReapInterval: time.Hour,
+		WorkerPrefix: "test",
+	})
+	pool.AddLane("vod_download", 1, TypeDownloadVOD)
+
+	// High-priority job parks once, freeing the single worker to run the lower-priority job immediately.
+	highJob, err := repo.CreateJob(ctx, &CreateJobParams{
+		JobType:    TypeDownloadVOD,
+		Label:      "high-ts",
+		Payload:    map[string]string{"name": "high"},
+		Priority:   10,
+		MaxRetries: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("create highJob: %v", err)
+	}
+	lowJob, err := repo.CreateJob(ctx, &CreateJobParams{
+		JobType:    TypeDownloadVOD,
+		Label:      "low-hls",
+		Payload:    map[string]string{"name": "low"},
+		Priority:   0,
+		MaxRetries: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("create lowJob: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		order          []string
+		highDeferred   bool
+		lowDoneCh      = make(chan struct{})
+		highDoneCh     = make(chan struct{})
+	)
+	pool.Handle(TypeDownloadVOD, func(_ context.Context, j *Job) error {
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = j.DecodePayload(&p)
+		mu.Lock()
+		if p.Name == "high" && !highDeferred {
+			highDeferred = true
+			order = append(order, "high-defer")
+			mu.Unlock()
+			return NewDeferError(80*time.Millisecond, "Waiting for single-file scratch slot")
+		}
+		order = append(order, p.Name+"-ok")
+		mu.Unlock()
+		if p.Name == "low" {
+			close(lowDoneCh)
+		} else if p.Name == "high" {
+			close(highDoneCh)
+		}
+		return nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-lowDoneCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for lower-priority job to run while high-priority job was parked")
+	}
+
+	// Verify parked high-priority job preserved attempt budget and progress message with nil error.
+	parked, err := repo.GetJob(ctx, highJob.ID)
+	if err != nil {
+		t.Fatalf("GetJob(highJob): %v", err)
+	}
+	if parked.Status == StatusPending {
+		if parked.Attempts != 0 {
+			t.Errorf("parked job burned attempt: got %d, want 0", parked.Attempts)
+		}
+		if parked.Error != nil || parked.ErrorClass != nil {
+			t.Errorf("parked job should have nil error/error_class, got err=%v class=%v", parked.Error, parked.ErrorClass)
+		}
+		if parked.Progress == nil || parked.Progress.Message != "Waiting for single-file scratch slot" {
+			t.Errorf("parked job progress = %+v, want waiting message", parked.Progress)
+		}
+	}
+
+	select {
+	case <-highDoneCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for parked high-priority job to resume and complete")
+	}
+
+	cancel()
+	<-done
+
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if len(gotOrder) != 3 || gotOrder[0] != "high-defer" || gotOrder[1] != "low-ok" || gotOrder[2] != "high-ok" {
+		t.Fatalf("unexpected execution order: %v, want [high-defer low-ok high-ok]", gotOrder)
+	}
+
+	finalHigh, _ := repo.GetJob(ctx, highJob.ID)
+	finalLow, _ := repo.GetJob(ctx, lowJob.ID)
+	if finalHigh.Status != StatusCompleted || finalHigh.Attempts != 1 {
+		t.Fatalf("finalHigh = (%s, attempts=%d), want (completed, 1)", finalHigh.Status, finalHigh.Attempts)
+	}
+	if finalLow.Status != StatusCompleted || finalLow.Attempts != 1 {
+		t.Fatalf("finalLow = (%s, attempts=%d), want (completed, 1)", finalLow.Status, finalLow.Attempts)
 	}
 }

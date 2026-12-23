@@ -104,6 +104,38 @@ func (e *PermanentError) Unwrap() error {
 	return e.Err
 }
 
+// DeferError parks a running job back to pending without burning a retry attempt or
+// recording an error, rescheduling it after Delay so the worker immediately frees up
+// to claim other eligible jobs (e.g. when a scratch or H.264 slot is occupied).
+type DeferError struct {
+	Delay  time.Duration
+	Reason string
+}
+
+func (e *DeferError) Error() string {
+	if e == nil || e.Reason == "" {
+		return "deferred"
+	}
+	return e.Reason
+}
+
+// NewDeferError constructs a DeferError that parks the job for delay with an optional progress reason.
+func NewDeferError(delay time.Duration, reason string) error {
+	if delay <= 0 {
+		delay = 5 * time.Second
+	}
+	return &DeferError{Delay: delay, Reason: reason}
+}
+
+// AsDefer extracts a *DeferError from err if present.
+func AsDefer(err error) (*DeferError, bool) {
+	var de *DeferError
+	if errors.As(err, &de) && de != nil {
+		return de, true
+	}
+	return nil, false
+}
+
 // NewTransientError marks err as retryable. Returns nil when err is nil.
 func NewTransientError(err error) error {
 	if err == nil {

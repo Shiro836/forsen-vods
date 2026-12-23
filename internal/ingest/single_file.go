@@ -59,33 +59,6 @@ func (m *Manager) ingestSingleFileToMinIO(
 		}
 	}
 
-	// Gate monolithic single-file downloads/segmentation to 1 at a time so tmpfs (30-63 GiB peak
-	// for source.ts + segmented copy) never overflows while HLS vod_download jobs run in parallel.
-	if m.singleFileSem != nil {
-		acquired := false
-		for !acquired {
-			select {
-			case m.singleFileSem <- struct{}{}:
-				acquired = true
-			default:
-				report(0, 100, "Waiting for single-file scratch slot")
-				timer := time.NewTimer(singleFileSlotWaitInterval)
-				select {
-				case m.singleFileSem <- struct{}{}:
-					timer.Stop()
-					acquired = true
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
-				case <-timer.C:
-				}
-			}
-		}
-		defer func() {
-			<-m.singleFileSem
-		}()
-	}
-
 	workDir, err := m.ensureIngestScratchDir(archiveID)
 	if err != nil {
 		return nil, err

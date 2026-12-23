@@ -350,6 +350,25 @@ func (r *mockJobRepo) RetryScheduled(_ context.Context, id uuid.UUID, _ string, 
 	return nil
 }
 
+func (r *mockJobRepo) Defer(_ context.Context, id uuid.UUID, _ string, _ int, scheduledAt time.Time, progress *jobs.JobProgress) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if j, ok := r.jobs[id]; ok {
+		j.Status = jobs.StatusPending
+		j.ScheduledAt = scheduledAt
+		j.Error = nil
+		j.ErrorClass = nil
+		if j.Attempts > 0 {
+			j.Attempts--
+		}
+		if progress != nil {
+			cp := *progress
+			j.Progress = &cp
+		}
+	}
+	return nil
+}
+
 func (r *mockJobRepo) RetryJob(_ context.Context, _ uuid.UUID) (*jobs.Job, []*jobs.Job, error) {
 	return nil, nil, jobs.ErrNotFound
 }

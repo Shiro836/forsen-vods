@@ -180,6 +180,34 @@ func NewManager(deps ManagerDeps) *Manager {
 	return m
 }
 
+// isSingleFileSlotBusy reports whether a monolithic single-file download/segmentation is
+// currently occupying the single-file tmpfs scratch slot.
+func (m *Manager) isSingleFileSlotBusy() bool {
+	if m == nil || m.singleFileSem == nil {
+		return false
+	}
+	return len(m.singleFileSem) >= cap(m.singleFileSem)
+}
+
+// tryAcquireSingleFileSlot attempts to claim the 1-at-a-time single-file tmpfs scratch slot
+// without blocking. Returns (releaseFn, true) on success or (nil, false) when occupied.
+func (m *Manager) tryAcquireSingleFileSlot() (func(), bool) {
+	if m == nil || m.singleFileSem == nil {
+		return func() {}, true
+	}
+	select {
+	case m.singleFileSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-m.singleFileSem
+			})
+		}, true
+	default:
+		return nil, false
+	}
+}
+
 func (m *Manager) defaultSourceRegistry() *SourceRegistry {
 	reg := NewSourceRegistry()
 	if m.helix != nil && m.gql != nil {

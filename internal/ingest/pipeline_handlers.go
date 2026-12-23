@@ -177,11 +177,21 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 		return jobs.NewPermanentError(fmt.Errorf("%w: %q", ErrUnknownSource, sourceName))
 	}
 
-	// Enforce H.264 pending cap cleanly without silently dropping remaining batch VODs.
+	// Enforce H.264 pending cap cleanly by parking the job so this worker can run other eligible downloads.
 	if payload.MaxPendingH264 > 0 {
-		if err := m.waitForPendingH264Slot(ctx, payload.MaxPendingH264); err != nil {
-			return err
+		pending, err := m.db.CountPendingH264Archives(ctx)
+		if err != nil {
+			return fmt.Errorf("ingest: check pending h264 cap: %w", err)
 		}
+		if pending >= payload.MaxPendingH264 {
+			return jobs.NewDeferError(h264CapWaitInterval, fmt.Sprintf("Waiting for H.264 slot (%d/%d pending)", pending, payload.MaxPendingH264))
+		}
+	}
+
+	// Fast-path park for monolithic archive_org_ts downloads when the single-file tmpfs scratch
+	// slot is already held so this vod_download worker immediately picks up HLS downloads.
+	if sourceName == ArchiveOrgTSSourceName && m.isSingleFileSlotBusy() {
+		return jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
 	}
 
 	archiveSource := db.SourceExternalImport
@@ -257,33 +267,6 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 		})
 	}
 	return nil
-}
-
-func (m *Manager) waitForPendingH264Slot(ctx context.Context, cap int) error {
-	for {
-		pending, err := m.db.CountPendingH264Archives(ctx)
-		if err != nil {
-			return fmt.Errorf("ingest: check pending h264 cap: %w", err)
-		}
-		if pending < cap {
-			return nil
-		}
-		if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
-			_ = hb(&jobs.JobProgress{
-				Current: 0,
-				Total:   1,
-				Pct:     0,
-				Message: fmt.Sprintf("Waiting for H.264 slot (%d/%d pending)", pending, cap),
-			})
-		}
-		timer := time.NewTimer(h264CapWaitInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
 }
 
 func (m *Manager) handleSyncVODCatalogJob(ctx context.Context, job *jobs.Job) error {

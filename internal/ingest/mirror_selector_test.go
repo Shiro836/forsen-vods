@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
 func TestParseRetryAfter(t *testing.T) {
@@ -289,5 +294,47 @@ func TestArchiveOrgDirectFileURLsIncludesWorkableServers(t *testing.T) {
 	}
 	if urls[2] != "https://ia902300.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
 		t.Errorf("unexpected 3rd workable_server URL: %s", urls[2])
+	}
+}
+
+func TestHandleDownloadVODJobParksWhenSingleFileSlotBusy(t *testing.T) {
+	reg := NewSourceRegistry()
+	reg.Register(&fakeVODSource{name: ArchiveOrgTSSourceName})
+
+	mgr := NewManager(ManagerDeps{
+		DB:      &db.Store{},
+		Store:   &storage.Client{},
+		Sources: reg,
+	})
+
+	release, ok := mgr.tryAcquireSingleFileSlot()
+	if !ok {
+		t.Fatal("first tryAcquireSingleFileSlot should succeed")
+	}
+	defer release()
+
+	if !mgr.isSingleFileSlotBusy() {
+		t.Fatal("isSingleFileSlotBusy should be true while slot is held")
+	}
+
+	payload, _ := json.Marshal(DownloadVODPayload{
+		Source:     ArchiveOrgTSSourceName,
+		ExternalID: "Apr10_2026_14_12_30",
+	})
+	err := mgr.handleDownloadVODJob(context.Background(), &jobs.Job{
+		JobType: jobs.TypeDownloadVOD,
+		Payload: payload,
+	})
+	de, isDefer := jobs.AsDefer(err)
+	if !isDefer {
+		t.Fatalf("expected jobs.DeferError when single-file scratch slot is occupied, got %v", err)
+	}
+	if de.Delay <= 0 || de.Reason == "" {
+		t.Fatalf("unexpected DeferError fields: %+v", de)
+	}
+
+	release()
+	if mgr.isSingleFileSlotBusy() {
+		t.Fatal("isSingleFileSlotBusy should be false after release")
 	}
 }

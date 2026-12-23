@@ -228,6 +228,29 @@ func (r *PGRepo) RetryScheduled(ctx context.Context, id uuid.UUID, workerID stri
 	return nil
 }
 
+func (r *PGRepo) Defer(ctx context.Context, id uuid.UUID, workerID string, attempts int, scheduledAt time.Time, progress *JobProgress) error {
+	q := buildUnclaimJobsUpdate().
+		Set("scheduled_at", scheduledAt).
+		Set("error", nil).
+		Set("error_class", nil).
+		Where(fencedRunningJobFilter(id, workerID, attempts))
+	if progress != nil {
+		b, err := json.Marshal(progress)
+		if err != nil {
+			return fmt.Errorf("jobs: marshal defer progress %s: %w", id, err)
+		}
+		q = q.Set("progress", sq.Expr("?::jsonb", b))
+	}
+	affected, err := r.store.Exec(ctx, q)
+	if err != nil {
+		return fmt.Errorf("jobs: defer %s: %w", id, err)
+	}
+	if affected == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
 const cascadedFailureErrorMsg = "upstream job failed"
 
 func (r *PGRepo) RetryJob(ctx context.Context, id uuid.UUID) (*Job, []*Job, error) {

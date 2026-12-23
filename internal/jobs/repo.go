@@ -48,6 +48,10 @@ type Repository interface {
 	// (fenced on workerID & attempts).
 	RetryScheduled(ctx context.Context, id uuid.UUID, workerID string, attempts int, errMsg string, scheduledAt time.Time) error
 
+	// Defer parks a running job back to pending at scheduledAt without consuming a retry
+	// attempt or recording an error (fenced on workerID & attempts).
+	Defer(ctx context.Context, id uuid.UUID, workerID string, attempts int, scheduledAt time.Time, progress *JobProgress) error
+
 	RetryJob(ctx context.Context, id uuid.UUID) (retried *Job, revived []*Job, err error)
 	RetryBatch(ctx context.Context, batchID uuid.UUID) ([]*Job, error)
 

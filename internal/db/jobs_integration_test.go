@@ -121,10 +121,31 @@ func TestPostgres_JobsPGRepoDAGLifecycleAndWakeup(t *testing.T) {
 		t.Fatalf("Complete C promoted = (%+v, %v), want [D]", promC, err)
 	}
 
-	// Claim D, RetryScheduled -> pending, then re-claim and Fail.
+	// Claim D, Defer -> pending with attempts=0 & nil error & future scheduled_at, then RetryScheduled -> Fail.
 	jobD, err := repo.Claim(ctx, "host1:gpu:1", []string{jobs.TypeTranscodeAV1})
 	if err != nil || jobD == nil || jobD.ID != created[3].ID {
 		t.Fatalf("Claim D = (%v, %v)", jobD, err)
+	}
+	if err := repo.Defer(ctx, jobD.ID, "host1:gpu:1", jobD.Attempts, time.Now().UTC().Add(-time.Second), &jobs.JobProgress{
+		Total:   100,
+		Message: "Waiting for single-file scratch slot",
+	}); err != nil {
+		t.Fatalf("Defer: %v", err)
+	}
+	deferredD, err := repo.GetJob(ctx, jobD.ID)
+	if err != nil {
+		t.Fatalf("GetJob deferred D: %v", err)
+	}
+	if deferredD.Status != jobs.StatusPending || deferredD.Attempts != 0 || deferredD.Error != nil || deferredD.ErrorClass != nil {
+		t.Fatalf("deferred D = (%s, attempts=%d, err=%v, class=%v), want (pending, 0, nil, nil)",
+			deferredD.Status, deferredD.Attempts, deferredD.Error, deferredD.ErrorClass)
+	}
+	if deferredD.Progress == nil || deferredD.Progress.Message != "Waiting for single-file scratch slot" {
+		t.Fatalf("deferred D progress = %+v, want waiting message", deferredD.Progress)
+	}
+	jobD, err = repo.Claim(ctx, "host1:gpu:1", []string{jobs.TypeTranscodeAV1})
+	if err != nil || jobD == nil || jobD.Attempts != 1 {
+		t.Fatalf("Re-Claim after Defer D = (%+v, %v), want attempts=1", jobD, err)
 	}
 	if err := repo.RetryScheduled(ctx, jobD.ID, "host1:gpu:1", jobD.Attempts, "temp gpu busy", time.Now().UTC().Add(-time.Second)); err != nil {
 		t.Fatalf("RetryScheduled: %v", err)

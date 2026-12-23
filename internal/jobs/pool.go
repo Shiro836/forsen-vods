@@ -459,6 +459,10 @@ func (p *Pool) executeJob(poolCtx context.Context, workerID string, job *Job) {
 		p.handleJobSuccess(cleanupCtx, workerID, job, recordFinished)
 		return
 	}
+	if de, ok := AsDefer(runErr); ok {
+		p.handleJobDefer(cleanupCtx, workerID, job, de)
+		return
+	}
 	p.handleJobFailure(cleanupCtx, workerID, job, runErr, recordFinished)
 }
 
@@ -556,6 +560,49 @@ func (p *Pool) handleJobSuccess(ctx context.Context, workerID string, job *Job, 
 	}
 	if job.BatchID != nil {
 		publishBatchUpdated(p.bus, *job.BatchID, job.ArchiveID, "job_completed")
+	}
+}
+
+func (p *Pool) handleJobDefer(ctx context.Context, workerID string, job *Job, de *DeferError) {
+	if status, err := p.repo.GetJobStatus(ctx, job.ID); err == nil && status == StatusCancelled {
+		return
+	}
+	delay := de.Delay
+	if delay <= 0 {
+		delay = 5 * time.Second
+	}
+	deferUntil := time.Now().UTC().Add(delay)
+	var progress *JobProgress
+	if de.Reason != "" {
+		progress = &JobProgress{
+			Current: 0,
+			Total:   100,
+			Pct:     0,
+			Message: de.Reason,
+		}
+	}
+	if err := p.repo.Defer(ctx, job.ID, workerID, job.Attempts, deferUntil, progress); err != nil {
+		if !errors.Is(err, ErrLeaseLost) {
+			p.logger.Error("jobs: defer job failed", "job_id", job.ID, "err", err)
+		}
+		return
+	}
+	job.Status = StatusPending
+	job.ScheduledAt = deferUntil
+	job.Error = nil
+	job.ErrorClass = nil
+	if progress != nil {
+		job.Progress = progress
+	}
+	if job.Attempts > 0 {
+		job.Attempts--
+	}
+	publishJobStatus(p.bus, job)
+	// Immediately wake the lane so this worker claims any other claimable job right away.
+	p.NotifyJobType(job.JobType)
+	if delay <= p.cfg.PollInterval {
+		jobType := job.JobType
+		time.AfterFunc(delay, func() { p.NotifyJobType(jobType) })
 	}
 }
 

@@ -15,8 +15,9 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/chat"
 	"github.com/Shiro836/forsen-vods/internal/db"
-	"github.com/Shiro836/forsen-vods/internal/metrics"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
 )
 
@@ -505,6 +506,17 @@ func (m *Manager) importCandidate(
 	cand, resolved = m.maybeUpgradeTruncatedArchiveOrgHLS(ctx, cand, enriched, resolved)
 	if len(resolved.MutedSegments) > 0 {
 		cand, resolved = m.maybeUpgradeMutedCandidate(ctx, cand, resolved)
+	}
+
+	// Acquire the 1-at-a-time monolithic scratch slot BEFORE touching Postgres archives so
+	// concurrent single-file jobs park immediately without holding a vod_download worker or
+	// leaving empty 'importing' rows behind.
+	if resolved.Kind == MediaKindSingleFile {
+		releaseScratch, ok := m.tryAcquireSingleFileSlot()
+		if !ok {
+			return uuid.Nil, jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
+		}
+		defer releaseScratch()
 	}
 
 	// Merge canonical metadata across candidate, resolved payload, and enricher.
