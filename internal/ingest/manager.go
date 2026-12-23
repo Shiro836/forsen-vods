@@ -118,6 +118,7 @@ type Manager struct {
 	sessionWG       sync.WaitGroup
 
 	backfillRunning atomic.Bool
+	singleFileSem   chan struct{} // Limits concurrent monolithic single-file .ts scratch usage to 1 to protect tmpfs
 }
 
 // NewManager constructs an ingest Manager with explicit constructor-injected dependencies.
@@ -160,6 +161,7 @@ func NewManager(deps ManagerDeps) *Manager {
 		snap: LiveSnapshot{
 			State: StateOffline,
 		},
+		singleFileSem: make(chan struct{}, 1),
 	}
 	if deps.DB != nil {
 		m.archiveReader = deps.DB

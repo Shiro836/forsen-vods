@@ -855,14 +855,14 @@ func (m *Manager) downloadSegmentsToMinIO(
 	}
 
 	type segJob struct {
-		index       int
-		url         string
-		fallbackURL string
+		index int
+		urls  []string
 	}
 
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	selector := newMirrorSelector()
 	jobsCh := make(chan segJob, concurrency*2)
 	segBytes := make([]int64, len(segments))
 	segID3 := make([]mediautil.TwitchID3Tag, len(segments))
@@ -905,15 +905,11 @@ func (m *Manager) downloadSegmentsToMinIO(
 				}
 
 				dlStart := time.Now()
-				urls := []string{job.url}
-				if job.fallbackURL != "" {
-					urls = append(urls, job.fallbackURL)
-				}
-				data, err := downloadSegmentFromMirrors(workCtx, client, urls, maxSegmentBytes, maxAttempts, attemptTimeout)
+				data, err := downloadSegmentFromMirrorsAdaptive(workCtx, client, selector, job.urls, maxSegmentBytes, maxAttempts, attemptTimeout)
 				metrics.IngestSegmentFetchDurationSeconds.WithLabelValues("backfill").Observe(time.Since(dlStart).Seconds())
 				if err != nil {
 					metrics.IngestSegmentsTotal.WithLabelValues("backfill", "download_error").Inc()
-					recordErr(fmt.Errorf("segment %d (%s): %w", job.index, job.url, err))
+					recordErr(fmt.Errorf("segment %d (%s): %w", job.index, job.urls[0], err))
 					return
 				}
 				if tag, ok := mediautil.ExtractFirstTwitchID3(data); ok {
@@ -945,7 +941,7 @@ enqueueLoop:
 		select {
 		case <-workCtx.Done():
 			break enqueueLoop
-		case jobsCh <- segJob{index: i, url: seg.URL, fallbackURL: seg.FallbackURL}:
+		case jobsCh <- segJob{index: i, urls: seg.allURLs()}:
 		}
 	}
 	close(jobsCh)

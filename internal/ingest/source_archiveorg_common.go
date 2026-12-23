@@ -15,15 +15,17 @@ import (
 )
 
 const (
-	defaultArchiveOrgBaseURL = "https://archive.org"
-	archiveOrgUserAgent      = "forsen-vods/1.0 (+https://vods.forsen.fun)"
-	archiveOrgMinVideoBytes  = 100 * 1024 * 1024 // Skip 0-byte failed captures & non-VOD text items
+	defaultArchiveOrgBaseURL      = "https://archive.org"
+	archiveOrgUserAgent           = "forsen-vods/1.0 (+https://vods.forsen.fun)"
+	archiveOrgMinVideoBytes       = 100 * 1024 * 1024 // Skip 0-byte failed captures & non-VOD text items
+	archiveOrgDownloadConcurrency = 8                 // Per-VOD concurrency (3 parallel download_vod lanes x 8 <= 24 total sockets)
 )
 
 type archiveOrgMetadata struct {
-	D1       string `json:"d1"`
-	D2       string `json:"d2"`
-	Dir      string `json:"dir"`
+	D1              string   `json:"d1"`
+	D2              string   `json:"d2"`
+	WorkableServers []string `json:"workable_servers"`
+	Dir             string   `json:"dir"`
 	Metadata struct {
 		Identifier  string `json:"identifier"`
 		Title       string `json:"title"`
@@ -101,8 +103,12 @@ func archiveOrgDirectFileURLs(baseURL string, meta *archiveOrgMetadata, identifi
 			}
 			escapedPath := strings.Join(parts, "/")
 			var urls []string
-			seen := make(map[string]struct{}, 2)
-			for _, host := range []string{strings.TrimSpace(meta.D1), strings.TrimSpace(meta.D2)} {
+			seen := make(map[string]struct{}, 2+len(meta.WorkableServers))
+			hosts := make([]string, 0, 2+len(meta.WorkableServers))
+			hosts = append(hosts, meta.D1, meta.D2)
+			hosts = append(hosts, meta.WorkableServers...)
+			for _, rawHost := range hosts {
+				host := strings.TrimSpace(rawHost)
 				if host == "" {
 					continue
 				}
@@ -156,6 +162,7 @@ func fetchArchiveOrgJSON(ctx context.Context, client *http.Client, targetURL str
 			URL:        targetURL,
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 	}
 	if err := json.Unmarshal(body, dst); err != nil {

@@ -197,10 +197,7 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 	}
 
 	fileURLs := archiveOrgDirectFileURLs(s.baseURL, meta, id, file.Name)
-	concurrency := 6 * len(fileURLs)
-	if concurrency < 6 {
-		concurrency = 6
-	}
+	concurrency := archiveOrgDownloadConcurrency
 
 	// Probe leading .ts bytes for Twitch's authoritative in-band ID3v2.4 TDEN timestamp so
 	// uploader clock skew (e.g. @forsenarchive filename 10-24m fast) is corrected upfront.

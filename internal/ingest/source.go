@@ -83,11 +83,22 @@ func (c VODCandidate) CanonicalExternalID() string {
 // MediaSegment is a single downloadable MPEG-TS segment in a MediaKindHLS stream.
 type MediaSegment struct {
 	URL           string
-	FallbackURL   string // Optional secondary storage mirror URL used on retry failover
+	FallbackURL   string   // Optional secondary storage mirror URL used on retry failover
+	MirrorURLs    []string // Optional full set of direct storage mirror URLs (d1, d2, workable_servers)
 	DurationMS    int64
 	Discontinuity bool
 	Muted         bool
 	ProgramDate   time.Time
+}
+
+func (s MediaSegment) allURLs() []string {
+	if len(s.MirrorURLs) > 0 {
+		return s.MirrorURLs
+	}
+	if s.FallbackURL != "" {
+		return []string{s.URL, s.FallbackURL}
+	}
+	return []string{s.URL}
 }
 
 // ChapterSpec is a provider-agnostic stream chapter descriptor.

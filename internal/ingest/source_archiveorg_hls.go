@@ -202,6 +202,7 @@ type ArchiveOrgHLSSegment struct {
 	DurationMS    int64
 	URL           string
 	FallbackURL   string
+	MirrorURLs    []string
 	Discontinuity bool
 	RawMuted      bool // true when index.m3u8 referenced a -muted.ts segment
 	Muted         bool // true only when no unmuted .ts sibling exists in Archive.org metadata
@@ -310,19 +311,27 @@ func (s *ArchiveOrgHLSSource) ResolvePlan(ctx context.Context, identifier string
 		}
 		primaryURL := seg.URL
 		fallbackURL := ""
+		var mirrorURLs []string
 		if len(mirrorPlaylists) > 1 {
-			mPrimary := len(segs) % len(mirrorPlaylists)
-			mFallback := (mPrimary + 1) % len(mirrorPlaylists)
-			primaryURL = mirrorPlaylists[mPrimary].Segments[segIdx].URL
-			fallbackURL = mirrorPlaylists[mFallback].Segments[segIdx].URL
+			mirrorURLs = make([]string, 0, len(mirrorPlaylists))
+			for _, mpl := range mirrorPlaylists {
+				mirrorURLs = append(mirrorURLs, mpl.Segments[segIdx].URL)
+			}
+			primaryURL = mirrorURLs[0]
+			fallbackURL = mirrorURLs[1]
+		} else {
+			mirrorURLs = []string{primaryURL}
 		}
 
 		rawMuted := seg.Muted
 		effectiveMuted := seg.Muted
 		if rawMuted {
-			if unmutedPrimary, unmutedFallback, ok := resolveUnmutedSiblingURLs(origFiles, playlistDir, primaryURL, fallbackURL); ok {
-				primaryURL = unmutedPrimary
-				fallbackURL = unmutedFallback
+			if unmutedURLs, ok := resolveUnmutedSiblingURLList(origFiles, playlistDir, mirrorURLs); ok {
+				mirrorURLs = unmutedURLs
+				primaryURL = mirrorURLs[0]
+				if len(mirrorURLs) > 1 {
+					fallbackURL = mirrorURLs[1]
+				}
 				effectiveMuted = false
 			}
 		}
@@ -333,6 +342,7 @@ func (s *ArchiveOrgHLSSource) ResolvePlan(ctx context.Context, identifier string
 			DurationMS:    durMS,
 			URL:           primaryURL,
 			FallbackURL:   fallbackURL,
+			MirrorURLs:    mirrorURLs,
 			Discontinuity: seg.Discontinuity,
 			RawMuted:      rawMuted,
 			Muted:         effectiveMuted,
@@ -366,6 +376,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		segs[i] = MediaSegment{
 			URL:           seg.URL,
 			FallbackURL:   seg.FallbackURL,
+			MirrorURLs:    seg.MirrorURLs,
 			DurationMS:    seg.DurationMS,
 			Discontinuity: seg.Discontinuity,
 			Muted:         seg.Muted,
@@ -383,11 +394,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, err
 	}
 
-	// Stripe 6 workers per Archive.org storage node (12 across d1+d2, 6 on single mirror).
-	concurrency := 6 * plan.MirrorCount
-	if concurrency < 6 {
-		concurrency = 6
-	}
+	concurrency := archiveOrgDownloadConcurrency
 
 	return &ResolvedVOD{
 		Kind:                MediaKindHLS,
@@ -439,6 +446,23 @@ func resolveUnmutedSiblingURLs(origFiles map[string]struct{}, playlistDir, prima
 	}
 
 	return rewrite(primaryURL), rewrite(fallbackURL), true
+}
+
+func resolveUnmutedSiblingURLList(origFiles map[string]struct{}, playlistDir string, urls []string) ([]string, bool) {
+	if len(urls) == 0 {
+		return urls, false
+	}
+	primary, _, ok := resolveUnmutedSiblingURLs(origFiles, playlistDir, urls[0], "")
+	if !ok {
+		return urls, false
+	}
+	out := make([]string, len(urls))
+	out[0] = primary
+	for i := 1; i < len(urls); i++ {
+		rewritten, _, _ := resolveUnmutedSiblingURLs(origFiles, playlistDir, urls[i], "")
+		out[i] = rewritten
+	}
+	return out, true
 }
 
 func collectArchiveOrgMutedRanges(segs []ArchiveOrgHLSSegment, raw bool) []db.MutedSegment {

@@ -24,8 +24,9 @@ const (
 	singleFileSegmentTimeSec      = 10
 	singleFileCopyBufSize         = 256 * 1024
 	singleFileParallelMinBytes    = 32 * 1024 * 1024 // Enable parallel Range chunks for files >= 32 MiB
-	singleFileParallelChunkBytes  = 16 * 1024 * 1024 // 16 MiB Range chunks across mirrors
-	singleFileChunkAttemptTimeout = 180 * time.Second
+	singleFileParallelChunkBytes  = 8 * 1024 * 1024  // 8 MiB Range chunks for finer parallelism & faster straggler recovery
+	singleFileChunkAttemptTimeout = 90 * time.Second
+	singleFileSlotWaitInterval    = 15 * time.Second
 )
 
 type singleFileIngestResult struct {
@@ -56,6 +57,33 @@ func (m *Manager) ingestSingleFileToMinIO(
 		if onProgress != nil {
 			onProgress(cur, total, msg)
 		}
+	}
+
+	// Gate monolithic single-file downloads/segmentation to 1 at a time so tmpfs (30-63 GiB peak
+	// for source.ts + segmented copy) never overflows while HLS vod_download jobs run in parallel.
+	if m.singleFileSem != nil {
+		acquired := false
+		for !acquired {
+			select {
+			case m.singleFileSem <- struct{}{}:
+				acquired = true
+			default:
+				report(0, 100, "Waiting for single-file scratch slot")
+				timer := time.NewTimer(singleFileSlotWaitInterval)
+				select {
+				case m.singleFileSem <- struct{}{}:
+					timer.Stop()
+					acquired = true
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		defer func() {
+			<-m.singleFileSem
+		}()
 	}
 
 	workDir, err := m.ensureIngestScratchDir(archiveID)
@@ -384,9 +412,9 @@ func probeParallelRangeSupport(ctx context.Context, client *http.Client, urls []
 	return 0, false
 }
 
-// downloadFileParallelWithMirrors downloads a file using concurrent HTTP Range chunks striped
-// across mirror URLs when the server supports byte ranges and the file exceeds minParallelBytes;
-// otherwise it falls back cleanly to single-stream downloadFileWithResume.
+// downloadFileParallelWithMirrors downloads a file using concurrent HTTP Range chunks
+// adaptively routed across mirror URLs when the server supports byte ranges and the file
+// exceeds minParallelBytes; otherwise it falls back cleanly to single-stream downloadFileWithResume.
 func downloadFileParallelWithMirrors(
 	ctx context.Context,
 	client *http.Client,
@@ -397,17 +425,41 @@ func downloadFileParallelWithMirrors(
 	chunkBytes int64,
 	onProgress func(got, total int64),
 ) error {
+	return downloadFileParallelWithSelector(ctx, client, newMirrorSelector(), rawURLs, dstPath, concurrency, minParallelBytes, chunkBytes, onProgress)
+}
+
+func downloadFileParallelWithSelector(
+	ctx context.Context,
+	client *http.Client,
+	selector *mirrorSelector,
+	rawURLs []string,
+	dstPath string,
+	concurrency int,
+	minParallelBytes int64,
+	chunkBytes int64,
+	onProgress func(got, total int64),
+) error {
 	var mirrors []string
+	seen := make(map[string]struct{}, len(rawURLs))
 	for _, u := range rawURLs {
-		if trimmed := strings.TrimSpace(u); trimmed != "" {
-			mirrors = append(mirrors, trimmed)
+		trimmed := strings.TrimSpace(u)
+		if trimmed == "" {
+			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		mirrors = append(mirrors, trimmed)
 	}
 	if len(mirrors) == 0 {
 		return fmt.Errorf("ingest: empty download URL list")
 	}
 	if client == nil {
 		client = newDirectExternalHTTPClient()
+	}
+	if selector == nil {
+		selector = newMirrorSelector()
 	}
 	if concurrency <= 1 {
 		return downloadFileWithResume(ctx, client, mirrors[0], dstPath, onProgress)
@@ -464,42 +516,137 @@ func downloadFileParallelWithMirrors(
 		})
 	}
 
+	watchTick := 500 * time.Millisecond
+	if selector.slowAbortMin > 0 && selector.slowAbortMin < 500*time.Millisecond {
+		watchTick = max(25*time.Millisecond, selector.slowAbortMin/3)
+	}
+
 	downloadRangeChunk := func(ch rangeChunk) error {
 		expected := ch.end - ch.start + 1
 		var lastErr error
 		buf := make([]byte, singleFileCopyBufSize)
+		tried := make(map[string]struct{}, len(mirrors))
 		for attempt := 0; attempt < singleFileDownloadMaxAttempts; attempt++ {
 			if workCtx.Err() != nil {
 				return workCtx.Err()
 			}
-			targetURL := mirrors[(ch.index+attempt)%len(mirrors)]
+			targetURL, wait, release := selector.Select(mirrors, tried)
+			if wait > 0 {
+				if !sleepContext(workCtx, wait) {
+					release()
+					return workCtx.Err()
+				}
+			}
+
+			attemptStart := time.Now()
 			reqCtx, cancelReq := context.WithTimeout(workCtx, singleFileChunkAttemptTimeout)
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 			if err != nil {
 				cancelReq()
+				release()
 				return err
 			}
 			req.Header.Set("User-Agent", archiveOrgUserAgent)
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", ch.start, ch.end))
 
+			// Watchdog aborts crawling or header-stalled transfers when a healthy faster mirror exists.
+			var (
+				writtenAtomic   atomic.Int64
+				headersReceived atomic.Bool
+				abortedSlow     atomic.Bool
+				watchDone       = make(chan struct{})
+			)
+			if len(mirrors) > 1 {
+				go func() {
+					ticker := time.NewTicker(watchTick)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-watchDone:
+							return
+						case <-reqCtx.Done():
+							return
+						case <-ticker.C:
+							elapsed := time.Since(attemptStart)
+							if !headersReceived.Load() {
+								if hLimit := selector.HeaderStallTimeout(targetURL, mirrors); hLimit > 0 && elapsed >= hLimit {
+									abortedSlow.Store(true)
+									cancelReq()
+									return
+								}
+								continue
+							}
+							if selector.ShouldAbortSlowTransfer(targetURL, mirrors, writtenAtomic.Load(), elapsed) {
+								abortedSlow.Store(true)
+								cancelReq()
+								return
+							}
+						}
+					}
+				}()
+			}
+
 			resp, err := client.Do(req)
 			if err != nil {
+				close(watchDone)
 				cancelReq()
+				release()
+				elapsed := time.Since(attemptStart)
+				if abortedSlow.Load() {
+					selector.RecordSlowSample(targetURL, 1, elapsed)
+					tried[targetURL] = struct{}{}
+					if len(tried) >= len(mirrors) {
+						clear(tried)
+					}
+					lastErr = fmt.Errorf("aborted slow header response from %s after %s", mirrorHostKey(targetURL), elapsed.Round(time.Millisecond))
+					continue
+				}
+				selector.RecordFailure(targetURL, 0, false)
+				tried[targetURL] = struct{}{}
+				if len(tried) >= len(mirrors) {
+					clear(tried)
+				}
 				lastErr = err
+				if len(mirrors) > 1 && selector.HasHealthyAlternate(mirrors, targetURL) {
+					continue
+				}
 				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
 					return workCtx.Err()
 				}
 				continue
 			}
+
+			headersReceived.Store(true)
 			if resp.StatusCode != http.StatusPartialContent {
+				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 				_ = resp.Body.Close()
+				close(watchDone)
 				cancelReq()
-				statusErr := &httpStatusError{URL: targetURL, StatusCode: resp.StatusCode, Status: resp.Status}
+				release()
+				statusErr := &httpStatusError{
+					URL:        targetURL,
+					StatusCode: resp.StatusCode,
+					Status:     resp.Status,
+					RetryAfter: retryAfter,
+				}
 				if !isArchiveOrgRetryableStatus(statusErr) {
 					return statusErr
 				}
+				isRateLimit := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable
+				selector.RecordFailure(targetURL, retryAfter, isRateLimit)
+				tried[targetURL] = struct{}{}
+				if len(tried) >= len(mirrors) {
+					clear(tried)
+				}
 				lastErr = statusErr
-				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+				if len(mirrors) > 1 && selector.HasHealthyAlternate(mirrors, targetURL) {
+					continue
+				}
+				backoff := time.Second << min(attempt, 4)
+				if retryAfter > backoff {
+					backoff = retryAfter
+				}
+				if !sleepContext(workCtx, backoff) {
 					return workCtx.Err()
 				}
 				continue
@@ -519,6 +666,7 @@ func downloadFileParallelWithMirrors(
 							break
 						}
 						written += int64(n)
+						writtenAtomic.Store(written)
 						cur := gotBytes.Add(int64(n))
 						if onProgress != nil {
 							reportMu.Lock()
@@ -543,19 +691,40 @@ func downloadFileParallelWithMirrors(
 				}
 			}
 			_ = resp.Body.Close()
+			close(watchDone)
 			cancelReq()
+			release()
 
+			elapsed := time.Since(attemptStart)
 			if readErr == nil && written == expected {
+				selector.RecordSuccess(targetURL, written, elapsed)
 				return nil
 			}
 			// Subtract any partial progress before retrying this chunk.
 			if written > 0 {
 				gotBytes.Add(-written)
 			}
+			if abortedSlow.Load() {
+				selector.RecordSlowSample(targetURL, max(int64(1), written), elapsed)
+				tried[targetURL] = struct{}{}
+				if len(tried) >= len(mirrors) {
+					clear(tried)
+				}
+				lastErr = fmt.Errorf("aborted crawling range chunk %d from %s (%d bytes in %s)", ch.index, mirrorHostKey(targetURL), written, elapsed.Round(time.Millisecond))
+				continue
+			}
+			selector.RecordFailure(targetURL, 0, false)
+			tried[targetURL] = struct{}{}
+			if len(tried) >= len(mirrors) {
+				clear(tried)
+			}
 			if readErr != nil {
 				lastErr = readErr
 			} else {
 				lastErr = fmt.Errorf("short range chunk %d (%d-%d): got %d of %d bytes", ch.index, ch.start, ch.end, written, expected)
+			}
+			if len(mirrors) > 1 && selector.HasHealthyAlternate(mirrors, targetURL) {
+				continue
 			}
 			if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
 				return workCtx.Err()
@@ -669,13 +838,18 @@ func downloadFileWithResume(
 				expectedTotal = offset + resp.ContentLength
 			}
 		default:
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			resp.Body.Close()
-			statusErr := &httpStatusError{URL: targetURL, StatusCode: resp.StatusCode, Status: resp.Status}
+			statusErr := &httpStatusError{URL: targetURL, StatusCode: resp.StatusCode, Status: resp.Status, RetryAfter: retryAfter}
 			if !isArchiveOrgRetryableStatus(statusErr) {
 				return statusErr
 			}
 			lastErr = statusErr
-			if !sleepContext(ctx, time.Second<<min(attempt, 4)) {
+			backoff := time.Second << min(attempt, 4)
+			if retryAfter > backoff {
+				backoff = retryAfter
+			}
+			if !sleepContext(ctx, backoff) {
 				return ctx.Err()
 			}
 			continue

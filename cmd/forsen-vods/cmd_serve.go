@@ -240,7 +240,7 @@ func runServe(args []string) error {
 		WorkerPrefix:   workerPrefix,
 		WakeupListener: store,
 	})
-	jobPool.AddLane("vod_download", 1, jobs.TypeDownloadVOD)
+	jobPool.AddLane("vod_download", 3, jobs.TypeDownloadVOD)
 	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeExtractLinks)
 	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
 	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
