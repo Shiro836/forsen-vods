@@ -1,28 +1,25 @@
-# `forsen-vods` System Architecture
+# `forsen-vods` (BAJ VODS) System Architecture
 
 > **Module**: `github.com/Shiro836/forsen-vods`  
-> **Runtime Host**: `serv2` (`forsenXD`) — AMD EPYC 7K62 (48C/96T), 188 GiB RAM, RTX 4090 (48 GB, 2× NVENC) + RTX 4060 Ti (16 GB, 1× NVENC), Go `1.27.4`, FFmpeg `9.0.2` (`libsvtav1`), PostgreSQL `17` (Docker, `127.0.0.1:5440`), MinIO (`127.0.0.1:9000`, bucket `forsen-vods`, ~8.7 TB free on `/data1..3`), Nginx (`vods.forsen.fun` + Certbot TLS, Go backend on `127.0.0.1:8180`).  
-> **Companion Doc**: See [COMPRESSION_ANALYSIS.md](COMPRESSION_ANALYSIS.md) for codec math, SVT-AV1 parameters, and `forsen-vods bench` calibration criteria.
+> **Stack**: Go 1.27+, PostgreSQL 17 (metadata, RBAC, and unified DAG job queue), MinIO S3, Nginx (`X-Accel-Redirect` + tmpfs `proxy_cache`), FFmpeg (zero-copy CUDA NVENC or CPU `libsvtav1`), HTMX + multiplexed SSE, Prometheus + Grafana, and optional Vision LLM / YouTube Data API v3 / JustLog.  
+> **Companion Doc**: See [COMPRESSION_ANALYSIS.md](COMPRESSION_ANALYSIS.md) for codec math, encoder tuning history, and `forsen-vods bench` calibration criteria.
 
 ---
 
-## 1. Core Engineering Philosophy & Non-Negotiable Invariants
+## 1. Core Engineering Principles & Non-Negotiable Invariants
 
-Every subsystem and contributor MUST uphold these invariants without exception:
-
-1. **Idiomatic, Boring, Stable Go**: Clean package boundaries with a strict acyclic dependency DAG, explicit error handling (`fmt.Errorf("...: %w", err)`), pervasive `context.Context` cancellation, deterministic state machines, and graceful shutdown.
-2. **Strict Ad-Free Capture (`turbo == true && hide_ads == true`)**: On live Twitch `PlaybackAccessToken` acquisition, parse the token JSON payload and hard-assert `turbo == true && hide_ads == true`. If violated (e.g., expired/invalid Turbo OAuth token), log at `ERROR` level, set `has_ad_warning = true`, and **refuse to silently record ads** (retry with backoff while alerting loudly).
-3. **Strict 1080p Source Guarantee (No Silent Downgrade)**:
-   - Both live HLS recording and VOD backfill MUST select the `VIDEO="chunked"` (source) variant from `#EXT-X-STREAM-INF` **AND** assert `height >= 1080` (e.g., `1920x1080`). Never silently fall back to `720p`, `480p`, or `audio_only`; fail and retry with loud error logging if Twitch omits a `>=1080p` source variant.
-   - Persist exact `width`, `height`, and `fps` on `archives` in PostgreSQL.
-   - Neither post-stream SVT-AV1 transcoding nor Mode B NVENC H.264 clip export may downscale. Before atomically promoting `active_codec = 'av1'`, `ffprobe` MUST verify the packaged AV1 stream matches source `width`/`height` (`>= 1080p`).
-4. **Never Mix H.264 and AV1 in One Playlist**: Do **not** splice H.264 and AV1 segments in a single `.m3u8` via `#EXT-X-DISCONTINUITY`. Live/untranscoded archives serve `archives/{id}/h264/playlist.m3u8` (MPEG-TS); post-stream transcoded archives atomically switch `active_codec = 'av1'` to serve `archives/{id}/av1/playlist.m3u8` (CMAF fMP4).
-5. **Two Explicit, Rock-Solid Clip Cut Modes (No Fragile "Smart-Cut")**: Never attempt partial-GOP binary stitching or re-encoded head/tail splicing. Expose:
-   - **Mode A (`copy`)**: Instant keyframe-snapped stream copy (MP4, `+faststart`).
-   - **Mode B (`h264`)**: Frame-accurate full-1080p Ada `h264_nvenc` re-encode (MP4, `yuv420p`, AAC 192k, `+faststart`).
-6. **Preserve Source AAC-LC (`-c:a copy`)**: Never encode Opus into CMAF fMP4 (broken in Firefox MSE). Always passthrough source AAC-LC during archival transcoding.
-7. **Zero Staging on Root Filesystem (`/`)**: `/` on `serv2` has only ~84 GiB free. All ephemeral scratch MUST live under `/tmp/forsen-vods` (80 GiB `tmpfs`) guarded by a strict `statfs` free-space check (hard-abort new scratch jobs if `< 15 GiB` free). Stream finalized segments and chunks directly to MinIO (`127.0.0.1:9000`).
-8. **SSR-First Frontend**: Go `html/template` + HTMX 2.x for all pages, lists, filters, clip job polling, and status views. Minimal vanilla ES modules + vendored `hls.js` ONLY for the video player, chapter markers, hover WebP scrub sprites, A/B clip handles, and 60fps windowed chat replay.
+1. **Idiomatic Go & Strict Acyclic Layering**: Clean package boundaries with a strictly acyclic dependency DAG, consumer-side interfaces, explicit wrapped errors (`fmt.Errorf("pkg: op: %w", err)`), structured `log/slog`, pervasive `context.Context` propagation, and deterministic graceful shutdown.
+2. **Unified PostgreSQL DAG Queue (Zero Legacy Queues)**: All asynchronous media, ingest, links, and clip work runs through one PostgreSQL DAG queue (`job_batches`, `jobs`, `job_dependencies` via `FOR UPDATE SKIP LOCKED`, `LISTEN/NOTIFY` wakeups, worker/attempt fencing, lease heartbeats, and cascading dependency cancellation/failure). No parallel legacy queues or silent env-var fallbacks.
+3. **Squirrel-Only SQL**: Every PostgreSQL `SELECT`/`INSERT`/`UPDATE`/`DELETE` is constructed with `github.com/Masterminds/squirrel` (`PlaceholderFormat(squirrel.Dollar)`) through `internal/sqlutil` and `internal/dbtx` over `pgx/v5` (only DDL migrations and `LISTEN` session commands are exempt).
+4. **Strict 1080p60 8-Bit AV1 Archival Guarantee**:
+   - Live capture and VOD backfill select `VIDEO="chunked"` (source) and hard-assert `height >= 1080`; never silently downgrade to 720p/480p.
+   - Optional `TWITCH_PROXY_URL` (SOCKS5) routes Twitch API/GQL/Usher/HLS traffic without affecting local Postgres/MinIO. VOD playback token requests omit synthetic `X-Device-Id` to avoid Twitch's 30s anti-bot slate.
+   - Transcoding never downscales and produces **8-bit AV1 (`pix_fmt=yuv420p`) + AAC-LC passthrough (`-c:a copy`)** packaged as CMAF fMP4 (`init.mp4` + `seg_XXXXXX.m4s`). Every promotion passes an `ffprobe` + MinIO `HEAD` verification gate before atomic DB promotion (`active_codec = 'av1'`, `av1_promoted_at`).
+   - Never mix H.264 and AV1 inside a single HLS playlist; live/untranscoded archives serve `h264/playlist.m3u8` (MPEG-TS) and promoted archives atomically switch to `av1/playlist.m3u8` (CMAF fMP4).
+5. **Scratch Discipline (`QuotaGuard`)**: All ephemeral media scratch lives strictly under `TMP_DIR` (`/tmp/forsen-vods` tmpfs: `cuts`, `transcode`, `thumbs`, `stitch`, `links`, `bench`) guarded by `storage.QuotaGuard` (`TMP_MIN_FREE_GIB=15`). Never stage media on the root filesystem.
+6. **Two Explicit Clip Modes**: No fragile partial-GOP "smart-cut". Expose Mode A (`copy`: keyframe-snapped lossless stream copy) and Mode B (`h264`: frame-accurate 1080p zero-copy CUDA `h264_nvenc` re-encode with continuous AAC audio).
+7. **HTMX-First, Zero-JS-by-Default & Full-Site SSE**: Server-rendered Go `html/template` + HTMX + native HTML `popover`/`commandfor` + CSS Anchor Positioning/`:has()` + multiplexed `/sse?topic=...`. Client JS is strictly scoped to video playback, synchronized chat replay, clip timeline selection, and lightweight shell utilities, with pure DOM-free state machines tested under Node.
+8. **Public Viewing, DB-Backed RBAC & Strict Security**: All viewing, browsing, chat replay, metrics, and OpenGraph previews are public. Clip export and "My Chat" require Twitch OAuth2 login; `mod` and `admin` roles live strictly in PostgreSQL (`users` + `permissions`). Mutating routes enforce CSRF/Origin checks and strict CSP (`script-src 'self'`).
 
 ---
 
@@ -30,742 +27,354 @@ Every subsystem and contributor MUST uphold these invariants without exception:
 
 ```mermaid
 flowchart LR
-    subgraph Twitch["Twitch & Emote Providers"]
-        Helix["Helix API (Streams / Videos / Games)"]
-        GQL["Twitch GQL (PlaybackAccessToken / Chapters / VOD Chat)"]
-        Usher["Usher + Edge HLS CDN (1080p60 Source)"]
-        IRC["IRC WebSocket (justinfan + Tags)"]
+    subgraph External["External Services & Sources"]
+        Twitch["Twitch (Helix / GQL / Usher HLS / IRC WS / OAuth2)"]
+        ArchiveOrg["Archive.org (HLS & TS Backfill / Unmute)"]
+        JustLog["JustLog (VOD Chat History)"]
         Emotes["7TV / BTTV / FFZ / Twitch Badges"]
+        VisionYT["Vision LLM + YouTube Data API v3"]
+        RemoteGPU["Optional Remote Transcode Workers"]
     end
 
-    subgraph Serv2["serv2 (forsenXD)"]
-        Nginx["Nginx (vods.forsen.fun, TLS, X-Accel-Redirect, proxy_cache)"]
+    subgraph Host["Application Host"]
+        Nginx["Nginx (TLS, X-Accel-Redirect, tmpfs proxy_cache)"]
         subgraph GoApp["forsen-vods (Single Go Binary, systemd)"]
-            Web["internal/web (SSR + HTMX + Media Signer)"]
-            Ingest["internal/ingest (Poller + Live HLS + Backfill)"]
-            Chat["internal/chat (IRC + Emote Mirror + 5m Chunks)"]
-            Transcode["internal/transcode (Sprites + Chunked SVT-AV1)"]
-            Cutter["internal/cutter (Mode A Copy / Mode B NVENC)"]
+            Web["internal/web (SSR, HTMX, SSE, Media Signer, OAuth2/RBAC)"]
+            Jobs["internal/jobs (PG DAG Queue & Typed Worker Lanes)"]
+            Ingest["internal/ingest (Poller, Live DVR, Backfill, Stitch, Unmute)"]
+            Chat["internal/chat (Live IRC, Emote Mirror, JustLog, User Index)"]
+            Transcode["internal/transcode (NVENC/SVT AV1, Sprites, Remote Bundles)"]
+            Links["internal/links (Live & Offline Vision Contact-Sheet Tracker)"]
+            Cutter["internal/cutter (Mode A Copy & Mode B NVENC Cutter)"]
+            Reaper["internal/reaper (Scratch, Clips & H.264 Retention)"]
         end
-        PG["PostgreSQL 17 (Docker, 127.0.0.1:5440)"]
-        MinIO["MinIO S3 (127.0.0.1:9000, bucket: forsen-vods, 8.7 TB NVMe)"]
-        Tmpfs["/tmp/forsen-vods (80 GiB tmpfs, >=15 GiB guard)"]
-        GPUs["RTX 4090 + RTX 4060 Ti (Mode B NVENC + NVDEC Sprites)"]
+        PG["PostgreSQL 17 (Metadata, RBAC, DAG Queue, LISTEN/NOTIFY)"]
+        MinIO["MinIO S3 (Archives, Sprites, Chat, Emotes, Links, Clips)"]
+        Tmpfs["/tmp/forsen-vods (tmpfs + QuotaGuard)"]
+        GPUs["NVIDIA GPUs (Zero-Copy CUDA NVDEC / AV1 & H.264 NVENC)"]
+        PromGraf["Prometheus (:8188/metrics) + Grafana (/metrics embed)"]
     end
 
-    Browser["Viewer Browser (HTMX + hls.js)"]
+    Browser["Viewer / Mod / Admin Browser"]
 
-    Browser <-->|"HTTPS / HTML / HLS / Chat / Clips"| Nginx
-    Nginx <-->|"HTTP 127.0.0.1:8180"| Web
+    Browser <-->|"HTTPS / HTML / HTMX / SSE / HLS / Chat / Clips"| Nginx
+    Nginx <-->|"HTTP (keepalive)"| Web
     Nginx -->|"Internal /_minio_cache/ & /_minio_nocache/"| MinIO
 
-    Helix --> Ingest
-    GQL --> Ingest
-    Usher --> Ingest
-    IRC --> Chat
+    Twitch --> Ingest
+    Twitch --> Chat
+    Twitch <--> Web
+    ArchiveOrg --> Ingest
+    JustLog --> Chat
     Emotes --> Chat
+    VisionYT --> Links
+    RemoteGPU -->|"Signed AV1 tar bundle HTTPS upload"| Nginx
 
-    Ingest --> PG
-    Ingest --> MinIO
-    Chat --> PG
-    Chat --> MinIO
+    Ingest <--> PG
+    Ingest <--> MinIO
+    Chat <--> PG
+    Chat <--> MinIO
     Transcode <--> PG
     Transcode <--> MinIO
     Transcode <--> Tmpfs
-    Transcode -->|"NVDEC Sprites"| GPUs
+    Transcode --> GPUs
+    Links <--> PG
+    Links <--> MinIO
+    Links <--> Tmpfs
     Cutter <--> PG
     Cutter <--> MinIO
     Cutter <--> Tmpfs
-    Cutter -->|"Mode B h264_nvenc"| GPUs
+    Cutter --> GPUs
+    Jobs <--> PG
+    Reaper <--> PG
+    Reaper <--> MinIO
+    Reaper <--> Tmpfs
     Web <--> PG
     Web -->|"Presign S3 GET"| MinIO
+    GoApp --> PromGraf
 ```
 
 ---
 
-## 3. Repository Directory & Package Structure
+## 3. Repository Structure, Package DAG & CLI
+
+### 3.1 Directory Layout
 
 ```text
-/home/forsen/repos/forsen_streams/
-├── cmd/
-│   └── forsen-vods/
-│       └── main.go                  # CLI router: serve, migrate, backfill, transcode, bench, reap
-├── docs/
-│   ├── ARCHITECTURE.md              # This document
-│   └── COMPRESSION_ANALYSIS.md      # Codec benchmarks, SVT-AV1 tuning, neural codec analysis
-├── migrations/
-│   └── 001_init.sql                 # Embedded via //go:embed in internal/db
+.
+├── cmd/forsen-vods/         # CLI entrypoint & wiring (19 subcommands)
 ├── internal/
-│   ├── config/                      # Env parsing, strict validation, defaults (zero globals)
-│   ├── db/                          # pgxpool wrapper, embedded SQL migrations, typed queries/models
-│   ├── storage/                     # MinIO S3 client (streaming Put/Get, Head, DeletePrefix, Presign) + tmpfs QuotaGuard
-│   ├── twitch/                      # Helix client (App token), GQL client (Turbo token + assertions), Usher/M3U8 parser, 1080p validator
-│   ├── ingest/                      # Helix Poller, Live HLS Recorder, VOD Backfill Worker, Archive lifecycle transitions
-│   ├── chat/                        # IRC WS client, 7TV/BTTV/FFZ/Badge mirror, 5-min gzip chunk writer, VOD chat importer
-│   ├── transcode/                   # Worker queue, NVDEC WebP sprite generator, chapter-adaptive chunked SVT-AV1, CMAF fMP4 packager, ffprobe verifier, bench runner
-│   ├── cutter/                      # Unified segments.json resolver, Mode A copy, Mode B NVENC round-robin, semaphores, clip reaper
-│   └── web/                         # net/http Go 1.22+ ServeMux router, html/template SSR, HTMX partials, X-Accel-Redirect signer, health/metrics
+│   ├── config/              # Env + .env loader, embedded domain sub-configs, mode-scoped validation
+│   ├── dbtx/                # Context-propagated PostgreSQL transaction helper
+│   ├── sqlutil/             # Shared Squirrel Psql builder, recursive/unnest CTEs, row scanners
+│   ├── db/                  # pgxpool store, embedded migrations (001..012), typed domain queries
+│   ├── events/              # In-process pub/sub bus powering /sse live updates
+│   ├── metrics/             # Prometheus collectors, HTTP/SSE middleware, /metrics server
+│   ├── mediautil/           # Shared FFmpeg/FFprobe runners, concat helpers, GPU worker pool, segment index
+│   ├── storage/             # MinIO S3 client + tmpfs QuotaGuard
+│   ├── twitch/              # Helix client, GQL client, Usher/M3U8 parser, 1080p validator
+│   ├── jobs/                # Unified PostgreSQL DAG queue, typed lanes, leases, cascading retry/cancel
+│   ├── chat/                # Live IRC WS + SSE, 7TV/BTTV/FFZ/Twitch mirror, JustLog import/merge, uid user index
+│   ├── transcode/           # Pure-Go MPEG-TS PSI/PTS run splitter, sprites, NVENC/SVT AV1 CMAF, audio patch, remote bundles
+│   ├── links/               # Raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 live/offline link tracker
+│   ├── ingest/              # Helix poller, checkpointed live HLS DVR, multi-source backfill, catalog sync, gap stitch, unmute
+│   ├── cutter/              # Loopback HLS clip cutter (Mode A copy, Mode B GPU-parallel h264_nvenc)
+│   ├── reaper/              # Startup/periodic cleanup of scratch dirs, expired clips, aged H.264 sources
+│   └── web/                 # Go ServeMux SSR + HTMX partials, SSE, pre-compressed static assets, OAuth2/RBAC, media signer
 ├── web/
-│   ├── templates/                   # Embedded Go html/template files (base, index, vod, clips, partials/*)
-│   └── static/                      # Embedded static assets (style.css, htmx.min.js, hls.min.js, player.js, chat.js, cutter.js)
-├── deploy/
-│   ├── docker-compose.postgres.yml  # Dedicated PostgreSQL 17 on 127.0.0.1:5440
-│   ├── forsen-vods.service          # systemd unit for Go binary
-│   └── nginx-vods.forsen.fun.conf   # Nginx site config with X-Accel-Redirect & proxy_cache
-├── .env.example                     # Complete config reference (placeholders only)
-├── .gitignore
-├── go.mod
-└── go.sum
+│   ├── embed.go             # //go:embed for templates and static assets
+│   ├── templates/           # Base layout, pages (home, index, links, vod, metrics, mod, jobs, admin, login, error) & partials
+│   └── static/              # Page-scoped CSS (shell, catalog, watch, admin), ES module JS + Node tests, vendored hls.js/htmx
+├── deploy/                  # docker-compose.postgres.yml, systemd unit, Nginx conf, Prometheus scrape, Grafana dashboard
+├── docs/                    # ARCHITECTURE.md, COMPRESSION_ANALYSIS.md
+└── scripts/                 # backup_db.sh, vast_backfill.py, fetch_links_golden.py
 ```
 
-### Package Dependency DAG (Strictly Acyclic)
+### 3.2 Package Dependency DAG (Strictly Acyclic)
 
 ```text
-config (no internal deps)
-  ▲
-  ├── storage (depends on: config)
-  ├── db      (depends on: config)
-  ├── twitch  (depends on: config)
-  │
-  ├── chat      (depends on: config, db, storage, twitch)
-  ├── ingest    (depends on: config, db, storage, twitch, chat)
-  ├── transcode (depends on: config, db, storage)
-  ├── cutter    (depends on: config, db, storage)
-  └── web       (depends on: config, db, storage, ingest, cutter)
-        ▲
-        └── cmd/forsen-vods (wires all packages, handles OS signals & subcommands)
+Leaf packages (zero internal deps):
+  config, dbtx, mediautil, metrics, sqlutil
+
+Core infrastructure:
+  events    -> metrics
+  twitch    -> metrics
+  storage   -> config, mediautil, metrics
+  db        -> dbtx, sqlutil
+  jobs      -> dbtx, events, metrics, sqlutil
+  reaper    -> config, db, metrics, storage
+
+Domain pipelines:
+  chat      -> config, db, events, metrics, storage, twitch
+  transcode -> config, db, events, jobs, mediautil, metrics, storage
+  links     -> config, db, events, jobs, mediautil, metrics, storage
+  cutter    -> config, db, dbtx, events, jobs, mediautil, metrics, storage
+  ingest    -> chat, config, db, dbtx, events, jobs, mediautil, metrics, storage, transcode, twitch
+
+Delivery & composition:
+  web       -> chat, config, cutter, db, events, jobs, links, mediautil, metrics, storage, transcode, twitch
+  cmd/forsen-vods -> wires all internal packages
 ```
 
-### CLI Subcommands (`cmd/forsen-vods`)
+### 3.3 CLI Subcommands (`cmd/forsen-vods`)
 
 | Subcommand | Purpose |
-| :--- | :--- |
-| `forsen-vods serve` | Runs the full daemon: applies migrations (if `AUTO_MIGRATE=true`), starts HTTP server, Helix poller + live recorder, chat recorder, transcode worker, clip worker, and orphan scratch/clip reaper. |
-| `forsen-vods migrate` | Runs pending SQL migrations in `migrations/` against PostgreSQL and exits. |
-| `forsen-vods backfill [--vod-id <id> \| --limit N]` | Backfills past Twitch archive VODs (video segments, muted flags, chapters, chat replay, emotes) into MinIO & PostgreSQL, enqueuing post-stream processing. |
-| `forsen-vods transcode --archive-id <id>` | Manually triggers or retries thumbnail sprite + chapter-adaptive SVT-AV1 transcoding for one archive. |
-| `forsen-vods bench --samples <dir> [...]` | Runs the `serv2` empirical SVT-AV1 vs `av1_nvenc` + `libvmaf` calibration suite described in [COMPRESSION_ANALYSIS.md](COMPRESSION_ANALYSIS.md). |
-| `forsen-vods reap` | One-shot cleanup of expired `clip_jobs`, orphaned `/tmp/forsen-vods` directories, and eligible post-AV1 H.264 sources. |
+| --- | --- |
+| `serve` | Run the full daemon: migrations (if `AUTO_MIGRATE=true`), HTTP server, Prometheus listener, Helix poller & live recorder, DAG worker pool, reaper, and metrics snapshot collector. |
+| `migrate` | Apply pending embedded SQL migrations (`internal/db/migrations/`) and exit. |
+| `grant-role` / `revoke-role` | Grant or revoke DB-backed `admin` or `mod` roles (`users` + `permissions`). |
+| `backfill` | Import past VODs from pluggable sources (`twitch`, `archive_org`, `archive_org_hls`, `archive_org_ts`), chapters, and JustLog chat. |
+| `sync-catalog` | Discover and store the date-sorted external VOD source map (`vod_catalog`) in PostgreSQL for `/admin`. |
+| `prepare-remote` | Resolve VOD playlists + chapters + chat into signed manifests for remote burst AV1 encoding. |
+| `remote-transcode` | Standalone remote worker: download source segments, encode 8-bit AV1 CMAF + sprites + poster, verify via `ffprobe`, and stream a signed `.tar` bundle back to `serve`. |
+| `stitch` | Detect and losslessly splice missing prefix/middle/tail Twitch VOD gaps (`>= 15s`), shift chapters/viewers, and merge JustLog chat. |
+| `unmute-from-archive` | Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS/TS streams. |
+| `extract-links` | Scan Just Chatting (or `--full-vod`) for reacted YouTube links via Vision LLM + YouTube Data API v3. |
+| `backfill-link-views` | Fetch and store YouTube view counts for existing `archive_links` (`--all` to refresh). |
+| `backfill-channel-avatars` | Fetch and mirror YouTube channel avatars to MinIO (`assets/yt/ch/<id>.jpg`). |
+| `import-chat` | Import JustLog chat replay + mirror 7TV/BTTV/FFZ/Twitch emotes for an archive. |
+| `index-chat-users` | Build packed per-user `uid` chat indexes (`users.idx.gz` + `users.dat`) and optionally backfill `uid` tags from JustLog. |
+| `transcode` | Manually run WebP hover sprites, `poster.webp`, and 1080p60 AV1 CMAF transcode for one archive. |
+| `backfill-posters` | Generate missing `640×360` `poster.webp` thumbnails for existing archives. |
+| `bench` | Run `av1_nvenc` / `libsvtav1` + `libvmaf` calibration benchmarks. |
+| `reap` | One-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources. |
 
 ---
 
-## 4. PostgreSQL 17 Schema (`migrations/001_init.sql`)
+## 4. PostgreSQL 17 Schema (`internal/db/migrations/001..012`)
 
-PostgreSQL 17 runs in a dedicated Docker container bound strictly to `127.0.0.1:5440`. All timestamps are `TIMESTAMPTZ` (UTC); all media offsets and durations are `BIGINT` milliseconds (`offset_ms`, `duration_ms`) to prevent floating-point drift.
+PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5440`, `pgcrypto` + `pg_trgm`). Timestamps are `TIMESTAMPTZ` (UTC); media offsets and durations are `BIGINT` milliseconds (`offset_ms`, `duration_ms`).
 
-```sql
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+### Active Tables
 
--- 1. Core VOD / Live Archive Registry
-CREATE TABLE archives (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    twitch_stream_id    TEXT UNIQUE,                         -- Helix stream ID (set for live captures)
-    twitch_vod_id       TEXT UNIQUE,                         -- Helix video ID (linked post-stream or via backfill)
-    source              TEXT NOT NULL CHECK (source IN ('live', 'vod_backfill')),
-    status              TEXT NOT NULL CHECK (status IN ('recording', 'recorded', 'transcoding', 'ready', 'failed')),
-    active_codec        TEXT NOT NULL CHECK (active_codec IN ('h264', 'av1')),
-    title               TEXT NOT NULL DEFAULT '',
-    width               INTEGER NOT NULL CHECK (width >= 1920),
-    height              INTEGER NOT NULL CHECK (height >= 1080),
-    fps                 NUMERIC(6,3) NOT NULL CHECK (fps > 0),
-    started_at          TIMESTAMPTZ NOT NULL,
-    ended_at            TIMESTAMPTZ,
-    duration_ms         BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
-    source_size_bytes   BIGINT NOT NULL DEFAULT 0 CHECK (source_size_bytes >= 0),
-    archived_size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (archived_size_bytes >= 0),
-    hls_h264_key        TEXT NOT NULL DEFAULT '',            -- e.g. archives/{id}/h264/playlist.m3u8
-    hls_av1_key         TEXT NOT NULL DEFAULT '',            -- e.g. archives/{id}/av1/playlist.m3u8
-    segment_index_key   TEXT NOT NULL DEFAULT '',            -- Active segments.json key for cutter
-    thumbs_vtt_key      TEXT NOT NULL DEFAULT '',            -- e.g. archives/{id}/thumbs/thumbs.vtt
-    emote_manifest_key  TEXT NOT NULL DEFAULT '',            -- e.g. archives/{id}/chat/manifest.json
-    chat_chunk_count    INTEGER NOT NULL DEFAULT 0 CHECK (chat_chunk_count >= 0),
-    muted_segments      JSONB NOT NULL DEFAULT '[]'::jsonb,  -- [{"offset_ms":..., "duration_ms":...}]
-    has_ad_warning      BOOLEAN NOT NULL DEFAULT FALSE,
-    h264_deleted_at     TIMESTAMPTZ,                         -- Populated if raw H.264 cleaned after AV1 verification
-    error_message       TEXT NOT NULL DEFAULT '',
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Enforce at most ONE active live recording at a time
-CREATE UNIQUE INDEX idx_archives_single_active_recording
-    ON archives ((1))
-    WHERE status = 'recording';
-
-CREATE INDEX idx_archives_started_at_desc ON archives (started_at DESC);
-CREATE INDEX idx_archives_status ON archives (status);
-
--- 2. Stream Chapters (Game / Title Transitions)
-CREATE TABLE archive_chapters (
-    id          BIGSERIAL PRIMARY KEY,
-    archive_id  UUID NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-    offset_ms   BIGINT NOT NULL CHECK (offset_ms >= 0),
-    duration_ms BIGINT NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
-    game_id     TEXT NOT NULL DEFAULT '',
-    game_name   TEXT NOT NULL DEFAULT '',
-    title       TEXT NOT NULL DEFAULT '',
-    box_art_url TEXT NOT NULL DEFAULT '',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (archive_id, offset_ms)
-);
-
-CREATE INDEX idx_archive_chapters_archive_offset ON archive_chapters (archive_id, offset_ms);
-CREATE INDEX idx_archive_chapters_game_id ON archive_chapters (game_id);
-
--- 3. Time-Series Viewer Counts (Sampled every 15s during live)
-CREATE TABLE archive_viewer_samples (
-    archive_id   UUID NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-    offset_ms    BIGINT NOT NULL CHECK (offset_ms >= 0),
-    viewer_count INTEGER NOT NULL CHECK (viewer_count >= 0),
-    PRIMARY KEY (archive_id, offset_ms)
-);
-
--- 4. Twitch Game Metadata Cache
-CREATE TABLE games (
-    game_id     TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    box_art_url TEXT NOT NULL DEFAULT '',
-    igdb_id     TEXT NOT NULL DEFAULT '',
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 5. Deduplicated Emote & Badge Asset Mirror Registry
-CREATE TABLE emote_assets (
-    provider     TEXT NOT NULL CHECK (provider IN ('twitch', '7tv', 'bttv', 'ffz', 'twitch_badge')),
-    external_id  TEXT NOT NULL,                              -- Emote ID or "{set_id}/{version_id}" for badges
-    scale        TEXT NOT NULL,                              -- e.g. "1x", "2x", "3x", "4x"
-    storage_key  TEXT NOT NULL UNIQUE,                       -- MinIO key under assets/emotes/... or assets/badges/...
-    width        INTEGER NOT NULL DEFAULT 0,
-    height       INTEGER NOT NULL DEFAULT 0,
-    animated     BOOLEAN NOT NULL DEFAULT FALSE,
-    zero_width   BOOLEAN NOT NULL DEFAULT FALSE,
-    content_type TEXT NOT NULL,                              -- image/webp, image/png, image/gif, image/avif
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (provider, external_id, scale)
-);
-
--- 6. Post-Stream Transcode Worker Queue
-CREATE TABLE transcode_jobs (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    archive_id    UUID NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-    status        TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed')),
-    codec         TEXT NOT NULL DEFAULT 'av1',
-    preset        INTEGER NOT NULL DEFAULT 5,
-    progress_pct  SMALLINT NOT NULL DEFAULT 0 CHECK (progress_pct BETWEEN 0 AND 100),
-    chunks_total  INTEGER NOT NULL DEFAULT 0,
-    chunks_done   INTEGER NOT NULL DEFAULT 0,
-    avg_vmaf      REAL,                                      -- Optional sampled VMAF verification score
-    input_bytes   BIGINT NOT NULL DEFAULT 0,
-    output_bytes  BIGINT NOT NULL DEFAULT 0,
-    started_at    TIMESTAMPTZ,
-    finished_at   TIMESTAMPTZ,
-    error_message TEXT NOT NULL DEFAULT '',
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX idx_transcode_jobs_queue ON transcode_jobs (status, created_at)
-    WHERE status IN ('queued', 'running');
-CREATE INDEX idx_transcode_jobs_archive ON transcode_jobs (archive_id, created_at DESC);
-
--- 7. User-Requested VOD Clip Export Jobs
-CREATE TABLE clip_jobs (
-    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    archive_id       UUID NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-    start_ms         BIGINT NOT NULL CHECK (start_ms >= 0),
-    end_ms           BIGINT NOT NULL CHECK (end_ms > start_ms),
-    mode             TEXT NOT NULL CHECK (mode IN ('copy', 'h264')),
-    status           TEXT NOT NULL CHECK (status IN ('queued', 'running', 'ready', 'failed')),
-    snapped_start_ms BIGINT,
-    snapped_end_ms   BIGINT,
-    file_path        TEXT NOT NULL DEFAULT '',               -- MinIO key or ephemeral /tmp path
-    file_size_bytes  BIGINT NOT NULL DEFAULT 0,
-    error_message    TEXT NOT NULL DEFAULT '',
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    expires_at       TIMESTAMPTZ NOT NULL
-);
-
-CREATE INDEX idx_clip_jobs_queue ON clip_jobs (status, created_at)
-    WHERE status IN ('queued', 'running');
-CREATE INDEX idx_clip_jobs_expires ON clip_jobs (expires_at);
-```
+| Table | Role & Key Invariants |
+| --- | --- |
+| `archives` | Core VOD & live recording registry. `source IN ('live','vod_backfill','external_import')`; `status IN ('recording','importing','recorded','transcoding','ready','failed')`; `active_codec IN ('h264','av1')`; `width >= 1920, height >= 1080`. Partial unique index `idx_archives_single_active_recording` enforces at most one `recording` row; `idx_archives_external_id_unique` deduplicates external imports; tracks `av1_promoted_at`, `h264_deleted_at`, `links_scan_status`, `links_scan_warning`, `muted_segments` JSONB, and `pg_trgm` title search + keyset `(started_at DESC, id DESC)` indexes. |
+| `archive_chapters` | Game/title transitions per archive (`UNIQUE (archive_id, offset_ms)`), indexed for case-insensitive game filtering and `pg_trgm` search. |
+| `archive_viewer_samples` | Time-series viewer counts (`PRIMARY KEY (archive_id, offset_ms)`), sampled every 15s during live streams. |
+| `games` | Cached Twitch game metadata (`game_id`, `name`, `box_art_url`, `igdb_id`). |
+| `emote_assets` | Content-addressed mirrored emote/badge registry (`PRIMARY KEY (provider, external_id, scale)` for `twitch`, `7tv`, `bttv`, `ffz`, `twitch_badge`). |
+| `archive_links` | Auto-extracted YouTube reactions and mod-curated custom segments (`kind IN ('youtube','custom')`, `source IN ('auto','manual')`, `start_ms`/`end_ms`/`watched_ms`, `yt_duration_ms`, `yt_start_sec`, `yt_view_count`, `thumbnail_key`, `channel_avatar_key`). Indexed on `(archive_id, start_ms)`, channel/views, and `pg_trgm` across title, channel, tag, `youtube_id`, and `url`. |
+| `clips` | User-requested clip exports (`format IN ('copy','h264')`, `status IN ('queued','running','ready','failed')`, `job_id` FK to `jobs`, `created_by`, `snapped_start_ms`/`snapped_end_ms`, `expires_at`). Indexed for duplicate reuse `(archive_id, start_ms, end_ms, format)` and active per-user caps. Legacy `clip_jobs` and `transcode_jobs` tables are dropped. |
+| `users` | Twitch OAuth2 user profiles (`twitch_user_id UNIQUE`, `twitch_login`, `display_name`, `avatar_url`). |
+| `permissions` | DB-backed RBAC grants (`role IN ('mod','admin')`, `status IN ('granted','denied')`, audit columns `granted_by`, `revoked_by`, `revoked_at`). |
+| `vod_catalog` | Date-sorted map of discovered external/native VOD sources (`UNIQUE (source_name, external_id)`) laterally joined against `archives` in `/admin` to show `Missing` / `Importing` / `Ready` status. |
+| `job_batches` | Logical DAG batch grouping (`name`, optional `archive_id`, `created_by`). |
+| `jobs` | Unified DAG job queue (`job_type`, `payload` JSONB, `status IN ('pending','blocked','running','completed','failed','cancelled')`, `error_class IN ('transient','permanent','cascaded')`, `progress` JSONB, `worker_id`, `attempts`, `max_retries`, `timeout_seconds`, `scheduled_at`, `claimed_at`, `lease_expires_at`, `completed_at`). Trigger `notify_jobs_wakeup` issues `pg_notify('jobs_wakeup', job_type)` when rows become claimable. |
+| `job_dependencies` | Directed acyclic edges `(job_id, depends_on)` enforced cycle-free on batch creation. |
 
 ---
 
-## 5. MinIO Object Layout & Wire Contracts
+## 5. Unified PostgreSQL DAG Job Queue (`internal/jobs/`)
 
-All durable media and metadata live in MinIO bucket **`forsen-vods`** (`127.0.0.1:9000`, backed by `/data1`, `/data2`, `/data3` ~8.7 TB usable).
+`internal/jobs` replaces all legacy per-feature queues with a single durable DAG engine:
 
-### 5.1 Bucket Key Hierarchy
+- **Worker Lanes** (configured in [cmd/forsen-vods/cmd_serve.go](file:///home/forsen/repos/forsen-vods/cmd/forsen-vods/cmd_serve.go)):
+  - `vod_download` (1 worker): `download_vod` (serialized so downloads never starve ingest/links/chat)
+  - `io_ingest` (2 workers): `reconcile_vod`, `stitch_gaps`, `sync_vod_catalog`, `import_chat`, `extract_links`
+  - `cpu_sprites` (1 worker): `generate_sprites`
+  - `gpu_transcode` (1 worker): `transcode_av1`
+  - `clip_copy` (`CUT_MAX_CONCURRENT_COPY`, default 4): `cut_clip_copy`
+  - `clip_nvenc` (`CUT_MAX_CONCURRENT_NVENC`, default 2): `cut_clip_h264`
+- **Claiming, Leases & Wakeups**: Workers claim via `FOR UPDATE SKIP LOCKED` on `idx_jobs_claimable`, wake immediately via Postgres `LISTEN jobs_wakeup` targeted by `job_type`, renew `lease_expires_at` (`DefaultLeaseDuration = 120s`) with worker+attempt fencing, and reap stale leases automatically. Startup resets orphaned `running` jobs from the same host prefix.
+- **Error Classification & Cascading**: Handlers return `jobs.NewPermanentError` (fail immediately) vs. transient/unwrapped error (retry with backoff up to `max_retries`). Terminal failures or cancellations cascade downstream edges as `error_class = 'cascaded'`; `RetryJob` / `RetryBatch` revives failed jobs and resets cascaded descendants back to `blocked`.
+- **Per-VOD Backfill DAG**: Multi-VOD backfills create one cohesive `job_batches` entry where each VOD gets an independent root `download_vod` job fanning out to `import_chat`, `generate_sprites -> transcode_av1`, and `extract_links`. A single VOD download failure cascades only to that VOD's downstream steps without blocking subsequent VODs; `MaxPendingH264` backpressure is enforced inside the download handler, and cancelling an unstarted `download_vod` cleans up empty `importing` archive stubs.
+
+---
+
+## 6. MinIO Object Layout & Wire Contracts
+
+All durable media lives in MinIO bucket `forsen-vods`:
 
 ```text
 forsen-vods/
 ├── archives/{archive_id}/
-│   ├── h264/                          # Raw Twitch MPEG-TS (zero-remux live DVR & backfill)
+│   ├── h264/                          # Raw Twitch/source MPEG-TS (deleted 24h after AV1 promotion)
 │   │   ├── playlist.m3u8              # EVENT while live; VOD + ENDLIST when finalized
-│   │   ├── segments.json              # Segment offset/duration/discontinuity index for cutter
-│   │   └── seg_000000.ts ...          # Exact untouched Twitch source 1080p60 MPEG-TS segments
-│   ├── av1/                           # Finalized archival CMAF fMP4 (SVT-AV1 + AAC-LC copy)
-│   │   ├── init.mp4                   # Single shared fMP4 initialization segment (av01 + mp4a)
+│   │   ├── segments.json              # Unified segment index for transcoder, stitcher & cutter
+│   │   └── seg_000000.ts | stitch_000000.ts ...
+│   ├── av1/                           # Archival 8-bit AV1 CMAF fMP4 + AAC-LC copy
+│   │   ├── init.mp4                   # Shared fMP4 init segment (av01 + mp4a + BT.709 colr)
 │   │   ├── playlist.m3u8              # #EXT-X-VERSION:7, #EXT-X-MAP:URI="init.mp4", VOD
-│   │   ├── segments.json              # Exact 4s segment index for Mode A & Mode B cutting
-│   │   └── seg_000000.m4s ...         # 4.000s closed-GOP CMAF media segments
+│   │   ├── segments.json              # Exact segment index for cutter & audio unmuting
+│   │   └── seg_000000.m4s | stitch_000000.m4s ...
 │   ├── thumbs/
-│   │   ├── thumbs.vtt                 # WebVTT cue map pointing to sprite_{idx:03d}.webp#xywh=...
-│   │   └── sprite_000.webp ...        # 10x10 grids of 160x90 frames at fps=1/15 (25 min/sprite)
+│   │   ├── poster.webp                # 640×360 archive poster thumbnail
+│   │   ├── thumbs.vtt                 # WebVTT cue map -> sprite_{idx:03d}.webp#xywh=...
+│   │   └── sprite_000.webp ...        # 10×10 grids of 160×90 frames at 1 frame/15s
 │   ├── chat/
-│   │   ├── manifest.json              # Archive-pinned emote/badge map + chunk count + bucket_ms
-│   │   └── chunk_0000.json.gz ...     # 5-minute (300,000 ms) gzipped chat message arrays
-│   └── clips/                         # Optional short-lived rendered clips (TTL 24h)
-│       └── {clip_id}.mp4
+│   │   ├── manifest.json              # Archive-pinned emote/badge lookup + chunk metadata
+│   │   ├── chunk_0000.json.gz ...     # 5-minute (300,000 ms) gzipped chat message arrays (with uid tags)
+│   │   ├── users.dat                  # Packed per-Twitch-user-ID gzipped message blobs (written first)
+│   │   └── users.idx.gz               # Offset/length/count index mapping Twitch user_id -> users.dat range
+│   ├── links/
+│   │   └── custom_{uuid}.jpg          # Captured video frames for custom/unavailable link cards
+│   └── clips/
+│       └── {clip_id}.mp4              # Ephemeral user clips (24h TTL)
 └── assets/
-    ├── emotes/{provider}/{external_id}/{scale}.{ext}   # Content-addressed deduplicated emotes
-    └── badges/{set_id}/{version_id}/2x.png             # Deduplicated Twitch chat badges
+    ├── emotes/{provider}/{external_id}/{scale}.{ext}   # Deduplicated 7TV/BTTV/FFZ/Twitch emotes
+    ├── badges/{set_id}/{version_id}/2x.png             # Deduplicated Twitch chat badges
+    └── yt/
+        ├── {youtube_id}.jpg                            # Mirrored YouTube video thumbnails
+        └── ch/{channel_id}.jpg                         # Mirrored YouTube channel avatars
 ```
 
-### 5.2 `segments.json` Contract (Unified Cutter & Transcoder Index)
-
-Both `archives/{id}/h264/segments.json` (MPEG-TS) and `archives/{id}/av1/segments.json` (CMAF fMP4) adhere to one exact JSON structure so `internal/cutter` works identically on live H.264 VODs and archived AV1 VODs:
-
-```json
-{
-  "version": 1,
-  "archive_id": "550e8400-e29b-41d4-a716-446655440000",
-  "codec": "av1",
-  "container": "fmp4",
-  "width": 1920,
-  "height": 1080,
-  "fps": 60.0,
-  "init_key": "archives/550e8400-e29b-41d4-a716-446655440000/av1/init.mp4",
-  "total_duration_ms": 21600000,
-  "segments": [
-    {
-      "seq": 0,
-      "key": "archives/550e8400-e29b-41d4-a716-446655440000/av1/seg_000000.m4s",
-      "start_ms": 0,
-      "duration_ms": 4000,
-      "bytes": 1184220,
-      "discontinuity": false,
-      "muted": false,
-      "pdt": "2026-12-15T18:00:02.000Z"
-    }
-  ]
-}
-```
-*(For `container: "mpegts"`, `init_key` is `""` and `key` points to `.../h264/seg_XXXXXX.ts`.)*
-
-### 5.3 Chat Storage Contract (`manifest.json` & `chunk_XXXX.json.gz`)
-
-- **Bucket size**: Fixed `300,000 ms` (5 minutes). Chunk index = `offset_ms / 300000`.
-- **`chat/manifest.json`**: Freezes the exact emote and badge lookup tables active during that broadcast so historic VODs render the emotes as they looked on that date, even if 7TV/BTTV later deletes or renames them:
-  ```json
-  {
-    "version": 1,
-    "bucket_ms": 300000,
-    "chunk_count": 72,
-    "badges": {
-      "subscriber/36": "/media/assets/badges/subscriber/36/2x.png",
-      "moderator/1": "/media/assets/badges/moderator/1/2x.png"
-    },
-    "emotes": {
-      "forsenE": {
-        "provider": "twitch",
-        "url": "/media/assets/emotes/twitch/521050/2x.webp",
-        "width": 56,
-        "height": 56,
-        "zero_width": false
-      },
-      "LULE": {
-        "provider": "7tv",
-        "url": "/media/assets/emotes/7tv/01F6MDFCSR0000W57B00000000/2x.webp",
-        "width": 56,
-        "height": 56,
-        "zero_width": false
-      }
-    }
-  }
-  ```
-- **`chat/chunk_XXXX.json.gz`** (stored with `Content-Type: application/json`, `Content-Encoding: gzip` so browsers decompress transparently on `fetch()`):
-  ```json
-  {
-    "chunk_index": 0,
-    "start_ms": 0,
-    "end_ms": 300000,
-    "messages": [
-      {
-        "id": "msg-uuid",
-        "t": 14250,
-        "u": "viewer_name",
-        "c": "#FF4500",
-        "b": ["subscriber/36"],
-        "m": "forsenE LULE",
-        "te": [[0, 6, "521050"]]
-      }
-    ]
-  }
-  ```
-  *(Compact keys keep 6h of active Forsen chat—often 150k–300k messages—under ~8–15 MB gzipped total! `te` encodes Twitch native emote `[start, end, twitch_emote_id]` ranges; third-party 7TV/BTTV/FFZ tokens resolve cleanly against `manifest.json`.)*
+- **`segments.json`**: Shared schema (`internal/mediautil/segments.go`) used across H.264 MPEG-TS and AV1 CMAF fMP4 (`init_key`, `codec`, `container`, `width`, `height`, `fps`, `total_duration_ms`, and per-segment `seq`, `key`, `start_ms`, `duration_ms`, `bytes`, `discontinuity`, `muted`, `pdt`).
+- **Chat chunks & `My Chat` index**: Messages use compact JSON keys (`id`, `t`, `uid`, `u`, `c`, `b`, `m`, `te`) bucketed into 5-minute gzip chunks (`Content-Encoding: gzip`). For O(1) "My Chat" lookups without scanning chunks or bloating Postgres, `users.dat` stores per-`uid` gzipped message arrays and `users.idx.gz` stores byte offsets/lengths/counts (keyed strictly by immutable Twitch `user-id`, never username).
 
 ---
 
-## 6. Archive Lifecycle & Ingest Architecture
+## 7. Ingest, Gap Stitching & Audio Unmuting (`internal/ingest/`, `internal/twitch/`)
 
-### 6.1 Archive Lifecycle State Machine
+### 7.1 Archive Lifecycle
 
 ```mermaid
 stateDiagram-v2
-    [*] --> recording : Helix online + 1080p Turbo verified
-    [*] --> recorded : VOD backfill completed
-    recording --> recording : Token refresh (-2m) or DC under 5m grace
-    recording --> recorded : Offline over 5m grace; finalize VOD and seal chat
+    [*] --> recording : Live stream detected + 1080p source verified
+    [*] --> importing : Backfill / remote transcode pre-registered
+    recording --> recording : Token refresh, restart checkpoint/resume, or DC <5m grace
+    recording --> recorded : Offline >5m grace; finalize VOD, seal chat, enqueue post-stream DAG
+    importing --> recorded : Source segments downloaded
+    importing --> ready : Remote AV1 tar bundle imported & verified
+    importing --> failed : Source unavailable or fatal ingest error
     recording --> failed : Unrecoverable fatal error
-    recorded --> transcoding : Worker claims transcode job
-    transcoding --> ready : Sprites, SVT-AV1, ffprobe 1080p pass; switch to av1
-    transcoding --> failed : FFmpeg, ffprobe, or S3 failure after retries
-    failed --> recorded : Manual or CLI retry
+    recorded --> transcoding : transcode_av1 job claimed
+    transcoding --> ready : Sprites, 8-bit AV1, ffprobe 1080p & HEAD checks pass; atomic switch to av1
+    transcoding --> failed : Unrecoverable transcode/verification failure
+    failed --> recorded : Admin retry
     ready --> [*]
 ```
 
-### 6.2 Helix Poller (`internal/ingest/poller.go`)
+### 7.2 Live DVR Recorder (`live_loop.go`, `live_session.go`, `live_checkpoint.go`, `poller.go`)
+- **Poller**: Uses Twitch App token (`client_credentials`) on `POLLER_INTERVAL_SEC=15`, anchoring `archive_chapters` and `archive_viewer_samples` to the recorder's authoritative `recorded_ms` clock.
+- **Turbo & 1080p Enforcement**: Verifies active Turbo (`currentUser.hasTurbo` + valid non-forbidden `user_id > 0` token + live playlist `twitch-stitched-ad` detection) and hard-asserts `VIDEO="chunked"` with `height >= 1080`.
+- **Zero-Remux Capture & Fast Restart Recovery**: Streams committed `.ts` segments straight to MinIO (skipping `#EXT-X-TWITCH-PREFETCH`), persists `playlist.m3u8` + `segments.json` + checkpoint state, proactively refreshes tokens 2m before expiry, survives streamer disconnects up to `DISCONNECT_GRACE_SEC=300`, and resumes seamlessly across ~2s daemon restarts without fragmenting the archive.
+- **Post-Stream DAG**: On stream end, enqueues `reconcile_vod` (link `twitch_vod_id`), `stitch_gaps`, `import_chat` (re-sync chat from JustLog against finalized segment ID3/PDT timelines), `generate_sprites -> transcode_av1`, and `extract_links`.
 
-- Authenticates using Twitch **App Access Token** (`client_credentials`), auto-refreshing before expiry.
-- Polls `GET /helix/streams?user_login=forsen` every **`15s`** (configurable via `POLLER_INTERVAL_SEC`).
-- **Online detection**:
-  - When a new `stream.id` appears and no `recording` archive exists for it, starts the Live HLS Recorder and Live Chat Recorder under a shared `archiveCtx`.
-- **Chapter & Viewer tracking while live**:
-  - Anchors every sample to the Live HLS Recorder's authoritative `recorded_ms` clock (sum of committed segment durations), NOT wall-clock drift, ensuring chapter markers align with video timestamps even across short streamer disconnects!
-  - Whenever `(game_id, title)` changes: updates `games` metadata cache (fetching `GET /helix/games` if missing), closes the previous `archive_chapters.duration_ms`, and inserts a new `archive_chapters` row at `offset_ms = recorded_ms`.
-  - Inserts `(archive_id, recorded_ms, viewer_count)` into `archive_viewer_samples` every poll tick.
-- **Post-stream `twitch_vod_id` reconciliation**:
-  - After finalizing an archive, polls `GET /helix/videos?user_id=...&type=archive&first=5` for up to 10 minutes to match `stream_id == archives.twitch_stream_id`, persisting `twitch_vod_id` and any Helix `muted_segments` metadata.
-
-### 6.3 Native Go Live HLS Recorder (`internal/ingest/live_hls.go`)
-
-1. **Token Acquisition & Strict Turbo Assertion**:
-   - Sends raw inline GraphQL query (`PlaybackAccessToken_Template`) to `https://gql.twitch.tv/gql` with `Client-ID: kimne78kx3ncx6brgo4mv6wki5h1ko` and `Authorization: OAuth <TWITCH_TURBO_OAUTH_TOKEN>`.
-   - Unmarshals `data.streamPlaybackAccessToken.value` JSON string and **hard-asserts**:
-     ```go
-     if !token.Turbo || !token.HideAds {
-         return fmt.Errorf("REFUSING CAPTURE: Twitch token lacks ad-free guarantee (turbo=%v hide_ads=%v)", token.Turbo, token.HideAds)
-     }
-     ```
-   - On assertion failure: logs loudly at `ERROR`, flags `has_ad_warning = true` if an archive row exists, and refuses to ingest ad-tainted playlists.
-2. **Master Playlist & Strict 1080p Source Variant Selection**:
-   - Fetches `https://usher.ttvnw.net/api/channel/hls/{channel}.m3u8?allow_source=true&fast_bread=true&supported_codecs=avc1&sig=...&token=...&p=<rand>`.
-   - Parses `#EXT-X-STREAM-INF` variants and selects the variant with `VIDEO="chunked"` (source).
-   - **Hard-asserts** `variant.Height >= 1080` (e.g., `RESOLUTION=1920x1080`) and records `width`, `height`, `fps` (`FRAME-RATE`, defaulting to `60.0` only after probing first segment if omitted).
-   - If `chunked` is missing or `Height < 1080`: logs loudly at `ERROR`, returns a retryable error (backoff 5s), and **never silently falls back to 720p/480p/audio-only**.
-3. **Media Playlist Poll Loop (`1.2s`) & Zero-Remux Streaming Upload**:
-   - Polls media playlist every `1.2s`.
-   - **Skips `#EXT-X-TWITCH-PREFETCH`** low-latency speculative entries; only downloads committed `#EXTINF` segments.
-   - Detects any `#EXT-X-DATERANGE` / `SCTE35` ad-stitched markers as a defense-in-depth alarm (logs error + sets `has_ad_warning = true`).
-   - Preserves genuine `#EXT-X-DISCONTINUITY` tags (e.g., streamer OBS restart / reconnect).
-   - Streams each `.ts` segment straight from HTTP response body (bounded memory buffer ~2–4 MB) to MinIO `archives/{id}/h264/seg_{seq:06d}.ts` with retry (3 attempts, exponential backoff).
-   - Appends segment entry to in-memory index, writes updated `#EXT-X-PLAYLIST-TYPE:EVENT` `archives/{id}/h264/playlist.m3u8` and `archives/{id}/h264/segments.json` to MinIO, and periodically updates `archives.duration_ms` and `source_size_bytes` in PostgreSQL (every ~10s).
-4. **Proactive Token Refresh & Streamer Disconnect Grace Period**:
-   - Reads `expires` Unix timestamp from the token JSON; **2 minutes before expiry**, transparently fetches a fresh Turbo token + Usher media playlist URL.
-   - Deduplicates overlapping segments across the playlist handoff using `EXT-X-PROGRAM-DATE-TIME` (primary), `EXT-X-MEDIA-SEQUENCE`, and a 64-entry ring buffer of seen segment base URIs.
-   - If the stream returns `404` or stalls (streamer DC / OBS crash), enters a **5-minute grace period** (`DISCONNECT_GRACE_SEC=300`) polling every 5s. If the stream returns within 5 minutes, resumes the same archive and emits `#EXT-X-DISCONTINUITY`. Once the grace period expires, finalizes `playlist.m3u8` (`#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST`), flushes final `segments.json`, signals Chat Recorder to seal, transitions archive to `status = 'recorded'`, and enqueues a `transcode_jobs` row.
-
-### 6.4 Live Chat Recorder & Emote Mirror (`internal/chat/`)
-
-- **IRC WebSocket**: Connects to `wss://irc-ws.chat.twitch.tv:443` anonymously (`NICK justinfan<6-digits>`), sends `CAP REQ :twitch.tv/tags twitch.tv/commands`, `JOIN #<channel>`. Responds to `PING` with `PONG`, reconnects automatically with exponential backoff + jitter.
-- **Emote & Badge Snapshot**:
-  - At stream start (and refreshed every 30 minutes for mid-stream 7TV emote additions), fetches channel + global sets from:
-    - Twitch Global & Channel Badges (Helix)
-    - 7TV v3 (`users/twitch/{broadcaster_id}` + `emote-sets/global`)
-    - BTTV v3 (`cached/users/twitch/{broadcaster_id}` + `cached/emotes/global`)
-    - FFZ v1 (`room/id/{broadcaster_id}` + `set/global`)
-  - For every emote/badge not yet in `emote_assets`, downloads the image (`2x` primary) and uploads to MinIO `assets/emotes/{provider}/{id}/{scale}.{ext}` (or `assets/badges/...`), inserting into `emote_assets` (`ON CONFLICT DO NOTHING`).
-  - Native Twitch emotes seen in `emotes=` IRC tag are lazily mirrored from `static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0` on first sight and recorded in `manifest.json`.
-- **5-Minute Chunk Buffering & Live Tail Flush**:
-  - Timestamps every incoming `PRIVMSG` using `offset_ms = liveRecorder.CurrentOffsetMS()`.
-  - Groups messages into `chunkIdx = offset_ms / 300000`.
-  - Every `20s`, flushes the active in-progress chunk as `archives/{id}/chat/chunk_{idx:04d}.json.gz` + updated `manifest.json` so live DVR viewers have near-real-time chat replay.
-  - On bucket rollover or stream finalize, seals the completed chunk immutably and increments `archives.chat_chunk_count`.
-
-### 6.5 VOD Backfill Worker (`internal/ingest/backfill.go`)
-
-Triggered via `forsen-vods backfill` CLI or authenticated `/admin/backfill`:
-1. Fetches recent archives via Helix `GET /helix/videos?user_id={broadcaster_id}&type=archive&first=20`, skipping any `twitch_vod_id` already present in `archives`.
-2. Requests VOD `PlaybackAccessToken` via GQL (`isVod: true, vodID: ...`), fetches Usher VOD master playlist, selects `VIDEO="chunked"`, and **hard-asserts `height >= 1080`**.
-3. Parses all VOD media segments, detecting `-muted.ts` filenames and reconciling with Helix `muted_segments` into `archives.muted_segments`.
-4. Downloads segments with a bounded worker pool (`BACKFILL_CONCURRENCY=8`) directly into MinIO `archives/{id}/h264/seg_{seq:06d}.ts` (streaming via memory buffer, zero `/` staging), writing `playlist.m3u8` and `segments.json`.
-5. Fetches VOD chapters via GQL `VideoPlayer_ChapterSelectButtonVideo` -> `archive_chapters`.
-6. Fetches VOD chat replay via paginated GQL `VideoCommentsByOffsetOrCursor` -> 5-min `chunk_XXXX.json.gz` + emote snapshot -> `chat/manifest.json`.
-7. Marks archive `status = 'recorded'`, `active_codec = 'h264'`, and inserts a `transcode_jobs` row (`status = 'queued'`).
+### 7.3 Multi-Source Backfill, Catalog Sync, Gap Stitch & Unmute
+- **Pluggable Sources (`source_*.go`)**: Supports `twitch` (Helix/GQL/Usher), `archive_org` (composite), `archive_org_hls` (automatically upgrading `-muted.ts` to unmuted `.ts` siblings whenever present in item metadata), and `archive_org_ts` (monolithic `.ts` fallback and byte-range unmute source).
+- **VOD Catalog Sync (`catalog_sync.go`)**: Discovers external/native VODs into `vod_catalog` so `/admin` renders a date-sorted availability map with single-VOD or N-VOD batch backfill triggers.
+- **Lossless Gap Stitcher (`stitch.go`, `stitch_trim.go`)**: Detects `>= 15s` prefix/middle/tail gaps using live PDT timestamps, splices missing Twitch VOD segments as `stitch_XXXXXX.ts` (`TrimMPEGTSStreamCopy` with `-map 0 -dn -c copy` to preserve audio-first PIDs), never overwrites unmuted live segments, shifts `archive_chapters` and `archive_viewer_samples` across all prefix & middle `OffsetShifts`, and merges JustLog chat with boundary deduplication.
+- **Targeted Audio Unmuting (`unmute.go`, `unmute_ts.go`, `internal/transcode/cmaf_audio_patch.go`)**: Matches muted windows on promoted AV1 CMAF archives against unmuted Archive.org HLS or monolithic `.ts` sources (using mid-GOP PES PTS probing), remuxes only the affected audio tracks into `stitch_XXXXXX.m4s` without re-encoding AV1 video, and updates `playlist.m3u8`, `segments.json`, and `muted_segments` atomically.
 
 ---
 
-## 7. Post-Stream Processing Pipeline (`internal/transcode/`)
+## 8. Chat Replay, Emote Mirroring & User Index (`internal/chat/`)
 
-A dedicated background worker loop claims one `transcode_jobs` row at a time using PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` (resetting any orphaned `running` job back to `queued` on clean process startup).
-
-### Stage 1: Hover-Scrubbing Thumbnail & WebP Sprite Generation
-
-- Target spec: `1` frame every `15` seconds (`fps=1/15`), scaled to `160×90`, tiled into `10×10` grids (`1600×900`, `100` frames = `25` minutes per `sprite_XXX.webp`, WebP quality `72`).
-- **Execution without full-VOD staging**:
-  - Processes source segments in `25-minute` batches (aligned to one sprite sheet = ~1.3 GB streamed sequentially into `/tmp/forsen-vods/thumbs/{archive_id}/` or piped via local HTTP/concat), decoding on GPU via `-hwaccel cuda` (RTX 4060 Ti / 4090 NVDEC) -> `fps=1/15,scale=160:90,tile=10x10` -> `libwebp`.
-  - Uploads each `sprite_{idx:03d}.webp` immediately to MinIO and deletes the batch scratch.
-  - Emits `archives/{id}/thumbs/thumbs.vtt` with exact `HH:MM:SS.mmm --> HH:MM:SS.mmm` cues and `sprite_000.webp#xywh=x,y,160,90` coordinates, then updates `archives.thumbs_vtt_key`.
-
-### Stage 2: Chapter-Adaptive Chunked SVT-AV1 Transcode
-
-1. **Chunk Planning**:
-   - Reads `archives/{id}/h264/segments.json` and `archive_chapters`.
-   - Partitions source `.ts` segments into clean **~60–120 second work chunks** split strictly on segment boundaries, **aligned to chapter transitions** and `#EXT-X-DISCONTINUITY` markers so no chunk straddles two different content profiles or a discontinuity.
-   - Assigns each chunk its profile (`react`: `scm=1:crf=29`, `game_2d`: `scm=2:crf=26`, `game_3d`: `scm=2:crf=25`) per [COMPRESSION_ANALYSIS.md](COMPRESSION_ANALYSIS.md).
-2. **Parallel Worker Pool (`TRANSCODE_WORKERS=12..14`)**:
-   - Before each worker fetches its chunk, invokes `storage.QuotaGuard.RequireFree(15 * GiB)` on `/tmp/forsen-vods`.
-   - Fetches only the chunk's source `.ts` segments (~50–100 MB) into `/tmp/forsen-vods/transcode/{job_id}/chunk_{idx:05d}/`.
-   - Runs `ffmpeg` with:
-     - **No scaling filter** (preserves exact `1920×1080` source resolution).
-     - `-pix_fmt yuv420p10le -c:v libsvtav1 -preset 5 -crf <profile_crf>`
-     - `-svtav1-params "tune=0:scm=<1|2>:fast-decode=1:film-grain=0:keyint=<4*fps>:irefresh-type=2:scd=1:lp=2:pin=0:color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709:color-range=tv"`
-     - `-c:a copy` (strict AAC-LC passthrough — never Opus!)
-     - Outputs clean intermediate `.mkv`/`.mp4` chunk; immediately deletes the chunk's source `.ts` files.
-   - Updates `transcode_jobs.chunks_done` and `progress_pct` atomically in PostgreSQL as each chunk finishes.
-3. **CMAF fMP4 Packaging & Strict `ffprobe` Verification**:
-   - Concatenates the ordered AV1 chunks (exact PTS/DTS continuity, zero video/audio re-encoding) directly into CMAF HLS fMP4:
-     - `-c copy -f hls -hls_time 4 -hls_playlist_type vod -hls_segment_type fmp4 -hls_fmp4_init_filename init.mp4 -hls_flags independent_segments`
-   - **Mandatory Verification Gate before DB Promotion**:
-     - Runs `ffprobe` on `init.mp4 + seg_000000.m4s` (and a mid/end sample segment) to assert:
-       1. `codec_name == "av1"` and audio `codec_name == "aac"`.
-       2. **`width == archive.width && height == archive.height && height >= 1080`** (strict no-downgrade invariant).
-       3. Total packaged duration matches source `duration_ms` within `±2.0s` (or `±0.5%`).
-     - Optionally computes sampled `libvmaf` on 3 evenly spaced 15s windows and records `transcode_jobs.avg_vmaf`.
-   - Streams `init.mp4`, every `seg_{seq:06d}.m4s`, `playlist.m3u8`, and newly generated `segments.json` directly to MinIO `archives/{id}/av1/`.
-   - Cleans `/tmp/forsen-vods/transcode/{job_id}/` via `defer os.RemoveAll`.
-
-### Stage 3: Atomic Codec Switch & Raw H.264 Retention
-
-- Inside a single PostgreSQL transaction:
-  - Verifies `HEAD` on `archives/{id}/av1/playlist.m3u8` and `archives/{id}/av1/segments.json` in MinIO.
-  - Updates `archives`:
-    - `active_codec = 'av1'`
-    - `hls_av1_key = 'archives/{id}/av1/playlist.m3u8'`
-    - `segment_index_key = 'archives/{id}/av1/segments.json'`
-    - `archived_size_bytes = <sum of av1 object bytes>`
-    - `status = 'ready'`
-  - Updates `transcode_jobs`: `status = 'completed'`, `progress_pct = 100`, `finished_at = NOW()`.
-- **H.264 Cleanup Policy**:
-  - Controlled by `DELETE_H264_AFTER_AV1=true` and `H264_RETENTION_HOURS=24` (default: retain raw H.264 for 24h after AV1 promotion so any playback anomaly can be inspected, then the background reaper deletes `archives/{id}/h264/*` from MinIO and sets `archives.h264_deleted_at = NOW()`, reclaiming ~19.3 GB/VOD).
+- **Live Chat (`live_ws.go`, `live_recorder.go`, `live_flush.go`, `live_sse.go`)**: Anonymous Twitch IRC WebSocket (`twitch.tv/tags`, `twitch.tv/commands`) timestamps messages against a smooth sub-segment live offset clock, broadcasts live messages immediately over `/sse?topic=chat` for real-time playback, flushes the active 5-min gzip chunk every `20s`, resumes active chunk/manifest state cleanly across daemon restarts, and builds `users.dat` + `users.idx.gz` on finalize.
+- **VOD Chat Import & Merge (`justlog.go`, `vod_import.go`, `merge.go`, `merge_justlog.go`)**: Imports historical VOD chat from JustLog (`logs.ivr.fi`, avoiding Twitch GQL Kasada blocks), merges stitched gap windows cleanly, and builds the per-user `uid` index automatically on every ingest path.
+- **Emote & Badge Mirroring (`emote_mirror.go`, `emote_providers.go`)**: Snapshots Twitch badges + 7TV/BTTV/FFZ channel & global sets (plus lazily encountered Twitch native emotes), deduplicating assets in `emote_assets` + MinIO `assets/` and freezing per-archive lookup maps in `chat/manifest.json`.
 
 ---
 
-## 8. VOD Cutter Engine (`internal/cutter/`)
+## 9. Post-Stream Transcoding, Sprites & Remote Encoding (`internal/transcode/`)
 
-The cutter operates identically on **both** live/untranscoded H.264 MPEG-TS VODs and archived AV1 CMAF fMP4 VODs by reading `archives.segment_index_key` (`segments.json`).
-
-### 8.1 Two Explicit Modes
-
-| Property | Mode A: `copy` (`Fast Copy`) | Mode B: `h264` (`Exact H.264 MP4`) |
-| :--- | :--- | :--- |
-| **Cut Precision** | Snapped outward to enclosing segment/keyframe boundaries (`snapped_start_ms`, `snapped_end_ms`) | **Frame-accurate** (`start_ms` to `end_ms` exact) |
-| **Output Codec** | Same as archive (`av1` or `h264`) + AAC-LC copy | **H.264 High (`yuv420p`, full `1920×1080`) + AAC-LC 192k** |
-| **Universal Compatibility** | Modern browsers / VLC / Discord (AV1 or H.264) | **100% Universal** (iOS, Discord, Twitter/X, editors) |
-| **Speed** | Near-instant (1–4s) | Fast (~10–25× real-time on Ada `h264_nvenc`) |
-| **Max Duration Cap** | `3600s` (60 min, configurable) | `600s` (10 min, configurable) |
-| **Concurrency Semaphore** | `CUT_MAX_CONCURRENT_COPY=4` | `CUT_MAX_CONCURRENT_NVENC=2` (round-robin GPU `0` / `1`) |
-
-### 8.2 Exact Execution Paths
-
-1. **Mode A (`copy`)**:
-   - Locate minimal contiguous slice of segments `[firstIdx..lastIdx]` covering `[start_ms, end_ms]`. Record `snapped_start_ms = seg[firstIdx].start_ms` and `snapped_end_ms = seg[lastIdx].start_ms + seg[lastIdx].duration_ms`.
-   - Download only those segments (plus `init.mp4` when `container == "fmp4"`) into `/tmp/forsen-vods/cuts/{clip_id}/`.
-   - **If `container == "fmp4"`**: concatenate binary bytes `init.mp4 || seg_first.m4s || ... || seg_last.m4s` into `raw.mp4`, then remux cleanly:
-     ```bash
-     ffmpeg -hide_banner -y -i raw.mp4 -c copy -avoid_negative_ts make_zero -movflags +faststart out.mp4
-     ```
-   - **If `container == "mpegts"`**: write FFmpeg concat demuxer `list.txt`, then remux cleanly:
-     ```bash
-     ffmpeg -hide_banner -y -f concat -safe 0 -i list.txt -c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero -movflags +faststart out.mp4
-     ```
-2. **Mode B (`h264`)**:
-   - Locate segments covering `[start_ms, end_ms]`, **plus 1 leading segment** (`max(0, firstIdx-1)`) so the hardware decoder primes cleanly before `start_ms`.
-   - Compute `relStartSec = (start_ms - seg[leadIdx].start_ms) / 1000.0` and `durSec = (end_ms - start_ms) / 1000.0`.
-   - Assemble input stream (`raw.mp4` for fMP4 or `concat` list for TS) and select GPU index via atomic counter (`gpuIdx := atomic.AddUint64(&gpuRR, 1) % uint64(len(nvencGPUs))` across GPU `0` [RTX 4090] and GPU `1` [RTX 4060 Ti]).
-   - Execute Ada `h264_nvenc` **without scaling** (strict full 1080p preservation):
-     ```bash
-     CUDA_VISIBLE_DEVICES=<gpuIdx> ffmpeg -hide_banner -y \
-       -hwaccel cuda -ss <relStartSec> -i <input> -t <durSec> \
-       -c:v h264_nvenc -preset p6 -tune hq -rc vbr -cq 20 -b:v 0 -maxrate 12M -bufsize 24M \
-       -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart out.mp4
-     ```
-   - Verify output exists and `height >= 1080` (matching source height).
-3. **Delivery, Safety & Cleanup**:
-   - Upload `out.mp4` to MinIO `archives/{archive_id}/clips/{clip_id}.mp4` (so Nginx serves downloads via `X-Accel-Redirect` without holding `/tmp` tmpfs RAM for 24h!).
-   - Immediately remove `/tmp/forsen-vods/cuts/{clip_id}/` via `defer os.RemoveAll`.
-   - Guard every job with `storage.QuotaGuard.RequireFree(15 * GiB)`, `exec.CommandContext` with strict timeout (`CUT_TIMEOUT_SEC=300`), and a background reaper running every `10m` (and on startup) to delete expired `clip_jobs` from MinIO + PostgreSQL and sweep any orphaned directories in `/tmp/forsen-vods`.
+- **Pure-Go MPEG-TS Inspection (`mpegts_psi.go`, `mpegts_runs.go`)**: Performs full multi-packet PSI PAT/PMT reassembly and PES PTS monotonicity checks in pure Go, splitting chunks into uniform monotonic runs and skipping trailing OBS audio-only `.ts` segments (`NoVideo: true`) across transcoding, stitching, and sprite generation.
+- **WebP Hover Sprites & Poster (`sprites.go`, `sprites_render.go`)**: Generates `160×90` `10×10` WebP sprite sheets (`fps=1/15`, 25 min/sheet), `thumbs.vtt`, and `640×360` `poster.webp` in bounded tmpfs batches using CUDA NVDEC.
+- **Zero-Copy CUDA 8-Bit AV1 CMAF (`av1_encoder.go`, `av1_pipeline.go`, `cmaf_playlist.go`)**:
+  - Default `TRANSCODE_ENCODER=nvenc` runs parallel chunks across configured `NVENC_SLOTS` using `-hwaccel cuda -hwaccel_output_format cuda -vf scale_cuda=format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv` -> `av1_nvenc` (`p5`, `hq`, `multipass=disabled`, `cq=40`, `-spatial-aq 1 -temporal-aq 1 -rc-lookahead 32 -b_ref_mode middle -g 240 -forced-idr 1`), `-bsf:v av1_metadata=...` (BT.709), `-c:a copy`, and `-movflags +faststart+write_colr`.
+  - Optional CPU `libsvtav1` profile remains available via `TRANSCODE_ENCODER=svtav1` with chapter-adaptive CRF (`react`/`game_2d`/`game_3d`).
+  - **Mandatory Promotion Gate (`ffprobe.go`)**: Verifies `av1`, `pix_fmt=yuv420p`, `aac`, `>=1920x1080` matching source dimensions, duration parity, and MinIO `HEAD` on `playlist.m3u8` + `segments.json` before atomic DB promotion (`active_codec='av1'`, `av1_promoted_at=NOW()`). Raw H.264 segments are reaped after `H264_RETENTION_HOURS=24`.
+- **Remote Burst Transcoding (`remote.go`, `remote_import.go`, `remote_token.go`, `scripts/vast_backfill.py`)**: `prepare-remote` resolves playlists/chat and mints per-archive HMAC upload tokens; remote GPU workers run `remote-transcode` and stream a verified AV1+sprites+poster `.tar` bundle to `POST /api/internal/archives/{id}/av1-bundle`, which verifies, unpacks to MinIO under a per-archive lock, promotes the archive, and triggers post-import link extraction.
 
 ---
 
-## 9. HTTP API, Nginx `X-Accel-Redirect`, & HTMX UI Contract
+## 10. Unified YouTube Reaction Links Pipeline (`internal/links/`)
 
-### 9.1 HTTP Route Table (`internal/web/router.go`)
+Live stream tracking (`LiveSession`) and offline VOD scans (`ExtractArchiveLinks`) share one core pipeline:
 
-| Method | Path | Response Type | Purpose & Notes |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/` | HTML (SSR) | Home / VOD Archive Grid (redirects or renders `/vods` with live banner) |
-| `GET` | `/vods` | HTML / HTMX Partial | Paginated, filterable archive browser (`?q=&game=&codec=&page=`); returns partial grid when `HX-Request: true` |
-| `GET` | `/vod/{id}` | HTML (SSR) | VOD Watch Page: video player, chapter bar, chat replay panel, A/B clip creator, stream stats |
-| `GET` | `/vod/{id}/chat/{chunk}` | Redirect / `X-Accel-Redirect` | Serves `archives/{id}/chat/chunk_{chunk:04d}.json.gz` (validates numeric chunk bounds) |
-| `GET` | `/media/{key...}` | `X-Accel-Redirect` | Validates key against strict allowlist regex (blocks `..`, blocks private keys), signs short-lived (60s) MinIO Presigned GET URL, responds with `X-Accel-Redirect: /_minio/forsen-vods/{key}?{sigv4}` + `Cache-Control` |
-| `POST` | `/clips` | HTML (HTMX Partial) | Validates `archive_id`, `start_ms`, `end_ms`, `mode` (`copy`\|`h264`), enqueues `clip_jobs`, returns HTMX polling status card |
-| `GET` | `/clips` | HTML (SSR) | Recent public clips & status list |
-| `GET` | `/clips/{id}` | HTML (HTMX Partial) | Clip job status fragment (`hx-trigger="every 1s"` while `queued`/`running`; stops polling when `ready`/`failed` with download link) |
-| `GET` | `/clips/{id}/download` | `X-Accel-Redirect` | Serves `archives/{archive_id}/clips/{id}.mp4` with `Content-Disposition: attachment; filename="forsen_{date}_{start}-{end}_{mode}.mp4"` |
-| `GET` | `/partials/live-banner` | HTML (HTMX Partial) | Polled every `30s` (`hx-trigger="every 30s"`) to show live recording badge + viewer count + "Watch Live DVR" link |
-| `GET` | `/api/health` | JSON | Liveness/readiness: DB ping, MinIO bucket check, `/tmp/forsen-vods` free GiB, live recorder state, active transcode/clip counts |
-| `GET` | `/admin` | HTML (SSR, Basic/Token Auth) | System status: active live stream, transcode job queue/progress, disk/tmpfs headroom, backfill trigger |
-| `POST` | `/admin/backfill` | HTML (HTMX Partial, Auth) | Triggers background `backfill` run for latest Twitch VODs (or specific `vod_id`) |
-| `POST` | `/admin/transcode/{archive_id}/retry` | HTML (HTMX Partial, Auth) | Re-enqueues a `failed` archive for post-stream transcoding |
-| `GET` | `/static/{path...}` | Static Assets | Embedded immutable CSS/JS (`htmx.min.js`, `hls.min.js`, `player.js`, `chat.js`, `cutter.js`) |
-
-### 9.2 Media Key Allowlist & Cache-Control Rules (`/media/{key...}`)
-
-Before signing a MinIO URL, `internal/web/media.go` MUST enforce:
-1. Clean path must not contain `..`, leading `/`, null bytes, or backslashes.
-2. Key must match one of the strict prefixes:
-   - `^archives/[0-9a-f-]{36}/(h264|av1)/(playlist\.m3u8|init\.mp4|segments\.json|seg_[0-9]{6}\.(ts|m4s))$`
-   - `^archives/[0-9a-f-]{36}/thumbs/(thumbs\.vtt|sprite_[0-9]{3}\.webp)$`
-   - `^archives/[0-9a-f-]{36}/chat/(manifest\.json|chunk_[0-9]{4}\.json\.gz)$`
-   - `^assets/(emotes|badges)/[a-zA-Z0-9_./-]+$`
-3. Cache headers emitted alongside `X-Accel-Redirect`:
-   - Immutable segments/sprites/emotes/sealed chat (`.m4s`, `.ts`, `.mp4`, `.webp`, `.vtt`, `.png`, `.gif`, sealed `.json.gz`): `Cache-Control: public, max-age=31536000, immutable`
-   - Active live `playlist.m3u8` / live chat tail / `manifest.json` while `status == 'recording'`: `Cache-Control: no-store`
-   - Finalized VOD `playlist.m3u8`: `Cache-Control: public, max-age=3600`
-
-### 9.3 Nginx Configuration (`deploy/nginx-vods.forsen.fun.conf`)
-
-Key architectural detail: **Nginx caches immutable media keyed strictly on `"$uri"` (ignoring MinIO SigV4 query parameters!)**, while bypassing cache on `.m3u8` playlists. This means Go validates & signs requests in <0.2ms, and Nginx serves hot HLS segments, WebP sprites, emotes, and chat chunks straight from local NVMe page cache without even hitting MinIO!
-
-```nginx
-# Keep cache on tmpfs (12 GB max) so root "/" (84 GiB free) is never filled, while serving hot HLS chunks from RAM
-proxy_cache_path /tmp/nginx-forsen-vods-cache
-    levels=1:2
-    keys_zone=forsen_vods_media:64m
-    max_size=12g
-    inactive=24h
-    use_temp_path=off;
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name vods.forsen.fun;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
-    server_name vods.forsen.fun;
-
-    ssl_certificate     /etc/letsencrypt/live/vods.forsen.fun/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/vods.forsen.fun/privkey.pem;
-
-    # Main Go SSR & HTMX Application
-    location / {
-        proxy_pass http://127.0.0.1:8180;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffering off;
-    }
-
-    # Internal MinIO X-Accel-Redirect: Live Playlists & Active Chat Tail (NEVER cached)
-    location /_minio_nocache/ {
-        internal;
-        rewrite ^/_minio_nocache/(.*)$ /$1 break;
-        proxy_pass http://127.0.0.1:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Host 127.0.0.1:9000;
-        proxy_set_header Authorization "";
-        proxy_set_header Cookie "";
-        proxy_set_header Connection "";
-        proxy_cache off;
-        proxy_buffering off;
-        proxy_hide_header x-amz-id-2;
-        proxy_hide_header x-amz-request-id;
-        proxy_hide_header Set-Cookie;
-        add_header Cache-Control "no-store" always;
-    }
-
-    # Internal MinIO X-Accel-Redirect: Immutable Media, Sprites, Emotes, Sealed Chat, Clips
-    # proxy_cache_key "$uri" strips rotating SigV4 presigned query args!
-    location /_minio_cache/ {
-        internal;
-        rewrite ^/_minio_cache/(.*)$ /$1 break;
-        proxy_pass http://127.0.0.1:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Host 127.0.0.1:9000;
-        proxy_set_header Authorization "";
-        proxy_set_header Cookie "";
-        proxy_set_header Connection "";
-
-        proxy_cache forsen_vods_media;
-        proxy_cache_key "$uri";
-        proxy_cache_valid 200 206 7d;
-        proxy_cache_lock on;
-        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
-        proxy_force_ranges on;
-
-        proxy_hide_header x-amz-id-2;
-        proxy_hide_header x-amz-request-id;
-        proxy_hide_header Set-Cookie;
-        proxy_ignore_headers Set-Cookie;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
-        add_header X-Cache-Status $upstream_cache_status always;
-    }
-}
-```
-
-### 9.4 Frontend Architecture (Go `html/template` + HTMX 2.x + Minimal Vanilla JS)
-
-Zero Node.js build pipeline, zero bundler, zero SPA framework:
-- **Server-Rendered Templates (`web/templates/`)**: Dark-mode Twitch-inspired layout, VOD grid with game box-art thumbnails, search/game filter bar (`hx-get="/vods"`, `hx-push-url="true"`), clip job progress badges, admin queue table.
-- **Minimal Vanilla ES Modules (`web/static/js/`)** loaded ONLY on `/vod/{id}`:
-  1. `player.js`: Initializes vendored `hls.js` (or native Safari `<video>` when `canPlayType('application/vnd.apple.mpegurl')`), handles playback rate (`0.5x–2x`), keyboard shortcuts (`Space/K`, `J/L`, `←/→`, `F`, `M`), deep-linking `?t=1h23m45s`, live DVR edge jump button, chapter markers overlaid on the timeline, and WebVTT (`thumbs.vtt`) hover-preview sprite popup (`background-position: -x -y`).
-  2. `cutter.js`: Interactive A/B range markers (`Set In [`, `Set Out ]`) synchronized with hidden `start_ms` / `end_ms` inputs inside the HTMX `<form hx-post="/clips" hx-target="#clip-result">`. Displays whether Mode A (`Fast Copy`) or Mode B (`Exact H.264 MP4`) is selected and shows live snapped duration estimates.
-  3. `chat.js`: 60fps `requestAnimationFrame`-throttled windowed chat replay synced to `video.currentTime * 1000`. Lazily fetches `manifest.json` once and prefetches current + next `chunk_XXXX.json.gz` (keeping an LRU of at most 3 chunks in memory), renders a fixed-size DOM ring buffer (max 150 visible rows — zero DOM bloat during 6-hour VODs), handles seek jumps via binary search, and renders mirrored 7TV/BTTV/FFZ/Twitch emotes (including 7TV zero-width emote stacking) and badges.
+1. **Raw-1x Top-Chrome Contact Sheets (`contact_sheet.go`, `scan_chunk.go`)**: Crops raw 1x RGB24 `(0, 0, 740, 76)` at `0.5 fps` keyframes covering the 1080p Chrome URL bar and tab title (zero upscaling). L1 RGB diff gating (`frameDiffThreshold = 2.5` + 30s periodic re-checks) selects candidate frames and stacks 1–8 rows vertically in memory with a 40px black gutter, `#FFD400` bitmap row digits, and 4px separators.
+2. **Vision LLM Extraction (`vision.go`)**: Sends contact sheets (batched 8 rows × 2 concurrent offline; 1 row live) with strict `json_schema`, `enable_thinking: false`, and 1-char-per-element `youtube_id_chars` arrays to eliminate BPE character drops.
+3. **Coalescing & Switch Emission (`strip_tracker.go`, `coalesce.go`, `live.go`)**: Tracks presence (`minPresence=4s`, `hideMergeWindow=5m`). Live sessions emit and push `links.updated` on video switch, >5m hide, category exit, or stream end so hiding/reopening never creates duplicates; post-stream scans atomically replace `source='auto'` rows while preserving mod `source='manual'` segments.
+4. **Resolution & Mirroring (`youtube_resolver.go`, `homoglyphs.go`, `avatar_backfill.go`, `frame_capture.go`)**: Batches YouTube Data API v3 lookups (50 IDs/req) with homoglyph candidate expansion (`I`/`l`/`1`/`J`, `O`/`0`/`Q`), post-resolution Levenshtein merging, oEmbed and full-frame Vision fallback for unavailable/private videos, and mirrors video thumbnails (`assets/yt/<id>.jpg`) and channel avatars (`assets/yt/ch/<id>.jpg`) to MinIO.
 
 ---
 
-## 10. Deployment, Observability & Graceful Shutdown
+## 11. VOD Clip Cutter (`internal/cutter/`)
 
-### 10.1 Infrastructure Layout on `serv2`
+Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segments.json` and a per-job loopback HTTP HLS server (`loopback.go` serving `/init.mp4`, `/seg/<n>.m4s`, `/seg/<n>.ts`):
 
-- **PostgreSQL 17 (`deploy/docker-compose.postgres.yml`)**:
-  - Image `postgres:17-alpine`, bound to `127.0.0.1:5440:5432`, standard Docker named volume `forsen_vods_pgdata` (metadata-only DB stays <200 MB; never touch MinIO's `/data{1...3}` erasure drives directly!).
-  - Tuned parameters: `shared_buffers=2GB`, `effective_cache_size=6GB`, `max_connections=100`, `wal_compression=lz4`.
-- **Go Service (`deploy/forsen-vods.service`)**:
-  - Runs compiled `/usr/local/bin/forsen-vods serve` as dedicated user `forsen` with `EnvironmentFile=/etc/forsen-vods/env`, `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=45s`, `LimitNOFILE=65536`.
-- **Scratch Directory**:
-  - Ensure `/tmp/forsen-vods` is created with `0750` on startup; `QuotaGuard` checks `syscall.Statfs("/tmp/forsen-vods")` before every transcode chunk, sprite batch, or clip job and refuses execution if available space drops below `TMP_MIN_FREE_GIB` (`15 GiB`).
+- **Mode A (`copy`, lane `clip_copy`)**: Keyframe-snapped lossless MP4 remux (`-use_editlist 1 -movflags +faststart`, snapping start cleanly to segment boundary without stripping pre-roll).
+- **Mode B (`h264`, lane `clip_nvenc`)**: Frame-accurate full-1080p zero-copy CUDA `scale_cuda=format=nv12 -> h264_nvenc` parallelized across `NVENC_SLOTS` on exact segment boundaries with a continuous single-pass AAC-LC audio track.
+- **Safety & Retention**: Unlimited duration by default (`CUT_MAX_DURATION_*=0`), guarded by `QuotaGuard`, per-user rate limits (`5/min`) and active clip caps (`3`), duplicate clip reuse, and 24h expiry reaped from MinIO + PostgreSQL.
 
-### 10.2 Observability & Health (`/api/health`)
+---
 
-- Structured JSON logging via standard library `log/slog` (`LOG_LEVEL=info|debug`), automatically tagging `archive_id`, `job_id`, `clip_id`, `component`.
-- `GET /api/health` returns `200 OK` (or `503 Service Unavailable` if DB/MinIO unreachable or `/tmp` below floor) with:
-  ```json
-  {
-    "status": "ok",
-    "db": "ok",
-    "minio": "ok",
-    "tmpfs_free_gib": 74.2,
-    "recorder": {"state": "idle", "archive_id": "", "duration_ms": 0},
-    "transcode_running": 0,
-    "clips_running": 0
-  }
-  ```
+## 12. Web Server, HTMX/SSE UI & Nginx Delivery (`internal/web/`, `web/`, `deploy/`)
 
-### 10.3 Deterministic Graceful Shutdown (`SIGINT` / `SIGTERM`)
+### 12.1 Route Surface (`internal/web/server.go`)
 
-When `forsen-vods serve` receives `SIGTERM` or `SIGINT`, it executes a bounded `40s` shutdown sequence in strict order:
-1. Stop accepting new HTTP requests; drain active HTTP handlers (`http.Server.Shutdown`, 5s timeout).
-2. Cancel active clip jobs cleanly (`exec.CommandContext` sends `SIGKILL` to child FFmpeg process group, `defer os.RemoveAll` wipes `/tmp/forsen-vods/cuts/*`, resets interrupted jobs to `failed` or `queued`).
-3. Pause/stop the transcode worker loop (cancels in-flight chunk FFmpeg children, wipes `/tmp/forsen-vods/transcode/{job_id}`, resets `transcode_jobs.status = 'queued'` so it resumes cleanly on restart without losing DB integrity).
-4. If a live recording is active: finish uploading the single in-flight `.ts` segment, flush the latest `playlist.m3u8` + `segments.json`, flush the active chat chunk + `manifest.json` to MinIO, and leave the archive checkpointed cleanly (on restart within `<5m`, poller resumes the same `twitch_stream_id` with `#EXT-X-DISCONTINUITY` rather than fragmenting the broadcast!).
-5. Close PostgreSQL `pgxpool` cleanly and exit `0`.
+| Access Tier | Key Endpoints |
+| --- | --- |
+| **Public Viewing** | `GET /` (Home: Latest Links, Recent Games, Recent Streams), `GET /vods` + `/vods/partials/games`, `GET /links` + `/links/partials/channels`, `GET /vod/{id}` + header/chapters/links/clips partials, `GET /vod/{id}/download`, `GET /vod/{id}/chat/{chunk}`, `GET /clips/{id}` + `/clips/{id}/download`, `GET /media/{key...}`, `GET /metrics`, `GET /api/health`, `GET /partials/live-banner`, `GET /static/{path...}`, public `/sse` topics (`live`, `archives`, `links`, `clips`, `chat`, `metrics`). |
+| **Twitch Login** | `GET /login`, `GET /auth/twitch/login`, `GET /auth/twitch/callback`, `POST /auth/logout`, `POST /clips`, `GET /vod/{id}/chat/mine` (served via cached `users.idx.gz` + byte-range `users.dat` fetch, or live recorder memory while recording). |
+| **Mod (`mod` or `admin`)** | `GET /mod` + partials, `POST /mod/links/{id}/dismiss\|rescan`, `POST /mod/segments` + `/{id}/edit\|delete`, read-only `GET /jobs`, `GET /jobs/batch/{id}`, `GET /api/batches*`. |
+| **Admin Only** | `GET /admin` + partials, `POST /admin/permissions/grant\|revoke`, `POST /admin/backfill` + `/sync`, `POST /admin/stitch*`, `POST /admin/transcode/{id}/retry`, `POST /admin/archives/{id}/title\|delete\|import-chat\|extract-links`, `POST /jobs/batch/{id}/retry\|cancel`, `POST /jobs/{id}/retry\|cancel`, admin `/sse` topics (`jobs`, `permissions`). |
+| **Internal Signed** | `POST /api/internal/archives/{id}/av1-bundle` (per-archive HMAC bearer token, streaming upload). |
+
+### 12.2 Middleware, Static Assets & Nginx `X-Accel-Redirect`
+- **Middleware chain**: Prometheus metrics → panic recovery → structured request logging → security headers (strict CSP `script-src 'self'`, `Referrer-Policy: strict-origin-when-cross-origin`) → body size limit → CSRF/Origin check → ETag middleware (normalizing weak `W/` tags).
+- **Pre-compressed static assets (`static_assets.go`)**: Embedded CSS/JS/images pre-compressed with Brotli and Gzip in memory, with transitive ES-module `./*.js` import rewriting to `?v=<hash>` for immutable caching.
+- **Media delivery (`media.go`, `deploy/nginx-vods.forsen.fun.conf`)**: Strict allowlist regexes (`archives/{uuid}/(h264|av1|thumbs|chat|links)/...`, `assets/(emotes|badges|yt)/...`) sign short-lived MinIO presigned GET URLs and hand off via `X-Accel-Redirect` to Nginx internal locations:
+  - `/_minio_cache/`: tmpfs `proxy_cache` (`12g`, keyed on `"$cache_ver:$uri"` using an optional server-signed `/v<unix>_<hmac>/` prefix while stripping rotating SigV4 query args) for immutable `.m4s`, `.ts`, `init.mp4`, sprites, posters, emotes, thumbnails, and sealed chat chunks.
+  - `/_minio_nocache/`: bypasses cache for live/mutable playlists, active live chat tail chunks, and clip downloads.
+  - Keepalive upstream pools (`64` conns) to both Go and MinIO; streaming endpoints (`/sse`, `/vod/{id}/download`, `/av1-bundle`) disable buffering and gzip.
+
+### 12.3 Frontend Modules (`web/templates/`, `web/static/`)
+- **Catalogs & Filters**: 0-JS HTMX + native `popover="auto"` + `commandfor` + CSS Anchor Positioning + `:has()` + canonical `HX-Push-Url`. Outer `#*-catalog` swaps update filters/chips/grid; inner `#*-grid-partial` swaps keep search focus intact and prevent SSE updates from closing open popovers.
+- **Watch Page ES Modules**:
+  - `player_core.js` / `chat_core.js` / `player_storage.js` / `vod_shared.js`: Pure, DOM-free deterministic FSMs (autoplay lifecycle, keyboard/focus routing, single authoritative `vod:seeked`, Option C zoomed link segment focus mode, controls visibility FSM, live SSE chat release & scroll-anchor preservation, localStorage resume LRU) tested via `node --test`.
+  - Thin browser adapters (`player.js`, `player_hls.js`, `player_controls.js`, `player_segments.js`, `player_timeline.js`, `player_vtt.js`, `player_sse.js`, `player_stats.js`, `chat.js`, `chat_render.js`, `chat_ui.js`, `chat_mychat.js`, `cutter.js`, `app.js`).
+
+---
+
+## 13. Observability, Reaper & Graceful Shutdown
+
+- **Metrics (`internal/metrics/`)**: Dedicated Prometheus listener (`METRICS_ADDR=:8188`) exporting HTTP request metrics (excluding multi-GB download/upload streaming routes from latency histograms), `pgxpool` stats, SSE active client counts (low-cardinality per canonical topic), live recorder telemetry, tmpfs headroom, and 15s DB snapshot gauges (`PublicStats`). Grafana renders the public dashboard embedded on `/metrics`.
+- **Health (`GET /api/health`)**: Cached 5s JSON probe checking DB ping, MinIO bucket access, tmpfs free GiB vs. `TMP_MIN_FREE_GIB`, live recorder state, and running transcode/clip counts (used by deployment checks to avoid restarting during active jobs).
+- **Reaper (`internal/reaper/`)**: Sweeps leftover scratch directories on startup before workers begin, and runs periodically to remove expired `clips` (MinIO + DB), orphaned scratch subdirs, and aged H.264 sources past `H264_RETENTION_HOURS`.
+- **Deterministic Graceful Shutdown (`SIGINT`/`SIGTERM`, 40s budget)**:
+  1. Stop accepting new admin/pipeline triggers and close `events.Bus` so long-lived `/sse` streams exit cleanly before HTTP drain.
+  2. Gracefully shut down HTTP server (5s) and metrics server (5s).
+  3. Cancel daemon context so live HLS/chat recorders checkpoint active segments/chunks/manifests to MinIO and DAG workers cancel cleanly, waiting up to 35s for worker drain.
+  4. Close the PostgreSQL pool and exit.

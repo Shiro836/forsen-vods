@@ -6,7 +6,9 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
 
 ## Docs to keep in sync
 - `README.md` & `LICENSE` — concise project overview, stack, CLI reference, third-party notices, and MIT License.
+- `docs/ARCHITECTURE.md` — living system architecture reference (topology, package DAG, CLI subcommands, schema, DAG queue, MinIO contracts, media pipelines, web/Nginx delivery, shutdown). Update it whenever packages, migrations/tables, DAG lanes, pipelines, routes, or CLI subcommands change; keep it public-repo safe (no secrets, proxy IPs, or internal hostnames/hardware specs).
 - `STATE.md` (local, gitignored) — living playbook of lessons learned (AI mistakes to avoid, user preferences, rejected approaches, and non-obvious technical scars). Read if present at the start of non-trivial work; edit/prune in place **only** when a real lesson, correction, or non-obvious trap emerges — never log routine deploys, commits, or test runs. Keep architecture invariants here in `AGENTS.md`.
+- `PLANS.md` (local, gitignored) — queued workstreams and product/engineering plans; trim or mark shipped items once completed.
 - `.agents/rules/` — workspace rules loaded automatically (coding style, HTMX/SSE frontend, workflow/ops, media pipeline invariants).
 
 ## Commands (run from repo root)
