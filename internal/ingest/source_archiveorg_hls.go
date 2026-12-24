@@ -384,9 +384,10 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		}
 	}
 
-	// Probe the first .ts segment so width, height, and fps reflect actual video metadata
-	// and strictly enforce the >=1920x1080 archival invariant.
-	width, height, fps, err := s.probeSegmentZero(ctx, segs[0].URL)
+	// Probe the first .ts segment across all mirrors so width, height, and fps reflect actual
+	// video metadata and strictly enforce the >=1920x1080 archival invariant without dying on one slow node.
+	probeURLs := segs[0].allURLs()
+	width, height, fps, err := s.probeSegmentZero(ctx, probeURLs)
 	if err != nil {
 		return nil, fmt.Errorf("ingest: probe archive.org %s segment 0: %w", plan.Identifier, err)
 	}
@@ -499,12 +500,18 @@ func collectArchiveOrgMutedRanges(segs []ArchiveOrgHLSSegment, raw bool) []db.Mu
 	return out
 }
 
-func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURL string) (int, int, float64, error) {
+const (
+	archiveOrgProbeTotalTimeout   = 90 * time.Second
+	archiveOrgProbeAttemptTimeout = 45 * time.Second
+)
+
+func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURLs []string) (int, int, float64, error) {
 	if s.quota == nil {
 		return 0, 0, 0, fmt.Errorf("ingest: archive_org_hls probe requires QuotaGuard")
 	}
-	dlCtx, cancel := context.WithTimeout(ctx, backfillSegmentTimeout)
-	data, err := downloadSegmentWithRetry(dlCtx, s.httpClient, segURL, maxSegmentBytes, segmentDownloadAttempts)
+	dlCtx, cancel := context.WithTimeout(ctx, archiveOrgProbeTotalTimeout)
+	attempts := max(segmentDownloadAttempts, len(segURLs)*2)
+	data, err := downloadSegmentFromMirrorsAdaptive(dlCtx, s.httpClient, newMirrorSelector(), segURLs, maxSegmentBytes, attempts, archiveOrgProbeAttemptTimeout)
 	cancel()
 	if err != nil {
 		return 0, 0, 0, err

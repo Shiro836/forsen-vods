@@ -633,6 +633,15 @@ func (p *Pool) failJobAndPublish(ctx context.Context, workerID string, job *Job,
 		return
 	}
 	recordFinished("failed")
+	p.logger.Error("jobs: job failed",
+		"job_id", job.ID,
+		"job_type", job.JobType,
+		"label", job.Label,
+		"error_class", errClass,
+		"attempts", job.Attempts,
+		"max_retries", job.MaxRetries,
+		"err", errMsg,
+	)
 	job.Status = StatusFailed
 	job.ErrorClass = &errClass
 	job.Error = &errMsg
@@ -655,6 +664,15 @@ func (p *Pool) scheduleJobRetry(ctx context.Context, workerID string, job *Job, 
 		return
 	}
 	metrics.JobsRetriedTotal.WithLabelValues(job.JobType).Inc()
+	p.logger.Warn("jobs: scheduling transient retry",
+		"job_id", job.ID,
+		"job_type", job.JobType,
+		"label", job.Label,
+		"attempt", job.Attempts,
+		"max_retries", job.MaxRetries,
+		"retry_in", delay,
+		"err", errMsg,
+	)
 	errClass := ErrClassTransient
 	job.Status = StatusPending
 	job.ScheduledAt = retryAt

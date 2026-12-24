@@ -495,9 +495,10 @@ func (s *Server) captureFrameThumbnailBounded(ctx context.Context, archiveID uui
 
 func (s *Server) renderArchiveOptionsHTML(ctx context.Context, q, selected string) ([]byte, bool, error) {
 	res, err := s.db.ListArchives(ctx, db.ArchiveFilter{
-		Query:   q,
-		Page:    1,
-		PerPage: adminArchiveDropdownLimit,
+		Query:         q,
+		IncludeFailed: true,
+		Page:          1,
+		PerPage:       adminArchiveDropdownLimit,
 	})
 	if err != nil {
 		return nil, false, err

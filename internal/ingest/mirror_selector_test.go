@@ -246,6 +246,7 @@ func TestDownloadFileParallelAbortsCrawlingMirror(t *testing.T) {
 
 	sel := newMirrorSelector()
 	sel.slowAbortMin = 120 * time.Millisecond
+	sel.slowAbortMinSamples = 1
 	sel.headerMin = 150 * time.Millisecond
 	sel.headerMax = 300 * time.Millisecond
 
@@ -281,6 +282,122 @@ func TestDownloadFileParallelAbortsCrawlingMirror(t *testing.T) {
 	}
 }
 
+func TestDownloadFileParallelSurvivesBothMirrorsSlow(t *testing.T) {
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) % 251)
+	}
+
+	// Both mirrors respond slowly (~200ms per chunk), while the selector is primed with
+	// artificially high historical throughput. Without disabling slow-abort on final attempts,
+	// both mirrors would keep aborting each other until all 6 attempts fail.
+	makeSlowServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			var start, end int
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			slice := payload[start : end+1]
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			half := len(slice) / 2
+			_, _ = w.Write(slice[:half])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-time.After(160 * time.Millisecond):
+				_, _ = w.Write(slice[half:])
+			case <-r.Context().Done():
+			}
+		}))
+	}
+	srvA := makeSlowServer()
+	defer srvA.Close()
+	srvB := makeSlowServer()
+	defer srvB.Close()
+
+	sel := newMirrorSelector()
+	sel.slowAbortMin = 60 * time.Millisecond
+	sel.slowAbortMinSamples = 1
+	sel.headerMin = 500 * time.Millisecond
+	sel.headerMax = 1 * time.Second
+	// Prime both mirrors with high prior EWMA so initial attempts trigger slow-abort.
+	for i := 0; i < 4; i++ {
+		sel.RecordSuccess(srvA.URL+"/vod.ts", 8*1024*1024, 50*time.Millisecond)
+		sel.RecordSuccess(srvB.URL+"/vod.ts", 8*1024*1024, 50*time.Millisecond)
+	}
+
+	dst := filepath.Join(t.TempDir(), "slow_both.ts")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := downloadFileParallelWithSelector(
+		ctx,
+		srvA.Client(),
+		sel,
+		[]string{srvA.URL + "/vod.ts", srvB.URL + "/vod.ts"},
+		dst,
+		2,
+		64*1024,
+		64*1024,
+		nil,
+	); err != nil {
+		t.Fatalf("downloadFileParallelWithSelector should survive both mirrors slowing down, got %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dst: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("downloaded payload mismatch")
+	}
+}
+
+func TestArchiveOrgHLSSourceProbeFailsOverAcrossMirrors(t *testing.T) {
+	seg1080 := makeSyntheticTS(t, 1920, 1080)
+	var badHits, goodHits atomic.Int32
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer badSrv.Close()
+
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		goodHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(seg1080)
+	}))
+	defer goodSrv.Close()
+
+	quota, err := storage.NewQuotaGuard(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewQuotaGuard: %v", err)
+	}
+	src := NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
+		HTTPClient: goodSrv.Client(),
+		Quota:      quota,
+	})
+
+	w, h, _, err := src.probeSegmentZero(context.Background(), []string{
+		badSrv.URL + "/0.ts",
+		goodSrv.URL + "/0.ts",
+	})
+	if err != nil {
+		t.Fatalf("probeSegmentZero mirror failover failed: %v", err)
+	}
+	if w != 1920 || h != 1080 {
+		t.Fatalf("probeSegmentZero got %dx%d, want 1920x1080", w, h)
+	}
+	if badHits.Load() < 1 || goodHits.Load() != 1 {
+		t.Errorf("expected failover from badSrv to goodSrv, got bad=%d good=%d", badHits.Load(), goodHits.Load())
+	}
+}
+
 func TestArchiveOrgDirectFileURLsIncludesWorkableServers(t *testing.T) {
 	meta := &archiveOrgMetadata{
 		D1:              "ia600803.us.archive.org",
@@ -292,8 +409,68 @@ func TestArchiveOrgDirectFileURLsIncludesWorkableServers(t *testing.T) {
 	if len(urls) != 3 {
 		t.Fatalf("expected 3 deduplicated mirror URLs, got %d (%v)", len(urls), urls)
 	}
-	if urls[2] != "https://ia902300.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
-		t.Errorf("unexpected 3rd workable_server URL: %s", urls[2])
+	if urls[0] != "https://ia800803.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("expected workable_servers[0] first, got %s", urls[0])
+	}
+	if urls[1] != "https://ia902300.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("expected workable_servers[1] second, got %s", urls[1])
+	}
+	if urls[2] != "https://ia600803.us.archive.org/21/items/forsen-20261031-150024/twitch-chunked/0.ts" {
+		t.Errorf("expected remaining d1 mirror third, got %s", urls[2])
+	}
+}
+
+func TestHandleDownloadVODJobCachesKnownSingleFileAndSkipsReResolve(t *testing.T) {
+	fakeHLS := &fakeVODSource{
+		name: ArchiveOrgHLSSourceName,
+		resolved: map[string]*ResolvedVOD{
+			"forsen-20260411-140132": {
+				Kind:    MediaKindSingleFile,
+				FileURL: "https://example.invalid/Apr11_2026_14_13_04.ts",
+			},
+		},
+	}
+	reg := NewSourceRegistry()
+	reg.Register(fakeHLS)
+
+	mgr := NewManager(ManagerDeps{
+		DB:        &db.Store{},
+		Store:     &storage.Client{},
+		Sources:   reg,
+		Enrichers: []MetadataEnricher{},
+	})
+
+	release, ok := mgr.tryAcquireSingleFileSlot()
+	if !ok {
+		t.Fatal("tryAcquireSingleFileSlot should succeed")
+	}
+	defer release()
+
+	payload, _ := json.Marshal(DownloadVODPayload{
+		Source:     ArchiveOrgHLSSourceName,
+		ExternalID: "forsen-20260411-140132",
+	})
+	job := &jobs.Job{
+		JobType: jobs.TypeDownloadVOD,
+		Payload: payload,
+	}
+
+	// First attempt discovers MediaKindSingleFile, marks known single-file, and defers.
+	err := mgr.handleDownloadVODJob(context.Background(), job)
+	if _, isDefer := jobs.AsDefer(err); !isDefer {
+		t.Fatalf("first call expected DeferError, got %v", err)
+	}
+	if got := fakeHLS.resolveCnt.Load(); got != 1 {
+		t.Fatalf("first call resolveCnt = %d, want 1", got)
+	}
+
+	// Second attempt while slot is still held must fast-park with ZERO additional Resolve calls.
+	err = mgr.handleDownloadVODJob(context.Background(), job)
+	if _, isDefer := jobs.AsDefer(err); !isDefer {
+		t.Fatalf("second call expected DeferError, got %v", err)
+	}
+	if got := fakeHLS.resolveCnt.Load(); got != 1 {
+		t.Fatalf("second call should skip Resolve while slot is busy, got resolveCnt=%d", got)
 	}
 }
 

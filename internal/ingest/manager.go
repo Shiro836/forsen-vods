@@ -117,8 +117,10 @@ type Manager struct {
 	startingSession bool
 	sessionWG       sync.WaitGroup
 
-	backfillRunning atomic.Bool
-	singleFileSem   chan struct{} // Limits concurrent monolithic single-file .ts scratch usage to 1 to protect tmpfs
+	backfillRunning   atomic.Bool
+	singleFileSem     chan struct{} // Limits concurrent monolithic single-file .ts scratch usage to 1 to protect tmpfs
+	knownSingleFileMu sync.Mutex
+	knownSingleFile   map[string]struct{} // Candidates already discovered to require singleFileSem, avoiding resolve storms while parked
 }
 
 // NewManager constructs an ingest Manager with explicit constructor-injected dependencies.
@@ -161,7 +163,8 @@ func NewManager(deps ManagerDeps) *Manager {
 		snap: LiveSnapshot{
 			State: StateOffline,
 		},
-		singleFileSem: make(chan struct{}, 1),
+		singleFileSem:   make(chan struct{}, 1),
+		knownSingleFile: make(map[string]struct{}),
 	}
 	if deps.DB != nil {
 		m.archiveReader = deps.DB
@@ -187,6 +190,40 @@ func (m *Manager) isSingleFileSlotBusy() bool {
 		return false
 	}
 	return len(m.singleFileSem) >= cap(m.singleFileSem)
+}
+
+func (m *Manager) markKnownSingleFile(key string) {
+	if m == nil || key == "" {
+		return
+	}
+	m.knownSingleFileMu.Lock()
+	defer m.knownSingleFileMu.Unlock()
+	if m.knownSingleFile == nil {
+		m.knownSingleFile = make(map[string]struct{})
+	}
+	if len(m.knownSingleFile) >= 1024 {
+		clear(m.knownSingleFile)
+	}
+	m.knownSingleFile[key] = struct{}{}
+}
+
+func (m *Manager) clearKnownSingleFile(key string) {
+	if m == nil || key == "" {
+		return
+	}
+	m.knownSingleFileMu.Lock()
+	delete(m.knownSingleFile, key)
+	m.knownSingleFileMu.Unlock()
+}
+
+func (m *Manager) isKnownSingleFile(key string) bool {
+	if m == nil || key == "" {
+		return false
+	}
+	m.knownSingleFileMu.Lock()
+	_, ok := m.knownSingleFile[key]
+	m.knownSingleFileMu.Unlock()
+	return ok
 }
 
 // tryAcquireSingleFileSlot attempts to claim the 1-at-a-time single-file tmpfs scratch slot

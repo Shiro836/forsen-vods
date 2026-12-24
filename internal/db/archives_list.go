@@ -40,9 +40,12 @@ func applyArchiveFilter(b sq.SelectBuilder, filter ArchiveFilter) sq.SelectBuild
 	}
 	if status := strings.TrimSpace(filter.Status); status != "" {
 		b = b.Where(sq.Eq{"a.status": status})
-	} else {
-		// Hide unplayable in-progress imports from default public catalog listings.
+	} else if filter.IncludeFailed {
+		// Admin/mod archive selectors still hide unplayable in-progress imports.
 		b = b.Where(sq.NotEq{"a.status": StatusImporting})
+	} else {
+		// Hide unplayable failed and in-progress import archives from default catalog listings.
+		b = b.Where(sq.NotEq{"a.status": []string{StatusFailed, StatusImporting}})
 	}
 	if filter.DateFrom != nil && !filter.DateFrom.IsZero() {
 		b = b.Where(sq.GtOrEq{"a.started_at": filter.DateFrom.UTC()})
@@ -185,17 +188,19 @@ func (s *Store) loadLinkCountsByArchiveIDs(ctx context.Context, ids []uuid.UUID)
 
 func (s *Store) ListDistinctGames(ctx context.Context, query string, limit int) ([]GameOption, error) {
 	q := Psql.Select(
-		"COALESCE(MAX(NULLIF(game_id, '')), '') AS game_id",
-		"game_name",
-		"COALESCE(MAX(NULLIF(box_art_url, '')), '') AS box_art_url",
-		"COUNT(DISTINCT archive_id)::int AS archive_count",
-	).From("archive_chapters").
-		Where(sq.NotEq{"game_name": ""})
+		"COALESCE(MAX(NULLIF(c.game_id, '')), '') AS game_id",
+		"c.game_name",
+		"COALESCE(MAX(NULLIF(c.box_art_url, '')), '') AS box_art_url",
+		"COUNT(DISTINCT c.archive_id)::int AS archive_count",
+	).From("archive_chapters c").
+		Join("archives a ON a.id = c.archive_id").
+		Where(sq.NotEq{"c.game_name": ""}).
+		Where(sq.NotEq{"a.status": []string{StatusFailed, StatusImporting}})
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
-		q = q.Where(sq.ILike{"game_name": "%" + EscapeLike(trimmed) + "%"})
+		q = q.Where(sq.ILike{"c.game_name": "%" + EscapeLike(trimmed) + "%"})
 	}
-	q = q.GroupBy("game_name").
-		OrderBy("archive_count DESC", "lower(game_name) ASC")
+	q = q.GroupBy("c.game_name").
+		OrderBy("archive_count DESC", "lower(c.game_name) ASC")
 	if limit > 0 {
 		q = q.Limit(uint64(limit))
 	}
@@ -223,6 +228,7 @@ func (s *Store) ListRecentGames(ctx context.Context, limit int) ([]RecentGameOpt
 	).From("archive_chapters c").
 		Join("archives a ON a.id = c.archive_id").
 		Where(sq.NotEq{"c.game_name": ""}).
+		Where(sq.NotEq{"a.status": []string{StatusFailed, StatusImporting}}).
 		Where(sq.Expr("lower(c.game_name) <> ?", "just chatting")).
 		GroupBy("c.game_name").
 		OrderBy("last_played_at DESC", "archive_count DESC", "lower(c.game_name) ASC").

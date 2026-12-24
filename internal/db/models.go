@@ -244,15 +244,16 @@ type OffsetShift struct {
 }
 
 type ArchiveFilter struct {
-	Query    string
-	Game     string
-	Codec    string
-	Status   string
-	DateFrom *time.Time
-	DateTo   *time.Time
-	Duration string
-	Sort     string
-	Dir      string
+	Query         string
+	Game          string
+	Codec         string
+	Status        string
+	IncludeFailed bool
+	DateFrom      *time.Time
+	DateTo        *time.Time
+	Duration      string
+	Sort          string
+	Dir           string
 	Page     int
 	PerPage  int
 }

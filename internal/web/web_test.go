@@ -71,7 +71,11 @@ func (f *fakeDB) ListArchives(_ context.Context, filter db.ArchiveFilter) (*db.A
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
 	items := make([]db.ArchiveSummary, 0, len(f.archives))
 	for _, a := range f.archives {
-		if filter.Status != "" && a.Status != filter.Status {
+		if filter.Status != "" {
+			if a.Status != filter.Status {
+				continue
+			}
+		} else if a.Status == db.StatusImporting || (!filter.IncludeFailed && a.Status == db.StatusFailed) {
 			continue
 		}
 		if filter.Codec != "" && a.ActiveCodec != filter.Codec {
@@ -4067,5 +4071,41 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	}
 	if fpc.lastSyncReq.Source != "archive_org" || fpc.lastSyncReq.From == nil || fpc.lastSyncReq.From.Year() != 2026 {
 		t.Fatalf("unexpected SyncVODCatalogRequest: %+v", fpc.lastSyncReq)
+	}
+}
+
+func TestVODsListHidesFailedAndImportingArchives(t *testing.T) {
+	_, _, fdb := sampleFixtures()
+	importingID := uuid.MustParse("660e8400-e29b-41d4-a716-446655440099")
+	fdb.archives[importingID] = &db.Archive{
+		ID:          importingID,
+		Source:      db.SourceExternalImport,
+		Status:      db.StatusImporting,
+		ActiveCodec: db.CodecH264,
+		Title:       "Importing Backfill Stream",
+		StartedAt:   time.Now().UTC(),
+	}
+
+	srv := newTestServerWithDeps(t, Deps{
+		Config: config.Config{AppEnv: "development"},
+		DB:     fdb,
+		Ingest: &fakeIngest{},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/vods", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vods status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Games and Shit") {
+		t.Errorf("GET /vods should include ready archive")
+	}
+	if strings.Contains(body, "Failed Backfill Stream") {
+		t.Errorf("GET /vods must not show failed archives")
+	}
+	if strings.Contains(body, "Importing Backfill Stream") {
+		t.Errorf("GET /vods must not show importing archives")
 	}
 }

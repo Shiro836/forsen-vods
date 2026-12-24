@@ -1904,3 +1904,84 @@ func TestPoolDeferParksJobAndFreesWorkerForOtherJobs(t *testing.T) {
 		t.Fatalf("finalLow = (%s, attempts=%d), want (completed, 1)", finalLow.Status, finalLow.Attempts)
 	}
 }
+
+type syncLogWriter struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (w *syncLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncLogWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestPoolLogsTransientRetryAndTerminalFailure(t *testing.T) {
+	repo := newMemRepo()
+	logBuf := &syncLogWriter{}
+	logger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	pool := NewPool(repo, nil, logger, PoolConfig{
+		PollInterval: 20 * time.Millisecond,
+		BackoffFunc:  func(int) time.Duration { return 20 * time.Millisecond },
+	})
+	pool.AddLane("default", 1, TypeDownloadVOD)
+
+	var attempts atomic.Int32
+	doneCh := make(chan struct{})
+	pool.Handle(TypeDownloadVOD, func(_ context.Context, _ *Job) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("probe archive.org segment 0: context deadline exceeded")
+		}
+		close(doneCh)
+		return NewPermanentError(errors.New("resolution 720p below 1080p"))
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := repo.CreateJob(ctx, &CreateJobParams{
+		JobType:    TypeDownloadVOD,
+		Label:      "2026-03-28 — Games and shit!",
+		MaxRetries: 2,
+	}, nil); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	poolDone := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(poolDone)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for job attempts")
+	}
+
+	// Wait briefly for failJobAndPublish to finish logging before stopping pool.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), "jobs: job failed") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-poolDone
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "jobs: scheduling transient retry") || !strings.Contains(logs, "context deadline exceeded") {
+		t.Errorf("expected WARN log for transient retry, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "jobs: job failed") || !strings.Contains(logs, "resolution 720p below 1080p") {
+		t.Errorf("expected ERROR log for terminal failure, got:\n%s", logs)
+	}
+}

@@ -188,12 +188,6 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 		}
 	}
 
-	// Fast-path park for monolithic archive_org_ts downloads when the single-file tmpfs scratch
-	// slot is already held so this vod_download worker immediately picks up HLS downloads.
-	if sourceName == ArchiveOrgTSSourceName && m.isSingleFileSlotBusy() {
-		return jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
-	}
-
 	archiveSource := db.SourceExternalImport
 	if sourceName == TwitchSourceName {
 		archiveSource = db.SourceVODBackfill
@@ -208,6 +202,13 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 		StartedAt:     payload.StartedAt.UTC(),
 		DurationMS:    payload.DurationMS,
 		ArchiveSource: archiveSource,
+	}
+
+	// Fast-path park for monolithic downloads (native archive_org_ts or muted HLS VODs
+	// previously discovered to upgrade to archive_org_ts) when the single-file scratch slot
+	// is occupied, avoiding redundant Archive.org metadata/probe calls while parked.
+	if (sourceName == ArchiveOrgTSSourceName || m.isKnownSingleFile(cand.CanonicalExternalID())) && m.isSingleFileSlotBusy() {
+		return jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
 	}
 
 	var enriched *EnrichedMetadata

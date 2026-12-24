@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -465,6 +466,7 @@ func TestSQLHelpersAndBuilders(t *testing.T) {
 		t.Fatalf("unexpected '?' in SQL:\ncount=%s\nlist=%s", countSQL, listSQL)
 	}
 	for _, needle := range []string{
+		"a.status NOT IN (",
 		"EXISTS (SELECT 1 FROM archive_chapters c",
 		"(SELECT COUNT(*) FROM archive_links l WHERE l.archive_id = a.id) ASC",
 		"LIMIT 24 OFFSET 24",
@@ -472,6 +474,29 @@ func TestSQLHelpersAndBuilders(t *testing.T) {
 		if !strings.Contains(listSQL, needle) {
 			t.Errorf("listSQL missing %q:\n%s", needle, listSQL)
 		}
+	}
+	if !strings.Contains(fmt.Sprint(listArgs), StatusFailed) || !strings.Contains(fmt.Sprint(listArgs), StatusImporting) {
+		t.Errorf("expected default archive list args to exclude failed and importing, got %v", listArgs)
+	}
+
+	// Explicit status filter (used by admin failed-archives view) must still query that exact status.
+	_, failedListQ := buildListArchivesQueries(ArchiveFilter{Status: StatusFailed}, 24, 0)
+	failedSQL, failedArgs, err := failedListQ.ToSql()
+	if err != nil {
+		t.Fatalf("failedListQ.ToSql: %v", err)
+	}
+	if !strings.Contains(failedSQL, "a.status = $1") || len(failedArgs) != 1 || failedArgs[0] != StatusFailed {
+		t.Errorf("explicit status filter SQL=%q args=%v, want a.status = $1 [%s]", failedSQL, failedArgs, StatusFailed)
+	}
+
+	// IncludeFailed (used by admin/mod archive selectors) includes failed while still hiding importing.
+	_, incFailedQ := buildListArchivesQueries(ArchiveFilter{IncludeFailed: true}, 24, 0)
+	incSQL, incArgs, err := incFailedQ.ToSql()
+	if err != nil {
+		t.Fatalf("incFailedQ.ToSql: %v", err)
+	}
+	if !strings.Contains(incSQL, "a.status <> $1") || len(incArgs) != 1 || incArgs[0] != StatusImporting {
+		t.Errorf("IncludeFailed filter SQL=%q args=%v, want a.status <> $1 [%s]", incSQL, incArgs, StatusImporting)
 	}
 
 	if _, _, err := UnnestCTE("v").ToSql(); err == nil {

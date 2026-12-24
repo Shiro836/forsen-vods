@@ -104,9 +104,11 @@ func archiveOrgDirectFileURLs(baseURL string, meta *archiveOrgMetadata, identifi
 			escapedPath := strings.Join(parts, "/")
 			var urls []string
 			seen := make(map[string]struct{}, 2+len(meta.WorkableServers))
-			hosts := make([]string, 0, 2+len(meta.WorkableServers))
-			hosts = append(hosts, meta.D1, meta.D2)
+			// Prefer Archive.org's reported workable_servers before d1/d2 so currently
+			// healthier storage nodes are tried first on single-shot fetches and cold probes.
+			hosts := make([]string, 0, len(meta.WorkableServers)+2)
 			hosts = append(hosts, meta.WorkableServers...)
+			hosts = append(hosts, meta.D1, meta.D2)
 			for _, rawHost := range hosts {
 				host := strings.TrimSpace(rawHost)
 				if host == "" {

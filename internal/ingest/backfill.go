@@ -471,6 +471,24 @@ func (m *Manager) importCandidate(
 	if label == "" {
 		label = cand.TwitchVODID
 	}
+	origCanonID := cand.CanonicalExternalID()
+
+	// If this candidate is already known to require the 1-at-a-time single-file scratch slot,
+	// acquire the slot BEFORE hitting Archive.org to resolve/probe so concurrent deferred jobs
+	// never hammer Archive.org while waiting.
+	var releaseScratch func()
+	if strings.EqualFold(cand.SourceName, ArchiveOrgTSSourceName) || m.isKnownSingleFile(origCanonID) {
+		rel, ok := m.tryAcquireSingleFileSlot()
+		if !ok {
+			return uuid.Nil, jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
+		}
+		releaseScratch = rel
+		defer func() {
+			if releaseScratch != nil {
+				releaseScratch()
+			}
+		}()
+	}
 
 	m.logger.Info("backfill: starting candidate import",
 		"source", cand.SourceName,
@@ -512,11 +530,25 @@ func (m *Manager) importCandidate(
 	// concurrent single-file jobs park immediately without holding a vod_download worker or
 	// leaving empty 'importing' rows behind.
 	if resolved.Kind == MediaKindSingleFile {
-		releaseScratch, ok := m.tryAcquireSingleFileSlot()
-		if !ok {
-			return uuid.Nil, jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
+		if releaseScratch == nil {
+			rel, ok := m.tryAcquireSingleFileSlot()
+			if !ok {
+				m.markKnownSingleFile(origCanonID)
+				return uuid.Nil, jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
+			}
+			releaseScratch = rel
+			defer func() {
+				if releaseScratch != nil {
+					releaseScratch()
+				}
+			}()
 		}
-		defer releaseScratch()
+	} else {
+		if releaseScratch != nil {
+			releaseScratch()
+			releaseScratch = nil
+		}
+		m.clearKnownSingleFile(origCanonID)
 	}
 
 	// Merge canonical metadata across candidate, resolved payload, and enricher.
@@ -832,6 +864,7 @@ func (m *Manager) importCandidate(
 		"reason":          "vod_backfilled",
 	})
 
+	m.clearKnownSingleFile(origCanonID)
 	return archive.ID, nil
 }
 

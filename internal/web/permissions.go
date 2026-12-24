@@ -88,8 +88,9 @@ func (s *Server) handleMod(w http.ResponseWriter, r *http.Request) {
 
 	if s.db != nil {
 		if recent, err := s.db.ListArchives(ctx, db.ArchiveFilter{
-			Page:    1,
-			PerPage: adminArchiveDropdownLimit,
+			IncludeFailed: true,
+			Page:          1,
+			PerPage:       adminArchiveDropdownLimit,
 		}); err == nil && recent != nil {
 			view.RecentArchives = recent.Items
 		}

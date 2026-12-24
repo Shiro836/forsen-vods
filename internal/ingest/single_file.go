@@ -26,7 +26,7 @@ const (
 	singleFileParallelMinBytes    = 32 * 1024 * 1024 // Enable parallel Range chunks for files >= 32 MiB
 	singleFileParallelChunkBytes  = 8 * 1024 * 1024  // 8 MiB Range chunks for finer parallelism & faster straggler recovery
 	singleFileChunkAttemptTimeout = 90 * time.Second
-	singleFileSlotWaitInterval    = 15 * time.Second
+	singleFileSlotWaitInterval    = 45 * time.Second
 )
 
 type singleFileIngestResult struct {
@@ -523,13 +523,16 @@ func downloadFileParallelWithSelector(
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", ch.start, ch.end))
 
 			// Watchdog aborts crawling or header-stalled transfers when a healthy faster mirror exists.
+			// Disabled on the final 2 attempts so a cluster-wide or ISP slowdown finishes within the
+			// 90s attempt timeout instead of burning all retries and failing a multi-GiB download.
 			var (
 				writtenAtomic   atomic.Int64
 				headersReceived atomic.Bool
 				abortedSlow     atomic.Bool
 				watchDone       = make(chan struct{})
 			)
-			if len(mirrors) > 1 {
+			allowSlowAbort := len(mirrors) > 1 && attempt < singleFileDownloadMaxAttempts-2
+			if allowSlowAbort {
 				go func() {
 					ticker := time.NewTicker(watchTick)
 					defer ticker.Stop()
@@ -568,10 +571,17 @@ func downloadFileParallelWithSelector(
 				if abortedSlow.Load() {
 					selector.RecordSlowSample(targetURL, 1, elapsed)
 					tried[targetURL] = struct{}{}
-					if len(tried) >= len(mirrors) {
+					cycledAll := len(tried) >= len(mirrors)
+					if cycledAll {
 						clear(tried)
 					}
 					lastErr = fmt.Errorf("aborted slow header response from %s after %s", mirrorHostKey(targetURL), elapsed.Round(time.Millisecond))
+					if !cycledAll && selector.HasHealthyAlternate(mirrors, targetURL) {
+						continue
+					}
+					if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+						return workCtx.Err()
+					}
 					continue
 				}
 				selector.RecordFailure(targetURL, 0, false)
@@ -680,10 +690,17 @@ func downloadFileParallelWithSelector(
 			if abortedSlow.Load() {
 				selector.RecordSlowSample(targetURL, max(int64(1), written), elapsed)
 				tried[targetURL] = struct{}{}
-				if len(tried) >= len(mirrors) {
+				cycledAll := len(tried) >= len(mirrors)
+				if cycledAll {
 					clear(tried)
 				}
 				lastErr = fmt.Errorf("aborted crawling range chunk %d from %s (%d bytes in %s)", ch.index, mirrorHostKey(targetURL), written, elapsed.Round(time.Millisecond))
+				if !cycledAll && selector.HasHealthyAlternate(mirrors, targetURL) {
+					continue
+				}
+				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+					return workCtx.Err()
+				}
 				continue
 			}
 			selector.RecordFailure(targetURL, 0, false)

@@ -18,7 +18,8 @@ const (
 	mirrorMaxCooldown         = 60 * time.Second
 	mirrorHedgeMinDelay       = 3 * time.Second
 	mirrorHedgeMaxDelay       = 12 * time.Second
-	mirrorSlowAbortMinElapsed = 4 * time.Second
+	mirrorSlowAbortMinElapsed = 8 * time.Second
+	mirrorSlowAbortMinSamples = 3
 	mirrorSlowAbortRatio      = 0.25 // Abort streaming chunk if <25% of a healthy alternate mirror's throughput
 	mirrorHeaderStallMin      = 8 * time.Second
 	mirrorHeaderStallMax      = 20 * time.Second
@@ -72,27 +73,29 @@ type mirrorHostStats struct {
 // so downloads automatically concentrate on healthy fast replicas instead of stalling
 // 50% of traffic on an overloaded spinning-HDD node.
 type mirrorSelector struct {
-	mu            sync.Mutex
-	hosts         map[string]*mirrorHostStats
-	nowFn         func() time.Time
-	reprobeWindow time.Duration
-	hedgeMin      time.Duration
-	hedgeMax      time.Duration
-	slowAbortMin  time.Duration
-	headerMin     time.Duration
-	headerMax     time.Duration
+	mu                  sync.Mutex
+	hosts               map[string]*mirrorHostStats
+	nowFn               func() time.Time
+	reprobeWindow       time.Duration
+	hedgeMin            time.Duration
+	hedgeMax            time.Duration
+	slowAbortMin        time.Duration
+	slowAbortMinSamples int
+	headerMin           time.Duration
+	headerMax           time.Duration
 }
 
 func newMirrorSelector() *mirrorSelector {
 	return &mirrorSelector{
-		hosts:         make(map[string]*mirrorHostStats, 4),
-		nowFn:         time.Now,
-		reprobeWindow: mirrorReprobeInterval,
-		hedgeMin:      mirrorHedgeMinDelay,
-		hedgeMax:      mirrorHedgeMaxDelay,
-		slowAbortMin:  mirrorSlowAbortMinElapsed,
-		headerMin:     mirrorHeaderStallMin,
-		headerMax:     mirrorHeaderStallMax,
+		hosts:               make(map[string]*mirrorHostStats, 4),
+		nowFn:               time.Now,
+		reprobeWindow:       mirrorReprobeInterval,
+		hedgeMin:            mirrorHedgeMinDelay,
+		hedgeMax:            mirrorHedgeMaxDelay,
+		slowAbortMin:        mirrorSlowAbortMinElapsed,
+		slowAbortMinSamples: mirrorSlowAbortMinSamples,
+		headerMin:           mirrorHeaderStallMin,
+		headerMax:           mirrorHeaderStallMax,
 	}
 }
 
@@ -438,6 +441,7 @@ func (s *mirrorSelector) ShouldAbortSlowTransfer(currentURL string, urls []strin
 	defer s.mu.Unlock()
 
 	now := s.nowFn()
+	minSamples := max(1, s.slowAbortMinSamples)
 	var bestAltBps float64
 	for _, u := range urls {
 		h := mirrorHostKey(u)
@@ -445,7 +449,7 @@ func (s *mirrorSelector) ShouldAbortSlowTransfer(currentURL string, urls []strin
 			continue
 		}
 		st := s.statsLocked(h)
-		if now.Before(st.cooldownUntil) || st.samples == 0 {
+		if now.Before(st.cooldownUntil) || st.samples < minSamples {
 			continue
 		}
 		if st.ewmaBps > bestAltBps {
