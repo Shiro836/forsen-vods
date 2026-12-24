@@ -666,3 +666,92 @@ func TestEncodeLocalMPEGTSSegmentsNoConcatDurationDrift(t *testing.T) {
 		t.Fatalf("duration drifted across %d segments: orig=%dms encoded=%dms diff=%dms", len(segPaths), origProbe.DurationMS, encProbe.DurationMS, diffMS)
 	}
 }
+
+func TestPackageChunksToCMAF_NoAACOverhangDrift(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	ffprobePath, err2 := exec.LookPath("ffprobe")
+	if err != nil || err2 != nil {
+		t.Skip("ffmpeg/ffprobe not installed")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	monoTS := filepath.Join(dir, "mono.ts")
+	if out, err := exec.CommandContext(ctx, ffmpegPath,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=40",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=40",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "120", "-keyint_min", "120", "-sc_threshold", "0",
+		"-c:a", "aac", "-b:a", "128k",
+		"-f", "mpegts", monoTS,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("create mono.ts: %v (%s)", err, string(out))
+	}
+
+	segDir := filepath.Join(dir, "segs")
+	if err := os.MkdirAll(segDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	m3u8Path := filepath.Join(segDir, "index.m3u8")
+	if out, err := exec.CommandContext(ctx, ffmpegPath,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-i", monoTS,
+		"-map", "0", "-dn", "-c", "copy",
+		"-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", filepath.Join(segDir, "seg_%03d.ts"),
+		m3u8Path,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("segment mono.ts: %v (%s)", err, string(out))
+	}
+
+	rawM3U8, err := os.ReadFile(m3u8Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunkMP4s []string
+	for _, line := range strings.Split(string(rawM3U8), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		segPath := filepath.Join(segDir, line)
+		outMP4 := filepath.Join(dir, fmt.Sprintf("chunk_%03d.mp4", len(chunkMP4s)))
+		if out, err := exec.CommandContext(ctx, ffmpegPath,
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-i", segPath,
+			"-map", "0:v:0", "-map", "0:a:0",
+			"-c:v", "libx264", "-preset", "ultrafast", "-g", "240",
+			"-c:a", "copy", "-bsf:a", "aac_adtstoasc",
+			"-movflags", "+faststart", outMP4,
+		).CombinedOutput(); err != nil {
+			t.Fatalf("encode chunk %d: %v (%s)", len(chunkMP4s), err, string(out))
+		}
+		chunkMP4s = append(chunkMP4s, outMP4)
+	}
+	if len(chunkMP4s) < 8 {
+		t.Fatalf("expected >=8 chunks, got %d", len(chunkMP4s))
+	}
+
+	pkgDir := filepath.Join(dir, "cmaf")
+	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	concatPath := filepath.Join(dir, "chunks_concat.txt")
+	_, av1Idx, err := packageChunksToCMAF(ctx, ffmpegPath, ffprobePath, concatPath, chunkMP4s, pkgDir, 4, "test-arch", 320, 180, 60.0)
+	if err != nil {
+		t.Fatalf("packageChunksToCMAF failed: %v", err)
+	}
+
+	// Without per-chunk video duration directives, 10 chunks drift +80..+200ms from AAC overhang.
+	// With video duration directives, total CMAF duration stays locked within <=50ms of 40000ms.
+	diffMS := av1Idx.TotalDurationMS - 40000
+	if diffMS < 0 {
+		diffMS = -diffMS
+	}
+	if diffMS > 50 {
+		t.Fatalf("packageChunksToCMAF duration drifted across %d chunks: got=%dms want=40000ms diff=%dms", len(chunkMP4s), av1Idx.TotalDurationMS, diffMS)
+	}
+}

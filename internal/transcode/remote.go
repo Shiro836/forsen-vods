@@ -442,7 +442,7 @@ func RunRemoteTranscode(
 	pkgStart := time.Now()
 	chunksConcatPath := filepath.Join(jobDir, "chunks_concat.txt")
 	_, av1Index, err := packageChunksToCMAF(
-		ctx, cfg.FFmpegBin, chunksConcatPath, chunkOutputs, av1Dir,
+		ctx, cfg.FFmpegBin, cfg.FFprobeBin, chunksConcatPath, chunkOutputs, av1Dir,
 		cfg.SVTAV1GOPSeconds, job.ArchiveID, job.Width, job.Height, fps,
 	)
 	if err != nil {

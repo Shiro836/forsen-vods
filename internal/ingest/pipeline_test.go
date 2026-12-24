@@ -1121,6 +1121,36 @@ func TestEnqueuePostStreamBatch_LinksExtractEnabled(t *testing.T) {
 			t.Fatalf("extract_links depends_on = %v, want [%s]", batchJobs[2].DependsOn, batchJobs[1].ID)
 		}
 	})
+
+	t.Run("with justlog enabled enqueues import_chat after stitch_gaps", func(t *testing.T) {
+		mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{
+			TranscodeEnabled: true,
+			JustLogBaseURL:   "https://logs.ivr.fi",
+		})
+		defer bus.Close()
+
+		archiveID := uuid.New()
+		batch, err := mgr.EnqueuePostStreamBatch(ctx, archiveID, "stream-777", "Live Sync")
+		if err != nil {
+			t.Fatalf("EnqueuePostStreamBatch failed: %v", err)
+		}
+
+		batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch failed: %v", err)
+		}
+		if len(batchJobs) != 5 {
+			t.Fatalf("expected 5 jobs when TranscodeEnabled=true and JustLogBaseURL is set, got %d", len(batchJobs))
+		}
+		jStitch := batchJobs[1]
+		jChat := batchJobs[2]
+		if jChat.JobType != jobs.TypeImportChat || jChat.Status != jobs.StatusBlocked {
+			t.Fatalf("job[2] = (%s, %s), want (%s, %s)", jChat.JobType, jChat.Status, jobs.TypeImportChat, jobs.StatusBlocked)
+		}
+		if len(jChat.DependsOn) != 1 || jChat.DependsOn[0] != jStitch.ID {
+			t.Fatalf("import_chat depends_on = %v, want [%s]", jChat.DependsOn, jStitch.ID)
+		}
+	})
 }
 
 func TestEnqueueBackfillFollowUpBatch(t *testing.T) {

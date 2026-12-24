@@ -59,7 +59,8 @@ type SyncVODCatalogPayload struct {
 
 // EnqueuePostStreamBatch enqueues the post-stream DAG pipeline for a finalized live recording:
 //
-//	reconcile_vod -> stitch_gaps [-> generate_sprites -> transcode_av1]
+//	reconcile_vod -> stitch_gaps [-> import_chat]
+//	                             [-> generate_sprites -> transcode_av1]
 //	                             [-> extract_links]
 func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUID, streamID, title string) (*jobs.JobBatch, error) {
 	if m.jobSvc == nil {
@@ -92,6 +93,17 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 		StitchGapsPayload{ArchiveID: archiveID},
 	).After(jReconcile).WithRetries(3).WithTimeout(1800)
 
+	if strings.TrimSpace(m.cfg.JustLogBaseURL) != "" {
+		// Re-sync chat from JustLog against the finalized segment ID3/PDT timeline after
+		// stitching so live-recording HLS clock jitter and post-stream offline chat pileups
+		// are replaced with exact VOD-locked timestamps.
+		b.Add(
+			jobs.TypeImportChat,
+			"Sync chat from JustLog",
+			ArchiveJobPayload{ArchiveID: archiveID},
+		).After(jStitch).WithRetries(3).WithTimeout(1800)
+	}
+
 	if m.cfg.TranscodeEnabled {
 		jSprites := b.Add(
 			jobs.TypeGenerateSprites,
@@ -119,6 +131,7 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 		b.Params(),
 		jobs.TypeReconcileVOD,
 		jobs.TypeStitchGaps,
+		jobs.TypeImportChat,
 		jobs.TypeGenerateSprites,
 		jobs.TypeTranscodeAV1,
 		jobs.TypeExtractLinks,

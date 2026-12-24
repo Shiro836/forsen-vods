@@ -13,12 +13,13 @@ import (
 
 // VideoStreamInfo summarizes the primary video stream reported by ffprobe.
 type VideoStreamInfo struct {
-	Width       int
-	Height      int
-	FPS         float64
-	Codec       string
-	PixFmt      string
-	DurationSec float64
+	Width             int
+	Height            int
+	FPS               float64
+	Codec             string
+	PixFmt            string
+	DurationSec       float64
+	StreamDurationSec float64
 }
 
 type ffprobeVideoOutput struct {
@@ -89,18 +90,20 @@ func ProbeVideoStream(ctx context.Context, bin, filePath string) (VideoStreamInf
 	}
 
 	st := parsed.Streams[0]
+	streamDurSec := ParsePositiveFloat(st.Duration)
 	durSec := ParsePositiveFloat(parsed.Format.Duration)
 	if durSec <= 0 {
-		durSec = ParsePositiveFloat(st.Duration)
+		durSec = streamDurSec
 	}
 
 	return VideoStreamInfo{
-		Width:       st.Width,
-		Height:      st.Height,
-		FPS:         selectFPS(st.RFrameRate, st.AvgFrameRate),
-		Codec:       strings.ToLower(strings.TrimSpace(st.CodecName)),
-		PixFmt:      strings.TrimSpace(st.PixFmt),
-		DurationSec: durSec,
+		Width:             st.Width,
+		Height:            st.Height,
+		FPS:               selectFPS(st.RFrameRate, st.AvgFrameRate),
+		Codec:             strings.ToLower(strings.TrimSpace(st.CodecName)),
+		PixFmt:            strings.TrimSpace(st.PixFmt),
+		DurationSec:       durSec,
+		StreamDurationSec: streamDurSec,
 	}, nil
 }
 

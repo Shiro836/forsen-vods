@@ -133,7 +133,7 @@ func (w *Worker) TranscodeArchiveAV1(
 
 	chunksConcatPath := filepath.Join(jobDir, "chunks_concat.txt")
 	playlistPath, av1Index, err := packageChunksToCMAF(
-		ctx, w.cfg.FFmpegBin, chunksConcatPath, chunkOutputs, pkgDir,
+		ctx, w.cfg.FFmpegBin, w.cfg.FFprobeBin, chunksConcatPath, chunkOutputs, pkgDir,
 		w.cfg.SVTAV1GOPSeconds, archive.ID.String(), archive.Width, archive.Height, fps,
 	)
 	if err != nil {

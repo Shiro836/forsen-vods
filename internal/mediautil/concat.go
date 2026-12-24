@@ -35,6 +35,37 @@ func WriteConcatList(listPath string, filePaths []string) error {
 	return nil
 }
 
+// WriteConcatListWithDurations writes an FFmpeg concat demuxer playlist with per-file
+// `duration` directives (in seconds) so the concat demuxer advances each chunk strictly
+// by its video stream duration instead of max(video, audio) container duration, avoiding
+// cumulative AAC frame overhang drift across multi-chunk CMAF packaging.
+func WriteConcatListWithDurations(listPath string, filePaths []string, durationsSec []float64) error {
+	if len(filePaths) == 0 {
+		return fmt.Errorf("mediautil: WriteConcatListWithDurations requires at least one file")
+	}
+	if len(durationsSec) != len(filePaths) {
+		return fmt.Errorf("mediautil: WriteConcatListWithDurations file count (%d) != duration count (%d)", len(filePaths), len(durationsSec))
+	}
+
+	var b strings.Builder
+	for i, p := range filePaths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return fmt.Errorf("mediautil: resolve abs path %q: %w", p, err)
+		}
+		escaped := strings.ReplaceAll(abs, "'", `'\''`)
+		fmt.Fprintf(&b, "file '%s'\n", escaped)
+		if d := durationsSec[i]; d > 0 && !math.IsNaN(d) && !math.IsInf(d, 0) {
+			fmt.Fprintf(&b, "duration %.6f\n", d)
+		}
+	}
+
+	if err := os.WriteFile(listPath, []byte(b.String()), 0o640); err != nil {
+		return fmt.Errorf("mediautil: write concat list %q: %w", listPath, err)
+	}
+	return nil
+}
+
 // ConcatFilesBinary concatenates srcPaths in order into dstPath using a 256 KiB
 // buffered copy, removing dstPath on any error so partial files are never left behind.
 func ConcatFilesBinary(dstPath string, srcPaths ...string) error {

@@ -255,6 +255,32 @@ func TestWriteConcatList(t *testing.T) {
 	}
 }
 
+func TestWriteConcatListWithDurations(t *testing.T) {
+	dir := t.TempDir()
+	seg1 := filepath.Join(dir, "chunk_000.mp4")
+	seg2 := filepath.Join(dir, "chunk_001.mp4")
+	listPath := filepath.Join(dir, "list_dur.txt")
+
+	if err := WriteConcatListWithDurations(listPath, []string{seg1}, []float64{10.0, 20.0}); err == nil {
+		t.Fatal("expected error on mismatched lengths")
+	}
+
+	if err := WriteConcatListWithDurations(listPath, []string{seg1, seg2}, []float64{90.0, 89.983333}); err != nil {
+		t.Fatalf("WriteConcatListWithDurations failed: %v", err)
+	}
+
+	data, err := os.ReadFile(listPath)
+	if err != nil {
+		t.Fatalf("read concat list: %v", err)
+	}
+	abs1, _ := filepath.Abs(seg1)
+	abs2, _ := filepath.Abs(seg2)
+	want := fmt.Sprintf("file '%s'\nduration 90.000000\nfile '%s'\nduration 89.983333\n", abs1, abs2)
+	if string(data) != want {
+		t.Fatalf("concat list with durations mismatch:\ngot:\n%s\nwant:\n%s", string(data), want)
+	}
+}
+
 func TestConcatFilesBinary(t *testing.T) {
 	dir := t.TempDir()
 

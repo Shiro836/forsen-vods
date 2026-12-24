@@ -1306,6 +1306,76 @@ func TestMediaLiveCacheSafetyDuringStartupRecovery(t *testing.T) {
 	}
 }
 
+func TestMediaSignedCacheVersionRedirect(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.SessionSecret = "test-session-secret-0123456789abcdef"
+	archID := uuid.New()
+	otherID := uuid.New()
+	liveID := uuid.New()
+	updatedAt := time.Unix(1798075017, 0).UTC()
+
+	fdb := &fakeDB{
+		archives: map[uuid.UUID]*db.Archive{
+			archID: {ID: archID, Status: db.StatusReady, ActiveCodec: db.CodecAV1, UpdatedAt: updatedAt},
+			liveID: {ID: liveID, Status: db.StatusRecording, ActiveCodec: db.CodecH264, UpdatedAt: updatedAt},
+		},
+	}
+	ingest := &fakeIngest{state: LiveState{State: "recording", ArchiveID: liveID.String()}}
+	srv := newTestServer(t, cfg, fdb, &fakeStore{}, &fakeQuota{freeGiB: 60, minGiB: 15}, &fakeCutter{}, ingest, &fakeTranscode{})
+
+	validVer := srv.signMediaCacheVersion(archID.String(), updatedAt)
+	if validVer == "" {
+		t.Fatal("signMediaCacheVersion returned empty token")
+	}
+	otherVer := srv.signMediaCacheVersion(otherID.String(), updatedAt)
+
+	tests := []struct {
+		name       string
+		path       string
+		wantPrefix string
+	}{
+		{
+			name:       "valid signed chat chunk version propagates to Nginx cache prefix",
+			path:       "/vod/" + archID.String() + "/chat/6?v=" + validVer,
+			wantPrefix: "/_minio_cache/v" + validVer + "/forsen-vods/archives/" + archID.String() + "/chat/chunk_0006.json.gz",
+		},
+		{
+			name:       "valid signed chat manifest version propagates to Nginx cache prefix",
+			path:       "/media/archives/" + archID.String() + "/chat/manifest.json?v=" + validVer,
+			wantPrefix: "/_minio_cache/v" + validVer + "/forsen-vods/archives/" + archID.String() + "/chat/manifest.json",
+		},
+		{
+			name:       "forged version is ignored to prevent cache-key DoS",
+			path:       "/vod/" + archID.String() + "/chat/6?v=1798075017_deadbeef00",
+			wantPrefix: "/_minio_cache/forsen-vods/archives/" + archID.String() + "/chat/chunk_0006.json.gz",
+		},
+		{
+			name:       "token signed for another archive is rejected",
+			path:       "/vod/" + archID.String() + "/chat/6?v=" + otherVer,
+			wantPrefix: "/_minio_cache/forsen-vods/archives/" + archID.String() + "/chat/chunk_0006.json.gz",
+		},
+		{
+			name:       "live archive chat stays nocache even with valid version token",
+			path:       "/vod/" + liveID.String() + "/chat/0?v=" + srv.signMediaCacheVersion(liveID.String(), updatedAt),
+			wantPrefix: "/_minio_nocache/forsen-vods/archives/" + liveID.String() + "/chat/chunk_0000.json.gz",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+			}
+			if got := rec.Header().Get("X-Accel-Redirect"); !strings.HasPrefix(got, tc.wantPrefix) {
+				t.Errorf("GET %s X-Accel-Redirect = %q, want prefix %q", tc.path, got, tc.wantPrefix)
+			}
+		})
+	}
+}
+
 func testTwitchIDFor(login string) string {
 	return "tw-" + strings.ToLower(strings.TrimSpace(login))
 }

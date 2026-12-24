@@ -20,6 +20,7 @@ import (
 func packageChunksToCMAF(
 	ctx context.Context,
 	ffmpegBin string,
+	ffprobeBin string,
 	concatListPath string,
 	chunkOutputs []string,
 	outDir string,
@@ -28,7 +29,14 @@ func packageChunksToCMAF(
 	width, height int,
 	fps float64,
 ) (string, *mediautil.SegmentIndex, error) {
-	if err := mediautil.WriteConcatList(concatListPath, chunkOutputs); err != nil {
+	// Probe each chunk's exact video stream duration so ffmpeg -f concat advances by
+	// video duration rather than max(video, audio) container duration (preventing
+	// ~10-28ms per-chunk AAC overhang from inflating 6h VODs by +2.5s to +7.0s).
+	chunkDurs, err := probeChunkVideoDurations(ctx, ffprobeBin, chunkOutputs)
+	if err != nil {
+		return "", nil, fmt.Errorf("transcode: probe chunk video durations: %w", err)
+	}
+	if err := mediautil.WriteConcatListWithDurations(concatListPath, chunkOutputs, chunkDurs); err != nil {
 		return "", nil, fmt.Errorf("transcode: write chunk concat list: %w", err)
 	}
 	if gopSec <= 0 {
@@ -74,6 +82,42 @@ func packageChunksToCMAF(
 		return "", nil, fmt.Errorf("transcode: parse packaged playlist.m3u8: %w", err)
 	}
 	return playlistPath, av1Index, nil
+}
+
+const chunkProbeConcurrency = 8
+
+func probeChunkVideoDurations(ctx context.Context, ffprobeBin string, chunkOutputs []string) ([]float64, error) {
+	if len(chunkOutputs) == 0 {
+		return nil, fmt.Errorf("no chunks to probe")
+	}
+	type probeItem struct {
+		idx  int
+		path string
+	}
+	items := make([]probeItem, len(chunkOutputs))
+	for i, p := range chunkOutputs {
+		items[i] = probeItem{idx: i, path: p}
+	}
+	durs := make([]float64, len(chunkOutputs))
+	err := mediautil.RunPool(ctx, items, min(chunkProbeConcurrency, len(items)), func(ctx context.Context, it probeItem) error {
+		info, pErr := mediautil.ProbeVideoStream(ctx, ffprobeBin, it.path)
+		if pErr != nil {
+			return fmt.Errorf("chunk %d (%s): %w", it.idx, filepath.Base(it.path), pErr)
+		}
+		dur := info.StreamDurationSec
+		if dur <= 0 {
+			dur = info.DurationSec
+		}
+		if dur <= 0 {
+			return fmt.Errorf("chunk %d (%s): missing positive video duration", it.idx, filepath.Base(it.path))
+		}
+		durs[it.idx] = dur
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return durs, nil
 }
 
 // ParsePackagedPlaylist parses a generated CMAF fMP4 HLS playlist.m3u8 into a mediautil.SegmentIndex.

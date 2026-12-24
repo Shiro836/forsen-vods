@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -162,7 +165,13 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
-	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, ""); ok {
+	var cacheVersion string
+	if !mutable {
+		if archiveID := archiveIDFromMediaKey(key); archiveID != "" {
+			cacheVersion = s.verifiedMediaCacheVersion(archiveID, r.URL.Query().Get("v"))
+		}
+	}
+	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, "", cacheVersion); ok {
 		kind, codec := metrics.ClassifyMediaKey(key)
 		metrics.MediaRequestsTotal.WithLabelValues(kind, codec, cacheMode).Inc()
 	}
@@ -183,7 +192,11 @@ func (s *Server) handleVODChatChunk(w http.ResponseWriter, r *http.Request) {
 
 	key := fmt.Sprintf("archives/%s/chat/chunk_%04d.json.gz", archiveID.String(), chunkIdx)
 	mutable, cacheControl := s.isMutableMediaKey(r.Context(), key)
-	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, ""); ok {
+	var cacheVersion string
+	if !mutable {
+		cacheVersion = s.verifiedMediaCacheVersion(archiveID.String(), r.URL.Query().Get("v"))
+	}
+	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, "", cacheVersion); ok {
 		metrics.MediaRequestsTotal.WithLabelValues("chat_chunk", "none", cacheMode).Inc()
 	}
 }
@@ -235,7 +248,7 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Bypass /_minio_cache/ so large clip downloads do not evict hot HLS segments from Nginx tmpfs RAM cache.
-	if _, ok := s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename); ok {
+	if _, ok := s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename, ""); ok {
 		format := clip.Format
 		if format == "" {
 			format = "unknown"
@@ -247,6 +260,56 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func archiveIDFromMediaKey(key string) string {
+	for _, re := range []*regexp.Regexp{mediaArchiveChatRe, mediaArchiveStreamRe, mediaArchiveThumbsRe} {
+		if m := re.FindStringSubmatch(key); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+func mediaCacheVersionHMAC(secret, archiveID, ts string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("media-ver:"))
+	_, _ = mac.Write([]byte(archiveID))
+	_, _ = mac.Write([]byte(":"))
+	_, _ = mac.Write([]byte(ts))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:5])
+}
+
+// signMediaCacheVersion produces a compact server-authenticated version token ("<unix>_<10hex>")
+// bound to archiveID so bumping archives.updated_at busts both browser and Nginx /_minio_cache/
+// entries without allowing arbitrary client query strings to pollute Nginx tmpfs cache.
+func (s *Server) signMediaCacheVersion(archiveID string, updatedAt time.Time) string {
+	if archiveID == "" || updatedAt.IsZero() || updatedAt.Unix() <= 0 {
+		return ""
+	}
+	ts := strconv.FormatInt(updatedAt.Unix(), 10)
+	return ts + "_" + mediaCacheVersionHMAC(s.cfg.SessionSecret, archiveID, ts)
+}
+
+func (s *Server) verifiedMediaCacheVersion(archiveID, raw string) string {
+	if archiveID == "" || raw == "" {
+		return ""
+	}
+	ts, sig, ok := strings.Cut(raw, "_")
+	if !ok || len(ts) == 0 || len(ts) > 12 || len(sig) != 10 {
+		return ""
+	}
+	for i := 0; i < len(ts); i++ {
+		if ts[i] < '0' || ts[i] > '9' {
+			return ""
+		}
+	}
+	expected := mediaCacheVersionHMAC(s.cfg.SessionSecret, archiveID, ts)
+	if !hmac.Equal([]byte(sig), []byte(expected)) {
+		return ""
+	}
+	return ts + "_" + expected
+}
+
 func (s *Server) serveMinIOObject(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -254,6 +317,7 @@ func (s *Server) serveMinIOObject(
 	mutable bool,
 	cacheControl string,
 	downloadFilename string,
+	cacheVersion string,
 ) (cacheMode string, served bool) {
 	if s.store == nil {
 		http.Error(w, "Object storage unavailable", http.StatusServiceUnavailable)
@@ -269,6 +333,8 @@ func (s *Server) serveMinIOObject(
 		if mutable && noCachePrefix != "" {
 			prefix = noCachePrefix
 			cacheMode = "nocache"
+		} else if !mutable && cacheVersion != "" {
+			prefix = cachePrefix + "/v" + cacheVersion
 		}
 
 		presignedURI, err := s.store.PresignGetURI(r.Context(), key, s.cfg.MediaPresignTTL(), downloadFilename)

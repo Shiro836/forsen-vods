@@ -445,7 +445,12 @@ func (r *LiveRecorder) ingestPlaylistSegments(ctx context.Context, pl *twitch.Me
 		r.forceNextDiscontinuity = false
 
 		pdtStr := ""
-		if !seg.ProgramDate.IsZero() {
+		if id3Tag, ok := mediautil.ExtractFirstTwitchID3(data); ok && !id3Tag.IsAd {
+			if wt := id3Tag.WallTime(); !wt.IsZero() {
+				pdtStr = wt.Format(time.RFC3339Nano)
+			}
+		}
+		if pdtStr == "" && !seg.ProgramDate.IsZero() {
 			pdtStr = seg.ProgramDate.UTC().Format(time.RFC3339Nano)
 		}
 
