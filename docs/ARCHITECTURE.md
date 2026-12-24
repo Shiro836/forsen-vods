@@ -102,7 +102,7 @@ flowchart LR
 
 ```text
 .
-├── cmd/forsen-vods/         # CLI entrypoint & wiring (19 subcommands)
+├── cmd/forsen-vods/         # CLI entrypoint & wiring (20 subcommands)
 ├── internal/
 │   ├── config/              # Env + .env loader, embedded domain sub-configs, mode-scoped validation
 │   ├── dbtx/                # Context-propagated PostgreSQL transaction helper
@@ -113,6 +113,7 @@ flowchart LR
 │   ├── mediautil/           # Shared FFmpeg/FFprobe runners, concat helpers, GPU worker pool, segment index
 │   ├── storage/             # MinIO S3 client + tmpfs QuotaGuard
 │   ├── twitch/              # Helix client, GQL client, Usher/M3U8 parser, 1080p validator
+│   ├── twitchtracker/       # Cloudflare-solved (cfbrowse) TwitchTracker stream timeline & chapter resolver
 │   ├── jobs/                # Unified PostgreSQL DAG queue, typed lanes, leases, cascading retry/cancel
 │   ├── chat/                # Live IRC WS + SSE, 7TV/BTTV/FFZ/Twitch mirror, JustLog import/merge, uid user index
 │   ├── transcode/           # Pure-Go MPEG-TS PSI/PTS run splitter, sprites, NVENC/SVT AV1 CMAF, audio patch, remote bundles
@@ -149,7 +150,7 @@ Domain pipelines:
   transcode -> config, db, events, jobs, mediautil, metrics, storage
   links     -> config, db, events, jobs, mediautil, metrics, storage
   cutter    -> config, db, dbtx, events, jobs, mediautil, metrics, storage
-  ingest    -> chat, config, db, dbtx, events, jobs, mediautil, metrics, storage, transcode, twitch
+  ingest    -> chat, config, db, dbtx, events, jobs, mediautil, metrics, storage, transcode, twitch, twitchtracker
 
 Delivery & composition:
   web       -> chat, config, cutter, db, events, jobs, links, mediautil, metrics, storage, transcode, twitch
@@ -164,6 +165,7 @@ Delivery & composition:
 | `migrate` | Apply pending embedded SQL migrations (`internal/db/migrations/`) and exit. |
 | `grant-role` / `revoke-role` | Grant or revoke DB-backed `admin` or `mod` roles (`users` + `permissions`). |
 | `backfill` | Import past VODs from pluggable sources (`twitch`, `archive_org`, `archive_org_hls`, `archive_org_ts`), chapters, and JustLog chat. |
+| `backfill-chapters` | Backfill missing game chapters from TwitchTracker (headless/Cloudflare-solved via `cfbrowse`) for existing archives (`--archive-id`, `--limit`, `--force`, `--dry-run`). |
 | `sync-catalog` | Discover and store the date-sorted external VOD source map (`vod_catalog`) in PostgreSQL for `/admin`. |
 | `prepare-remote` | Resolve VOD playlists + chapters + chat into signed manifests for remote burst AV1 encoding. |
 | `remote-transcode` | Standalone remote worker: download source segments, encode 8-bit AV1 CMAF + sprites + poster, verify via `ffprobe`, and stream a signed `.tar` bundle back to `serve`. |
@@ -294,6 +296,7 @@ stateDiagram-v2
 ### 7.3 Multi-Source Backfill, Catalog Sync, Gap Stitch & Unmute
 - **Pluggable Sources (`source_*.go`)**: Supports `twitch` (Helix/GQL/Usher), `archive_org` (composite), `archive_org_hls` (automatically upgrading `-muted.ts` to unmuted `.ts` siblings whenever present in item metadata), and `archive_org_ts` (monolithic `.ts` fallback and byte-range unmute source).
 - **VOD Catalog Sync (`catalog_sync.go`)**: Discovers external/native VODs into `vod_catalog` so `/admin` renders a date-sorted availability map with single-VOD or N-VOD batch backfill triggers.
+- **TwitchTracker Chapter Fallback (`internal/twitchtracker/`, `chapter_backfill.go`)**: When Twitch GQL/enrichment yields no chapters for an archive, `ingest` resolves the matching broadcast on TwitchTracker (decoding its embedded `#ecs` timeline JSON) and maps game/title transitions onto the archive clock. `cfbrowse` clears TwitchTracker's Cloudflare managed challenge in headed Chrome (auto-starting a private Xvfb server when `DISPLAY` is unset); `TWITCHTRACKER_ENABLED`, `TWITCHTRACKER_CHROME_BIN`, and `TWITCHTRACKER_SOLVE_TIMEOUT_SEC` tune the fetcher. Chapters are enriched with Helix game box art and persisted atomically via `ReplaceArchiveChapters`.
 - **Lossless Gap Stitcher (`stitch.go`, `stitch_trim.go`)**: Detects `>= 15s` prefix/middle/tail gaps using live PDT timestamps, splices missing Twitch VOD segments as `stitch_XXXXXX.ts` (`TrimMPEGTSStreamCopy` with `-map 0 -dn -c copy` to preserve audio-first PIDs), never overwrites unmuted live segments, shifts `archive_chapters` and `archive_viewer_samples` across all prefix & middle `OffsetShifts`, and merges JustLog chat with boundary deduplication.
 - **Targeted Audio Unmuting (`unmute.go`, `unmute_ts.go`, `internal/transcode/cmaf_audio_patch.go`)**: Matches muted windows on promoted AV1 CMAF archives against unmuted Archive.org HLS or monolithic `.ts` sources (using mid-GOP PES PTS probing), remuxes only the affected audio tracks into `stitch_XXXXXX.m4s` without re-encoding AV1 video, and updates `playlist.m3u8`, `segments.json`, and `muted_segments` atomically.
 

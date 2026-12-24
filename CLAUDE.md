@@ -20,6 +20,7 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `grant-role --role admin|mod --login <login> [--twitch-id <id>]` — grant a DB-backed role (`users` + `permissions`)
   - `revoke-role --role admin|mod --login <login> | --twitch-id <id>` — revoke a DB-backed role
   - `backfill [--vod-id <id>] [--limit N]` — import recent or specific Twitch VODs + JustLog chat
+  - `backfill-chapters [--archive-id <uuid>] [--limit N] [--force] [--dry-run]` — backfill missing game chapters from TwitchTracker (Cloudflare-solved via `cfbrowse`)
   - `stitch --archive-id <uuid>` — detect & losslessly splice missing Twitch VOD gaps (`>= 15s`) into a live archive
   - `extract-links --archive-id <uuid> [--full-vod]` — run raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 link extraction
   - `backfill-link-views [--all]` — fetch and store YouTube view counts for existing archive links via YouTube Data API v3

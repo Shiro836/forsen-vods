@@ -30,6 +30,7 @@ type Config struct {
 	StorageConfig
 	ScratchConfig
 	TwitchConfig
+	TwitchTrackerConfig
 	ChatConfig
 	TranscodeConfig
 	CutterConfig
@@ -77,6 +78,10 @@ func Defaults() Config {
 			TokenRefreshLeadSec:     120,
 			DisconnectGraceSec:      300,
 			BackfillConcurrency:     8,
+		},
+		TwitchTrackerConfig: TwitchTrackerConfig{
+			TwitchTrackerEnabled:         true,
+			TwitchTrackerSolveTimeoutSec: 90,
 		},
 		ChatConfig: ChatConfig{
 			ChatChunkDurationMS:     300000,
@@ -182,15 +187,40 @@ func LoadForMode(mode Mode) (Config, error) {
 }
 
 // Duration helpers (defined on domain sub-configs and promoted onto Config).
-func (c StorageConfig) MediaPresignTTL() time.Duration    { return time.Duration(c.MediaPresignTTLSec) * time.Second }
-func (c TwitchConfig) PollerInterval() time.Duration      { return time.Duration(c.PollerIntervalSec) * time.Second }
-func (c TwitchConfig) HLSPollInterval() time.Duration     { return time.Duration(c.HLSPollIntervalMS) * time.Millisecond }
-func (c TwitchConfig) TokenRefreshLead() time.Duration    { return time.Duration(c.TokenRefreshLeadSec) * time.Second }
-func (c TwitchConfig) DisconnectGrace() time.Duration     { return time.Duration(c.DisconnectGraceSec) * time.Second }
-func (c ChatConfig) ChatTailFlush() time.Duration         { return time.Duration(c.ChatTailFlushSec) * time.Second }
-func (c ChatConfig) EmoteRefreshInterval() time.Duration  { return time.Duration(c.EmoteRefreshIntervalMin) * time.Minute }
-func (c TranscodeConfig) H264Retention() time.Duration    { return time.Duration(c.H264RetentionHours) * time.Hour }
-func (c CutterConfig) CutTimeout() time.Duration          { return time.Duration(c.CutTimeoutSec) * time.Second }
-func (c CutterConfig) ClipRetention() time.Duration       { return time.Duration(c.ClipRetentionHours) * time.Hour }
-func (c LinksConfig) LinksHideMergeWindow() time.Duration { return time.Duration(c.LinksHideMergeWindowSec) * time.Second }
-func (c LinksConfig) LinksMinPresence() time.Duration     { return time.Duration(c.LinksMinPresenceSec) * time.Second }
+func (c StorageConfig) MediaPresignTTL() time.Duration {
+	return time.Duration(c.MediaPresignTTLSec) * time.Second
+}
+func (c TwitchConfig) PollerInterval() time.Duration {
+	return time.Duration(c.PollerIntervalSec) * time.Second
+}
+func (c TwitchConfig) HLSPollInterval() time.Duration {
+	return time.Duration(c.HLSPollIntervalMS) * time.Millisecond
+}
+func (c TwitchConfig) TokenRefreshLead() time.Duration {
+	return time.Duration(c.TokenRefreshLeadSec) * time.Second
+}
+func (c TwitchConfig) DisconnectGrace() time.Duration {
+	return time.Duration(c.DisconnectGraceSec) * time.Second
+}
+func (c TwitchTrackerConfig) SolveTimeout() time.Duration {
+	return time.Duration(c.TwitchTrackerSolveTimeoutSec) * time.Second
+}
+func (c ChatConfig) ChatTailFlush() time.Duration {
+	return time.Duration(c.ChatTailFlushSec) * time.Second
+}
+func (c ChatConfig) EmoteRefreshInterval() time.Duration {
+	return time.Duration(c.EmoteRefreshIntervalMin) * time.Minute
+}
+func (c TranscodeConfig) H264Retention() time.Duration {
+	return time.Duration(c.H264RetentionHours) * time.Hour
+}
+func (c CutterConfig) CutTimeout() time.Duration { return time.Duration(c.CutTimeoutSec) * time.Second }
+func (c CutterConfig) ClipRetention() time.Duration {
+	return time.Duration(c.ClipRetentionHours) * time.Hour
+}
+func (c LinksConfig) LinksHideMergeWindow() time.Duration {
+	return time.Duration(c.LinksHideMergeWindowSec) * time.Second
+}
+func (c LinksConfig) LinksMinPresence() time.Duration {
+	return time.Duration(c.LinksMinPresenceSec) * time.Second
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
@@ -372,6 +373,44 @@ func (s *Store) ReplaceArchiveChapters(ctx context.Context, archiveID uuid.UUID,
 		}
 		return nil
 	})
+}
+
+// HasChapterGameData reports whether chapters hold real game metadata instead of only
+// the single placeholder chapter created when no chapter source was available.
+func HasChapterGameData(chapters []ArchiveChapter) bool {
+	for _, ch := range chapters {
+		if strings.TrimSpace(ch.GameID) != "" ||
+			strings.TrimSpace(ch.GameName) != "" ||
+			strings.TrimSpace(ch.BoxArtURL) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ListArchivesMissingChapterData returns finished archives whose chapters lack game metadata.
+func (s *Store) ListArchivesMissingChapterData(ctx context.Context, limit int) ([]Archive, error) {
+	hasGameData := sq.Select("1").
+		From("archive_chapters c").
+		Where("c.archive_id = archives.id").
+		Where(sq.Or{
+			sq.NotEq{"c.game_id": ""},
+			sq.NotEq{"c.game_name": ""},
+			sq.NotEq{"c.box_art_url": ""},
+		})
+	q := selectArchives().
+		Where(sq.Eq{"status": []string{StatusRecorded, StatusReady, StatusTranscoding}}).
+		Where(sq.Gt{"duration_ms": 0}).
+		Where(NotExistsExpr(hasGameData)).
+		OrderBy("started_at DESC")
+	if limit > 0 {
+		q = q.Limit(uint64(limit))
+	}
+	out, err := CollectRows(ctx, s, q, scanArchiveValue)
+	if err != nil {
+		return nil, fmt.Errorf("db: list archives missing chapter data: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) ListChapters(ctx context.Context, archiveID uuid.UUID) ([]ArchiveChapter, error) {

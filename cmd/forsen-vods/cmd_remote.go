@@ -54,7 +54,7 @@ func runPrepareRemote(args []string) error {
 	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
-	mgr := ingest.NewManager(ingest.ManagerDeps{
+	ingestDeps := ingest.ManagerDeps{
 		Config:      cfg,
 		DB:          store,
 		Store:       minioClient,
@@ -63,7 +63,10 @@ func runPrepareRemote(args []string) error {
 		EmoteMirror: emoteMirror,
 		HTTPClient:  twitchHTTP,
 		Logger:      logger,
-	})
+	}
+	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
+	defer closeTwitchTracker()
+	mgr := ingest.NewManager(ingestDeps)
 
 	report, err := mgr.PrepareRemoteBackfill(ctx, ingest.PrepareRemoteOptions{
 		VODID:         *vodID,

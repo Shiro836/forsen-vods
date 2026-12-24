@@ -36,6 +36,7 @@ Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets 
 | `migrate` | Apply embedded PostgreSQL migrations (`internal/db/migrations/`) |
 | `grant-role` / `revoke-role` | Grant or revoke DB-backed `admin` or `mod` roles |
 | `backfill` | Import past VODs from pluggable sources (`twitch`, `archive_org`, `archive_org_hls`, `archive_org_ts`), chapters, and JustLog chat |
+| `backfill-chapters` | Backfill missing game chapters from TwitchTracker for existing archives (`--archive-id`, `--limit`, `--force`, `--dry-run`) |
 | `sync-catalog` | Discover and store the date-sorted external VOD source map in PostgreSQL for `/admin` |
 | `stitch` | Splice missing Twitch VOD gaps (`>= 15s`) and chat into an archive |
 | `unmute-from-archive` | Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS streams |
@@ -52,5 +53,8 @@ Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets 
 Vendored frontend libraries in `web/static/vendor/`:
 - [hls.js](https://github.com/video-dev/hls.js) (Apache-2.0)
 - [htmx](https://github.com/bigskysoftware/htmx) and [htmx-ext-sse](https://github.com/bigskysoftware/htmx-extensions) (0BSD)
+
+Go dependencies of note:
+- [cfbrowse](https://github.com/SP42K/cfbrowse) (MIT) — Cloudflare challenge solver driving headed Chrome over CDP for TwitchTracker chapter lookups.
 
 Licensed under the MIT License — see [LICENSE](LICENSE).

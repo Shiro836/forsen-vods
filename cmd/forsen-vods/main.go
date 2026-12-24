@@ -29,6 +29,8 @@ func run(args []string) int {
 		return exitOnErr(runMigrate(args[1:]))
 	case "backfill":
 		return exitOnErr(runBackfill(args[1:]))
+	case "backfill-chapters":
+		return exitOnErr(runBackfillChapters(args[1:]))
 	case "sync-catalog":
 		return exitOnErr(runSyncCatalog(args[1:]))
 	case "prepare-remote":
@@ -89,6 +91,7 @@ Commands:
   serve            Run the full daemon (HTTP server, live HLS/chat recorder, transcode worker, cutter, reaper)
   migrate          Apply pending embedded PostgreSQL migrations and exit
   backfill         Import past VODs from pluggable sources (twitch, archive_org, archive_org_hls, archive_org_ts)
+  backfill-chapters Backfill missing game chapters from TwitchTracker for existing archives
   sync-catalog     Discover & persist the date-sorted external VOD source map into PostgreSQL
   prepare-remote   Resolve VOD playlists + chat into signed remote-transcode job manifests
   remote-transcode Standalone worker: download .ts, encode AV1 + sprites, upload tar bundle

@@ -97,7 +97,7 @@ func runBackfill(args []string) error {
 	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
-	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
+	ingestDeps := ingest.ManagerDeps{
 		Config:      cfg,
 		DB:          store,
 		Store:       minioClient,
@@ -108,7 +108,10 @@ func runBackfill(args []string) error {
 		HTTPClient:  twitchHTTP,
 		JobService:  jobSvc,
 		Logger:      logger,
-	})
+	}
+	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
+	defer closeTwitchTracker()
+	ingestMgr := ingest.NewManager(ingestDeps)
 
 	var onImported func(ctx context.Context, archiveID uuid.UUID)
 	if *enqueue && !*dryRun && jobSvc != nil {
@@ -157,6 +160,89 @@ func runBackfill(args []string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("backfill: %w", err)
+	}
+	return nil
+}
+
+func runBackfillChapters(args []string) error {
+	fs := flag.NewFlagSet("backfill-chapters", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	archiveIDStr := fs.String("archive-id", "", "Specific archive UUID to backfill (optional; scans archives missing chapter data if omitted)")
+	limit := fs.Int("limit", 0, "Maximum number of archives to process when --archive-id is omitted (0 = all)")
+	force := fs.Bool("force", false, "Overwrite existing chapters even when the archive already has chapter data")
+	dryRun := fs.Bool("dry-run", false, "Fetch and report planned chapter updates without writing to PostgreSQL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var targetID uuid.UUID
+	if raw := strings.TrimSpace(*archiveIDStr); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("backfill-chapters: invalid --archive-id: %w", err)
+		}
+		targetID = parsed
+	}
+
+	cfg, err := config.LoadForMode(config.ModeBackfill)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.LogLevel)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	store, _, err := openDBAndStorage(ctx, "backfill-chapters", cfg, false)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	_, helixClient, _, err := newTwitchClients("backfill-chapters", cfg, false)
+	if err != nil {
+		return err
+	}
+
+	ingestDeps := ingest.ManagerDeps{
+		Config: cfg,
+		DB:     store,
+		Helix:  helixClient,
+		Logger: logger,
+	}
+	closeTwitchTracker, trackerEnabled := attachTwitchTracker(cfg, logger, &ingestDeps)
+	if !trackerEnabled {
+		return fmt.Errorf("backfill-chapters: TWITCHTRACKER_ENABLED is disabled")
+	}
+	defer closeTwitchTracker()
+	mgr := ingest.NewManager(ingestDeps)
+
+	started := time.Now()
+	report, runErr := mgr.BackfillMissingChapters(ctx, ingest.ChapterBackfillOptions{
+		ArchiveID: targetID,
+		Limit:     *limit,
+		Force:     *force,
+		DryRun:    *dryRun,
+	})
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if encErr := enc.Encode(report); encErr != nil {
+		logger.Warn("failed to write chapters report JSON", "err", encErr)
+	}
+	logger.Info("backfill-chapters finished",
+		"dry_run", report.DryRun,
+		"checked", report.Checked,
+		"updated", report.Updated,
+		"planned", report.Planned,
+		"skipped", report.Skipped,
+		"failed", report.Failed,
+		"elapsed", time.Since(started).Round(time.Second),
+	)
+	if runErr != nil {
+		return fmt.Errorf("backfill-chapters: %w", runErr)
+	}
+	if report.Failed > 0 {
+		return fmt.Errorf("backfill-chapters: %d archive(s) failed", report.Failed)
 	}
 	return nil
 }

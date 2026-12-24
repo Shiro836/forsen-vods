@@ -31,15 +31,15 @@ const (
 
 // BackfillOptions configures a modular VOD backfill run against any registered VODSource.
 type BackfillOptions struct {
-	Source         string    // Registered source name (default "twitch")
-	ID             string    // Optional specific VOD ID or external source identifier
-	From           time.Time // Optional inclusive UTC lower bound on broadcast StartedAt
-	To             time.Time // Optional exclusive UTC upper bound on broadcast StartedAt
-	Limit          int       // Max NEW imports per run (default 20 when ID is empty)
-	SortAsc        bool      // Process oldest-first instead of newest-first
-	DryRun         bool                                      // Plan & deduplicate only without writing DB or MinIO
-	MaxPendingH264 int                                       // Stop importing once pending H.264 archives >= cap (0 = disabled)
-	OnImported     func(ctx context.Context, id uuid.UUID)   // Optional hook invoked immediately after each archive imports
+	Source         string                                  // Registered source name (default "twitch")
+	ID             string                                  // Optional specific VOD ID or external source identifier
+	From           time.Time                               // Optional inclusive UTC lower bound on broadcast StartedAt
+	To             time.Time                               // Optional exclusive UTC upper bound on broadcast StartedAt
+	Limit          int                                     // Max NEW imports per run (default 20 when ID is empty)
+	SortAsc        bool                                    // Process oldest-first instead of newest-first
+	DryRun         bool                                    // Plan & deduplicate only without writing DB or MinIO
+	MaxPendingH264 int                                     // Stop importing once pending H.264 archives >= cap (0 = disabled)
+	OnImported     func(ctx context.Context, id uuid.UUID) // Optional hook invoked immediately after each archive imports
 }
 
 // BackfillPlanItem records the outcome or planned action for a single discovered VOD candidate.
@@ -793,7 +793,7 @@ func (m *Manager) importCandidate(
 	}
 
 	reportProgress(len(entries), len(entries), fmt.Sprintf("Persisting chapters for %s", label))
-	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS); err != nil {
+	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS, startedAt); err != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
 		}
@@ -1028,7 +1028,7 @@ func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, vi
 			}
 		}
 	}
-	return m.importChapterSpecs(ctx, archiveID, video.Title, specs, totalDurationMS)
+	return m.importChapterSpecs(ctx, archiveID, video.Title, specs, totalDurationMS, video.CreatedAt)
 }
 
 func (m *Manager) importChapterSpecs(
@@ -1037,7 +1037,23 @@ func (m *Manager) importChapterSpecs(
 	defaultTitle string,
 	specs []ChapterSpec,
 	totalDurationMS int64,
+	startedAt time.Time,
 ) error {
+	if len(specs) == 0 && !startedAt.IsZero() && totalDurationMS > 0 {
+		ttSpecs, ttErr := m.fetchTwitchTrackerChapterSpecs(ctx, startedAt, totalDurationMS, defaultTitle)
+		if ttErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			m.logger.Warn("ingest: twitchtracker chapter fallback failed; using single fallback chapter",
+				"archive_id", archiveID,
+				"started_at", startedAt.UTC(),
+				"err", ttErr,
+			)
+		} else if len(ttSpecs) > 0 {
+			specs = ttSpecs
+		}
+	}
 	if len(specs) == 0 {
 		fallback := []db.ArchiveChapter{
 			{
@@ -1156,6 +1172,41 @@ func (m *Manager) importChapterSpecs(
 	}
 
 	return m.db.ReplaceArchiveChapters(ctx, archiveID, chapters)
+}
+
+func (m *Manager) fetchTwitchTrackerChapterSpecs(
+	ctx context.Context,
+	startedAt time.Time,
+	durationMS int64,
+	defaultTitle string,
+) ([]ChapterSpec, error) {
+	if m.chapterFetcher == nil {
+		return nil, nil
+	}
+	chapters, err := m.chapterFetcher.FetchChaptersForArchive(
+		ctx,
+		m.cfg.TwitchChannelLogin,
+		startedAt,
+		durationMS,
+		defaultTitle,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(chapters) == 0 {
+		return nil, nil
+	}
+	specs := make([]ChapterSpec, 0, len(chapters))
+	for _, ch := range chapters {
+		specs = append(specs, ChapterSpec{
+			OffsetMS:   ch.OffsetMS,
+			DurationMS: ch.DurationMS,
+			GameID:     strings.TrimSpace(ch.GameID),
+			GameName:   strings.TrimSpace(ch.GameName),
+			Title:      strings.TrimSpace(ch.Title),
+		})
+	}
+	return specs, nil
 }
 
 func totalMutedDurationMS(segs []db.MutedSegment) int64 {

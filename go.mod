@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/Masterminds/squirrel v1.5.4
+	github.com/SP42K/cfbrowse v0.1.0
 	github.com/andybalholm/brotli v1.3.0
 	github.com/coder/websocket v1.8.16
 	github.com/google/uuid v1.6.0

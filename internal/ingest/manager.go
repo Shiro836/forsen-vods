@@ -20,6 +20,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/jobs"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
+	"github.com/Shiro836/forsen-vods/internal/twitchtracker"
 )
 
 // LiveSnapshot represents the current live capture state for /partials/live-banner and /api/health.
@@ -54,6 +55,18 @@ type ChatImporter interface {
 
 var _ ChatImporter = (*chat.VODImporter)(nil)
 
+// ChapterFetcher resolves archive chapters from TwitchTracker when Twitch metadata lacks them.
+// Satisfied by *twitchtracker.Fetcher.
+type ChapterFetcher interface {
+	FetchChaptersForArchive(
+		ctx context.Context,
+		channelLogin string,
+		archiveStartedAt time.Time,
+		durationMS int64,
+		defaultTitle string,
+	) ([]twitchtracker.Chapter, error)
+}
+
 // archiveReader abstracts the minimal DB read needed by DAG handlers such as import_chat.
 type archiveReader interface {
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
@@ -81,30 +94,32 @@ type ManagerDeps struct {
 	JobService       *jobs.Service
 	LiveLinkObserver LiveLinkObserver
 	ChatImporter     ChatImporter
+	ChapterFetcher   ChapterFetcher
 	Logger           *slog.Logger
 }
 
 // Manager orchestrates Helix live stream polling, LiveRecorder + Live Chat Recorder lifecycle,
 // chapter/viewer telemetry tracking, post-stream VOD reconciliation, gap stitching, and VOD backfill.
 type Manager struct {
-	cfg           config.Config
-	db            *db.Store
-	archiveReader archiveReader
-	archiveFailer archiveFailureMarker
-	store         *storage.Client
-	quota         *storage.QuotaGuard
-	helix         *twitch.HelixClient
-	gql           *twitch.GQLClient
-	emoteMirror   *chat.EmoteMirror
-	httpClient    *http.Client
-	directHTTP    *http.Client
-	sources       *SourceRegistry
-	enrichers     []MetadataEnricher
-	eventBus      *events.Bus
-	jobSvc        *jobs.Service
-	liveLinkObs   LiveLinkObserver
-	chatImporter  ChatImporter
-	logger        *slog.Logger
+	cfg            config.Config
+	db             *db.Store
+	archiveReader  archiveReader
+	archiveFailer  archiveFailureMarker
+	store          *storage.Client
+	quota          *storage.QuotaGuard
+	helix          *twitch.HelixClient
+	gql            *twitch.GQLClient
+	emoteMirror    *chat.EmoteMirror
+	httpClient     *http.Client
+	directHTTP     *http.Client
+	sources        *SourceRegistry
+	enrichers      []MetadataEnricher
+	eventBus       *events.Bus
+	jobSvc         *jobs.Service
+	liveLinkObs    LiveLinkObserver
+	chatImporter   ChatImporter
+	chapterFetcher ChapterFetcher
+	logger         *slog.Logger
 
 	broadcasterMu sync.Mutex
 	broadcasterID string
@@ -143,23 +158,24 @@ func NewManager(deps ManagerDeps) *Manager {
 	}
 
 	m := &Manager{
-		cfg:           deps.Config,
-		db:            deps.DB,
-		store:         deps.Store,
-		quota:         deps.Quota,
-		helix:         deps.Helix,
-		gql:           deps.GQL,
-		emoteMirror:   deps.EmoteMirror,
-		httpClient:    httpClient,
-		directHTTP:    directHTTP,
-		sources:       deps.Sources,
-		enrichers:     deps.Enrichers,
-		eventBus:      deps.EventBus,
-		jobSvc:        deps.JobService,
-		liveLinkObs:   deps.LiveLinkObserver,
-		chatImporter:  chatImporter,
-		logger:        logger.With("component", "ingest"),
-		broadcasterID: strings.TrimSpace(deps.Config.TwitchBroadcasterID),
+		cfg:            deps.Config,
+		db:             deps.DB,
+		store:          deps.Store,
+		quota:          deps.Quota,
+		helix:          deps.Helix,
+		gql:            deps.GQL,
+		emoteMirror:    deps.EmoteMirror,
+		httpClient:     httpClient,
+		directHTTP:     directHTTP,
+		sources:        deps.Sources,
+		enrichers:      deps.Enrichers,
+		eventBus:       deps.EventBus,
+		jobSvc:         deps.JobService,
+		liveLinkObs:    deps.LiveLinkObserver,
+		chatImporter:   chatImporter,
+		chapterFetcher: deps.ChapterFetcher,
+		logger:         logger.With("component", "ingest"),
+		broadcasterID:  strings.TrimSpace(deps.Config.TwitchBroadcasterID),
 		snap: LiveSnapshot{
 			State: StateOffline,
 		},

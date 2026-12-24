@@ -125,6 +125,13 @@ type LinksConfig struct {
 	LinksTabCropH int
 }
 
+// TwitchTrackerConfig holds Cloudflare-solved TwitchTracker chapter backfill settings.
+type TwitchTrackerConfig struct {
+	TwitchTrackerEnabled         bool
+	TwitchTrackerChromeBin       string
+	TwitchTrackerSolveTimeoutSec int
+}
+
 // MediaToolsConfig holds external FFmpeg/FFprobe executable paths.
 type MediaToolsConfig struct {
 	FFmpegBin  string

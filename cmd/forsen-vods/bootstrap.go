@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,8 +18,10 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/ingest"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/twitch"
+	"github.com/Shiro836/forsen-vods/internal/twitchtracker"
 )
 
 func newLogger(levelStr string) *slog.Logger {
@@ -114,6 +117,39 @@ func newTwitchClients(cmdName string, cfg config.Config, assertTurboAdFree bool)
 	}
 
 	return twitchHTTP, helixClient, gqlClient, nil
+}
+
+func newTwitchTrackerFetcher(cfg config.Config, logger *slog.Logger) *twitchtracker.Fetcher {
+	if !cfg.TwitchTrackerEnabled {
+		return nil
+	}
+	profileDir := filepath.Join(cfg.TmpDir, "twitchtracker-profile")
+	if strings.TrimSpace(cfg.TmpDir) == "" {
+		profileDir = filepath.Join(os.TempDir(), "forsen-vods-twitchtracker-profile")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	src := twitchtracker.NewBrowserSource(twitchtracker.BrowserOptions{
+		ChromeBin:    cfg.TwitchTrackerChromeBin,
+		ProfileDir:   profileDir,
+		SolveTimeout: cfg.TwitchTrackerConfig.SolveTimeout(),
+		Logger:       logger.With("component", "twitchtracker_browser"),
+	})
+	return twitchtracker.NewFetcher(src)
+}
+
+func attachTwitchTracker(cfg config.Config, logger *slog.Logger, deps *ingest.ManagerDeps) (func(), bool) {
+	fetcher := newTwitchTrackerFetcher(cfg, logger)
+	if fetcher == nil {
+		return func() {}, false
+	}
+	deps.ChapterFetcher = fetcher
+	return func() {
+		if err := fetcher.Close(); err != nil {
+			logger.Warn("twitchtracker: close fetcher failed", "err", err)
+		}
+	}, true
 }
 
 func parseCSVInts(raw string) ([]int, error) {

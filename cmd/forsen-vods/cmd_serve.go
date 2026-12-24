@@ -270,7 +270,7 @@ func runServe(args []string) error {
 	clipSvc.RegisterJobHandlers(jobPool)
 
 	chatImporter := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
-	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
+	ingestDeps := ingest.ManagerDeps{
 		Config:           cfg,
 		DB:               store,
 		Store:            minioClient,
@@ -284,7 +284,10 @@ func runServe(args []string) error {
 		LiveLinkObserver: liveLinkObserverAdapter{ext: linkExtractor},
 		ChatImporter:     chatImporter,
 		Logger:           logger,
-	})
+	}
+	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
+	defer closeTwitchTracker()
+	ingestMgr := ingest.NewManager(ingestDeps)
 	ingestMgr.RegisterJobHandlers(jobPool)
 	jobSvc.SetCancelHook(ingestMgr.CleanupCancelledDownloadJobs)
 
@@ -295,20 +298,20 @@ func runServe(args []string) error {
 	ingestAdapter := newIngestWebAdapter(ingestMgr, logger)
 
 	webSrv, err := web.NewServer(web.Deps{
-		Config:      cfg,
-		DB:          store,
-		Store:       minioClient,
-		Quota:       quota,
-		Cutter:      clipSvc,
-		Ingest:      ingestAdapter,
+		Config:         cfg,
+		DB:             store,
+		Store:          minioClient,
+		Quota:          quota,
+		Cutter:         clipSvc,
+		Ingest:         ingestAdapter,
 		Transcode:      transcodeWorker,
 		BundleImporter: bundleImporter,
 		EventBus:       eventBus,
-		Jobs:        jobSvc,
-		Pipeline:    ingestAdapter,
-		LinkHelper:  linkExtractor,
-		TwitchUsers: helixClient,
-		Logger:      logger,
+		Jobs:           jobSvc,
+		Pipeline:       ingestAdapter,
+		LinkHelper:     linkExtractor,
+		TwitchUsers:    helixClient,
+		Logger:         logger,
 	})
 	if err != nil {
 		return fmt.Errorf("serve: init web server: %w", err)

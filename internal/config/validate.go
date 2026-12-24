@@ -52,6 +52,7 @@ func (c Config) Validate(mode Mode) error {
 		errs = append(errs, c.StorageConfig.validate(isProd)...)
 		errs = append(errs, c.ScratchConfig.validate()...)
 		errs = append(errs, c.TwitchConfig.validateBase(isProd, false)...)
+		errs = append(errs, c.TwitchTrackerConfig.validate()...)
 		errs = append(errs, c.ChatConfig.validateBase()...)
 		if c.BackfillConcurrency < 1 {
 			errs = append(errs, fmt.Sprintf("BACKFILL_CONCURRENCY must be >= 1, got %d", c.BackfillConcurrency))
@@ -63,6 +64,7 @@ func (c Config) Validate(mode Mode) error {
 		errs = append(errs, c.ScratchConfig.validate()...)
 		errs = append(errs, c.TwitchConfig.validateBase(isProd, true)...)
 		errs = append(errs, c.TwitchConfig.validateServeTimings()...)
+		errs = append(errs, c.TwitchTrackerConfig.validate()...)
 		errs = append(errs, c.ChatConfig.validateBase()...)
 		errs = append(errs, c.ChatConfig.validateServe()...)
 		errs = append(errs, c.TranscodeConfig.validateFull()...)
@@ -104,6 +106,16 @@ func validateHTTPURL(errs *[]string, name, raw string) {
 	default:
 		*errs = append(*errs, fmt.Sprintf("%s scheme must be http or https, got %q", name, u.Scheme))
 	}
+}
+
+func (c TwitchTrackerConfig) validate() []string {
+	if !c.TwitchTrackerEnabled {
+		return nil
+	}
+	if c.TwitchTrackerSolveTimeoutSec < 10 {
+		return []string{fmt.Sprintf("TWITCHTRACKER_SOLVE_TIMEOUT_SEC must be >= 10, got %d", c.TwitchTrackerSolveTimeoutSec)}
+	}
+	return nil
 }
 
 func (c ServerConfig) validateLogLevel() []string {

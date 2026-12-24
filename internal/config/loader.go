@@ -152,6 +152,11 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	r.int("DISCONNECT_GRACE_SEC", &cfg.DisconnectGraceSec)
 	r.int("BACKFILL_CONCURRENCY", &cfg.BackfillConcurrency)
 
+	// TwitchTracker Chapters
+	r.bool("TWITCHTRACKER_ENABLED", &cfg.TwitchTrackerEnabled)
+	r.str("TWITCHTRACKER_CHROME_BIN", &cfg.TwitchTrackerChromeBin)
+	r.int("TWITCHTRACKER_SOLVE_TIMEOUT_SEC", &cfg.TwitchTrackerSolveTimeoutSec)
+
 	// Chat & Emotes
 	r.int64("CHAT_CHUNK_DURATION_MS", &cfg.ChatChunkDurationMS)
 	r.int("CHAT_TAIL_FLUSH_SEC", &cfg.ChatTailFlushSec)
