@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Shiro836/forsen-vods/internal/db"
+	"github.com/Shiro836/forsen-vods/internal/jobs"
 )
 
 // ChapterBackfillOptions configures a TwitchTracker chapter backfill pass.
@@ -135,7 +137,7 @@ func (m *Manager) BackfillMissingChapters(ctx context.Context, opts ChapterBackf
 			report.Items = append(report.Items, item)
 			continue
 		}
-		if err := m.importChapterSpecs(ctx, archive.ID, archive.Title, specs, archive.DurationMS, archive.StartedAt.UTC()); err != nil {
+		if err := m.importChapterSpecs(ctx, archive.ID, archive.Title, specs, archive.DurationMS, archive.StartedAt.UTC(), false); err != nil {
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
@@ -146,6 +148,41 @@ func (m *Manager) BackfillMissingChapters(ctx context.Context, opts ChapterBackf
 			m.logger.Error("chapter backfill: persist chapters failed", "archive_id", archive.ID, "err", err)
 			continue
 		}
+
+		// Replace raw filename/external_id archive title with the first real stream title from chapters.
+		if isPlaceholderArchiveTitle(archive) {
+			if realTitle := firstNonEmptyChapterTitle(specs); realTitle != "" && realTitle != archive.Title {
+				if tErr := m.db.UpdateArchiveTitle(ctx, archive.ID, realTitle); tErr != nil {
+					m.logger.Warn("chapter backfill: update placeholder archive title failed",
+						"archive_id", archive.ID,
+						"title", realTitle,
+						"err", tErr,
+					)
+				} else {
+					archive.Title = realTitle
+					item.Title = realTitle
+				}
+			}
+		}
+
+		// If the archive gained a Just Chatting chapter and currently has 0 links, reset
+		// links_scan_status and enqueue link extraction so intro links aren't permanently missed.
+		if hasJustChattingSpec(specs) {
+			existingLinks, lErr := m.db.ListArchiveLinks(ctx, archive.ID)
+			if lErr != nil {
+				m.logger.Warn("chapter backfill: list archive links failed", "archive_id", archive.ID, "err", lErr)
+			} else if len(existingLinks) == 0 {
+				if sErr := m.db.UpdateArchiveLinksScanStatus(ctx, archive.ID, db.LinksScanPending, ""); sErr != nil {
+					m.logger.Warn("chapter backfill: reset links_scan_status failed", "archive_id", archive.ID, "err", sErr)
+				}
+				if m.jobSvc != nil {
+					if _, qErr := m.EnqueueExtractLinksBatch(ctx, archive.ID, false, "backfill-chapters"); qErr != nil && !errors.Is(qErr, jobs.ErrBatchAlreadyActive) {
+						m.logger.Warn("chapter backfill: enqueue extract_links failed", "archive_id", archive.ID, "err", qErr)
+					}
+				}
+			}
+		}
+
 		report.Updated++
 		item.Action = "updated"
 		report.Items = append(report.Items, item)
@@ -159,4 +196,44 @@ func (m *Manager) BackfillMissingChapters(ctx context.Context, opts ChapterBackf
 		)
 	}
 	return report, nil
+}
+
+func isPlaceholderArchiveTitle(a *db.Archive) bool {
+	if a == nil {
+		return false
+	}
+	title := strings.TrimSpace(a.Title)
+	if title == "" {
+		return true
+	}
+	if a.ExternalID != nil {
+		raw := strings.TrimSpace(*a.ExternalID)
+		if raw != "" {
+			if strings.EqualFold(title, raw) {
+				return true
+			}
+			if _, after, ok := strings.Cut(raw, ":"); ok && strings.EqualFold(title, strings.TrimSpace(after)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstNonEmptyChapterTitle(specs []ChapterSpec) string {
+	for _, s := range specs {
+		if t := strings.TrimSpace(s.Title); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func hasJustChattingSpec(specs []ChapterSpec) bool {
+	for _, s := range specs {
+		if strings.EqualFold(strings.TrimSpace(s.GameName), "Just Chatting") {
+			return true
+		}
+	}
+	return false
 }

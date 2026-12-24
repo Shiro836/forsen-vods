@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,18 +89,60 @@ func New(cfg config.Config, database DB, objStore Store, logger *slog.Logger) *R
 }
 
 // CleanAllScratchOnStartup unconditionally removes all leftover scratch entries
-// under managed scratch subdirectories.
+// under managed scratch subdirectories and any stale TwitchTracker browser
+// profile directories whose owning PID is no longer alive.
 // It MUST be called during daemon startup BEFORE transcode/cutter workers start.
 func (r *Reaper) CleanAllScratchOnStartup() (int, error) {
 	removed, err := r.SweepOrphanScratch(0)
-	if err != nil {
-		r.logger.Warn("startup scratch cleanup completed with errors", "removed", removed, "error", err)
-		return removed, err
+	profileRemoved, profileErr := r.cleanStaleBrowserProfiles()
+	removed += profileRemoved
+	combinedErr := errors.Join(err, profileErr)
+	if combinedErr != nil {
+		r.logger.Warn("startup scratch cleanup completed with errors", "removed", removed, "error", combinedErr)
+		return removed, combinedErr
 	}
 	if removed > 0 {
 		r.logger.Info("startup scratch cleanup removed orphaned entries", "removed", removed)
 	}
 	return removed, nil
+}
+
+func (r *Reaper) cleanStaleBrowserProfiles() (int, error) {
+	if strings.TrimSpace(r.cfg.TmpDir) == "" {
+		return 0, nil
+	}
+	baseDir := filepath.Clean(r.cfg.TmpDir)
+	if !filepath.IsAbs(baseDir) || baseDir == "/" {
+		return 0, nil
+	}
+	parentDir := filepath.Join(baseDir, "twitchtracker")
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("reaper: read twitchtracker scratch dir %q: %w", parentDir, err)
+	}
+
+	var (
+		removed int
+		errs    []error
+	)
+	for _, entry := range entries {
+		name := entry.Name()
+		if rawPID, ok := strings.CutPrefix(name, "proc-"); ok {
+			if pid, parseErr := strconv.Atoi(rawPID); parseErr == nil && isProcessAlive(pid) {
+				continue
+			}
+		}
+		entryPath := filepath.Join(parentDir, name)
+		if err := os.RemoveAll(entryPath); err != nil {
+			errs = append(errs, fmt.Errorf("reaper: remove stale twitchtracker profile %q: %w", entryPath, err))
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
 }
 
 // Run executes an immediate ReapOnce pass on startup and then every 10 minutes

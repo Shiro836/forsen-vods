@@ -2,6 +2,7 @@ package reaper
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,6 +51,8 @@ func TestReaperSweepOrphanScratch(t *testing.T) {
 
 	freshCut := makeScratchDir("cuts/clip-fresh", freshTime, freshTime)
 	activeTranscode := makeScratchDir("transcode/job-active", oldTime, freshTime)
+	staleBrowserProfile := makeScratchDir("twitchtracker/proc-99999999", oldTime, oldTime)
+	liveBrowserProfile := makeScratchDir(fmt.Sprintf("twitchtracker/proc-%d", os.Getpid()), oldTime, oldTime)
 	unmanaged := makeScratchDir("other/keep-me", oldTime, oldTime)
 
 	removed, err := r.SweepOrphanScratch(30 * time.Minute)
@@ -81,18 +84,22 @@ func TestReaperSweepOrphanScratch(t *testing.T) {
 	assertRemoved(oldBench)
 	assertExists(freshCut)
 	assertExists(activeTranscode)
+	assertExists(staleBrowserProfile)
+	assertExists(liveBrowserProfile)
 	assertExists(unmanaged)
 
 	startupRemoved, err := r.CleanAllScratchOnStartup()
 	if err != nil {
 		t.Fatalf("CleanAllScratchOnStartup failed: %v", err)
 	}
-	if startupRemoved != 2 {
-		t.Fatalf("CleanAllScratchOnStartup removed = %d, want 2", startupRemoved)
+	if startupRemoved != 3 {
+		t.Fatalf("CleanAllScratchOnStartup removed = %d, want 3", startupRemoved)
 	}
 
 	assertRemoved(freshCut)
 	assertRemoved(activeTranscode)
+	assertRemoved(staleBrowserProfile)
+	assertExists(liveBrowserProfile)
 	assertExists(unmanaged)
 }
 

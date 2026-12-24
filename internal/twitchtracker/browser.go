@@ -53,15 +53,29 @@ func (h *browserHandle) Close() error {
 	return h.err
 }
 
-type browserStarter func() (chromeBrowser, func() error, error)
+type browserStarter func(ctx context.Context) (chromeBrowser, func() error, error)
+
+type browserFetchResult struct {
+	Status int    `json:"status"`
+	Body   string `json:"body"`
+}
+
+type httpStatusError struct {
+	status int
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("http status %d", e.status)
+}
 
 // BrowserOptions configures a cfbrowse-backed PageSource.
 type BrowserOptions struct {
-	ChromeBin    string
-	ProfileDir   string
-	SolveTimeout time.Duration
-	IdleTimeout  time.Duration
-	Logger       *slog.Logger
+	ChromeBin            string
+	ProfileDir           string
+	RemoveProfileOnClose bool
+	SolveTimeout         time.Duration
+	IdleTimeout          time.Duration
+	Logger               *slog.Logger
 }
 
 // BrowserSource fetches TwitchTracker HTML through a headed Chrome process driven
@@ -71,10 +85,12 @@ type BrowserOptions struct {
 // dead Chrome is relaunched once per fetch, and idle Chrome/Xvfb instances are
 // shut down automatically.
 type BrowserSource struct {
-	opts    BrowserOptions
-	starter browserStarter
-	now     func() time.Time
-	logger  *slog.Logger
+	opts        BrowserOptions
+	starter     browserStarter
+	now         func() time.Time
+	logger      *slog.Logger
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 
 	mu            sync.Mutex
 	handle        *browserHandle
@@ -103,10 +119,13 @@ func NewBrowserSource(opts BrowserOptions) *BrowserSource {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &BrowserSource{
-		opts:   opts,
-		now:    time.Now,
-		logger: logger,
+		opts:        opts,
+		now:         time.Now,
+		logger:      logger,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
 	s.starter = s.startBrowser
 	return s
@@ -130,38 +149,59 @@ func (s *BrowserSource) Fetch(ctx context.Context, rawURL string) (string, error
 		return "", err
 	}
 
+	fetchCtx, cancel := context.WithCancel(ctx)
+	stopClose := context.AfterFunc(s.closeCtx, cancel)
+	defer func() {
+		stopClose()
+		cancel()
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.closeCtx.Err() != nil {
 		return "", errors.New("twitchtracker: browser source is closed")
 	}
 
 	origin := u.Scheme + "://" + u.Host
 	var lastErr error
 	for attempt := 0; attempt < chromeLaunchAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
+		if err := fetchCtx.Err(); err != nil {
+			if s.closeCtx.Err() != nil && ctx.Err() == nil {
+				return "", errors.New("twitchtracker: browser source is closed")
+			}
+			return "", ctx.Err()
 		}
-		if err := s.ensureBrowserLocked(); err != nil {
+		if err := s.ensureBrowserLocked(fetchCtx); err != nil {
+			if s.closeCtx.Err() != nil && ctx.Err() == nil {
+				return "", errors.New("twitchtracker: browser source is closed")
+			}
 			return "", err
 		}
 		handle := s.handle
-		stopCancel := context.AfterFunc(ctx, func() {
+		stopCancel := context.AfterFunc(fetchCtx, func() {
 			_ = handle.Close()
 		})
-		raw, fetchErr := s.fetchOnceLocked(ctx, rawURL, origin)
+		raw, fetchErr := s.fetchOnceLocked(fetchCtx, rawURL, origin)
 		stopCancel()
-		if fetchErr == nil && ctx.Err() == nil {
+		if fetchErr == nil && fetchCtx.Err() == nil {
 			s.touchIdleLocked()
 			return raw, nil
 		}
 		if fetchErr == nil {
-			fetchErr = ctx.Err()
+			fetchErr = fetchCtx.Err()
 		}
 		lastErr = fetchErr
-		if err := ctx.Err(); err != nil {
+		if fetchCtx.Err() != nil {
 			_ = s.closeLocked()
-			return "", err
+			if s.closeCtx.Err() != nil && ctx.Err() == nil {
+				return "", errors.New("twitchtracker: browser source is closed")
+			}
+			return "", ctx.Err()
+		}
+		var statusErr httpStatusError
+		if errors.As(fetchErr, &statusErr) {
+			s.touchIdleLocked()
+			return "", fmt.Errorf("twitchtracker: fetch %s: %w", rawURL, fetchErr)
 		}
 		if attempt+1 < chromeLaunchAttempts {
 			s.logger.Warn("twitchtracker: browser fetch failed; relaunching Chrome",
@@ -176,31 +216,38 @@ func (s *BrowserSource) Fetch(ctx context.Context, rawURL string) (string, error
 	return "", fmt.Errorf("twitchtracker: fetch %s: %w", rawURL, lastErr)
 }
 
-// Close terminates Chrome and any private Xvfb process. It is idempotent and
-// waits for an in-flight Fetch to finish.
+// Close terminates Chrome and any private Xvfb process, canceling any in-flight
+// Fetch immediately so shutdown does not stall behind a long solve timeout.
 func (s *BrowserSource) Close() error {
+	s.closeCancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	return s.closeLocked()
+	err := s.closeLocked()
+	if s.opts.RemoveProfileOnClose && strings.TrimSpace(s.opts.ProfileDir) != "" {
+		if rmErr := os.RemoveAll(s.opts.ProfileDir); rmErr != nil && err == nil {
+			err = fmt.Errorf("twitchtracker: remove chrome profile dir: %w", rmErr)
+		}
+	}
+	return err
 }
 
 func (s *BrowserSource) fetchOnceLocked(ctx context.Context, rawURL, origin string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	var raw string
+	var res browserFetchResult
 	var err error
 	if s.currentOrigin != origin {
-		raw, err = s.navigateAndReadLocked(ctx, rawURL, origin)
+		res, err = s.navigateAndReadLocked(ctx, rawURL, origin)
 	} else {
-		raw, err = s.fetchCurrentOriginLocked(rawURL)
-		if err == nil && looksLikeChallenge(raw) {
-			s.logger.Debug("twitchtracker: cf_clearance rejected; re-solving challenge", "url", rawURL)
-			raw, err = s.navigateAndReadLocked(ctx, rawURL, origin)
+		res, err = s.fetchCurrentOriginLocked(rawURL)
+		if err == nil && (looksLikeChallenge(res.Body) || res.Status == 403) {
+			s.logger.Debug("twitchtracker: cf_clearance rejected; re-solving challenge", "url", rawURL, "status", res.Status)
+			res, err = s.navigateAndReadLocked(ctx, rawURL, origin)
 		}
 	}
 	if err != nil {
@@ -210,20 +257,22 @@ func (s *BrowserSource) fetchOnceLocked(ctx context.Context, rawURL, origin stri
 		return "", err
 	}
 	switch {
-	case looksLikeChallenge(raw):
+	case looksLikeChallenge(res.Body):
 		return "", errors.New("still receiving Cloudflare challenge page")
-	case strings.TrimSpace(raw) == "":
+	case res.Status >= 400:
+		return "", httpStatusError{status: res.Status}
+	case strings.TrimSpace(res.Body) == "":
 		return "", errors.New("empty response body")
 	default:
-		return raw, nil
+		return res.Body, nil
 	}
 }
 
-func (s *BrowserSource) ensureBrowserLocked() error {
+func (s *BrowserSource) ensureBrowserLocked(ctx context.Context) error {
 	if s.handle != nil {
 		return nil
 	}
-	browser, cleanup, err := s.starter()
+	browser, cleanup, err := s.starter(ctx)
 	if err != nil {
 		return err
 	}
@@ -232,7 +281,7 @@ func (s *BrowserSource) ensureBrowserLocked() error {
 	return nil
 }
 
-func (s *BrowserSource) startBrowser() (chromeBrowser, func() error, error) {
+func (s *BrowserSource) startBrowser(ctx context.Context) (chromeBrowser, func() error, error) {
 	if err := os.MkdirAll(s.opts.ProfileDir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("twitchtracker: create chrome profile dir: %w", err)
 	}
@@ -240,7 +289,7 @@ func (s *BrowserSource) startBrowser() (chromeBrowser, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	execPath, cleanup, err := s.prepareChromeExec(chromePath)
+	execPath, cleanup, err := s.prepareChromeExec(ctx, chromePath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -255,7 +304,7 @@ func (s *BrowserSource) startBrowser() (chromeBrowser, func() error, error) {
 	return browser, cleanup, nil
 }
 
-func (s *BrowserSource) prepareChromeExec(chromePath string) (string, func() error, error) {
+func (s *BrowserSource) prepareChromeExec(ctx context.Context, chromePath string) (string, func() error, error) {
 	if runtime.GOOS != "linux" {
 		return chromePath, nil, nil
 	}
@@ -263,7 +312,7 @@ func (s *BrowserSource) prepareChromeExec(chromePath string) (string, func() err
 	var display string
 	var xvfb *xvfbServer
 	if strings.TrimSpace(os.Getenv("DISPLAY")) == "" {
-		server, err := startXvfb()
+		server, err := startXvfb(ctx)
 		if err != nil {
 			return "", nil, fmt.Errorf("twitchtracker: start Xvfb for Chrome (headless Chrome is rejected by Cloudflare): %w", err)
 		}
@@ -285,37 +334,45 @@ func (s *BrowserSource) prepareChromeExec(chromePath string) (string, func() err
 	return wrapperPath, cleanup, nil
 }
 
-func (s *BrowserSource) navigateAndReadLocked(ctx context.Context, rawURL, origin string) (string, error) {
+func (s *BrowserSource) navigateAndReadLocked(ctx context.Context, rawURL, origin string) (browserFetchResult, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return browserFetchResult{}, err
 	}
 	if err := s.handle.chrome.Navigate(rawURL); err != nil {
-		return "", fmt.Errorf("navigate: %w", err)
+		return browserFetchResult{}, fmt.Errorf("navigate: %w", err)
 	}
 	if _, err := s.handle.chrome.SolveProgress(s.opts.SolveTimeout, nil); err != nil {
-		return "", fmt.Errorf("solve Cloudflare challenge: %w", err)
+		return browserFetchResult{}, fmt.Errorf("solve Cloudflare challenge: %w", err)
 	}
 	s.currentOrigin = origin
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return browserFetchResult{}, err
 	}
-	raw, err := s.handle.chrome.EvalString(`fetch(location.href).then(r=>r.text())`)
+	raw, err := s.handle.chrome.EvalString(`fetch(location.href).then(async r=>JSON.stringify({status:r.status,body:await r.text()}))`)
 	if err != nil {
-		return "", fmt.Errorf("read page source: %w", err)
+		return browserFetchResult{}, fmt.Errorf("read page source: %w", err)
 	}
-	return raw, nil
+	return decodeFetchEvalResult(raw)
 }
 
-func (s *BrowserSource) fetchCurrentOriginLocked(rawURL string) (string, error) {
+func (s *BrowserSource) fetchCurrentOriginLocked(rawURL string) (browserFetchResult, error) {
 	target, err := json.Marshal(rawURL)
 	if err != nil {
-		return "", err
+		return browserFetchResult{}, err
 	}
-	raw, err := s.handle.chrome.EvalString(fmt.Sprintf(`fetch(%s).then(r=>r.text())`, target))
+	raw, err := s.handle.chrome.EvalString(fmt.Sprintf(`fetch(%s).then(async r=>JSON.stringify({status:r.status,body:await r.text()}))`, target))
 	if err != nil {
-		return "", fmt.Errorf("fetch page source: %w", err)
+		return browserFetchResult{}, fmt.Errorf("fetch page source: %w", err)
 	}
-	return raw, nil
+	return decodeFetchEvalResult(raw)
+}
+
+func decodeFetchEvalResult(raw string) (browserFetchResult, error) {
+	var res browserFetchResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return browserFetchResult{}, fmt.Errorf("decode fetch response: %w", err)
+	}
+	return res, nil
 }
 
 func (s *BrowserSource) touchIdleLocked() {
@@ -401,7 +458,7 @@ type xvfbServer struct {
 	display string
 }
 
-func startXvfb() (*xvfbServer, error) {
+func startXvfb(ctx context.Context) (*xvfbServer, error) {
 	xvfbPath, err := exec.LookPath("Xvfb")
 	if err != nil {
 		return nil, fmt.Errorf("Xvfb not found in PATH: %w", err)
@@ -410,18 +467,25 @@ func startXvfb() (*xvfbServer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create displayfd pipe: %w", err)
 	}
-	defer readPipe.Close()
+	var closeReadOnce sync.Once
+	closeRead := func() {
+		closeReadOnce.Do(func() {
+			_ = readPipe.Close()
+		})
+	}
+	defer closeRead()
 
 	cmd := exec.Command(xvfbPath, "-displayfd", "3", "-screen", "0", "1280x800x24", "-nolisten", "tcp")
+	setXvfbDeathSignal(cmd)
 	cmd.ExtraFiles = []*os.File{writePipe}
 	cmd.Stdout = io.Discard
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		writePipe.Close()
+		_ = writePipe.Close()
 		return nil, err
 	}
-	writePipe.Close()
+	_ = writePipe.Close()
 
 	displayCh := make(chan string, 1)
 	go func() {
@@ -434,15 +498,26 @@ func startXvfb() (*xvfbServer, error) {
 	}()
 
 	var displayNum string
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	select {
 	case displayNum = <-displayCh:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
+		closeRead()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		<-displayCh
+		return nil, ctx.Err()
+	case <-timer.C:
+		closeRead()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		<-displayCh
 		return nil, errors.New("timed out waiting for Xvfb displayfd")
 	}
 	num, parseErr := strconv.Atoi(displayNum)
 	if parseErr != nil || num < 0 {
+		closeRead()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("Xvfb reported invalid display %q: %s", displayNum, strings.TrimSpace(stderr.String()))

@@ -613,6 +613,19 @@ func TestComputeScanWindows(t *testing.T) {
 		t.Errorf("unexpected no-chapter window: %+v (jc=%d)", nw, njc)
 	}
 
+	// Placeholder chapter with empty game metadata -> treated as no chapter data (90-min intro).
+	placeholder := []db.ArchiveChapter{
+		{OffsetMS: 0, DurationMS: 6 * 3600 * 1000, GameName: "", GameID: "", BoxArtURL: "", Title: "Apr10_2026_14_12_30"},
+	}
+	pw, pjc := computeScanWindows(6*3600*1000, placeholder, false)
+	if len(pw) != 1 || pw[0].EndMS != 90*60*1000 || pjc != 90*60*1000 {
+		t.Errorf("unexpected placeholder-chapter window: %+v (jc=%d)", pw, pjc)
+	}
+	pfw, pfjc := computeScanWindows(6*3600*1000, placeholder, true)
+	if len(pfw) != 1 || pfw[0].EndMS != 6*3600*1000 || pfjc != 6*3600*1000 {
+		t.Errorf("unexpected placeholder-chapter fullVOD window: %+v (jc=%d)", pfw, pfjc)
+	}
+
 	// fullVOD -> entire archive duration.
 	fw, _ := computeScanWindows(12000000, gameOnly, true)
 	if len(fw) != 1 || fw[0].StartMS != 0 || fw[0].EndMS != 12000000 {

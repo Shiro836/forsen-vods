@@ -123,18 +123,20 @@ func newTwitchTrackerFetcher(cfg config.Config, logger *slog.Logger) *twitchtrac
 	if !cfg.TwitchTrackerEnabled {
 		return nil
 	}
-	profileDir := filepath.Join(cfg.TmpDir, "twitchtracker-profile")
+	baseDir := filepath.Join(cfg.TmpDir, "twitchtracker")
 	if strings.TrimSpace(cfg.TmpDir) == "" {
-		profileDir = filepath.Join(os.TempDir(), "forsen-vods-twitchtracker-profile")
+		baseDir = filepath.Join(os.TempDir(), "forsen-vods-twitchtracker")
 	}
+	profileDir := filepath.Join(baseDir, fmt.Sprintf("proc-%d", os.Getpid()))
 	if logger == nil {
 		logger = slog.Default()
 	}
 	src := twitchtracker.NewBrowserSource(twitchtracker.BrowserOptions{
-		ChromeBin:    cfg.TwitchTrackerChromeBin,
-		ProfileDir:   profileDir,
-		SolveTimeout: cfg.TwitchTrackerConfig.SolveTimeout(),
-		Logger:       logger.With("component", "twitchtracker_browser"),
+		ChromeBin:            cfg.TwitchTrackerChromeBin,
+		ProfileDir:           profileDir,
+		RemoveProfileOnClose: true,
+		SolveTimeout:         cfg.TwitchTrackerConfig.SolveTimeout(),
+		Logger:               logger.With("component", "twitchtracker_browser"),
 	})
 	return twitchtracker.NewFetcher(src)
 }

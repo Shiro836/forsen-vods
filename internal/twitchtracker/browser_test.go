@@ -2,6 +2,7 @@ package twitchtracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 type fakeChrome struct {
 	mu            sync.Mutex
 	pages         map[string]string
+	statuses      map[string]int
 	currentURL    string
 	solved        bool
 	navigateCalls int
@@ -27,6 +29,7 @@ type fakeChrome struct {
 	navigateErr   error
 	solveErr      error
 	blockSolve    bool
+	solveStarted  chan struct{}
 	challengeURL  string
 	challenged    map[string]bool
 	closed        chan struct{}
@@ -36,6 +39,7 @@ type fakeChrome struct {
 func newFakeChrome(pages map[string]string) *fakeChrome {
 	return &fakeChrome{
 		pages:      pages,
+		statuses:   make(map[string]int),
 		challenged: make(map[string]bool),
 		closed:     make(chan struct{}),
 	}
@@ -55,7 +59,14 @@ func (f *fakeChrome) SolveProgress(_ time.Duration, _ func(phase string, attempt
 	f.solveCalls++
 	solveErr := f.solveErr
 	block := f.blockSolve
+	started := f.solveStarted
 	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
 	if block {
 		select {
 		case <-f.closed:
@@ -73,24 +84,39 @@ func (f *fakeChrome) SolveProgress(_ time.Duration, _ func(phase string, attempt
 	return "cleared", nil
 }
 
+func (f *fakeChrome) encodeFetch(targetURL string) (string, error) {
+	if f.challengeURL == targetURL && !f.challenged[targetURL] {
+		f.challenged[targetURL] = true
+		raw, err := json.Marshal(browserFetchResult{
+			Status: 403,
+			Body:   "<html><head><script>window._cf_chl_opt = {};</script></head></html>",
+		})
+		return string(raw), err
+	}
+	status := f.statuses[targetURL]
+	if status == 0 {
+		status = 200
+	}
+	raw, err := json.Marshal(browserFetchResult{
+		Status: status,
+		Body:   f.pages[targetURL],
+	})
+	return string(raw), err
+}
+
 func (f *fakeChrome) EvalString(js string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.evalCalls++
 	if strings.HasPrefix(js, "fetch(location.href)") {
-		return f.pages[f.currentURL], nil
+		return f.encodeFetch(f.currentURL)
 	}
 	const prefix = `fetch("`
 	if strings.HasPrefix(js, prefix) {
 		rest := strings.TrimPrefix(js, prefix)
 		idx := strings.Index(rest, `")`)
 		if idx >= 0 {
-			url := rest[:idx]
-			if f.challengeURL == url && !f.challenged[url] {
-				f.challenged[url] = true
-				return "<html><head><script>window._cf_chl_opt = {};</script></head></html>", nil
-			}
-			return f.pages[url], nil
+			return f.encodeFetch(rest[:idx])
 		}
 	}
 	return "", errors.New("unexpected eval: " + js)
@@ -130,7 +156,7 @@ func TestBrowserSourceFetchNavigatesSolvesAndReusesOrigin(t *testing.T) {
 		IdleTimeout:  time.Hour,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) {
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
 		launches.Add(1)
 		return fake, func() error { cleanupCalls.Add(1); return nil }, nil
 	}
@@ -180,7 +206,7 @@ func TestBrowserSourceFetchResolvesChallengeOnSameOrigin(t *testing.T) {
 		IdleTimeout:  time.Hour,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) {
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
 		return fake, nil, nil
 	}
 	defer src.Close()
@@ -210,7 +236,7 @@ func TestBrowserSourceRelaunchesAfterFailure(t *testing.T) {
 		IdleTimeout:  time.Hour,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) {
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
 		if launches.Add(1) == 1 {
 			return bad, nil, nil
 		}
@@ -251,7 +277,7 @@ func TestBrowserSourceIdleTimeoutClosesAndRelaunches(t *testing.T) {
 		IdleTimeout:  25 * time.Millisecond,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) {
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
 		if launches.Add(1) == 1 {
 			return first, func() error { cleanups.Add(1); return nil }, nil
 		}
@@ -287,7 +313,7 @@ func TestBrowserSourceIdleTimeoutClosesAndRelaunches(t *testing.T) {
 func TestBrowserSourceContextCanceledBeforeFetch(t *testing.T) {
 	src := NewBrowserSource(BrowserOptions{ProfileDir: t.TempDir(), Logger: quietLogger()})
 	var launches atomic.Int32
-	src.starter = func() (chromeBrowser, func() error, error) {
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
 		launches.Add(1)
 		return newFakeChrome(nil), nil, nil
 	}
@@ -312,7 +338,7 @@ func TestBrowserSourceFetchCancelsBlockedSolve(t *testing.T) {
 		IdleTimeout:  time.Hour,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) { return fake, nil, nil }
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) { return fake, nil, nil }
 	defer src.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
@@ -346,7 +372,7 @@ func TestBrowserSourceConcurrentFetchSerialized(t *testing.T) {
 		IdleTimeout:  time.Hour,
 		Logger:       quietLogger(),
 	})
-	src.starter = func() (chromeBrowser, func() error, error) { return fake, nil, nil }
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) { return fake, nil, nil }
 	defer src.Close()
 
 	var wg sync.WaitGroup
@@ -442,7 +468,7 @@ func TestStartXvfb(t *testing.T) {
 	if _, err := exec.LookPath("Xvfb"); err != nil {
 		t.Skip("Xvfb not installed")
 	}
-	server, err := startXvfb()
+	server, err := startXvfb(context.Background())
 	if err != nil {
 		t.Fatalf("startXvfb: %v", err)
 	}
@@ -451,5 +477,90 @@ func TestStartXvfb(t *testing.T) {
 	}
 	if err := server.close(); err != nil {
 		t.Fatalf("xvfb close: %v", err)
+	}
+}
+
+func TestBrowserSourceHTTPStatusDoesNotRelaunch(t *testing.T) {
+	const streamsURL = "https://tracker.test/forsen/streams"
+	const missingURL = "https://tracker.test/forsen/streams/404"
+	fake := newFakeChrome(map[string]string{
+		streamsURL: "<html>streams</html>",
+		missingURL: "<html>Not Found</html>",
+	})
+	fake.statuses[missingURL] = 404
+	var launches atomic.Int32
+	src := NewBrowserSource(BrowserOptions{
+		ProfileDir:   t.TempDir(),
+		SolveTimeout: time.Second,
+		IdleTimeout:  time.Hour,
+		Logger:       quietLogger(),
+	})
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
+		launches.Add(1)
+		return fake, nil, nil
+	}
+	defer src.Close()
+
+	if _, err := src.Fetch(context.Background(), streamsURL); err != nil {
+		t.Fatalf("first Fetch: %v", err)
+	}
+	_, err := src.Fetch(context.Background(), missingURL)
+	if err == nil || !strings.Contains(err.Error(), "http status 404") {
+		t.Fatalf("Fetch 404 err = %v, want http status 404", err)
+	}
+	if launches.Load() != 1 {
+		t.Errorf("launches = %d, want 1 (HTTP 404 should not relaunch Chrome)", launches.Load())
+	}
+}
+
+func TestBrowserSourceCloseUnblocksInFlightFetchAndRemovesProfile(t *testing.T) {
+	const streamsURL = "https://tracker.test/forsen/streams"
+	profileDir := filepath.Join(t.TempDir(), "proc-test")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatalf("mkdir profile: %v", err)
+	}
+	fake := newFakeChrome(map[string]string{streamsURL: "<html>streams</html>"})
+	fake.blockSolve = true
+	fake.solveStarted = make(chan struct{}, 1)
+	src := NewBrowserSource(BrowserOptions{
+		ProfileDir:           profileDir,
+		RemoveProfileOnClose: true,
+		SolveTimeout:         30 * time.Second,
+		IdleTimeout:          time.Hour,
+		Logger:               quietLogger(),
+	})
+	src.starter = func(context.Context) (chromeBrowser, func() error, error) {
+		return fake, nil, nil
+	}
+
+	fetchErrCh := make(chan error, 1)
+	go func() {
+		_, err := src.Fetch(context.Background(), streamsURL)
+		fetchErrCh <- err
+	}()
+
+	select {
+	case <-fake.solveStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SolveProgress to start")
+	}
+
+	started := time.Now()
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("Close took %s while Fetch was blocked, want <2s", elapsed)
+	}
+	select {
+	case err := <-fetchErrCh:
+		if err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Errorf("in-flight Fetch err = %v, want closed error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Fetch did not exit after Close")
+	}
+	if _, err := os.Stat(profileDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected profile dir %q to be removed on Close, stat err=%v", profileDir, err)
 	}
 }

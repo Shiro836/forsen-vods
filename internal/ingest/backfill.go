@@ -584,13 +584,22 @@ func (m *Manager) importCandidate(
 
 	// If in-band ID3 TDEN revealed a significantly different start time than the coarse
 	// filename (e.g. uploader clock skew on a reconnect tail fragment), re-check proximity
-	// dedup before creating an archive row or downloading media.
-	if retryArchive == nil && cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() &&
+	// dedup before creating an archive row or downloading media — including for empty
+	// pre-created DAG backfill stubs so duplicate tail fragments are never imported.
+	isFreshOrEmptyStub := retryArchive == nil || (retryArchive.HLSH264Key == "" && retryArchive.HLSAV1Key == "")
+	if isFreshOrEmptyStub && cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() &&
 		abs64(startedAt.Sub(cand.StartedAt.UTC()).Milliseconds()) > int64(2*time.Minute/time.Millisecond) {
 		if near, nErr := m.db.FindArchiveNearStart(ctx, startedAt, dbBroadcastDedupWindow); nErr == nil && near != nil {
-			if near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "" {
-				return uuid.Nil, fmt.Errorf("ingest: resolved ID3 start time %s overlaps existing archive %s (%s)",
-					startedAt.Format(time.RFC3339), near.ID, near.Status)
+			selfID := uuid.Nil
+			if retryArchive != nil {
+				selfID = retryArchive.ID
+			}
+			if near.ID != selfID && (near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "") {
+				if retryArchive != nil {
+					_, _ = m.db.DeleteEmptyImportingArchive(ctx, retryArchive.ID)
+				}
+				return uuid.Nil, jobs.NewPermanentError(fmt.Errorf("ingest: resolved ID3 start time %s overlaps existing archive %s (%s)",
+					startedAt.Format(time.RFC3339), near.ID, near.Status))
 			}
 		}
 	}
@@ -748,6 +757,12 @@ func (m *Manager) importCandidate(
 
 	case MediaKindSingleFile:
 		sfRes, sfErr := m.ingestSingleFileToMinIO(ctx, archive.ID, resolved, startedAt, reportProgress)
+		// Monolithic scratch dir is removed on ingestSingleFileToMinIO return; free the 1-at-a-time
+		// scratch slot immediately so subsequent chapter/chat network I/O never blocks other downloads.
+		if releaseScratch != nil {
+			releaseScratch()
+			releaseScratch = nil
+		}
 		if sfErr != nil {
 			return failArchive(sfErr)
 		}
@@ -793,7 +808,7 @@ func (m *Manager) importCandidate(
 	}
 
 	reportProgress(len(entries), len(entries), fmt.Sprintf("Persisting chapters for %s", label))
-	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS, startedAt); err != nil {
+	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS, startedAt, true); err != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
 		}
@@ -802,6 +817,17 @@ func (m *Manager) importCandidate(
 			"external_id", cand.ExternalID,
 			"err", err,
 		)
+	} else if isPlaceholderArchiveTitle(archive) {
+		if persisted, cErr := m.db.ListChapters(ctx, archive.ID); cErr == nil && db.HasChapterGameData(persisted) {
+			for _, ch := range persisted {
+				if realTitle := strings.TrimSpace(ch.Title); realTitle != "" && realTitle != archive.Title {
+					if tErr := m.db.UpdateArchiveTitle(ctx, archive.ID, realTitle); tErr == nil {
+						archive.Title = realTitle
+					}
+					break
+				}
+			}
+		}
 	}
 
 	endedAt := startedAt.Add(time.Duration(cursorMS) * time.Millisecond)
@@ -1003,12 +1029,14 @@ enqueueLoop:
 
 func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, video twitch.Video, totalDurationMS int64) error {
 	var specs []ChapterSpec
+	gqlFailed := false
 	if m.gql != nil {
 		vodChapters, err := m.gql.GetVODChapters(ctx, video.ID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			gqlFailed = true
 			m.logger.Warn("backfill: GQL GetVODChapters failed; using single fallback chapter",
 				"archive_id", archiveID,
 				"twitch_vod_id", video.ID,
@@ -1028,7 +1056,7 @@ func (m *Manager) importVODChapters(ctx context.Context, archiveID uuid.UUID, vi
 			}
 		}
 	}
-	return m.importChapterSpecs(ctx, archiveID, video.Title, specs, totalDurationMS, video.CreatedAt)
+	return m.importChapterSpecs(ctx, archiveID, video.Title, specs, totalDurationMS, video.CreatedAt, !gqlFailed)
 }
 
 func (m *Manager) importChapterSpecs(
@@ -1038,8 +1066,9 @@ func (m *Manager) importChapterSpecs(
 	specs []ChapterSpec,
 	totalDurationMS int64,
 	startedAt time.Time,
+	allowExternalFallback bool,
 ) error {
-	if len(specs) == 0 && !startedAt.IsZero() && totalDurationMS > 0 {
+	if allowExternalFallback && len(specs) == 0 && !startedAt.IsZero() && totalDurationMS > 0 {
 		ttSpecs, ttErr := m.fetchTwitchTrackerChapterSpecs(ctx, startedAt, totalDurationMS, defaultTitle)
 		if ttErr != nil {
 			if ctx.Err() != nil {

@@ -204,11 +204,13 @@ func runBackfillChapters(args []string) error {
 		return err
 	}
 
+	jobSvc := jobs.NewService(jobs.NewPGRepo(store), nil)
 	ingestDeps := ingest.ManagerDeps{
-		Config: cfg,
-		DB:     store,
-		Helix:  helixClient,
-		Logger: logger,
+		Config:     cfg,
+		DB:         store,
+		Helix:      helixClient,
+		JobService: jobSvc,
+		Logger:     logger,
 	}
 	closeTwitchTracker, trackerEnabled := attachTwitchTracker(cfg, logger, &ingestDeps)
 	if !trackerEnabled {

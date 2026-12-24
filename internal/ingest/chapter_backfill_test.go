@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/twitchtracker"
 )
 
@@ -73,5 +74,37 @@ func TestFetchTwitchTrackerChapterSpecs(t *testing.T) {
 	specs, err = mgr.fetchTwitchTrackerChapterSpecs(context.Background(), start, 21_471_289, "fallback")
 	if err != nil || len(specs) != 0 {
 		t.Fatalf("nil fetcher = (%+v, %v), want empty nil error", specs, err)
+	}
+}
+
+func TestChapterBackfillTitleAndJustChattingHelpers(t *testing.T) {
+	extPlain := "Apr10_2026_14_12_30"
+	extPrefixed := "archive_org_ts:Apr10_2026_14_12_30"
+
+	if !isPlaceholderArchiveTitle(&db.Archive{Title: "", ExternalID: &extPlain}) {
+		t.Error("empty title should be treated as placeholder")
+	}
+	if !isPlaceholderArchiveTitle(&db.Archive{Title: "Apr10_2026_14_12_30", ExternalID: &extPlain}) {
+		t.Error("title matching external_id should be treated as placeholder")
+	}
+	if !isPlaceholderArchiveTitle(&db.Archive{Title: "Apr10_2026_14_12_30", ExternalID: &extPrefixed}) {
+		t.Error("title matching source-prefixed external_id should be treated as placeholder")
+	}
+	if isPlaceholderArchiveTitle(&db.Archive{Title: "Games and shit!", ExternalID: &extPrefixed}) {
+		t.Error("real stream title must not be treated as placeholder")
+	}
+
+	specs := []ChapterSpec{
+		{GameName: "Just Chatting", Title: "   "},
+		{GameName: "Minecraft", Title: "Games and shit!"},
+	}
+	if got := firstNonEmptyChapterTitle(specs); got != "Games and shit!" {
+		t.Errorf("firstNonEmptyChapterTitle = %q, want %q", got, "Games and shit!")
+	}
+	if !hasJustChattingSpec(specs) {
+		t.Error("expected hasJustChattingSpec to be true")
+	}
+	if hasJustChattingSpec([]ChapterSpec{{GameName: "Minecraft", Title: "MC"}}) {
+		t.Error("expected hasJustChattingSpec to be false for gameplay-only chapters")
 	}
 }

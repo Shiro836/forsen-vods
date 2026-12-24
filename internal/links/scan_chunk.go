@@ -262,8 +262,10 @@ func computeScanWindows(durationMS int64, chapters []db.ArchiveChapter, fullVOD 
 		}
 	}
 
+	hasChapterGames := db.HasChapterGameData(sortedChapters)
+
 	if fullVOD {
-		if len(sortedChapters) == 0 {
+		if !hasChapterGames {
 			jcTotalMS = durationMS
 		}
 		return []scanWindow{{
@@ -273,7 +275,7 @@ func computeScanWindows(durationMS int64, chapters []db.ArchiveChapter, fullVOD 
 		}}, jcTotalMS
 	}
 
-	if len(sortedChapters) == 0 {
+	if !hasChapterGames {
 		endMS := durationMS
 		if endMS > defaultNoChapterLimitMS {
 			endMS = defaultNoChapterLimitMS
