@@ -62,15 +62,39 @@ func (f archiveOrgFile) durationMS() int64 {
 	return int64(sec * 1000)
 }
 
-func newDirectExternalHTTPClient() *http.Client {
+// NewArchiveOrgHTTPClient constructs an HTTP client for Archive.org metadata and media
+// downloads, optionally routing requests through an HTTP/HTTPS/SOCKS5 proxy when proxyRaw
+// is non-empty. Client.Timeout stays 0 so streaming segment and range-chunk transfers rely
+// on per-request contexts and Transport.ResponseHeaderTimeout.
+func NewArchiveOrgHTTPClient(proxyRaw string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 64
 	transport.MaxIdleConnsPerHost = 32
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ResponseHeaderTimeout = 45 * time.Second
+	if p := strings.TrimSpace(proxyRaw); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("ingest: parse ARCHIVE_ORG_PROXY_URL: invalid proxy URL %q", p)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("ingest: parse ARCHIVE_ORG_PROXY_URL: unsupported scheme %q", u.Scheme)
+		}
+		transport.Proxy = http.ProxyURL(u)
+	}
 	return &http.Client{
 		Transport: transport,
+	}, nil
+}
+
+func newDirectExternalHTTPClient() *http.Client {
+	client, err := NewArchiveOrgHTTPClient("")
+	if err != nil {
+		panic(err)
 	}
+	return client
 }
 
 func archiveOrgDownloadURL(baseURL, identifier, filePath string) string {

@@ -204,6 +204,23 @@ func (c ScratchConfig) validate() []string {
 	return errs
 }
 
+func validateProxyURL(errs *[]string, name, raw string) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return
+	}
+	u, err := url.Parse(p)
+	if err != nil || u.Host == "" {
+		*errs = append(*errs, fmt.Sprintf("%s must be a valid proxy URL (e.g. http://host:port or socks5://host:port), got %q", name, p))
+		return
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		*errs = append(*errs, fmt.Sprintf("%s scheme must be http, https, socks5, or socks5h, got %q", name, u.Scheme))
+	}
+}
+
 func (c TwitchConfig) validateBase(isProd, requireTurboToken bool) []string {
 	var errs []string
 	requireNonEmpty(&errs, isProd, "TWITCH_CHANNEL_LOGIN", c.TwitchChannelLogin)
@@ -211,18 +228,8 @@ func (c TwitchConfig) validateBase(isProd, requireTurboToken bool) []string {
 	requireNonEmpty(&errs, isProd, "TWITCH_CLIENT_ID", c.TwitchClientID)
 	requireNonEmpty(&errs, isProd, "TWITCH_CLIENT_SECRET", c.TwitchClientSecret)
 	requireNonEmpty(&errs, isProd, "TWITCH_GQL_CLIENT_ID", c.TwitchGQLClientID)
-	if p := strings.TrimSpace(c.TwitchProxyURL); p != "" {
-		u, err := url.Parse(p)
-		if err != nil || u.Host == "" {
-			errs = append(errs, fmt.Sprintf("TWITCH_PROXY_URL must be a valid proxy URL (e.g. http://host:port or socks5://host:port), got %q", p))
-		} else {
-			switch strings.ToLower(u.Scheme) {
-			case "http", "https", "socks5", "socks5h":
-			default:
-				errs = append(errs, fmt.Sprintf("TWITCH_PROXY_URL scheme must be http, https, socks5, or socks5h, got %q", u.Scheme))
-			}
-		}
-	}
+	validateProxyURL(&errs, "TWITCH_PROXY_URL", c.TwitchProxyURL)
+	validateProxyURL(&errs, "ARCHIVE_ORG_PROXY_URL", c.ArchiveOrgProxyURL)
 	if requireTurboToken {
 		if isProd && !c.TwitchAssertTurboAdFree {
 			errs = append(errs, "TWITCH_ASSERT_TURBO_AD_FREE must be true in production")

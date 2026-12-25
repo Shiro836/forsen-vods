@@ -150,7 +150,12 @@ func NewManager(deps ManagerDeps) *Manager {
 	}
 	directHTTP := deps.DirectHTTPClient
 	if directHTTP == nil {
-		directHTTP = newDirectExternalHTTPClient()
+		var err error
+		directHTTP, err = NewArchiveOrgHTTPClient(deps.Config.ArchiveOrgProxyURL)
+		if err != nil {
+			logger.Error("ingest: invalid ARCHIVE_ORG_PROXY_URL on Manager config", "err", err)
+			directHTTP = newDirectExternalHTTPClient()
+		}
 	}
 	chatImporter := deps.ChatImporter
 	if chatImporter == nil && deps.DB != nil && deps.Store != nil {

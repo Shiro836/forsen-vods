@@ -71,6 +71,21 @@ func newTwitchHTTPClient(proxyRaw string) (*http.Client, error) {
 	}, nil
 }
 
+func newArchiveOrgHTTPClient(cmdName string, cfg config.Config, logger *slog.Logger) (*http.Client, error) {
+	client, err := ingest.NewArchiveOrgHTTPClient(cfg.ArchiveOrgProxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("%s: init archive.org http client: %w", cmdName, err)
+	}
+	if p := strings.TrimSpace(cfg.ArchiveOrgProxyURL); p != "" && logger != nil {
+		proxyHost := p
+		if u, parseErr := url.Parse(p); parseErr == nil {
+			proxyHost = u.Scheme + "://" + u.Host
+		}
+		logger.Info("archive.org http client using configured proxy", "proxy", proxyHost)
+	}
+	return client, nil
+}
+
 func openDBAndStorage(ctx context.Context, cmdName string, cfg config.Config, ensureBucket bool) (*db.Store, *storage.Client, error) {
 	store, err := db.Open(ctx, cfg.DatabaseURL, cfg.DBMinConns, cfg.DBMaxConns)
 	if err != nil {

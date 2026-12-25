@@ -269,6 +269,11 @@ func runServe(args []string) error {
 	clipSvc.SetJobService(jobSvc)
 	clipSvc.RegisterJobHandlers(jobPool)
 
+	archiveOrgHTTP, err := newArchiveOrgHTTPClient("serve", cfg, logger)
+	if err != nil {
+		return err
+	}
+
 	chatImporter := chat.NewVODImporter(cfg, store, minioClient, emoteMirror, logger.With("component", "chat"))
 	ingestDeps := ingest.ManagerDeps{
 		Config:           cfg,
@@ -279,6 +284,7 @@ func runServe(args []string) error {
 		GQL:              gqlClient,
 		EmoteMirror:      emoteMirror,
 		HTTPClient:       twitchHTTP,
+		DirectHTTPClient: archiveOrgHTTP,
 		EventBus:         eventBus,
 		JobService:       jobSvc,
 		LiveLinkObserver: liveLinkObserverAdapter{ext: linkExtractor},

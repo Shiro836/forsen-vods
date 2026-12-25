@@ -82,6 +82,10 @@ func runBackfill(args []string) error {
 	if err != nil {
 		return err
 	}
+	archiveOrgHTTP, err := newArchiveOrgHTTPClient("backfill", cfg, logger)
+	if err != nil {
+		return err
+	}
 
 	var quota *storage.QuotaGuard
 	if !*dryRun {
@@ -98,16 +102,17 @@ func runBackfill(args []string) error {
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	ingestDeps := ingest.ManagerDeps{
-		Config:      cfg,
-		DB:          store,
-		Store:       minioClient,
-		Quota:       quota,
-		Helix:       helixClient,
-		GQL:         gqlClient,
-		EmoteMirror: emoteMirror,
-		HTTPClient:  twitchHTTP,
-		JobService:  jobSvc,
-		Logger:      logger,
+		Config:           cfg,
+		DB:               store,
+		Store:            minioClient,
+		Quota:            quota,
+		Helix:            helixClient,
+		GQL:              gqlClient,
+		EmoteMirror:      emoteMirror,
+		HTTPClient:       twitchHTTP,
+		DirectHTTPClient: archiveOrgHTTP,
+		JobService:       jobSvc,
+		Logger:           logger,
 	}
 	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
 	defer closeTwitchTracker()
@@ -287,14 +292,19 @@ func runSyncCatalog(args []string) error {
 	if err != nil {
 		return err
 	}
+	archiveOrgHTTP, err := newArchiveOrgHTTPClient("sync-catalog", cfg, logger)
+	if err != nil {
+		return err
+	}
 
 	ingestMgr := ingest.NewManager(ingest.ManagerDeps{
-		Config:     cfg,
-		DB:         store,
-		Helix:      helixClient,
-		GQL:        gqlClient,
-		HTTPClient: twitchHTTP,
-		Logger:     logger,
+		Config:           cfg,
+		DB:               store,
+		Helix:            helixClient,
+		GQL:              gqlClient,
+		HTTPClient:       twitchHTTP,
+		DirectHTTPClient: archiveOrgHTTP,
+		Logger:           logger,
 	})
 
 	rep, err := ingestMgr.SyncVODCatalog(ctx, ingest.SyncCatalogOptions{
@@ -487,7 +497,12 @@ func runImportChat(args []string) error {
 		if extID == "" {
 			return fmt.Errorf("import-chat: no matching archive_org_hls entry found for archive %s", archive.ID)
 		}
+		archiveOrgHTTP, err := newArchiveOrgHTTPClient("import-chat", cfg, logger)
+		if err != nil {
+			return err
+		}
 		hlsSrc := ingest.NewArchiveOrgHLSSource(ingest.ArchiveOrgHLSSourceConfig{
+			HTTPClient:      archiveOrgHTTP,
 			FFprobeBin:      cfg.FFprobeBin,
 			MinSourceHeight: cfg.TwitchMinSourceHeight,
 		})
@@ -638,12 +653,20 @@ func runUnmuteFromArchive(args []string) error {
 		return fmt.Errorf("unmute-from-archive: init scratch quota guard: %w", err)
 	}
 
+	archiveOrgHTTP, err := newArchiveOrgHTTPClient("unmute-from-archive", cfg, logger)
+	if err != nil {
+		return err
+	}
+
 	aoSource := ingest.NewArchiveOrgHLSSource(ingest.ArchiveOrgHLSSourceConfig{
+		HTTPClient:      archiveOrgHTTP,
 		Quota:           quota,
 		FFprobeBin:      cfg.FFprobeBin,
 		MinSourceHeight: cfg.TwitchMinSourceHeight,
 	})
-	aoTSSource := ingest.NewArchiveOrgTSSource(ingest.ArchiveOrgTSSourceConfig{})
+	aoTSSource := ingest.NewArchiveOrgTSSource(ingest.ArchiveOrgTSSourceConfig{
+		HTTPClient: archiveOrgHTTP,
+	})
 
 	unmuter, err := ingest.NewUnmuter(ingest.UnmuteDeps{
 		DB:           store,
@@ -651,6 +674,7 @@ func runUnmuteFromArchive(args []string) error {
 		Quota:        quota,
 		ArchiveOrg:   aoSource,
 		ArchiveOrgTS: aoTSSource,
+		HTTPClient:   archiveOrgHTTP,
 		FFmpegBin:    cfg.FFmpegBin,
 		FFprobeBin:   cfg.FFprobeBin,
 		MinFreeGiB:   cfg.TmpMinFreeGiB,

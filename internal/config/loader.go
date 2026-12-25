@@ -146,6 +146,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	r.bool("TWITCH_ASSERT_TURBO_AD_FREE", &cfg.TwitchAssertTurboAdFree)
 	r.int("TWITCH_MIN_SOURCE_HEIGHT", &cfg.TwitchMinSourceHeight)
 	r.str("TWITCH_PROXY_URL", &cfg.TwitchProxyURL)
+	r.str("ARCHIVE_ORG_PROXY_URL", &cfg.ArchiveOrgProxyURL)
 	r.int("POLLER_INTERVAL_SEC", &cfg.PollerIntervalSec)
 	r.int("HLS_POLL_INTERVAL_MS", &cfg.HLSPollIntervalMS)
 	r.int("TOKEN_REFRESH_LEAD_SEC", &cfg.TokenRefreshLeadSec)

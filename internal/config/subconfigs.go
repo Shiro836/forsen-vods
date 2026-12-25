@@ -49,6 +49,7 @@ type TwitchConfig struct {
 	TwitchAssertTurboAdFree bool
 	TwitchMinSourceHeight   int
 	TwitchProxyURL          string
+	ArchiveOrgProxyURL      string
 
 	PollerIntervalSec   int
 	HLSPollIntervalMS   int

@@ -52,17 +52,22 @@ func runPrepareRemote(args []string) error {
 	if err != nil {
 		return err
 	}
+	archiveOrgHTTP, err := newArchiveOrgHTTPClient("prepare-remote", cfg, logger)
+	if err != nil {
+		return err
+	}
 
 	emoteMirror := chat.NewEmoteMirror(store, minioClient, helixClient, nil, logger.With("component", "chat"))
 	ingestDeps := ingest.ManagerDeps{
-		Config:      cfg,
-		DB:          store,
-		Store:       minioClient,
-		Helix:       helixClient,
-		GQL:         gqlClient,
-		EmoteMirror: emoteMirror,
-		HTTPClient:  twitchHTTP,
-		Logger:      logger,
+		Config:           cfg,
+		DB:               store,
+		Store:            minioClient,
+		Helix:            helixClient,
+		GQL:              gqlClient,
+		EmoteMirror:      emoteMirror,
+		HTTPClient:       twitchHTTP,
+		DirectHTTPClient: archiveOrgHTTP,
+		Logger:           logger,
 	}
 	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
 	defer closeTwitchTracker()

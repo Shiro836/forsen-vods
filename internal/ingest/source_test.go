@@ -630,3 +630,43 @@ func TestDownloadFileParallelWithMirrors(t *testing.T) {
 		t.Errorf("expected chunks striped across both mirrors, got m1=%d m2=%d", m1Hits.Load(), m2Hits.Load())
 	}
 }
+
+func TestNewArchiveOrgHTTPClient(t *testing.T) {
+	direct, err := NewArchiveOrgHTTPClient("")
+	if err != nil {
+		t.Fatalf("NewArchiveOrgHTTPClient empty failed: %v", err)
+	}
+	if direct.Timeout != 0 {
+		t.Fatalf("expected 0 global timeout for streaming downloads, got %v", direct.Timeout)
+	}
+
+	proxied, err := NewArchiveOrgHTTPClient("socks5://127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("NewArchiveOrgHTTPClient socks5 failed: %v", err)
+	}
+	if proxied.Timeout != 0 {
+		t.Fatalf("expected 0 global timeout on proxied client, got %v", proxied.Timeout)
+	}
+	tr, ok := proxied.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatalf("expected *http.Transport with Proxy configured")
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://archive.org/metadata/test", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	gotProxy, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatalf("tr.Proxy: %v", err)
+	}
+	if gotProxy == nil || gotProxy.String() != "socks5://127.0.0.1:1080" {
+		t.Fatalf("proxy = %v, want socks5://127.0.0.1:1080", gotProxy)
+	}
+
+	if _, err := NewArchiveOrgHTTPClient("ftp://127.0.0.1:21"); err == nil {
+		t.Fatalf("expected error for unsupported proxy scheme")
+	}
+	if _, err := NewArchiveOrgHTTPClient("socks5://"); err == nil {
+		t.Fatalf("expected error for missing proxy host")
+	}
+}
