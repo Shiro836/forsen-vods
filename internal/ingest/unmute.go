@@ -169,6 +169,28 @@ func NewUnmuter(deps UnmuteDeps) (*Unmuter, error) {
 	}, nil
 }
 
+// UnmuteArchive executes targeted audio unmuting for a single ready AV1 archive.
+func (u *Unmuter) UnmuteArchive(ctx context.Context, archiveID uuid.UUID) (UnmuteArchiveResult, error) {
+	if archiveID == uuid.Nil {
+		return UnmuteArchiveResult{}, errors.New("ingest: unmute archiveID is required")
+	}
+	arch, err := u.db.GetArchiveByID(ctx, archiveID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return UnmuteArchiveResult{}, fmt.Errorf("%w: %s: %w", ErrArchiveNotFound, archiveID, err)
+		}
+		return UnmuteArchiveResult{}, fmt.Errorf("ingest: unmute load archive %s: %w", archiveID, err)
+	}
+	if arch.Status != db.StatusReady || arch.ActiveCodec != db.CodecAV1 {
+		return UnmuteArchiveResult{}, fmt.Errorf("%w: %s (status=%s codec=%s)", ErrArchiveNotReadyAV1, arch.ID, arch.Status, arch.ActiveCodec)
+	}
+	res := u.processArchive(ctx, arch, false)
+	if res.Status == "failed" {
+		return res, fmt.Errorf("ingest: unmute archive %s (%s): %s", arch.ID, res.Date, res.Error)
+	}
+	return res, nil
+}
+
 // Run executes the targeted unmute pass across one or all candidate ready AV1 archives.
 func (u *Unmuter) Run(ctx context.Context, opts UnmuteOptions) (*UnmuteReport, error) {
 	report := &UnmuteReport{DryRun: opts.DryRun}
@@ -177,10 +199,13 @@ func (u *Unmuter) Run(ctx context.Context, opts UnmuteOptions) (*UnmuteReport, e
 	if opts.ArchiveID != uuid.Nil {
 		arch, err := u.db.GetArchiveByID(ctx, opts.ArchiveID)
 		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return report, fmt.Errorf("%w: %s: %w", ErrArchiveNotFound, opts.ArchiveID, err)
+			}
 			return report, fmt.Errorf("ingest: unmute load archive %s: %w", opts.ArchiveID, err)
 		}
 		if arch.Status != db.StatusReady || arch.ActiveCodec != db.CodecAV1 {
-			return report, fmt.Errorf("ingest: archive %s is not ready AV1 (status=%s codec=%s)", arch.ID, arch.Status, arch.ActiveCodec)
+			return report, fmt.Errorf("%w: %s (status=%s codec=%s)", ErrArchiveNotReadyAV1, arch.ID, arch.Status, arch.ActiveCodec)
 		}
 		archives = []db.Archive{*arch}
 	} else {

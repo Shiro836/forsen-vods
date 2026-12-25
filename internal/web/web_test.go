@@ -2081,6 +2081,7 @@ type fakePipelineController struct {
 	transcodeBatch   *jobs.JobBatch
 	extractLinkBatch *jobs.JobBatch
 	importChatBatch  *jobs.JobBatch
+	unmuteBatch      *jobs.JobBatch
 	triggerErr       error
 	lastBackfillReq  BackfillRequest
 	lastSyncReq      SyncVODCatalogRequest
@@ -2158,6 +2159,17 @@ func (f *fakePipelineController) TriggerImportChatBatch(_ context.Context, archi
 		return nil, f.triggerErr
 	}
 	return f.importChatBatch, nil
+}
+
+func (f *fakePipelineController) TriggerUnmuteBatch(_ context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastArchive = archiveID
+	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
+	return f.unmuteBatch, nil
 }
 
 type fakeLinkHelper struct {
@@ -2664,6 +2676,48 @@ func TestAdminDAGBatchesAndPipelineActions(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+transcodeBatch.ID.String()) {
 		t.Fatalf("POST /admin/transcode/retry with pipeline failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 7b. POST /admin/unmute (bulk) and POST /admin/archives/{id}/unmute (single) + buttons on /admin
+	unmuteBatch := &jobs.JobBatch{ID: uuid.New(), Name: "Unmute Muted VODs", CreatedBy: "shirogopher", CreatedAt: now}
+	fpc.unmuteBatch = unmuteBatch
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `hx-post="/admin/unmute"`) {
+		t.Fatalf("GET /admin missing Unmute Muted VODs button: status=%d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodGet, "/admin/partials/manage-archive?archive_id="+archID.String(), nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `hx-post="/admin/archives/`+archID.String()+`/unmute"`) {
+		t.Fatalf("manage-archive partial missing Unmute Audio button: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/unmute", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+unmuteBatch.ID.String()) {
+		t.Fatalf("POST /admin/unmute failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastArchive != uuid.Nil || fpc.lastBy != "shirogopher" {
+		t.Errorf("TriggerUnmuteBatch(bulk) called with archive=%s by=%q", fpc.lastArchive, fpc.lastBy)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/archives/"+archID.String()+"/unmute", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/jobs/batch/"+unmuteBatch.ID.String()) {
+		t.Fatalf("POST /admin/archives/{id}/unmute failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if fpc.lastArchive != archID || fpc.lastBy != "shirogopher" {
+		t.Errorf("TriggerUnmuteBatch(single) called with archive=%s by=%q", fpc.lastArchive, fpc.lastBy)
+	}
+
+	fpc.triggerErr = ErrNoUnmuteCandidates
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, adminReq(http.MethodPost, "/admin/unmute", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "No ready AV1 archives currently have muted audio.") {
+		t.Fatalf("POST /admin/unmute empty error notice mismatch: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	fpc.triggerErr = nil
 
 	// 8. POST /jobs/{id}/retry & cancel (HTMX targeting batch-jobs-panel)
 	req = adminReq(http.MethodPost, "/jobs/"+jobFailedID.String()+"/retry", nil)

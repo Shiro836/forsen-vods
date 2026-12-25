@@ -580,6 +580,24 @@ func TestBackfillMaybeUpgradeMutedCandidate(t *testing.T) {
 	fullDur := int64(20_000_000)
 
 	reg := NewSourceRegistry()
+	hlsFake := &fakeVODSource{
+		name: ArchiveOrgHLSSourceName,
+		candidates: []VODCandidate{{
+			SourceName: ArchiveOrgHLSSourceName,
+			ExternalID: "forsen-20261211-150247",
+			StartedAt:  start,
+			DurationMS: fullDur,
+			SourceURL:  "https://archive.org/details/forsen-20261211-150247",
+		}},
+		resolved: map[string]*ResolvedVOD{
+			"forsen-20261211-150247": {
+				Kind:          MediaKindHLS,
+				StartedAt:     start,
+				DurationMS:    fullDur,
+				MutedSegments: []db.MutedSegment{{OffsetMS: 11_880_000, DurationMS: 180_000}},
+			},
+		},
+	}
 	tsFake := &fakeTSSourceWithMatcher{
 		fakeVODSource: &fakeVODSource{
 			name: ArchiveOrgTSSourceName,
@@ -593,12 +611,10 @@ func TestBackfillMaybeUpgradeMutedCandidate(t *testing.T) {
 			},
 		},
 		items: []ArchiveOrgTSItem{
-			// Short reconnect fragment (<90% duration) must be ignored.
-			{Identifier: "Dec11_2026_15_02_49_short", StartedAt: start, DurationMS: 3_000_000},
-			// Full matching unmuted TS must be chosen.
 			{Identifier: "Dec11_2026_15_02_49", StartedAt: start.Add(-3 * time.Second), DurationMS: fullDur, SourceURL: "https://archive.org/details/Dec11_2026_15_02_49"},
 		},
 	}
+	reg.Register(hlsFake)
 	reg.Register(tsFake)
 
 	mgr := &Manager{
@@ -606,31 +622,61 @@ func TestBackfillMaybeUpgradeMutedCandidate(t *testing.T) {
 		logger:  slog.Default(),
 	}
 
-	origCand := VODCandidate{
-		SourceName:  ArchiveOrgHLSSourceName,
-		ExternalID:  "forsen-20261211-150247",
-		TwitchVODID: "2955657315",
-		Title:       "Games and shit!",
-		StartedAt:   start,
-		DurationMS:  fullDur,
-	}
-	origRes := &ResolvedVOD{
-		Kind:          MediaKindHLS,
-		Title:         "Games and shit!",
-		TwitchVODID:   "2955657315",
-		StartedAt:     start,
-		DurationMS:    fullDur,
-		MutedSegments: []db.MutedSegment{{OffsetMS: 11_880_000, DurationMS: 180_000}},
-		Chapters:      []ChapterSpec{{GameName: "Just Chatting"}},
-	}
+	t.Run("muted archive_org_hls stays on segmented HLS instead of monolithic archive_org_ts", func(t *testing.T) {
+		origCand := VODCandidate{
+			SourceName:  ArchiveOrgHLSSourceName,
+			ExternalID:  "forsen-20261211-150247",
+			TwitchVODID: "2955657315",
+			Title:       "Games and shit!",
+			StartedAt:   start,
+			DurationMS:  fullDur,
+		}
+		origRes := &ResolvedVOD{
+			Kind:          MediaKindHLS,
+			Title:         "Games and shit!",
+			TwitchVODID:   "2955657315",
+			StartedAt:     start,
+			DurationMS:    fullDur,
+			MutedSegments: []db.MutedSegment{{OffsetMS: 11_880_000, DurationMS: 180_000}},
+			Chapters:      []ChapterSpec{{GameName: "Just Chatting"}},
+		}
 
-	gotCand, gotRes := mgr.maybeUpgradeMutedCandidate(context.Background(), origCand, origRes)
-	if gotCand.SourceName != ArchiveOrgTSSourceName || gotCand.ExternalID != "Dec11_2026_15_02_49" {
-		t.Fatalf("expected upgrade to archive_org_ts Dec11_2026_15_02_49, got %+v", gotCand)
-	}
-	if len(gotRes.MutedSegments) != 0 || gotRes.Title != "Games and shit!" || gotRes.TwitchVODID != "2955657315" || len(gotRes.Chapters) != 1 {
-		t.Fatalf("upgraded resolved VOD lost metadata or remained muted: %+v", gotRes)
-	}
+		gotCand, gotRes := mgr.maybeUpgradeMutedCandidate(context.Background(), origCand, origRes)
+		if gotCand.SourceName != ArchiveOrgHLSSourceName || gotCand.ExternalID != origCand.ExternalID {
+			t.Fatalf("expected muted archive_org_hls to stay on segmented HLS, got %+v", gotCand)
+		}
+		if gotRes.Kind != MediaKindHLS || len(gotRes.MutedSegments) != 1 {
+			t.Fatalf("expected resolved HLS VOD to remain unchanged, got %+v", gotRes)
+		}
+	})
+
+	t.Run("muted twitch upgrades to segmented archive_org_hls when less muted and does not escalate to archive_org_ts", func(t *testing.T) {
+		twitchCand := VODCandidate{
+			SourceName:  TwitchSourceName,
+			ExternalID:  "2955657315",
+			TwitchVODID: "2955657315",
+			Title:       "Games and shit!",
+			StartedAt:   start,
+			DurationMS:  fullDur,
+		}
+		twitchRes := &ResolvedVOD{
+			Kind:          MediaKindHLS,
+			Title:         "Games and shit!",
+			TwitchVODID:   "2955657315",
+			StartedAt:     start,
+			DurationMS:    fullDur,
+			MutedSegments: []db.MutedSegment{{OffsetMS: 11_880_000, DurationMS: 540_000}},
+			Chapters:      []ChapterSpec{{GameName: "Just Chatting"}},
+		}
+
+		gotCand, gotRes := mgr.maybeUpgradeMutedCandidate(context.Background(), twitchCand, twitchRes)
+		if gotCand.SourceName != ArchiveOrgHLSSourceName || gotCand.ExternalID != "forsen-20261211-150247" {
+			t.Fatalf("expected muted twitch to upgrade to archive_org_hls, got %+v", gotCand)
+		}
+		if gotRes.Kind != MediaKindHLS || gotRes.Title != "Games and shit!" || gotRes.TwitchVODID != "2955657315" || len(gotRes.Chapters) != 1 {
+			t.Fatalf("upgraded HLS resolved VOD lost metadata: %+v", gotRes)
+		}
+	})
 }
 
 type fakeArchiveFailureMarker struct {

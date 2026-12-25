@@ -339,3 +339,21 @@ func (s *Store) ListReadyAV1ArchivesForUnmute(ctx context.Context) ([]Archive, e
 	}
 	return out, nil
 }
+
+// ListReadyAV1MutedArchives returns all ready AV1 archives that currently have at least one
+// recorded muted_segments range.
+func (s *Store) ListReadyAV1MutedArchives(ctx context.Context) ([]Archive, error) {
+	q := Psql.Select(archiveColumns...).
+		From("archives").
+		Where(sq.Eq{
+			"status":       StatusReady,
+			"active_codec": CodecAV1,
+		}).
+		Where(sq.Expr("jsonb_array_length(muted_segments) > 0")).
+		OrderBy("started_at DESC", "id DESC")
+	out, err := CollectRows(ctx, s, q, scanArchiveValue)
+	if err != nil {
+		return nil, fmt.Errorf("db: list ready av1 muted archives: %w", err)
+	}
+	return out, nil
+}

@@ -226,6 +226,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/archives/{id}/delete", s.requireAdminAuth(http.HandlerFunc(s.handleAdminDeleteArchive)))
 	mux.Handle("POST /admin/archives/{id}/import-chat", s.requireAdminAuth(http.HandlerFunc(s.handleAdminImportChat)))
 	mux.Handle("POST /admin/archives/{id}/extract-links", s.requireAdminAuth(http.HandlerFunc(s.handleAdminExtractLinks)))
+	mux.Handle("POST /admin/archives/{id}/unmute", s.requireAdminAuth(http.HandlerFunc(s.handleAdminUnmute)))
+	mux.Handle("POST /admin/unmute", s.requireAdminAuth(http.HandlerFunc(s.handleAdminUnmute)))
 
 	// Admin Jobs UI & controls
 	// Jobs pages & API: read-only visibility for mods & admins; mutating actions strictly admin-only.

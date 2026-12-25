@@ -35,6 +35,7 @@ const (
 	TypeImportChat      = "import_chat"
 	TypeGenerateSprites = "generate_sprites"
 	TypeTranscodeAV1    = "transcode_av1"
+	TypeUnmuteAudio     = "unmute_audio"
 	TypeExtractLinks    = "extract_links"
 	TypeCutClipCopy     = "cut_clip_copy"
 	TypeCutClipH264     = "cut_clip_h264"

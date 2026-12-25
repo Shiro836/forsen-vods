@@ -1821,3 +1821,185 @@ func TestEnqueueImportChatBatch_AndHandler(t *testing.T) {
 		t.Fatalf("attempts = %d, want 1", failedJob.Attempts)
 	}
 }
+
+type stubAudioUnmuter struct {
+	mu      sync.Mutex
+	calls   []uuid.UUID
+	results map[uuid.UUID]UnmuteArchiveResult
+	errs    map[uuid.UUID]error
+}
+
+func (s *stubAudioUnmuter) UnmuteArchive(_ context.Context, archiveID uuid.UUID) (UnmuteArchiveResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, archiveID)
+	if err, ok := s.errs[archiveID]; ok && err != nil {
+		return UnmuteArchiveResult{ArchiveID: archiveID, Status: "failed", Error: err.Error()}, err
+	}
+	if res, ok := s.results[archiveID]; ok {
+		return res, nil
+	}
+	return UnmuteArchiveResult{ArchiveID: archiveID, Status: "skipped"}, nil
+}
+
+type stubUnmuteCandidateLister struct {
+	archives []db.Archive
+	err      error
+}
+
+func (s *stubUnmuteCandidateLister) ListReadyAV1MutedArchives(_ context.Context) ([]db.Archive, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.archives, nil
+}
+
+func TestUnmuteAudioDAGJob(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := newMockJobRepo()
+	bus := events.NewBus()
+	defer bus.Close()
+	svc := jobs.NewService(repo, bus)
+
+	readyID := uuid.New()
+	h264ID := uuid.New()
+	bulkID1 := uuid.New()
+	bulkID2 := uuid.New()
+
+	unmuter := &stubAudioUnmuter{
+		results: map[uuid.UUID]UnmuteArchiveResult{
+			readyID: {
+				ArchiveID:        readyID,
+				Status:           "patched",
+				SegmentsPatched:  45,
+				RecoveredSeconds: 180,
+			},
+		},
+		errs: map[uuid.UUID]error{
+			bulkID2: fmt.Errorf("%w: not ready", ErrArchiveNotReadyAV1),
+		},
+	}
+
+	mgr := NewManager(ManagerDeps{
+		EventBus:     bus,
+		JobService:   svc,
+		AudioUnmuter: unmuter,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	mgr.archiveReader = &stubArchiveReader{
+		archives: map[uuid.UUID]*db.Archive{
+			readyID: {
+				ID:          readyID,
+				Status:      db.StatusReady,
+				ActiveCodec: db.CodecAV1,
+				Title:       "Games and shit!",
+				StartedAt:   time.Date(2026, 3, 22, 15, 0, 0, 0, time.UTC),
+			},
+			h264ID: {
+				ID:          h264ID,
+				Status:      db.StatusRecorded,
+				ActiveCodec: db.CodecH264,
+				Title:       "H264 Only",
+			},
+		},
+	}
+
+	// Single-archive enqueue rejects non-ready AV1 archive.
+	if _, err := mgr.EnqueueUnmuteBatch(ctx, h264ID, "admin_user"); !errors.Is(err, ErrArchiveNotReadyAV1) {
+		t.Fatalf("EnqueueUnmuteBatch(h264) err = %v, want ErrArchiveNotReadyAV1", err)
+	}
+
+	// Bulk enqueue returns ErrNoUnmuteCandidates when no muted ready AV1 archives exist.
+	mgr.unmuteLister = &stubUnmuteCandidateLister{}
+	if _, err := mgr.EnqueueUnmuteBatch(ctx, uuid.Nil, "admin_user"); !errors.Is(err, ErrNoUnmuteCandidates) {
+		t.Fatalf("EnqueueUnmuteBatch(empty) err = %v, want ErrNoUnmuteCandidates", err)
+	}
+
+	archiveEvCh := bus.Subscribe(ctx, events.TopicArchives)
+
+	pool := jobs.NewPool(repo, bus, slog.New(slog.NewTextHandler(io.Discard, nil)), jobs.PoolConfig{
+		PollInterval: 10 * time.Millisecond,
+		ReapInterval: time.Minute,
+	})
+	pool.AddLane("io_ingest", 1, jobs.TypeUnmuteAudio)
+	svc.AttachPool(pool)
+	mgr.RegisterJobHandlers(pool)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.Run(ctx)
+	}()
+
+	batch, err := mgr.EnqueueUnmuteBatch(ctx, readyID, "admin_user")
+	if err != nil {
+		t.Fatalf("EnqueueUnmuteBatch(ready) failed: %v", err)
+	}
+	if batch.CreatedBy != "admin_user" {
+		t.Fatalf("created_by = %q, want admin_user", batch.CreatedBy)
+	}
+
+	var completedJob *jobs.Job
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bJobs, _ := repo.ListJobsByBatch(ctx, batch.ID)
+		if len(bJobs) == 1 && bJobs[0].Status == jobs.StatusCompleted {
+			completedJob = bJobs[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if completedJob == nil {
+		t.Fatal("timed out waiting for unmute_audio completion")
+	}
+	if completedJob.Progress == nil || completedJob.Progress.Pct != 100 || !strings.Contains(completedJob.Progress.Message, "45 segment(s)") {
+		t.Fatalf("unexpected final progress: %+v", completedJob.Progress)
+	}
+
+	select {
+	case evt := <-archiveEvCh:
+		data, ok := evt.Data.(map[string]any)
+		if !ok || data["reason"] != "audio_unmuted" || data["segments_patched"] != 45 {
+			t.Fatalf("unexpected ArchiveUpdated event: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ArchiveUpdated audio_unmuted event")
+	}
+
+	// Bulk enqueue creates one job per muted archive, and permanent errors do not retry.
+	mgr.unmuteLister = &stubUnmuteCandidateLister{
+		archives: []db.Archive{
+			{ID: bulkID1, Status: db.StatusReady, ActiveCodec: db.CodecAV1, Title: "Stream 1", StartedAt: time.Date(2026, 3, 20, 15, 0, 0, 0, time.UTC)},
+			{ID: bulkID2, Status: db.StatusReady, ActiveCodec: db.CodecAV1, Title: "Stream 2", StartedAt: time.Date(2026, 3, 21, 15, 0, 0, 0, time.UTC)},
+		},
+	}
+	bulkBatch, err := mgr.EnqueueUnmuteBatch(ctx, uuid.Nil, "admin_user")
+	if err != nil {
+		t.Fatalf("EnqueueUnmuteBatch(bulk) failed: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	var bulkJobs []*jobs.Job
+	for time.Now().Before(deadline) {
+		bulkJobs, _ = repo.ListJobsByBatch(ctx, bulkBatch.ID)
+		if len(bulkJobs) == 2 && bulkJobs[0].IsTerminal() && bulkJobs[1].IsTerminal() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if len(bulkJobs) != 2 {
+		t.Fatalf("bulk jobs count = %d, want 2", len(bulkJobs))
+	}
+	if bulkJobs[0].Status != jobs.StatusCompleted {
+		t.Fatalf("bulkJobs[0].Status = %s, want completed", bulkJobs[0].Status)
+	}
+	if bulkJobs[1].Status != jobs.StatusFailed || bulkJobs[1].ErrorClass == nil || *bulkJobs[1].ErrorClass != jobs.ErrClassPermanent || bulkJobs[1].Attempts != 1 {
+		t.Fatalf("bulkJobs[1] = (status=%s errClass=%v attempts=%d), want permanent failure after 1 attempt",
+			bulkJobs[1].Status, bulkJobs[1].ErrorClass, bulkJobs[1].Attempts)
+	}
+}

@@ -213,7 +213,7 @@ PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5
 
 - **Worker Lanes** (configured in [cmd/forsen-vods/cmd_serve.go](file:///home/forsen/repos/forsen-vods/cmd/forsen-vods/cmd_serve.go)):
   - `vod_download` (1 worker): `download_vod` (serialized so downloads never starve ingest/links/chat)
-  - `io_ingest` (2 workers): `reconcile_vod`, `stitch_gaps`, `sync_vod_catalog`, `import_chat`, `extract_links`
+  - `io_ingest` (2 workers): `reconcile_vod`, `stitch_gaps`, `sync_vod_catalog`, `import_chat`, `unmute_audio`, `extract_links`
   - `cpu_sprites` (1 worker): `generate_sprites`
   - `gpu_transcode` (1 worker): `transcode_av1`
   - `clip_copy` (`CUT_MAX_CONCURRENT_COPY`, default 4): `cut_clip_copy`
@@ -352,7 +352,7 @@ Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segme
 | **Public Viewing** | `GET /` (Home: Latest Links, Recent Games, Recent Streams), `GET /vods` + `/vods/partials/games`, `GET /links` + `/links/partials/channels`, `GET /vod/{id}` + header/chapters/links/clips partials, `GET /vod/{id}/download`, `GET /vod/{id}/chat/{chunk}`, `GET /clips/{id}` + `/clips/{id}/download`, `GET /media/{key...}`, `GET /metrics`, `GET /api/health`, `GET /partials/live-banner`, `GET /static/{path...}`, public `/sse` topics (`live`, `archives`, `links`, `clips`, `chat`, `metrics`). |
 | **Twitch Login** | `GET /login`, `GET /auth/twitch/login`, `GET /auth/twitch/callback`, `POST /auth/logout`, `POST /clips`, `GET /vod/{id}/chat/mine` (served via cached `users.idx.gz` + byte-range `users.dat` fetch, or live recorder memory while recording). |
 | **Mod (`mod` or `admin`)** | `GET /mod` + partials, `POST /mod/links/{id}/dismiss\|rescan`, `POST /mod/segments` + `/{id}/edit\|delete`, read-only `GET /jobs`, `GET /jobs/batch/{id}`, `GET /api/batches*`. |
-| **Admin Only** | `GET /admin` + partials, `POST /admin/permissions/grant\|revoke`, `POST /admin/backfill` + `/sync`, `POST /admin/stitch*`, `POST /admin/transcode/{id}/retry`, `POST /admin/archives/{id}/title\|delete\|import-chat\|extract-links`, `POST /jobs/batch/{id}/retry\|cancel`, `POST /jobs/{id}/retry\|cancel`, admin `/sse` topics (`jobs`, `permissions`). |
+| **Admin Only** | `GET /admin` + partials, `POST /admin/permissions/grant\|revoke`, `POST /admin/backfill` + `/sync`, `POST /admin/stitch*`, `POST /admin/unmute`, `POST /admin/transcode/{id}/retry`, `POST /admin/archives/{id}/title\|delete\|import-chat\|extract-links\|unmute`, `POST /jobs/batch/{id}/retry\|cancel`, `POST /jobs/{id}/retry\|cancel`, admin `/sse` topics (`jobs`, `permissions`). |
 | **Internal Signed** | `POST /api/internal/archives/{id}/av1-bundle` (per-archive HMAC bearer token, streaming upload). |
 
 ### 12.2 Middleware, Static Assets & Nginx `X-Accel-Redirect`

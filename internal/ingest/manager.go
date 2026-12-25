@@ -77,6 +77,19 @@ type archiveFailureMarker interface {
 	MarkArchiveFailed(ctx context.Context, id uuid.UUID, errMsg string) error
 }
 
+// AudioUnmuter performs targeted AV1 CMAF audio unmuting for a single archive.
+// Satisfied by *Unmuter.
+type AudioUnmuter interface {
+	UnmuteArchive(ctx context.Context, archiveID uuid.UUID) (UnmuteArchiveResult, error)
+}
+
+var _ AudioUnmuter = (*Unmuter)(nil)
+
+// unmuteCandidateLister discovers ready AV1 archives that currently have muted audio ranges.
+type unmuteCandidateLister interface {
+	ListReadyAV1MutedArchives(ctx context.Context) ([]db.Archive, error)
+}
+
 // ManagerDeps bundles all dependencies for constructing an ingest Manager.
 type ManagerDeps struct {
 	Config           config.Config
@@ -95,6 +108,7 @@ type ManagerDeps struct {
 	LiveLinkObserver LiveLinkObserver
 	ChatImporter     ChatImporter
 	ChapterFetcher   ChapterFetcher
+	AudioUnmuter     AudioUnmuter
 	Logger           *slog.Logger
 }
 
@@ -105,6 +119,7 @@ type Manager struct {
 	db             *db.Store
 	archiveReader  archiveReader
 	archiveFailer  archiveFailureMarker
+	unmuteLister   unmuteCandidateLister
 	store          *storage.Client
 	quota          *storage.QuotaGuard
 	helix          *twitch.HelixClient
@@ -119,6 +134,7 @@ type Manager struct {
 	liveLinkObs    LiveLinkObserver
 	chatImporter   ChatImporter
 	chapterFetcher ChapterFetcher
+	audioUnmuter   AudioUnmuter
 	logger         *slog.Logger
 
 	broadcasterMu sync.Mutex
@@ -179,6 +195,7 @@ func NewManager(deps ManagerDeps) *Manager {
 		liveLinkObs:    deps.LiveLinkObserver,
 		chatImporter:   chatImporter,
 		chapterFetcher: deps.ChapterFetcher,
+		audioUnmuter:   deps.AudioUnmuter,
 		logger:         logger.With("component", "ingest"),
 		broadcasterID:  strings.TrimSpace(deps.Config.TwitchBroadcasterID),
 		snap: LiveSnapshot{
@@ -190,9 +207,53 @@ func NewManager(deps ManagerDeps) *Manager {
 	if deps.DB != nil {
 		m.archiveReader = deps.DB
 		m.archiveFailer = deps.DB
+		m.unmuteLister = deps.DB
 	}
 	if m.sources == nil {
 		m.sources = m.defaultSourceRegistry()
+	}
+	if m.audioUnmuter == nil && deps.DB != nil && deps.Store != nil && deps.Quota != nil {
+		var aoHLS unmutePlanResolver
+		if src, ok := m.sources.Get(ArchiveOrgHLSSourceName); ok {
+			if resolver, ok := src.(unmutePlanResolver); ok {
+				aoHLS = resolver
+			}
+		}
+		if aoHLS == nil {
+			aoHLS = NewArchiveOrgHLSSource(ArchiveOrgHLSSourceConfig{
+				HTTPClient:      directHTTP,
+				Quota:           deps.Quota,
+				FFprobeBin:      deps.Config.FFprobeBin,
+				MinSourceHeight: deps.Config.TwitchMinSourceHeight,
+			})
+		}
+		var aoTS unmuteTSMatcher
+		if src, ok := m.sources.Get(ArchiveOrgTSSourceName); ok {
+			if matcher, ok := src.(unmuteTSMatcher); ok {
+				aoTS = matcher
+			}
+		}
+		if aoTS == nil {
+			aoTS = NewArchiveOrgTSSource(ArchiveOrgTSSourceConfig{
+				HTTPClient: directHTTP,
+			})
+		}
+		if u, err := NewUnmuter(UnmuteDeps{
+			DB:           deps.DB,
+			Store:        deps.Store,
+			Quota:        deps.Quota,
+			ArchiveOrg:   aoHLS,
+			ArchiveOrgTS: aoTS,
+			HTTPClient:   directHTTP,
+			FFmpegBin:    deps.Config.FFmpegBin,
+			FFprobeBin:   deps.Config.FFprobeBin,
+			MinFreeGiB:   deps.Config.TmpMinFreeGiB,
+			Logger:       m.logger,
+		}); err == nil {
+			m.audioUnmuter = u
+		} else {
+			m.logger.Warn("ingest: default AudioUnmuter unavailable", "err", err)
+		}
 	}
 	if deps.Enrichers == nil {
 		m.enrichers = []MetadataEnricher{

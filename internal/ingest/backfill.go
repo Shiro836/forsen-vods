@@ -1248,19 +1248,19 @@ func totalMutedDurationMS(segs []db.MutedSegment) int64 {
 	return total
 }
 
-// maybeUpgradeMutedCandidate checks higher-completeness unmuted archive sources when the
-// primary resolved VOD still contains muted segments:
-//   - twitch (muted) -> tries archive_org_hls first (if fewer muted ms), then archive_org_ts
-//   - archive_org_hls (unrecoverable muted) -> tries archive_org_ts (@forsenarchive)
-//
-// Preserves primary title, Twitch VOD ID, and chapters while refusing short/partial matches
-// (<90% of reference duration) so a full broadcast is never downgraded to a reconnect fragment.
+// maybeUpgradeMutedCandidate upgrades a muted Twitch VOD to pre-segmented archive_org_hls
+// when an archive_org_hls copy exists with fewer muted seconds and >=90% of the reference
+// duration. Muted archive_org_hls VODs stay on segmented HLS (avoiding multi-GiB monolithic
+// archive_org_ts downloads); any remaining muted windows are patched surgically via Unmuter.
 func (m *Manager) maybeUpgradeMutedCandidate(
 	ctx context.Context,
 	cand VODCandidate,
 	resolved *ResolvedVOD,
 ) (VODCandidate, *ResolvedVOD) {
 	if resolved == nil || len(resolved.MutedSegments) == 0 || m.sources == nil {
+		return cand, resolved
+	}
+	if !strings.EqualFold(cand.SourceName, TwitchSourceName) {
 		return cand, resolved
 	}
 	refStart := resolved.StartedAt.UTC()
@@ -1279,75 +1279,50 @@ func (m *Manager) maybeUpgradeMutedCandidate(
 		return cand, resolved
 	}
 
-	mergePreservedMeta := func(base *ResolvedVOD, alt *ResolvedVOD) {
-		if strings.TrimSpace(alt.Title) == "" {
-			alt.Title = base.Title
-		}
-		if strings.TrimSpace(alt.TwitchVODID) == "" {
-			alt.TwitchVODID = base.TwitchVODID
-		}
-		if len(alt.Chapters) == 0 {
-			alt.Chapters = base.Chapters
-		}
-	}
-
-	// 1. If primary is Twitch, try archive_org_hls first (pre-segmented HLS, fast ingest).
-	if strings.EqualFold(cand.SourceName, TwitchSourceName) {
-		if hlsSrc, ok := m.sources.Get(ArchiveOrgHLSSourceName); ok {
-			list, err := hlsSrc.List(ctx, SourceListQuery{
-				From: refStart.Add(-90 * time.Minute),
-				To:   refStart.Add(90 * time.Minute),
-			})
-			if err == nil {
-				for _, altCand := range list {
-					if abs64(altCand.StartedAt.Sub(refStart).Milliseconds()) > int64(20*time.Minute/time.Millisecond) {
-						continue
-					}
-					altRes, rErr := hlsSrc.Resolve(ctx, altCand)
-					if rErr != nil {
-						continue
-					}
-					if refDurMS > 0 && altRes.DurationMS > 0 && altRes.DurationMS*100 < refDurMS*90 {
-						continue
-					}
-					altMutedMS := totalMutedDurationMS(altRes.MutedSegments)
-					if altMutedMS < curMutedMS {
-						mergePreservedMeta(resolved, altRes)
-						m.logger.Info("backfill: upgrading muted VOD to archive_org_hls",
-							"from_source", cand.SourceName,
-							"to_external_id", altCand.ExternalID,
-							"muted_before_s", curMutedMS/1000,
-							"muted_after_s", altMutedMS/1000,
-						)
-						cand.SourceName = ArchiveOrgHLSSourceName
-						cand.ArchiveSource = db.SourceExternalImport
-						cand.ExternalID = altCand.ExternalID
-						cand.SourceURL = altCand.SourceURL
-						resolved = altRes
-						curMutedMS = altMutedMS
-						break
-					}
-				}
-			}
-		}
-	}
-
-	if curMutedMS <= 0 {
+	hlsSrc, ok := m.sources.Get(ArchiveOrgHLSSourceName)
+	if !ok {
 		return cand, resolved
 	}
-
-	// 2. If muted segments still remain (e.g. archive_org_hls had unrecoverable -muted.ts),
-	// try archive_org_ts (@forsenarchive live monolithic capture) when it covers >=90% of the stream.
-	if !strings.EqualFold(cand.SourceName, ArchiveOrgTSSourceName) {
-		if altCand, altRes, ok := m.findArchiveOrgTSReplacement(ctx, cand, refStart, refDurMS); ok {
-			mergePreservedMeta(resolved, altRes)
-			m.logger.Info("backfill: upgrading muted VOD to unmuted archive_org_ts",
+	list, err := hlsSrc.List(ctx, SourceListQuery{
+		From: refStart.Add(-90 * time.Minute),
+		To:   refStart.Add(90 * time.Minute),
+	})
+	if err != nil {
+		return cand, resolved
+	}
+	for _, altCand := range list {
+		if abs64(altCand.StartedAt.Sub(refStart).Milliseconds()) > int64(20*time.Minute/time.Millisecond) {
+			continue
+		}
+		altRes, rErr := hlsSrc.Resolve(ctx, altCand)
+		if rErr != nil {
+			continue
+		}
+		if refDurMS > 0 && altRes.DurationMS > 0 && altRes.DurationMS*100 < refDurMS*90 {
+			continue
+		}
+		altMutedMS := totalMutedDurationMS(altRes.MutedSegments)
+		if altMutedMS < curMutedMS {
+			if strings.TrimSpace(altRes.Title) == "" {
+				altRes.Title = resolved.Title
+			}
+			if strings.TrimSpace(altRes.TwitchVODID) == "" {
+				altRes.TwitchVODID = resolved.TwitchVODID
+			}
+			if len(altRes.Chapters) == 0 {
+				altRes.Chapters = resolved.Chapters
+			}
+			m.logger.Info("backfill: upgrading muted VOD to archive_org_hls",
 				"from_source", cand.SourceName,
-				"from_external_id", cand.ExternalID,
 				"to_external_id", altCand.ExternalID,
-				"avoided_muted_s", curMutedMS/1000,
+				"muted_before_s", curMutedMS/1000,
+				"muted_after_s", altMutedMS/1000,
 			)
-			return altCand, altRes
+			cand.SourceName = ArchiveOrgHLSSourceName
+			cand.ArchiveSource = db.SourceExternalImport
+			cand.ExternalID = altCand.ExternalID
+			cand.SourceURL = altCand.SourceURL
+			return cand, altRes
 		}
 	}
 

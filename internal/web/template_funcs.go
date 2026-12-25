@@ -211,6 +211,8 @@ func formatJobType(jobType string) string {
 		return "Sprites"
 	case jobs.TypeTranscodeAV1:
 		return "AV1 Transcode"
+	case jobs.TypeUnmuteAudio:
+		return "Unmute Audio"
 	case jobs.TypeExtractLinks:
 		return "Extract Links"
 	case jobs.TypeCutClipCopy:

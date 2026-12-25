@@ -48,6 +48,10 @@ func pipelineUserError(err error, fallback string) string {
 		return "A matching batch is already active for this archive."
 	case errors.Is(err, ErrNoBackfillCandidates):
 		return "No missing VODs match the selected filters."
+	case errors.Is(err, ErrNoUnmuteCandidates):
+		return "No ready AV1 archives currently have muted audio."
+	case errors.Is(err, ErrArchiveNotReadyAV1):
+		return "Only ready AV1 archives can be unmuted."
 	case errors.Is(err, db.ErrNotFound):
 		return "Archive not found."
 	default:
@@ -410,6 +414,43 @@ func (s *Server) handleAdminExtractLinks(w http.ResponseWriter, r *http.Request)
 	prefix := "Link extraction batch queued for " + shortID(archiveID) + "."
 	if fullVOD {
 		prefix = "Full VOD link extraction batch queued for " + shortID(archiveID) + "."
+	}
+	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(prefix, batch))
+}
+
+func (s *Server) handleAdminUnmute(w http.ResponseWriter, r *http.Request) {
+	if s.pipeline == nil {
+		s.renderAdminNoticeErr(w, r, http.StatusServiceUnavailable, "Pipeline job controller unavailable.")
+		return
+	}
+
+	var archiveID uuid.UUID
+	if rawID := strings.TrimSpace(r.PathValue("id")); rawID != "" {
+		parsed, err := uuid.Parse(rawID)
+		if err != nil {
+			s.renderAdminNoticeErr(w, r, http.StatusBadRequest, "Invalid archive ID.")
+			return
+		}
+		archiveID = parsed
+	}
+
+	adminLogin := ""
+	if u := s.currentUser(r); u != nil {
+		adminLogin = u.Login
+	}
+	batch, err := s.pipeline.TriggerUnmuteBatch(r.Context(), archiveID, adminLogin)
+	if err != nil {
+		s.logger.Error("admin unmute trigger failed", "archive_id", archiveID, "error", err)
+		s.renderPartial(w, "admin_notice", http.StatusOK, adminNoticeViewData{
+			IsError: true,
+			Message: pipelineUserError(err, "Failed to queue unmute batch."),
+		})
+		return
+	}
+
+	prefix := "Audio unmute batch queued for muted VODs."
+	if archiveID != uuid.Nil {
+		prefix = "Audio unmute batch queued for " + shortID(archiveID) + "."
 	}
 	s.renderPartial(w, "admin_notice", http.StatusOK, batchNoticeData(prefix, batch))
 }

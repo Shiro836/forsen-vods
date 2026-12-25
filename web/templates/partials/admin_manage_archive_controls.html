@@ -70,6 +70,17 @@
             {{- if not .ArchiveID}} disabled{{end}}>
       Full VOD Link Scan
     </button>
+    <button id="btn-manage-unmute-audio"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            {{- if .ArchiveID}}
+            hx-post="/admin/archives/{{.ArchiveID}}/unmute"
+            {{- end}}
+            hx-target="#admin-archive-manage-result"
+            hx-swap="innerHTML"
+            {{- if not .ArchiveID}} disabled{{end}}>
+      Unmute Audio
+    </button>
     <button id="btn-manage-delete-archive"
             type="button"
             class="btn btn-danger-ghost btn-sm"

@@ -450,3 +450,105 @@ func (m *Manager) EnqueueImportChatBatch(ctx context.Context, archiveID uuid.UUI
 	}
 	return batch, nil
 }
+
+// EnqueueUnmuteBatch enqueues an on-demand unmute_audio DAG batch for a single ready AV1
+// archive (when archiveID != uuid.Nil) or for all ready AV1 archives that currently have
+// muted_segments (when archiveID == uuid.Nil).
+func (m *Manager) EnqueueUnmuteBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	if m.jobSvc == nil {
+		return nil, errors.New("ingest: job service is not configured")
+	}
+
+	createdBy = strings.TrimSpace(createdBy)
+	if createdBy == "" {
+		createdBy = "system"
+	}
+
+	dedupTypes := []string{
+		jobs.TypeTranscodeAV1,
+		jobs.TypeUnmuteAudio,
+	}
+
+	if archiveID != uuid.Nil {
+		if m.archiveReader != nil {
+			arch, err := m.archiveReader.GetArchiveByID(ctx, archiveID)
+			if err != nil {
+				if errors.Is(err, db.ErrNotFound) {
+					return nil, fmt.Errorf("%w: %s: %w", ErrArchiveNotFound, archiveID, err)
+				}
+				return nil, fmt.Errorf("ingest: load archive %s for unmute batch: %w", archiveID, err)
+			}
+			if arch.Status != db.StatusReady || arch.ActiveCodec != db.CodecAV1 {
+				return nil, fmt.Errorf("%w: %s (status=%s codec=%s)", ErrArchiveNotReadyAV1, arch.ID, arch.Status, arch.ActiveCodec)
+			}
+		}
+
+		b := jobs.NewBatch("Unmute: " + m.archiveDisplayLabel(ctx, archiveID)).
+			WithArchiveID(archiveID).
+			WithCreatedBy(createdBy)
+
+		b.Add(
+			jobs.TypeUnmuteAudio,
+			"Unmute audio from Archive.org",
+			ArchiveJobPayload{ArchiveID: archiveID},
+		).WithArchiveID(archiveID).WithRetries(2).WithTimeout(3600)
+
+		batch, _, err := m.jobSvc.EnqueueBatchDedup(ctx, b.Params(), dedupTypes...)
+		if err != nil {
+			return nil, fmt.Errorf("ingest: enqueue unmute batch for archive %s: %w", archiveID, err)
+		}
+		return batch, nil
+	}
+
+	if m.unmuteLister == nil {
+		return nil, errors.New("ingest: database store is required to discover muted archives")
+	}
+	candidates, err := m.unmuteLister.ListReadyAV1MutedArchives(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ingest: list muted ready AV1 archives: %w", err)
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNoUnmuteCandidates
+	}
+
+	eligible := make([]db.Archive, 0, len(candidates))
+	for _, arch := range candidates {
+		active, aErr := m.jobSvc.HasActiveArchiveJobs(ctx, arch.ID, dedupTypes...)
+		if aErr != nil {
+			return nil, fmt.Errorf("ingest: check active unmute jobs for archive %s: %w", arch.ID, aErr)
+		}
+		if active {
+			continue
+		}
+		eligible = append(eligible, arch)
+	}
+	if len(eligible) == 0 {
+		return nil, fmt.Errorf("ingest: enqueue bulk unmute batch: %w", jobs.ErrBatchAlreadyActive)
+	}
+
+	batchName := fmt.Sprintf("Unmute %d muted VODs", len(eligible))
+	if len(eligible) == 1 {
+		batchName = "Unmute: " + formatVODStepLabel(eligible[0].StartedAt, eligible[0].Title, "", "")
+	}
+	b := jobs.NewBatch(batchName).WithCreatedBy(createdBy)
+	if len(eligible) == 1 {
+		b.WithArchiveID(eligible[0].ID)
+	}
+	for _, arch := range eligible {
+		lbl := formatVODStepLabel(arch.StartedAt, arch.Title, "", "")
+		if lbl == "" {
+			lbl = arch.ID.String()[:8]
+		}
+		b.Add(
+			jobs.TypeUnmuteAudio,
+			lbl,
+			ArchiveJobPayload{ArchiveID: arch.ID},
+		).WithArchiveID(arch.ID).WithRetries(2).WithTimeout(3600)
+	}
+
+	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
+	if err != nil {
+		return nil, fmt.Errorf("ingest: enqueue bulk unmute batch: %w", err)
+	}
+	return batch, nil
+}

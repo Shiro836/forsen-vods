@@ -36,4 +36,10 @@ var (
 
 	// ErrNoBackfillCandidates indicates no missing VODs matched the backfill query.
 	ErrNoBackfillCandidates = errors.New("ingest: no missing VODs match the selected filters")
+
+	// ErrNoUnmuteCandidates indicates no ready AV1 archives currently have muted audio ranges.
+	ErrNoUnmuteCandidates = errors.New("ingest: no ready AV1 archives with muted audio found")
+
+	// ErrArchiveNotReadyAV1 indicates the requested archive is not in ready AV1 state.
+	ErrArchiveNotReadyAV1 = errors.New("ingest: archive is not ready AV1")
 )

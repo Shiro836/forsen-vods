@@ -88,6 +88,12 @@ type SyncVODCatalogRequest struct {
 // ErrNoBackfillCandidates signals that no missing VODs matched a backfill request.
 var ErrNoBackfillCandidates = errors.New("web: no missing VODs match the selected filters")
 
+// ErrNoUnmuteCandidates signals that no ready AV1 archives currently have muted audio.
+var ErrNoUnmuteCandidates = errors.New("web: no ready AV1 archives with muted audio found")
+
+// ErrArchiveNotReadyAV1 signals that the target archive is not in ready AV1 state.
+var ErrArchiveNotReadyAV1 = errors.New("web: archive is not ready AV1")
+
 // PipelineController decouples internal/web from the pipeline DAG orchestrator.
 type PipelineController interface {
 	TriggerBackfillBatch(ctx context.Context, req BackfillRequest) (*jobs.JobBatch, error)
@@ -96,6 +102,7 @@ type PipelineController interface {
 	TriggerTranscodeBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
 	TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error)
 	TriggerImportChatBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerUnmuteBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
 }
 
 // LinkHelper decouples internal/web from internal/links for manual segment creation & editing.

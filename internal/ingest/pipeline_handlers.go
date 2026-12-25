@@ -27,6 +27,7 @@ func (m *Manager) RegisterJobHandlers(pool *jobs.Pool) {
 	pool.Handle(jobs.TypeDownloadVOD, m.handleDownloadVODJob)
 	pool.Handle(jobs.TypeSyncVODCatalog, m.handleSyncVODCatalogJob)
 	pool.Handle(jobs.TypeImportChat, m.handleImportChatJob)
+	pool.Handle(jobs.TypeUnmuteAudio, m.handleUnmuteAudioJob)
 }
 
 func (m *Manager) handleReconcileVODJob(ctx context.Context, job *jobs.Job) error {
@@ -204,8 +205,8 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 		ArchiveSource: archiveSource,
 	}
 
-	// Fast-path park for monolithic downloads (native archive_org_ts or muted HLS VODs
-	// previously discovered to upgrade to archive_org_ts) when the single-file scratch slot
+	// Fast-path park for monolithic downloads (native archive_org_ts or broken/truncated HLS VODs
+	// previously discovered to fall back to archive_org_ts) when the single-file scratch slot
 	// is occupied, avoiding redundant Archive.org metadata/probe calls while parked.
 	if (sourceName == ArchiveOrgTSSourceName || m.isKnownSingleFile(cand.CanonicalExternalID())) && m.isSingleFileSlotBusy() {
 		return jobs.NewDeferError(singleFileSlotWaitInterval, "Waiting for single-file scratch slot")
@@ -390,6 +391,72 @@ func (m *Manager) handleImportChatJob(ctx context.Context, job *jobs.Job) error 
 		"chat_chunk_count":   chunks,
 		"reason":             "chat_imported",
 	})
+	return nil
+}
+
+func (m *Manager) handleUnmuteAudioJob(ctx context.Context, job *jobs.Job) error {
+	var payload ArchiveJobPayload
+	if err := job.DecodePayload(&payload); err != nil {
+		return jobs.NewPermanentError(err)
+	}
+	if payload.ArchiveID == uuid.Nil {
+		return jobs.NewPermanentError(errors.New("ingest: unmute_audio payload missing archive_id"))
+	}
+	if m.audioUnmuter == nil {
+		return jobs.NewPermanentError(errors.New("ingest: unmute_audio requires audio unmuter"))
+	}
+
+	if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+		_ = hb(&jobs.JobProgress{
+			Current: 0,
+			Total:   1,
+			Pct:     10,
+			Message: "Checking Archive.org for unmuted audio",
+		})
+	}
+
+	res, err := m.audioUnmuter.UnmuteArchive(ctx, payload.ArchiveID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) ||
+			errors.Is(err, ErrArchiveNotFound) ||
+			errors.Is(err, ErrArchiveNotReadyAV1) {
+			return jobs.NewPermanentError(err)
+		}
+		return err
+	}
+
+	msg := "No recoverable muted audio"
+	switch res.Status {
+	case "patched":
+		msg = fmt.Sprintf("Patched %d segment(s), recovered %.0fs (%d window(s) remaining)",
+			res.SegmentsPatched, res.RecoveredSeconds, res.RemainingMutedWins)
+	case "metadata_updated":
+		msg = fmt.Sprintf("Updated muted metadata (%d window(s) remaining)", res.RemainingMutedWins)
+	case "skipped":
+		if res.RemainingMutedWins > 0 {
+			msg = fmt.Sprintf("No unmuted source found (%d window(s) remaining)", res.RemainingMutedWins)
+		} else {
+			msg = "Already unmuted"
+		}
+	}
+
+	if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+		_ = hb(&jobs.JobProgress{
+			Current: 1,
+			Total:   1,
+			Pct:     100,
+			Message: msg,
+		})
+	}
+
+	if res.Status == "patched" || res.Status == "metadata_updated" {
+		m.publishArchiveUpdated(payload.ArchiveID, map[string]any{
+			"segments_patched":        res.SegmentsPatched,
+			"recovered_seconds":       res.RecoveredSeconds,
+			"remaining_muted_windows": res.RemainingMutedWins,
+			"reason":                  "audio_unmuted",
+		})
+	}
 	return nil
 }
 

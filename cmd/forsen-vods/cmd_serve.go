@@ -157,6 +157,23 @@ func (a *ingestWebAdapter) TriggerImportChatBatch(ctx context.Context, archiveID
 	return a.mgr.EnqueueImportChatBatch(ctx, archiveID, createdBy)
 }
 
+func (a *ingestWebAdapter) TriggerUnmuteBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	batch, err := a.mgr.EnqueueUnmuteBatch(ctx, archiveID, createdBy)
+	if errors.Is(err, ingest.ErrNoUnmuteCandidates) {
+		return nil, web.ErrNoUnmuteCandidates
+	}
+	if errors.Is(err, ingest.ErrArchiveNotReadyAV1) {
+		return nil, web.ErrArchiveNotReadyAV1
+	}
+	if errors.Is(err, ingest.ErrArchiveNotFound) {
+		return nil, db.ErrNotFound
+	}
+	return batch, err
+}
+
 type liveLinkObserverAdapter struct {
 	ext *links.Extractor
 }
@@ -241,7 +258,7 @@ func runServe(args []string) error {
 		WakeupListener: store,
 	})
 	jobPool.AddLane("vod_download", 3, jobs.TypeDownloadVOD)
-	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeExtractLinks)
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeUnmuteAudio, jobs.TypeExtractLinks)
 	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
 	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
 	jobPool.AddLane("clip_copy", cfg.CutMaxConcurrentCopy, jobs.TypeCutClipCopy)
