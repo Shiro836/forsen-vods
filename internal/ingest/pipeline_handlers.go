@@ -395,12 +395,32 @@ func (m *Manager) handleImportChatJob(ctx context.Context, job *jobs.Job) error 
 }
 
 func (m *Manager) handleUnmuteAudioJob(ctx context.Context, job *jobs.Job) error {
-	var payload ArchiveJobPayload
+	var payload UnmuteAudioPayload
 	if err := job.DecodePayload(&payload); err != nil {
 		return jobs.NewPermanentError(err)
 	}
 	if payload.ArchiveID == uuid.Nil {
 		return jobs.NewPermanentError(errors.New("ingest: unmute_audio payload missing archive_id"))
+	}
+	if payload.OnlyIfMuted && m.archiveReader != nil {
+		arch, err := m.archiveReader.GetArchiveByID(ctx, payload.ArchiveID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return jobs.NewPermanentError(fmt.Errorf("%w: %s: %w", ErrArchiveNotFound, payload.ArchiveID, err))
+			}
+			return err
+		}
+		if len(arch.MutedSegments) == 0 {
+			if hb, ok := jobs.HeartbeatFromContext(ctx); ok {
+				_ = hb(&jobs.JobProgress{
+					Current: 1,
+					Total:   1,
+					Pct:     100,
+					Message: "No muted audio",
+				})
+			}
+			return nil
+		}
 	}
 	if m.audioUnmuter == nil {
 		return jobs.NewPermanentError(errors.New("ingest: unmute_audio requires audio unmuter"))

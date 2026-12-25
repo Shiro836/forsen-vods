@@ -183,11 +183,17 @@ func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload Backfi
 				WithRetries(2).
 				WithTimeout(1800)
 
-			b.Add(jobs.TypeTranscodeAV1, vodLabel, ArchiveJobPayload{ArchiveID: p.ArchiveID}).
+			jAV1 := b.Add(jobs.TypeTranscodeAV1, vodLabel, ArchiveJobPayload{ArchiveID: p.ArchiveID}).
 				WithArchiveID(p.ArchiveID).
 				After(jSprites).
 				WithRetries(2).
 				WithTimeout(14400)
+
+			b.Add(jobs.TypeUnmuteAudio, vodLabel, UnmuteAudioPayload{ArchiveID: p.ArchiveID, OnlyIfMuted: true}).
+				WithArchiveID(p.ArchiveID).
+				After(jAV1).
+				WithRetries(2).
+				WithTimeout(3600)
 		}
 
 		if m.cfg.LinksExtractEnabled {

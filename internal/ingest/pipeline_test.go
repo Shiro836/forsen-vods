@@ -680,8 +680,8 @@ func TestEnqueueTranscodeBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListJobsByBatch failed: %v", err)
 	}
-	if len(batchJobs) != 2 {
-		t.Fatalf("expected 2 jobs in transcode batch, got %d", len(batchJobs))
+	if len(batchJobs) != 3 {
+		t.Fatalf("expected 3 jobs in transcode batch, got %d", len(batchJobs))
 	}
 	if batchJobs[0].JobType != jobs.TypeGenerateSprites || batchJobs[0].Status != jobs.StatusPending {
 		t.Fatalf("job[0] = (%s, %s), want (generate_sprites, pending)", batchJobs[0].JobType, batchJobs[0].Status)
@@ -691,6 +691,16 @@ func TestEnqueueTranscodeBatch(t *testing.T) {
 	}
 	if len(batchJobs[1].DependsOn) != 1 || batchJobs[1].DependsOn[0] != batchJobs[0].ID {
 		t.Fatalf("transcode_av1 depends_on = %v, want [%s]", batchJobs[1].DependsOn, batchJobs[0].ID)
+	}
+	if batchJobs[2].JobType != jobs.TypeUnmuteAudio || batchJobs[2].Status != jobs.StatusBlocked {
+		t.Fatalf("job[2] = (%s, %s), want (unmute_audio, blocked)", batchJobs[2].JobType, batchJobs[2].Status)
+	}
+	if len(batchJobs[2].DependsOn) != 1 || batchJobs[2].DependsOn[0] != batchJobs[1].ID {
+		t.Fatalf("unmute_audio depends_on = %v, want [%s]", batchJobs[2].DependsOn, batchJobs[1].ID)
+	}
+	var unmutePayload UnmuteAudioPayload
+	if err := batchJobs[2].DecodePayload(&unmutePayload); err != nil || !unmutePayload.OnlyIfMuted {
+		t.Fatalf("unmute_audio payload = %+v (err=%v), want OnlyIfMuted=true", unmutePayload, err)
 	}
 }
 
@@ -722,15 +732,16 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListJobsByBatch failed: %v", err)
 		}
-		if len(batchJobs) != 5 {
-			t.Fatalf("expected 5 jobs (download, chat, sprites, av1, links), got %d", len(batchJobs))
+		if len(batchJobs) != 6 {
+			t.Fatalf("expected 6 jobs (download, chat, sprites, av1, unmute, links), got %d", len(batchJobs))
 		}
 
 		jDL := batchJobs[0]
 		jChat := batchJobs[1]
 		jSprites := batchJobs[2]
 		jAV1 := batchJobs[3]
-		jLinks := batchJobs[4]
+		jUnmute := batchJobs[4]
+		jLinks := batchJobs[5]
 
 		if jDL.JobType != jobs.TypeDownloadVOD || jDL.Status != jobs.StatusPending {
 			t.Fatalf("job[0] = (%s, %s), want (download_vod, pending)", jDL.JobType, jDL.Status)
@@ -752,8 +763,15 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		if jAV1.JobType != jobs.TypeTranscodeAV1 || jAV1.Status != jobs.StatusBlocked || len(jAV1.DependsOn) != 1 || jAV1.DependsOn[0] != jSprites.ID {
 			t.Fatalf("job[3] = (%s, %s, deps=%v), want transcode_av1 after generate_sprites", jAV1.JobType, jAV1.Status, jAV1.DependsOn)
 		}
+		if jUnmute.JobType != jobs.TypeUnmuteAudio || jUnmute.Status != jobs.StatusBlocked || len(jUnmute.DependsOn) != 1 || jUnmute.DependsOn[0] != jAV1.ID {
+			t.Fatalf("job[4] = (%s, %s, deps=%v), want unmute_audio after transcode_av1", jUnmute.JobType, jUnmute.Status, jUnmute.DependsOn)
+		}
+		var uPayload UnmuteAudioPayload
+		if err := jUnmute.DecodePayload(&uPayload); err != nil || !uPayload.OnlyIfMuted {
+			t.Fatalf("unmute_audio payload = %+v (err=%v), want OnlyIfMuted=true", uPayload, err)
+		}
 		if jLinks.JobType != jobs.TypeExtractLinks || jLinks.Status != jobs.StatusBlocked || len(jLinks.DependsOn) != 1 || jLinks.DependsOn[0] != jDL.ID {
-			t.Fatalf("job[4] = (%s, %s, deps=%v), want extract_links after download_vod", jLinks.JobType, jLinks.Status, jLinks.DependsOn)
+			t.Fatalf("job[5] = (%s, %s, deps=%v), want extract_links after download_vod", jLinks.JobType, jLinks.Status, jLinks.DependsOn)
 		}
 	})
 
@@ -793,12 +811,12 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListJobsByBatch failed: %v", err)
 		}
-		// 2 VODs * (download_vod + import_chat + generate_sprites + transcode_av1) = 8 jobs
-		if len(batchJobs) != 8 {
-			t.Fatalf("expected 8 jobs for 2 VODs, got %d", len(batchJobs))
+		// 2 VODs * (download_vod + import_chat + generate_sprites + transcode_av1 + unmute_audio) = 10 jobs
+		if len(batchJobs) != 10 {
+			t.Fatalf("expected 10 jobs for 2 VODs, got %d", len(batchJobs))
 		}
 		dl0 := batchJobs[0]
-		dl1 := batchJobs[4]
+		dl1 := batchJobs[5]
 		if dl0.JobType != jobs.TypeDownloadVOD || dl0.Status != jobs.StatusPending || len(dl0.DependsOn) != 0 {
 			t.Fatalf("dl0 = (%s, %s, deps=%v), want independent pending download_vod", dl0.JobType, dl0.Status, dl0.DependsOn)
 		}
@@ -1176,8 +1194,8 @@ func TestEnqueueBackfillFollowUpBatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListJobsByBatch failed: %v", err)
 		}
-		if len(batchJobs) != 3 {
-			t.Fatalf("expected 3 jobs, got %d", len(batchJobs))
+		if len(batchJobs) != 4 {
+			t.Fatalf("expected 4 jobs, got %d", len(batchJobs))
 		}
 		if batchJobs[0].JobType != jobs.TypeGenerateSprites || batchJobs[0].Status != jobs.StatusPending {
 			t.Fatalf("job[0] = (%s, %s), want (generate_sprites, pending)", batchJobs[0].JobType, batchJobs[0].Status)
@@ -1185,11 +1203,14 @@ func TestEnqueueBackfillFollowUpBatch(t *testing.T) {
 		if batchJobs[1].JobType != jobs.TypeTranscodeAV1 || batchJobs[1].Status != jobs.StatusBlocked || len(batchJobs[1].DependsOn) != 1 || batchJobs[1].DependsOn[0] != batchJobs[0].ID {
 			t.Fatalf("job[1] invalid: %+v", batchJobs[1])
 		}
-		if batchJobs[2].JobType != jobs.TypeExtractLinks || batchJobs[2].Status != jobs.StatusPending || len(batchJobs[2].DependsOn) != 0 {
+		if batchJobs[2].JobType != jobs.TypeUnmuteAudio || batchJobs[2].Status != jobs.StatusBlocked || len(batchJobs[2].DependsOn) != 1 || batchJobs[2].DependsOn[0] != batchJobs[1].ID {
 			t.Fatalf("job[2] invalid: %+v", batchJobs[2])
 		}
-		if batchJobs[2].MaxRetries != 2 || batchJobs[2].TimeoutSeconds != 1800 {
-			t.Fatalf("extract_links retries/timeout = (%d, %d), want (2, 1800)", batchJobs[2].MaxRetries, batchJobs[2].TimeoutSeconds)
+		if batchJobs[3].JobType != jobs.TypeExtractLinks || batchJobs[3].Status != jobs.StatusPending || len(batchJobs[3].DependsOn) != 0 {
+			t.Fatalf("job[3] invalid: %+v", batchJobs[3])
+		}
+		if batchJobs[3].MaxRetries != 2 || batchJobs[3].TimeoutSeconds != 1800 {
+			t.Fatalf("extract_links retries/timeout = (%d, %d), want (2, 1800)", batchJobs[3].MaxRetries, batchJobs[3].TimeoutSeconds)
 		}
 	})
 
@@ -2001,5 +2022,36 @@ func TestUnmuteAudioDAGJob(t *testing.T) {
 	if bulkJobs[1].Status != jobs.StatusFailed || bulkJobs[1].ErrorClass == nil || *bulkJobs[1].ErrorClass != jobs.ErrClassPermanent || bulkJobs[1].Attempts != 1 {
 		t.Fatalf("bulkJobs[1] = (status=%s errClass=%v attempts=%d), want permanent failure after 1 attempt",
 			bulkJobs[1].Status, bulkJobs[1].ErrorClass, bulkJobs[1].Attempts)
+	}
+
+	// OnlyIfMuted=true skips immediately without invoking AudioUnmuter when muted_segments is empty.
+	unmutedID := uuid.New()
+	mgr.archiveReader.(*stubArchiveReader).archives[unmutedID] = &db.Archive{
+		ID:          unmutedID,
+		Status:      db.StatusReady,
+		ActiveCodec: db.CodecAV1,
+		Title:       "Unmuted Stream",
+	}
+	unmuter.mu.Lock()
+	callsBefore := len(unmuter.calls)
+	unmuter.mu.Unlock()
+
+	skipPayload, err := json.Marshal(UnmuteAudioPayload{ArchiveID: unmutedID, OnlyIfMuted: true})
+	if err != nil {
+		t.Fatalf("marshal skipPayload: %v", err)
+	}
+	skipJob := &jobs.Job{
+		ID:      uuid.New(),
+		JobType: jobs.TypeUnmuteAudio,
+		Payload: skipPayload,
+	}
+	if err := mgr.handleUnmuteAudioJob(context.Background(), skipJob); err != nil {
+		t.Fatalf("handleUnmuteAudioJob(OnlyIfMuted on unmuted archive) failed: %v", err)
+	}
+	unmuter.mu.Lock()
+	callsAfter := len(unmuter.calls)
+	unmuter.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("expected AudioUnmuter not to be called for unmuted archive with OnlyIfMuted=true, got %d new calls", callsAfter-callsBefore)
 	}
 }

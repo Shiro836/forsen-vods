@@ -25,6 +25,14 @@ type ArchiveJobPayload struct {
 	ArchiveID uuid.UUID `json:"archive_id"`
 }
 
+// UnmuteAudioPayload is the JSON payload for unmute_audio jobs.
+// When OnlyIfMuted is true (used by automatic pipeline nodes), archives with
+// no recorded muted_segments complete immediately without querying Archive.org.
+type UnmuteAudioPayload struct {
+	ArchiveID   uuid.UUID `json:"archive_id"`
+	OnlyIfMuted bool      `json:"only_if_muted,omitempty"`
+}
+
 // ReconcileVODPayload is the JSON payload for reconcile_vod jobs.
 type ReconcileVODPayload struct {
 	ArchiveID uuid.UUID `json:"archive_id"`
@@ -225,12 +233,19 @@ func (m *Manager) EnqueueBackfillPostProcessBatch(ctx context.Context, archiveID
 			ArchiveJobPayload{ArchiveID: archiveID},
 		).WithRetries(2).WithTimeout(1800)
 
-		b.Add(
+		jAV1 := b.Add(
 			jobs.TypeTranscodeAV1,
 			"Encode 1080p60 AV1 CMAF",
 			ArchiveJobPayload{ArchiveID: archiveID},
 		).After(jSprites).WithRetries(2).WithTimeout(14400)
-		dedupTypes = append(dedupTypes, jobs.TypeGenerateSprites, jobs.TypeTranscodeAV1)
+
+		b.Add(
+			jobs.TypeUnmuteAudio,
+			"Unmute audio from Archive.org",
+			UnmuteAudioPayload{ArchiveID: archiveID, OnlyIfMuted: true},
+		).After(jAV1).WithRetries(2).WithTimeout(3600)
+
+		dedupTypes = append(dedupTypes, jobs.TypeGenerateSprites, jobs.TypeTranscodeAV1, jobs.TypeUnmuteAudio)
 	}
 
 	if m.cfg.LinksExtractEnabled {
@@ -321,6 +336,7 @@ func (m *Manager) EnqueueTranscodeBatch(ctx context.Context, archiveID uuid.UUID
 		jobs.TypeStitchGaps,
 		jobs.TypeGenerateSprites,
 		jobs.TypeTranscodeAV1,
+		jobs.TypeUnmuteAudio,
 	}
 
 	if m.db != nil {
@@ -354,11 +370,17 @@ func (m *Manager) EnqueueTranscodeBatch(ctx context.Context, archiveID uuid.UUID
 		ArchiveJobPayload{ArchiveID: archiveID},
 	).WithRetries(2).WithTimeout(1800)
 
-	b.Add(
+	jAV1 := b.Add(
 		jobs.TypeTranscodeAV1,
 		"Encode 1080p60 AV1 CMAF",
 		ArchiveJobPayload{ArchiveID: archiveID},
 	).After(jSprites).WithRetries(2).WithTimeout(14400)
+
+	b.Add(
+		jobs.TypeUnmuteAudio,
+		"Unmute audio from Archive.org",
+		UnmuteAudioPayload{ArchiveID: archiveID, OnlyIfMuted: true},
+	).After(jAV1).WithRetries(2).WithTimeout(3600)
 
 	batch, _, err := m.jobSvc.EnqueueBatchDedup(ctx, b.Params(), dedupTypes...)
 	if err != nil {
@@ -490,7 +512,7 @@ func (m *Manager) EnqueueUnmuteBatch(ctx context.Context, archiveID uuid.UUID, c
 		b.Add(
 			jobs.TypeUnmuteAudio,
 			"Unmute audio from Archive.org",
-			ArchiveJobPayload{ArchiveID: archiveID},
+			UnmuteAudioPayload{ArchiveID: archiveID},
 		).WithArchiveID(archiveID).WithRetries(2).WithTimeout(3600)
 
 		batch, _, err := m.jobSvc.EnqueueBatchDedup(ctx, b.Params(), dedupTypes...)
@@ -542,7 +564,7 @@ func (m *Manager) EnqueueUnmuteBatch(ctx context.Context, archiveID uuid.UUID, c
 		b.Add(
 			jobs.TypeUnmuteAudio,
 			lbl,
-			ArchiveJobPayload{ArchiveID: arch.ID},
+			UnmuteAudioPayload{ArchiveID: arch.ID},
 		).WithArchiveID(arch.ID).WithRetries(2).WithTimeout(3600)
 	}
 
