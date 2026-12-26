@@ -33,7 +33,7 @@ from typing import Any
 DEFAULT_STATE_PATH = Path.home() / ".config" / "forsen-vods" / "vast_proxy_fleet.json"
 DEFAULT_IMAGE = "ubuntu:24.04"
 DEFAULT_TEST_URL = "https://ia800904.us.archive.org/15/items/Feb10_2026_15_00_39/Feb10_2026_15_00_39.ts"
-EXCLUDED_COUNTRIES = {"CN", "RU", "BY", "KP", "IR", "KR"}
+EXCLUDED_COUNTRIES = {"CN", "RU", "BY", "KP", "IR"}
 LABEL_PREFIX = "baj-vods-proxy-"
 
 _print_lock = threading.Lock()
@@ -222,7 +222,7 @@ def probe_socks_proxy(local_port: int, test_url: str, timeout_s: int = 20) -> tu
     return egress_ip, bps / 1024.0
 
 
-def search_cpu_offers(
+def search_proxy_offers(
     vastai: str,
     *,
     max_dph: float,
@@ -230,16 +230,27 @@ def search_cpu_offers(
     min_bw_mbps: int,
     exclude_hosts: set[str],
     exclude_offers: set[int],
-    include_unverified: bool = False,
+    use_bid: bool = True,
+    verified_only: bool = False,
 ) -> list[dict[str, Any]]:
+    # Vast.ai num_gpus=0 rows with cpu_ram=0 are storage volumes, not rentable compute;
+    # query real compute instances (num_gpus=1, cpu_ram>=1) sorted by lowest price.
     query = (
-        f"num_gpus=0 reliability>0.98 "
+        f"num_gpus=1 cpu_ram>=1 reliability>0.95 "
         f"inet_down>={min_bw_mbps} inet_up>={min_bw_mbps} "
         f"disk_space>=10 rentable=true"
     )
-    if not include_unverified:
+    if verified_only:
         query += " verified=true"
-    res = run_cmd([vastai, "search", "offers", query, "-o", "dph+", "--limit", "300", "--raw"], timeout=45)
+    else:
+        query += " verified=any"
+    cmd = [vastai, "search", "offers"]
+    if use_bid:
+        cmd.append("--bid")
+    else:
+        cmd.append("--on-demand")
+    cmd += [query, "-o", "dph+", "--limit", "300", "--raw"]
+    res = run_cmd(cmd, timeout=45)
     if res.returncode != 0 or not res.stdout.strip():
         raise RuntimeError(f"vastai search offers failed: {res.stderr.strip()}")
     rows = json.loads(res.stdout)
@@ -279,15 +290,24 @@ def destroy_instance(vastai: str, inst_id: int) -> None:
     log(f"ERROR: failed to destroy Vast instance {inst_id}; destroy manually!")
 
 
-def create_cpu_instance(vastai: str, offer_id: int, label: str, image: str) -> int:
+def create_proxy_instance(
+    vastai: str,
+    offer_id: int,
+    label: str,
+    image: str,
+    *,
+    bid_price: float | None = None,
+) -> int:
     cmd = [
         vastai, "create", "instance", str(offer_id),
         "--image", image,
-        "--disk", "8",
+        "--disk", "10",
         "--ssh", "--direct", "--cancel-unavail",
         "--label", label,
         "--raw",
     ]
+    if bid_price is not None and bid_price > 0:
+        cmd += ["--bid_price", f"{bid_price:.4f}"]
     res = run_cmd(cmd, timeout=45)
     if res.returncode != 0 or not res.stdout.strip():
         raise RuntimeError(f"create instance {offer_id} failed: {res.stderr.strip()} {res.stdout.strip()}")
@@ -349,12 +369,18 @@ def provision_slot(
         oid = int(offer["id"])
         geo = str(offer.get("geolocation") or "?")
         dph = float(offer.get("dph_total") or 0.0)
+        min_bid = float(offer.get("min_bid") or 0.0)
         hid = str(offer.get("host_id") or "")
+        bid_price: float | None = None
+        if not args.on_demand:
+            base = min_bid if min_bid > 0 else dph
+            bid_price = min(args.max_dph, max(base * 1.15, base + 0.003))
         inst_id = 0
         pid: int | None = None
         try:
-            log(f"slot {slot} (port {local_port}): renting offer {oid} (${dph:.4f}/hr, {geo}) [try {attempt}/{args.max_retries}]")
-            inst_id = create_cpu_instance(vastai, oid, label, args.image)
+            mode_str = f"bid=${bid_price:.4f}/hr" if bid_price else f"ondemand=${dph:.4f}/hr"
+            log(f"slot {slot} (port {local_port}): renting offer {oid} ({mode_str}, {geo}) [try {attempt}/{args.max_retries}]")
+            inst_id = create_proxy_instance(vastai, oid, label, args.image, bid_price=bid_price)
             ssh_host, ssh_port = wait_for_ssh(vastai, inst_id, timeout_s=args.ssh_timeout)
             pid = start_socks_tunnel(ssh_host, ssh_port, local_port)
             egress_ip, kbps = probe_socks_proxy(local_port, args.test_url)
@@ -436,16 +462,17 @@ def cmd_up(args: argparse.Namespace) -> int:
     if not needed_slots:
         log("all requested slots are already active")
     else:
-        offers = search_cpu_offers(
+        offers = search_proxy_offers(
             vastai,
             max_dph=args.max_dph,
             max_bw_cost=args.max_bw_cost,
             min_bw_mbps=args.min_bw_mbps,
             exclude_hosts=used_hosts,
             exclude_offers=set(),
-            include_unverified=args.include_unverified,
+            use_bid=not args.on_demand,
+            verified_only=args.verified_only,
         )
-        log(f"found {len(offers)} distinct-host CPU offers (<= ${args.max_dph:.3f}/hr, <= ${args.max_bw_cost:.4f}/GB)")
+        log(f"found {len(offers)} distinct-host proxy offers (<= ${args.max_dph:.3f}/hr, <= ${args.max_bw_cost:.4f}/GB, mode={'on-demand' if args.on_demand else 'bid'})")
         if len(offers) < len(needed_slots):
             log(f"warn: only {len(offers)} offers found for {len(needed_slots)} slots")
 
@@ -544,13 +571,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 used_hosts = {str(v.get("host_id")) for v in slots.values() if v.get("host_id")}
                 used_ips = {str(v.get("egress_ip")) for v in slots.values() if v.get("egress_ip")}
                 try:
-                    offers = search_cpu_offers(
+                    offers = search_proxy_offers(
                         vastai,
                         max_dph=args.max_dph,
                         max_bw_cost=args.max_bw_cost,
                         min_bw_mbps=args.min_bw_mbps,
                         exclude_hosts=used_hosts,
                         exclude_offers=set(),
+                        use_bid=not args.on_demand,
+                        verified_only=args.verified_only,
                     )
                     new_info = provision_slot(vastai, int(k), port, offers, threading.Lock(), used_ips, args)
                     slots[k] = new_info
@@ -602,21 +631,22 @@ def main() -> int:
     p.add_argument("--state", default=str(DEFAULT_STATE_PATH), help="Path to fleet state JSON")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_up = sub.add_parser("up", help="Provision CPU proxies and open ssh -D SOCKS5 tunnels")
-    p_up.add_argument("--count", type=int, default=12, help="Number of proxy slots")
+    p_up = sub.add_parser("up", help="Provision cheap Vast proxies and open ssh -D SOCKS5 tunnels")
+    p_up.add_argument("--count", type=int, default=10, help="Number of proxy slots")
     p_up.add_argument("--base-port", type=int, default=10901, help="First local loopback SOCKS5 port")
-    p_up.add_argument("--max-dph", type=float, default=0.02, help="Max $/hr per instance")
-    p_up.add_argument("--max-bw-cost", type=float, default=0.001, help="Max $/GB ingress/egress cost")
+    p_up.add_argument("--max-dph", type=float, default=0.08, help="Max $/hr per instance")
+    p_up.add_argument("--max-bw-cost", type=float, default=0.003, help="Max $/GB ingress/egress cost")
     p_up.add_argument("--min-bw-mbps", type=int, default=300, help="Minimum host bandwidth Mbps")
     p_up.add_argument("--min-kbps", type=float, default=150.0, help="Minimum Archive.org probe speed (KB/s)")
     p_up.add_argument("--parallel", type=int, default=6, help="Concurrent provisioning workers")
-    p_up.add_argument("--max-retries", type=int, default=4, help="Retries per slot on bad host")
+    p_up.add_argument("--max-retries", type=int, default=5, help="Retries per slot on bad host")
     p_up.add_argument("--ssh-timeout", type=int, default=120, help="SSH readiness timeout seconds")
     p_up.add_argument("--image", default=DEFAULT_IMAGE, help="Container image")
     p_up.add_argument("--test-url", default=DEFAULT_TEST_URL, help="Archive.org URL for 1MiB speed probe")
     p_up.add_argument("--no-direct", action="store_true", help="Omit 'direct' from printed ARCHIVE_ORG_PROXY_URLS")
     p_up.add_argument("--extra-proxy", action="append", default=["socks5://127.0.0.1:1080"], help="Extra proxy URLs to include in printed env")
-    p_up.add_argument("--include-unverified", action="store_true", help="Include unverified Vast hosts")
+    p_up.add_argument("--on-demand", action="store_true", help="Use on-demand pricing instead of interruptible (--bid)")
+    p_up.add_argument("--verified-only", action="store_true", help="Restrict to Vast verified hosts only")
     p_up.set_defaults(func=cmd_up)
 
     p_st = sub.add_parser("status", help="Show proxy fleet status")
@@ -624,14 +654,16 @@ def main() -> int:
 
     p_w = sub.add_parser("watch", help="Supervise tunnels and auto-replace dead instances")
     p_w.add_argument("--interval", type=int, default=30, help="Health check interval seconds")
-    p_w.add_argument("--max-dph", type=float, default=0.02)
-    p_w.add_argument("--max-bw-cost", type=float, default=0.001)
+    p_w.add_argument("--max-dph", type=float, default=0.08)
+    p_w.add_argument("--max-bw-cost", type=float, default=0.003)
     p_w.add_argument("--min-bw-mbps", type=int, default=300)
     p_w.add_argument("--min-kbps", type=float, default=150.0)
-    p_w.add_argument("--max-retries", type=int, default=4)
+    p_w.add_argument("--max-retries", type=int, default=5)
     p_w.add_argument("--ssh-timeout", type=int, default=120)
     p_w.add_argument("--image", default=DEFAULT_IMAGE)
     p_w.add_argument("--test-url", default=DEFAULT_TEST_URL)
+    p_w.add_argument("--on-demand", action="store_true")
+    p_w.add_argument("--verified-only", action="store_true")
     p_w.set_defaults(func=cmd_watch)
 
     p_dn = sub.add_parser("down", help="Stop tunnels and destroy all fleet instances")
