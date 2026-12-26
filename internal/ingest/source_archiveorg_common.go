@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	defaultArchiveOrgBaseURL      = "https://archive.org"
-	archiveOrgUserAgent           = "forsen-vods/1.0 (+https://vods.forsen.fun)"
-	archiveOrgMinVideoBytes       = 100 * 1024 * 1024 // Skip 0-byte failed captures & non-VOD text items
-	archiveOrgDownloadConcurrency = 8                 // Per-VOD concurrency (3 parallel download_vod lanes x 8 <= 24 total sockets)
+	defaultArchiveOrgBaseURL         = "https://archive.org"
+	archiveOrgUserAgent              = "forsen-vods/1.0 (+https://vods.forsen.fun)"
+	archiveOrgMinVideoBytes          = 100 * 1024 * 1024 // Skip 0-byte failed captures & non-VOD text items
+	archiveOrgDownloadConcurrency    = 8                 // Base per-VOD concurrency for single-route downloads
+	archiveOrgMaxDownloadConcurrency = 32                // Upper cap when scaling across multi-proxy pools
 )
 
 type archiveOrgMetadata struct {
@@ -60,33 +61,6 @@ func (f archiveOrgFile) durationMS() int64 {
 		return 0
 	}
 	return int64(sec * 1000)
-}
-
-// NewArchiveOrgHTTPClient constructs an HTTP client for Archive.org metadata and media
-// downloads, optionally routing requests through an HTTP/HTTPS/SOCKS5 proxy when proxyRaw
-// is non-empty. Client.Timeout stays 0 so streaming segment and range-chunk transfers rely
-// on per-request contexts and Transport.ResponseHeaderTimeout.
-func NewArchiveOrgHTTPClient(proxyRaw string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 64
-	transport.MaxIdleConnsPerHost = 32
-	transport.IdleConnTimeout = 90 * time.Second
-	transport.ResponseHeaderTimeout = 45 * time.Second
-	if p := strings.TrimSpace(proxyRaw); p != "" {
-		u, err := url.Parse(p)
-		if err != nil || u.Host == "" {
-			return nil, fmt.Errorf("ingest: parse ARCHIVE_ORG_PROXY_URL: invalid proxy URL %q", p)
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "socks5", "socks5h":
-		default:
-			return nil, fmt.Errorf("ingest: parse ARCHIVE_ORG_PROXY_URL: unsupported scheme %q", u.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(u)
-	}
-	return &http.Client{
-		Transport: transport,
-	}, nil
 }
 
 func newDirectExternalHTTPClient() *http.Client {

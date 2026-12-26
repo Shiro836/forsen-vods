@@ -72,16 +72,17 @@ func newTwitchHTTPClient(proxyRaw string) (*http.Client, error) {
 }
 
 func newArchiveOrgHTTPClient(cmdName string, cfg config.Config, logger *slog.Logger) (*http.Client, error) {
-	client, err := ingest.NewArchiveOrgHTTPClient(cfg.ArchiveOrgProxyURL)
+	client, err := ingest.NewArchiveOrgHTTPClient(cfg.ArchiveOrgProxyURLs)
 	if err != nil {
 		return nil, fmt.Errorf("%s: init archive.org http client: %w", cmdName, err)
 	}
-	if p := strings.TrimSpace(cfg.ArchiveOrgProxyURL); p != "" && logger != nil {
-		proxyHost := p
-		if u, parseErr := url.Parse(p); parseErr == nil {
-			proxyHost = u.Scheme + "://" + u.Host
+	if routes, parseErr := ingest.ParseArchiveOrgProxyURLs(cfg.ArchiveOrgProxyURLs); parseErr == nil && logger != nil {
+		if len(routes) > 1 || (len(routes) == 1 && routes[0] != "direct") {
+			logger.Info("archive.org http client configured routes",
+				"route_count", len(routes),
+				"routes", ingest.FormatArchiveOrgProxySummary(routes),
+			)
 		}
-		logger.Info("archive.org http client using configured proxy", "proxy", proxyHost)
 	}
 	return client, nil
 }

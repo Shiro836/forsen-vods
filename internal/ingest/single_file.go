@@ -20,14 +20,16 @@ import (
 )
 
 const (
-	singleFileDownloadMaxAttempts = 6
+	singleFileDownloadMaxAttempts = 10
 	singleFileSegmentTimeSec      = 10
 	singleFileCopyBufSize         = 256 * 1024
 	singleFileParallelMinBytes    = 32 * 1024 * 1024 // Enable parallel Range chunks for files >= 32 MiB
-	singleFileParallelChunkBytes  = 8 * 1024 * 1024  // 8 MiB Range chunks for finer parallelism & faster straggler recovery
-	singleFileChunkAttemptTimeout = 90 * time.Second
+	singleFileParallelChunkBytes  = 4 * 1024 * 1024  // 4 MiB Range chunks for fine multi-proxy striping & fast straggler recovery
+	singleFileChunkAttemptTimeout = 180 * time.Second
 	singleFileSlotWaitInterval    = 45 * time.Second
 )
+
+var singleFileChunkIdleTimeout = 30 * time.Second
 
 type singleFileIngestResult struct {
 	Entries                []mediautil.SegmentEntry
@@ -136,6 +138,14 @@ func (m *Manager) ingestSingleFileToMinIO(
 		effectiveStart = authStart
 	}
 
+	// Serialize peak-tmpfs segmentation (source.ts + segs/ coexist briefly) so two concurrent
+	// single-file downloads never double-spike tmpfs simultaneously.
+	releaseSegSlot, err := m.acquireSingleFileSegSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSegSlot()
+
 	// Ensure tmpfs has enough room for the segmented copy alongside source before running FFmpeg.
 	if m.quota != nil {
 		if err := m.quota.RequireFree(0); err != nil {
@@ -175,6 +185,7 @@ func (m *Manager) ingestSingleFileToMinIO(
 
 	// Free the monolithic source file immediately to reclaim tmpfs space before uploading segments.
 	_ = os.Remove(srcPath)
+	releaseSegSlot()
 
 	rawM3U8, err := os.ReadFile(playlistPath)
 	if err != nil {
@@ -490,8 +501,12 @@ func downloadFileParallelWithSelector(
 	}
 
 	watchTick := 500 * time.Millisecond
-	if selector.slowAbortMin > 0 && selector.slowAbortMin < 500*time.Millisecond {
+	if selector.slowAbortMin > 0 && selector.slowAbortMin < watchTick {
 		watchTick = max(25*time.Millisecond, selector.slowAbortMin/3)
+	}
+	idleTimeout := singleFileChunkIdleTimeout
+	if idleTimeout > 0 && idleTimeout/3 < watchTick {
+		watchTick = max(25*time.Millisecond, idleTimeout/3)
 	}
 
 	downloadRangeChunk := func(ch rangeChunk) error {
@@ -522,17 +537,20 @@ func downloadFileParallelWithSelector(
 			req.Header.Set("User-Agent", archiveOrgUserAgent)
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", ch.start, ch.end))
 
-			// Watchdog aborts crawling or header-stalled transfers when a healthy faster mirror exists.
-			// Disabled on the final 2 attempts so a cluster-wide or ISP slowdown finishes within the
-			// 90s attempt timeout instead of burning all retries and failing a multi-GiB download.
+			// Watchdog always enforces idle-read stalls (zero bytes for idleTimeout) and,
+			// before the final 2 attempts, aborts crawling or header-stalled transfers when a
+			// healthy faster mirror exists.
 			var (
 				writtenAtomic   atomic.Int64
+				lastProgressNS  atomic.Int64
 				headersReceived atomic.Bool
 				abortedSlow     atomic.Bool
+				abortedIdle     atomic.Bool
 				watchDone       = make(chan struct{})
 			)
-			allowSlowAbort := len(mirrors) > 1 && attempt < singleFileDownloadMaxAttempts-2
-			if allowSlowAbort {
+			lastProgressNS.Store(attemptStart.UnixNano())
+			allowSlowAbort := len(mirrors) > 1 && attempt < 3
+			if allowSlowAbort || idleTimeout > 0 {
 				go func() {
 					ticker := time.NewTicker(watchTick)
 					defer ticker.Stop()
@@ -545,14 +563,21 @@ func downloadFileParallelWithSelector(
 						case <-ticker.C:
 							elapsed := time.Since(attemptStart)
 							if !headersReceived.Load() {
-								if hLimit := selector.HeaderStallTimeout(targetURL, mirrors); hLimit > 0 && elapsed >= hLimit {
-									abortedSlow.Store(true)
-									cancelReq()
-									return
+								if allowSlowAbort {
+									if hLimit := selector.HeaderStallTimeout(targetURL, mirrors); hLimit > 0 && elapsed >= hLimit {
+										abortedSlow.Store(true)
+										cancelReq()
+										return
+									}
 								}
 								continue
 							}
-							if selector.ShouldAbortSlowTransfer(targetURL, mirrors, writtenAtomic.Load(), elapsed) {
+							if idleTimeout > 0 && time.Since(time.Unix(0, lastProgressNS.Load())) >= idleTimeout {
+								abortedIdle.Store(true)
+								cancelReq()
+								return
+							}
+							if allowSlowAbort && selector.ShouldAbortSlowTransfer(targetURL, mirrors, writtenAtomic.Load(), elapsed) {
 								abortedSlow.Store(true)
 								cancelReq()
 								return
@@ -599,6 +624,7 @@ func downloadFileParallelWithSelector(
 				continue
 			}
 
+			lastProgressNS.Store(time.Now().UnixNano())
 			headersReceived.Store(true)
 			if resp.StatusCode != http.StatusPartialContent {
 				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
@@ -650,6 +676,7 @@ func downloadFileParallelWithSelector(
 						}
 						written += int64(n)
 						writtenAtomic.Store(written)
+						lastProgressNS.Store(time.Now().UnixNano())
 						cur := gotBytes.Add(int64(n))
 						if onProgress != nil {
 							reportMu.Lock()
@@ -686,6 +713,21 @@ func downloadFileParallelWithSelector(
 			// Subtract any partial progress before retrying this chunk.
 			if written > 0 {
 				gotBytes.Add(-written)
+			}
+			if abortedIdle.Load() {
+				selector.RecordFailure(targetURL, 0, false)
+				tried[targetURL] = struct{}{}
+				if len(tried) >= len(mirrors) {
+					clear(tried)
+				}
+				lastErr = fmt.Errorf("stalled range chunk %d from %s (0 bytes for %s after %d bytes)", ch.index, mirrorHostKey(targetURL), idleTimeout.Round(time.Millisecond), written)
+				if len(mirrors) > 1 && selector.HasHealthyAlternate(mirrors, targetURL) {
+					continue
+				}
+				if !sleepContext(workCtx, time.Second<<min(attempt, 4)) {
+					return workCtx.Err()
+				}
+				continue
 			}
 			if abortedSlow.Load() {
 				selector.RecordSlowSample(targetURL, max(int64(1), written), elapsed)

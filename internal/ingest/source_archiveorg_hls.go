@@ -395,7 +395,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		return nil, err
 	}
 
-	concurrency := archiveOrgDownloadConcurrency
+	concurrency := archiveOrgDownloadConcurrencyForClient(s.httpClient)
 
 	return &ResolvedVOD{
 		Kind:                MediaKindHLS,
@@ -408,7 +408,7 @@ func (s *ArchiveOrgHLSSource) Resolve(ctx context.Context, c VODCandidate) (*Res
 		Segments:            segs,
 		HTTPClient:          s.httpClient,
 		DownloadConcurrency: concurrency,
-		SegmentTimeout:      90 * time.Second,
+		SegmentTimeout:      180 * time.Second,
 		MutedSegments:       plan.MutedSegments,
 	}, nil
 }
@@ -501,8 +501,8 @@ func collectArchiveOrgMutedRanges(segs []ArchiveOrgHLSSegment, raw bool) []db.Mu
 }
 
 const (
-	archiveOrgProbeTotalTimeout   = 90 * time.Second
-	archiveOrgProbeAttemptTimeout = 45 * time.Second
+	archiveOrgProbeTotalTimeout   = 180 * time.Second
+	archiveOrgProbeAttemptTimeout = 60 * time.Second
 )
 
 func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURLs []string) (int, int, float64, error) {

@@ -221,6 +221,19 @@ func validateProxyURL(errs *[]string, name, raw string) {
 	}
 }
 
+func validateProxyURLList(errs *[]string, name, raw string) {
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(entry)
+		if p == "" || strings.EqualFold(p, "direct") {
+			continue
+		}
+		validateProxyURL(errs, name, p)
+	}
+}
+
 func (c TwitchConfig) validateBase(isProd, requireTurboToken bool) []string {
 	var errs []string
 	requireNonEmpty(&errs, isProd, "TWITCH_CHANNEL_LOGIN", c.TwitchChannelLogin)
@@ -229,7 +242,7 @@ func (c TwitchConfig) validateBase(isProd, requireTurboToken bool) []string {
 	requireNonEmpty(&errs, isProd, "TWITCH_CLIENT_SECRET", c.TwitchClientSecret)
 	requireNonEmpty(&errs, isProd, "TWITCH_GQL_CLIENT_ID", c.TwitchGQLClientID)
 	validateProxyURL(&errs, "TWITCH_PROXY_URL", c.TwitchProxyURL)
-	validateProxyURL(&errs, "ARCHIVE_ORG_PROXY_URL", c.ArchiveOrgProxyURL)
+	validateProxyURLList(&errs, "ARCHIVE_ORG_PROXY_URLS", c.ArchiveOrgProxyURLs)
 	if requireTurboToken {
 		if isProd && !c.TwitchAssertTurboAdFree {
 			errs = append(errs, "TWITCH_ASSERT_TURBO_AD_FREE must be true in production")

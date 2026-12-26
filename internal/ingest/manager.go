@@ -149,7 +149,8 @@ type Manager struct {
 	sessionWG       sync.WaitGroup
 
 	backfillRunning   atomic.Bool
-	singleFileSem     chan struct{} // Limits concurrent monolithic single-file .ts scratch usage to 1 to protect tmpfs
+	singleFileSem     chan struct{} // Limits concurrent monolithic single-file .ts downloads to 2 to protect tmpfs
+	singleFileSegSem  chan struct{} // Serializes peak-space FFmpeg -f hls segmentation + source.ts cleanup to 1
 	knownSingleFileMu sync.Mutex
 	knownSingleFile   map[string]struct{} // Candidates already discovered to require singleFileSem, avoiding resolve storms while parked
 }
@@ -167,9 +168,9 @@ func NewManager(deps ManagerDeps) *Manager {
 	directHTTP := deps.DirectHTTPClient
 	if directHTTP == nil {
 		var err error
-		directHTTP, err = NewArchiveOrgHTTPClient(deps.Config.ArchiveOrgProxyURL)
+		directHTTP, err = NewArchiveOrgHTTPClient(deps.Config.ArchiveOrgProxyURLs)
 		if err != nil {
-			logger.Error("ingest: invalid ARCHIVE_ORG_PROXY_URL on Manager config", "err", err)
+			logger.Error("ingest: invalid ARCHIVE_ORG_PROXY_URLS on Manager config", "err", err)
 			directHTTP = newDirectExternalHTTPClient()
 		}
 	}
@@ -201,8 +202,9 @@ func NewManager(deps ManagerDeps) *Manager {
 		snap: LiveSnapshot{
 			State: StateOffline,
 		},
-		singleFileSem:   make(chan struct{}, 1),
-		knownSingleFile: make(map[string]struct{}),
+		singleFileSem:    make(chan struct{}, 2),
+		singleFileSegSem: make(chan struct{}, 1),
+		knownSingleFile:  make(map[string]struct{}),
 	}
 	if deps.DB != nil {
 		m.archiveReader = deps.DB
@@ -324,6 +326,25 @@ func (m *Manager) tryAcquireSingleFileSlot() (func(), bool) {
 		}, true
 	default:
 		return nil, false
+	}
+}
+
+// acquireSingleFileSegSlot serializes the brief FFmpeg segmentation + source removal
+// phase so two concurrent single-file downloads never both double-occupy tmpfs.
+func (m *Manager) acquireSingleFileSegSlot(ctx context.Context) (func(), error) {
+	if m == nil || m.singleFileSegSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case m.singleFileSegSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-m.singleFileSegSem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

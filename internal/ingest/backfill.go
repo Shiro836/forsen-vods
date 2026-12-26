@@ -922,7 +922,7 @@ func (m *Manager) downloadSegmentsToMinIO(
 	}
 	maxAttempts := segmentDownloadAttempts
 	if attemptTimeout > backfillSegmentTimeout {
-		maxAttempts = 5
+		maxAttempts = 8
 	}
 
 	type segJob struct {

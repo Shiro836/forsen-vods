@@ -440,11 +440,19 @@ func TestHandleDownloadVODJobCachesKnownSingleFileAndSkipsReResolve(t *testing.T
 		Enrichers: []MetadataEnricher{},
 	})
 
-	release, ok := mgr.tryAcquireSingleFileSlot()
-	if !ok {
-		t.Fatal("tryAcquireSingleFileSlot should succeed")
+	var releases []func()
+	for i := 0; i < cap(mgr.singleFileSem); i++ {
+		rel, ok := mgr.tryAcquireSingleFileSlot()
+		if !ok {
+			t.Fatalf("tryAcquireSingleFileSlot %d should succeed", i)
+		}
+		releases = append(releases, rel)
 	}
-	defer release()
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
 
 	payload, _ := json.Marshal(DownloadVODPayload{
 		Source:     ArchiveOrgHLSSourceName,
@@ -484,14 +492,22 @@ func TestHandleDownloadVODJobParksWhenSingleFileSlotBusy(t *testing.T) {
 		Sources: reg,
 	})
 
-	release, ok := mgr.tryAcquireSingleFileSlot()
-	if !ok {
-		t.Fatal("first tryAcquireSingleFileSlot should succeed")
+	var releases []func()
+	for i := 0; i < cap(mgr.singleFileSem); i++ {
+		rel, ok := mgr.tryAcquireSingleFileSlot()
+		if !ok {
+			t.Fatalf("tryAcquireSingleFileSlot %d should succeed", i)
+		}
+		releases = append(releases, rel)
 	}
-	defer release()
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
 
 	if !mgr.isSingleFileSlotBusy() {
-		t.Fatal("isSingleFileSlotBusy should be true while slot is held")
+		t.Fatal("isSingleFileSlotBusy should be true while all slots are held")
 	}
 
 	payload, _ := json.Marshal(DownloadVODPayload{
@@ -504,14 +520,14 @@ func TestHandleDownloadVODJobParksWhenSingleFileSlotBusy(t *testing.T) {
 	})
 	de, isDefer := jobs.AsDefer(err)
 	if !isDefer {
-		t.Fatalf("expected jobs.DeferError when single-file scratch slot is occupied, got %v", err)
+		t.Fatalf("expected jobs.DeferError when single-file scratch slots are occupied, got %v", err)
 	}
 	if de.Delay <= 0 || de.Reason == "" {
 		t.Fatalf("unexpected DeferError fields: %+v", de)
 	}
 
-	release()
+	releases[0]()
 	if mgr.isSingleFileSlotBusy() {
-		t.Fatal("isSingleFileSlotBusy should be false after release")
+		t.Fatal("isSingleFileSlotBusy should be false after releasing a slot")
 	}
 }

@@ -306,8 +306,13 @@ func fetchSegmentWithOptionalHedge(
 	return nil, second.err
 }
 
+var segmentReadIdleTimeout = 30 * time.Second
+
 func downloadSegmentOnce(ctx context.Context, client *http.Client, segURL string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, segURL, nil)
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, segURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("ingest: build segment request: %w", err)
 	}
@@ -337,14 +342,34 @@ func downloadSegmentOnce(ctx context.Context, client *http.Client, segURL string
 	if resp.ContentLength > 0 && resp.ContentLength <= maxBytes {
 		buf.Grow(int(resp.ContentLength))
 	}
-	n, err := io.Copy(&buf, io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("ingest: read segment body: %w", err)
+	idle := segmentReadIdleTimeout
+	var idleTimer *time.Timer
+	if idle > 0 {
+		idleTimer = time.AfterFunc(idle, cancelReq)
+		defer idleTimer.Stop()
 	}
-	if n > maxBytes {
-		return nil, fmt.Errorf("ingest: segment body exceeded safety cap %d bytes", maxBytes)
+	tmp := make([]byte, 64*1024)
+	var total int64
+	for {
+		n, rErr := resp.Body.Read(tmp)
+		if n > 0 {
+			if idleTimer != nil {
+				idleTimer.Reset(idle)
+			}
+			total += int64(n)
+			if total > maxBytes {
+				return nil, fmt.Errorf("ingest: segment body exceeded safety cap %d bytes", maxBytes)
+			}
+			buf.Write(tmp[:n])
+		}
+		if rErr != nil {
+			if rErr == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("ingest: read segment body: %w", rErr)
+		}
 	}
-	if n == 0 {
+	if total == 0 {
 		return nil, errors.New("ingest: downloaded empty segment")
 	}
 	return buf.Bytes(), nil

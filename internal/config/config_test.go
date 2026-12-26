@@ -435,30 +435,30 @@ func TestValidateEmptyNginxPrefixAllowedInDevelopment(t *testing.T) {
 	}
 }
 
-func TestValidateArchiveOrgProxyURL(t *testing.T) {
+func TestValidateArchiveOrgProxyURLs(t *testing.T) {
 	env := validServeEnv()
-	env["ARCHIVE_ORG_PROXY_URL"] = "socks5://127.0.0.1:1080"
+	env["ARCHIVE_ORG_PROXY_URLS"] = "direct,socks5://127.0.0.1:1080,socks5://127.0.0.1:10901"
 	cfg, err := LoadFromLookup(mapLookup(env))
 	if err != nil {
 		t.Fatalf("LoadFromLookup: %v", err)
 	}
-	if cfg.ArchiveOrgProxyURL != "socks5://127.0.0.1:1080" {
-		t.Fatalf("ArchiveOrgProxyURL = %q, want socks5://127.0.0.1:1080", cfg.ArchiveOrgProxyURL)
+	if cfg.ArchiveOrgProxyURLs != "direct,socks5://127.0.0.1:1080,socks5://127.0.0.1:10901" {
+		t.Fatalf("ArchiveOrgProxyURLs = %q, want comma list", cfg.ArchiveOrgProxyURLs)
 	}
 	if err := cfg.Validate(ModeServe); err != nil {
-		t.Fatalf("expected valid ARCHIVE_ORG_PROXY_URL in ModeServe, got: %v", err)
+		t.Fatalf("expected valid ARCHIVE_ORG_PROXY_URLS in ModeServe, got: %v", err)
 	}
 	if err := cfg.Validate(ModeBackfill); err != nil {
-		t.Fatalf("expected valid ARCHIVE_ORG_PROXY_URL in ModeBackfill, got: %v", err)
+		t.Fatalf("expected valid ARCHIVE_ORG_PROXY_URLS in ModeBackfill, got: %v", err)
 	}
 
-	cfg.ArchiveOrgProxyURL = "ftp://127.0.0.1:21"
-	if err := cfg.Validate(ModeServe); err == nil || !strings.Contains(err.Error(), "ARCHIVE_ORG_PROXY_URL") {
-		t.Fatalf("expected invalid scheme error for ARCHIVE_ORG_PROXY_URL, got: %v", err)
+	cfg.ArchiveOrgProxyURLs = "direct,ftp://127.0.0.1:21"
+	if err := cfg.Validate(ModeServe); err == nil || !strings.Contains(err.Error(), "ARCHIVE_ORG_PROXY_URLS") {
+		t.Fatalf("expected invalid scheme error for ARCHIVE_ORG_PROXY_URLS, got: %v", err)
 	}
 
-	cfg.ArchiveOrgProxyURL = "socks5://"
-	if err := cfg.Validate(ModeBackfill); err == nil || !strings.Contains(err.Error(), "ARCHIVE_ORG_PROXY_URL") {
-		t.Fatalf("expected missing host error for ARCHIVE_ORG_PROXY_URL, got: %v", err)
+	cfg.ArchiveOrgProxyURLs = "socks5://127.0.0.1:1080,socks5://"
+	if err := cfg.Validate(ModeBackfill); err == nil || !strings.Contains(err.Error(), "ARCHIVE_ORG_PROXY_URLS") {
+		t.Fatalf("expected missing host error for ARCHIVE_ORG_PROXY_URLS, got: %v", err)
 	}
 }

@@ -76,6 +76,7 @@ type mirrorSelector struct {
 	mu                  sync.Mutex
 	hosts               map[string]*mirrorHostStats
 	nowFn               func() time.Time
+	keyFn               func(string) string
 	reprobeWindow       time.Duration
 	hedgeMin            time.Duration
 	hedgeMax            time.Duration
@@ -89,6 +90,7 @@ func newMirrorSelector() *mirrorSelector {
 	return &mirrorSelector{
 		hosts:               make(map[string]*mirrorHostStats, 4),
 		nowFn:               time.Now,
+		keyFn:               mirrorHostKey,
 		reprobeWindow:       mirrorReprobeInterval,
 		hedgeMin:            mirrorHedgeMinDelay,
 		hedgeMax:            mirrorHedgeMaxDelay,
@@ -97,6 +99,19 @@ func newMirrorSelector() *mirrorSelector {
 		headerMin:           mirrorHeaderStallMin,
 		headerMax:           mirrorHeaderStallMax,
 	}
+}
+
+func newRouteSelector() *mirrorSelector {
+	s := newMirrorSelector()
+	s.keyFn = func(raw string) string { return raw }
+	return s
+}
+
+func (s *mirrorSelector) key(raw string) string {
+	if s != nil && s.keyFn != nil {
+		return s.keyFn(raw)
+	}
+	return mirrorHostKey(raw)
 }
 
 func mirrorHostKey(rawURL string) string {
@@ -151,7 +166,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 	active := make([]string, 0, len(candidates))
 	var bestBps float64
 	for _, u := range candidates {
-		st := s.statsLocked(mirrorHostKey(u))
+		st := s.statsLocked(s.key(u))
 		if now.Before(st.cooldownUntil) {
 			continue
 		}
@@ -168,7 +183,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 		// Every candidate is cooling down: pick the one expiring soonest.
 		var earliest time.Time
 		for i, u := range candidates {
-			st := s.statsLocked(mirrorHostKey(u))
+			st := s.statsLocked(s.key(u))
 			if i == 0 || st.cooldownUntil.Before(earliest) {
 				earliest = st.cooldownUntil
 				chosen = u
@@ -182,7 +197,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 	} else {
 		// 1. Cold start exploration: probe any never-measured mirror that has no probe in flight.
 		for _, u := range active {
-			st := s.statsLocked(mirrorHostKey(u))
+			st := s.statsLocked(s.key(u))
 			if st.samples == 0 && st.inFlight == 0 {
 				chosen = u
 				break
@@ -192,7 +207,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 		// 2. Periodic re-probe of degraded mirrors (at most 1 in-flight probe every reprobeWindow).
 		if chosen == "" && bestBps > 0 {
 			for _, u := range active {
-				st := s.statsLocked(mirrorHostKey(u))
+				st := s.statsLocked(s.key(u))
 				if st.samples > 0 && st.ewmaBps < bestBps*mirrorDegradedRatio &&
 					st.inFlight == 0 && now.Sub(st.lastStart) >= s.reprobeWindow {
 					chosen = u
@@ -205,7 +220,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 		if chosen == "" {
 			bestScore := -1.0
 			for _, u := range active {
-				st := s.statsLocked(mirrorHostKey(u))
+				st := s.statsLocked(s.key(u))
 				// Skip degraded mirrors when a healthy mirror is available.
 				if bestBps > 0 && st.samples > 0 && st.ewmaBps < bestBps*mirrorDegradedRatio {
 					continue
@@ -231,7 +246,7 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 		}
 	}
 
-	host := mirrorHostKey(chosen)
+	host := s.key(chosen)
 	st := s.statsLocked(host)
 	st.inFlight++
 	st.lastStart = now
@@ -254,7 +269,7 @@ func (s *mirrorSelector) Acquire(rawURL string) func() {
 	if s == nil {
 		return func() {}
 	}
-	host := mirrorHostKey(rawURL)
+	host := s.key(rawURL)
 	s.mu.Lock()
 	st := s.statsLocked(host)
 	st.inFlight++
@@ -286,7 +301,7 @@ func (s *mirrorSelector) RecordSuccess(rawURL string, bytes int64, dur time.Dura
 		return
 	}
 
-	host := mirrorHostKey(rawURL)
+	host := s.key(rawURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -317,7 +332,7 @@ func (s *mirrorSelector) RecordSlowSample(rawURL string, bytes int64, dur time.D
 		return
 	}
 
-	host := mirrorHostKey(rawURL)
+	host := s.key(rawURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -340,7 +355,7 @@ func (s *mirrorSelector) RecordFailure(rawURL string, retryAfter time.Duration, 
 	if s == nil {
 		return
 	}
-	host := mirrorHostKey(rawURL)
+	host := s.key(rawURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -372,7 +387,7 @@ func (s *mirrorSelector) HedgeCandidate(primaryURL string, urls []string) (time.
 	if s == nil || len(urls) < 2 {
 		return 0, "", false
 	}
-	primaryHost := mirrorHostKey(primaryURL)
+	primaryHost := s.key(primaryURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -384,7 +399,7 @@ func (s *mirrorSelector) HedgeCandidate(primaryURL string, urls []string) (time.
 		bestAltDur time.Duration
 	)
 	for _, u := range urls {
-		h := mirrorHostKey(u)
+		h := s.key(u)
 		if h == primaryHost {
 			continue
 		}
@@ -435,7 +450,7 @@ func (s *mirrorSelector) ShouldAbortSlowTransfer(currentURL string, urls []strin
 	if s == nil || len(urls) < 2 || elapsed < s.slowAbortMin {
 		return false
 	}
-	curHost := mirrorHostKey(currentURL)
+	curHost := s.key(currentURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -444,7 +459,7 @@ func (s *mirrorSelector) ShouldAbortSlowTransfer(currentURL string, urls []strin
 	minSamples := max(1, s.slowAbortMinSamples)
 	var bestAltBps float64
 	for _, u := range urls {
-		h := mirrorHostKey(u)
+		h := s.key(u)
 		if h == curHost {
 			continue
 		}
@@ -469,7 +484,7 @@ func (s *mirrorSelector) HeaderStallTimeout(currentURL string, urls []string) ti
 	if s == nil || len(urls) < 2 {
 		return 0
 	}
-	curHost := mirrorHostKey(currentURL)
+	curHost := s.key(currentURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -477,7 +492,7 @@ func (s *mirrorSelector) HeaderStallTimeout(currentURL string, urls []string) ti
 	now := s.nowFn()
 	var bestAltDur time.Duration
 	for _, u := range urls {
-		h := mirrorHostKey(u)
+		h := s.key(u)
 		if h == curHost {
 			continue
 		}
@@ -507,13 +522,13 @@ func (s *mirrorSelector) HasHealthyAlternate(urls []string, excludeURL string) b
 	if s == nil || len(urls) < 2 {
 		return false
 	}
-	exHost := mirrorHostKey(excludeURL)
+	exHost := s.key(excludeURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.nowFn()
 	for _, u := range urls {
-		h := mirrorHostKey(u)
+		h := s.key(u)
 		if h == exHost {
 			continue
 		}
