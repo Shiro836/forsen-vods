@@ -356,6 +356,8 @@ def provision_slot(
     queue_lock: threading.Lock,
     used_ips: set[str],
     args: argparse.Namespace,
+    bad_offers: dict[int, float] | None = None,
+    bad_hosts: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     label = f"{LABEL_PREFIX}{slot}"
     last_err: Exception | None = None
@@ -412,6 +414,11 @@ def provision_slot(
         except Exception as exc:
             last_err = exc
             log(f"slot {slot} attempt {attempt} failed (offer {oid}, {geo}): {exc}")
+            now_mono = time.monotonic()
+            if bad_offers is not None:
+                bad_offers[oid] = now_mono + 1800.0
+            if bad_hosts is not None and hid and "no_such_ask" not in str(exc):
+                bad_hosts[hid] = now_mono + 1800.0
             if pid:
                 kill_pid(pid)
             if inst_id:
@@ -535,6 +542,39 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_database_url_from_env(env_path: Path) -> str:
+    for ln in env_path.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("DATABASE_URL="):
+            return ln.split("=", 1)[1].strip()
+    return ""
+
+
+def count_active_download_jobs(db_url: str) -> int | None:
+    res = run_cmd(
+        [
+            "psql", db_url, "-tAc",
+            "SELECT count(*) FROM jobs WHERE job_type = 'download_vod' AND status IN ('pending', 'running');",
+        ],
+        timeout=15,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return None
+
+
+def reset_env_proxy_urls(env_path: Path, reset_value: str) -> None:
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    out = [
+        ln for ln in lines
+        if not ln.startswith("ARCHIVE_ORG_PROXY_URL=") and not ln.startswith("ARCHIVE_ORG_PROXY_URLS=")
+    ]
+    out.append(f"ARCHIVE_ORG_PROXY_URLS={reset_value}")
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     vastai = find_vastai_bin()
     state_path = Path(args.state)
@@ -547,8 +587,33 @@ def cmd_watch(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    log(f"watching fleet tunnels every {args.interval}s (state={state_path})")
+    auto_down_env = Path(args.auto_down_env) if args.auto_down_env else None
+    db_url = read_database_url_from_env(auto_down_env) if auto_down_env else ""
+    zero_streak = 0
+    bad_offers: dict[int, float] = {}
+    bad_hosts: dict[str, float] = {}
+
+    log(f"watching fleet tunnels every {args.interval}s (state={state_path}, auto_down={bool(db_url)})")
     while not stop:
+        if db_url:
+            active_dl = count_active_download_jobs(db_url)
+            if active_dl == 0:
+                zero_streak += 1
+                log(f"auto-down check: 0 active download_vod jobs ({zero_streak}/3)")
+                if zero_streak >= 3:
+                    log("all download_vod jobs finished — tearing down Vast proxy fleet automatically!")
+                    cmd_down(args)
+                    if auto_down_env and auto_down_env.exists():
+                        reset_env_proxy_urls(auto_down_env, args.auto_down_reset)
+                        log(f"reset ARCHIVE_ORG_PROXY_URLS={args.auto_down_reset} in {auto_down_env}")
+                    return 0
+            elif active_dl is not None:
+                zero_streak = 0
+
+        now_mono = time.monotonic()
+        bad_offers = {k: exp for k, exp in bad_offers.items() if exp > now_mono}
+        bad_hosts = {k: exp for k, exp in bad_hosts.items() if exp > now_mono}
+
         state = load_state(state_path)
         slots = state.get("slots", {})
         for k in sorted(slots.keys(), key=lambda x: int(x)):
@@ -568,7 +633,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             except Exception as exc:
                 log(f"slot {k} reconnect failed ({exc}); replacing Vast instance {s['instance_id']}")
                 destroy_instance(vastai, int(s["instance_id"]))
-                used_hosts = {str(v.get("host_id")) for v in slots.values() if v.get("host_id")}
+                used_hosts = {str(v.get("host_id")) for v in slots.values() if v.get("host_id")} | set(bad_hosts.keys())
                 used_ips = {str(v.get("egress_ip")) for v in slots.values() if v.get("egress_ip")}
                 try:
                     offers = search_proxy_offers(
@@ -577,11 +642,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         max_bw_cost=args.max_bw_cost,
                         min_bw_mbps=args.min_bw_mbps,
                         exclude_hosts=used_hosts,
-                        exclude_offers=set(),
+                        exclude_offers=set(bad_offers.keys()),
                         use_bid=not args.on_demand,
                         verified_only=args.verified_only,
                     )
-                    new_info = provision_slot(vastai, int(k), port, offers, threading.Lock(), used_ips, args)
+                    new_info = provision_slot(
+                        vastai, int(k), port, offers, threading.Lock(), used_ips, args,
+                        bad_offers=bad_offers, bad_hosts=bad_hosts,
+                    )
                     slots[k] = new_info
                     save_state(state_path, state)
                 except Exception as rep_exc:
@@ -664,6 +732,8 @@ def main() -> int:
     p_w.add_argument("--test-url", default=DEFAULT_TEST_URL)
     p_w.add_argument("--on-demand", action="store_true")
     p_w.add_argument("--verified-only", action="store_true")
+    p_w.add_argument("--auto-down-env", default="", help="Path to .env; tear down fleet automatically once 0 download_vod jobs remain")
+    p_w.add_argument("--auto-down-reset", default="direct,socks5://127.0.0.1:1080", help="ARCHIVE_ORG_PROXY_URLS value written back to .env on auto-down")
     p_w.set_defaults(func=cmd_watch)
 
     p_dn = sub.add_parser("down", help="Stop tunnels and destroy all fleet instances")

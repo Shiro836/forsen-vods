@@ -45,6 +45,7 @@ func runBackfill(args []string) error {
 	oldestFirst := fs.Bool("oldest-first", false, "Process candidates chronologically oldest-first instead of newest-first")
 	dryRun := fs.Bool("dry-run", false, "Discover, enrich, and deduplicate candidates without writing to DB or MinIO")
 	enqueue := fs.Bool("enqueue", false, "Enqueue generate_sprites -> transcode_av1 and extract_links DAG batches for imported archives")
+	queueDAG := fs.Bool("queue", false, "Enqueue a per-VOD backfill DAG batch into PostgreSQL for the running daemon instead of downloading inline")
 	maxPendingH264 := fs.Int("max-pending-h264", 0, "Stop importing once pending H.264 archives reach this cap (0 = disabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -96,7 +97,7 @@ func runBackfill(args []string) error {
 	}
 
 	var jobSvc *jobs.Service
-	if *enqueue && !*dryRun {
+	if (*enqueue || *queueDAG) && !*dryRun {
 		jobSvc = jobs.NewService(jobs.NewPGRepo(store), nil)
 	}
 
@@ -117,6 +118,39 @@ func runBackfill(args []string) error {
 	closeTwitchTracker, _ := attachTwitchTracker(cfg, logger, &ingestDeps)
 	defer closeTwitchTracker()
 	ingestMgr := ingest.NewManager(ingestDeps)
+
+	if *queueDAG {
+		if *dryRun {
+			return fmt.Errorf("backfill: --queue cannot be combined with --dry-run")
+		}
+		payload := ingest.BackfillVODPayload{
+			Source:         *source,
+			VODID:          targetID,
+			Limit:          *limit,
+			SortAsc:        *oldestFirst,
+			MaxPendingH264: *maxPendingH264,
+			CreatedBy:      "cli",
+		}
+		if !fromTime.IsZero() {
+			t := fromTime
+			payload.From = &t
+		}
+		if !toTime.IsZero() {
+			t := toTime
+			payload.To = &t
+		}
+		batch, qErr := ingestMgr.EnqueueBackfillSourceBatch(ctx, payload)
+		if qErr != nil {
+			return fmt.Errorf("backfill: enqueue DAG batch: %w", qErr)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"batch_id": batch.ID,
+			"name":     batch.Name,
+			"source":   payload.Source,
+		})
+	}
 
 	var onImported func(ctx context.Context, archiveID uuid.UUID)
 	if *enqueue && !*dryRun && jobSvc != nil {
