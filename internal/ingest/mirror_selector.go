@@ -15,9 +15,14 @@ import (
 const (
 	mirrorEWMAAlpha           = 0.30
 	mirrorDegradedRatio       = 0.35             // Mirrors slower than 35% of the fastest mirror are treated as degraded
-	mirrorReprobeInterval     = 30 * time.Second // Re-probe a degraded mirror periodically in case cluster load clears
+	mirrorReprobeInterval     = 30 * time.Second // Base re-probe interval for a degraded storage mirror
+	mirrorMaxReprobeInterval  = 3 * time.Minute  // Max re-probe backoff for a persistently degraded storage mirror
+	proxyReprobeInterval      = 60 * time.Second // Base re-probe interval for a degraded proxy route (measured from finish)
+	proxyMaxReprobeInterval   = 15 * time.Minute // Max re-probe backoff for a persistently throttled proxy route
 	mirrorMinCooldown         = 2 * time.Second
 	mirrorMaxCooldown         = 60 * time.Second
+	proxyMaxCooldown          = 10 * time.Minute // Dead/resetting proxies back off up to 10m instead of resetting every 16s
+	proxyMinThroughputBytes   = 64 * 1024        // Ignore tiny control/JSON responses when computing proxy throughput EWMA
 	mirrorHedgeMinDelay       = 3 * time.Second
 	mirrorHedgeMaxDelay       = 12 * time.Second
 	mirrorSlowAbortMinElapsed = 8 * time.Second
@@ -61,19 +66,21 @@ func parseRetryAfter(raw string, now time.Time) time.Duration {
 }
 
 type mirrorHostStats struct {
-	ewmaBps       float64
-	ewmaDur       time.Duration
-	samples       int
-	inFlight      int
-	consecErrors  int
-	cooldownUntil time.Time
-	lastStart     time.Time
+	ewmaBps        float64
+	ewmaDur        time.Duration
+	samples        int
+	inFlight       int
+	consecErrors   int
+	consecDegraded int
+	cooldownUntil  time.Time
+	lastStart      time.Time
+	lastFinish     time.Time
 }
 
 // mirrorSelector tracks live per-host throughput, latency, in-flight load, and
 // cooldown windows across Archive.org storage node mirrors (d1, d2, workable_servers)
-// so downloads automatically concentrate on healthy fast replicas instead of stalling
-// 50% of traffic on an overloaded spinning-HDD node.
+// and egress proxy routes so downloads automatically concentrate on healthy fast
+// endpoints without human babysitting.
 type mirrorSelector struct {
 	mu                  sync.Mutex
 	hosts               map[string]*mirrorHostStats
@@ -81,6 +88,9 @@ type mirrorSelector struct {
 	keyFn               func(string) string
 	metricLayer         string
 	reprobeWindow       time.Duration
+	maxReprobeWindow    time.Duration
+	maxCooldown         time.Duration
+	minThroughputBytes  int64
 	hedgeMin            time.Duration
 	hedgeMax            time.Duration
 	slowAbortMin        time.Duration
@@ -96,6 +106,9 @@ func newMirrorSelector() *mirrorSelector {
 		keyFn:               mirrorHostKey,
 		metricLayer:         "mirror",
 		reprobeWindow:       mirrorReprobeInterval,
+		maxReprobeWindow:    mirrorMaxReprobeInterval,
+		maxCooldown:         mirrorMaxCooldown,
+		minThroughputBytes:  0,
 		hedgeMin:            mirrorHedgeMinDelay,
 		hedgeMax:            mirrorHedgeMaxDelay,
 		slowAbortMin:        mirrorSlowAbortMinElapsed,
@@ -109,6 +122,10 @@ func newRouteSelector() *mirrorSelector {
 	s := newMirrorSelector()
 	s.keyFn = func(raw string) string { return raw }
 	s.metricLayer = "proxy"
+	s.reprobeWindow = proxyReprobeInterval
+	s.maxReprobeWindow = proxyMaxReprobeInterval
+	s.maxCooldown = proxyMaxCooldown
+	s.minThroughputBytes = proxyMinThroughputBytes
 	return s
 }
 
@@ -209,14 +226,21 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 			}
 		}
 
-		// 2. Periodic re-probe of degraded mirrors (at most 1 in-flight probe every reprobeWindow).
+		// 2. Periodic re-probe of degraded mirrors/routes (at most 1 in-flight probe,
+		// measured from lastFinish with exponential backoff so slow routes never pin workers).
 		if chosen == "" && bestBps > 0 {
 			for _, u := range active {
 				st := s.statsLocked(s.key(u))
-				if st.samples > 0 && st.ewmaBps < bestBps*mirrorDegradedRatio &&
-					st.inFlight == 0 && now.Sub(st.lastStart) >= s.reprobeWindow {
-					chosen = u
-					break
+				if st.samples > 0 && st.ewmaBps < bestBps*mirrorDegradedRatio && st.inFlight == 0 {
+					refTime := st.lastFinish
+					if refTime.IsZero() {
+						refTime = st.lastStart
+					}
+					interval := s.degradedReprobeIntervalLocked(st.consecDegraded)
+					if now.Sub(refTime) >= interval {
+						chosen = u
+						break
+					}
 				}
 			}
 		}
@@ -260,8 +284,11 @@ func (s *mirrorSelector) Select(urls []string, exclude map[string]struct{}) (str
 	release := func() {
 		once.Do(func() {
 			s.mu.Lock()
-			if cur, ok := s.hosts[host]; ok && cur.inFlight > 0 {
-				cur.inFlight--
+			if cur, ok := s.hosts[host]; ok {
+				if cur.inFlight > 0 {
+					cur.inFlight--
+				}
+				cur.lastFinish = s.nowFn()
 			}
 			s.mu.Unlock()
 		})
@@ -285,12 +312,51 @@ func (s *mirrorSelector) Acquire(rawURL string) func() {
 	return func() {
 		once.Do(func() {
 			s.mu.Lock()
-			if cur, ok := s.hosts[host]; ok && cur.inFlight > 0 {
-				cur.inFlight--
+			if cur, ok := s.hosts[host]; ok {
+				if cur.inFlight > 0 {
+					cur.inFlight--
+				}
+				cur.lastFinish = s.nowFn()
 			}
 			s.mu.Unlock()
 		})
 	}
+}
+
+func (s *mirrorSelector) degradedReprobeIntervalLocked(consecDegraded int) time.Duration {
+	base := s.reprobeWindow
+	if base <= 0 {
+		base = mirrorReprobeInterval
+	}
+	maxWin := s.maxReprobeWindow
+	if maxWin < base {
+		maxWin = base
+	}
+	shift := consecDegraded - 1
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 4 {
+		shift = 4
+	}
+	d := base << shift
+	if d > maxWin {
+		d = maxWin
+	}
+	return d
+}
+
+func (s *mirrorSelector) bestActiveBpsLocked(now time.Time) float64 {
+	var best float64
+	for _, st := range s.hosts {
+		if now.Before(st.cooldownUntil) || st.samples == 0 {
+			continue
+		}
+		if st.ewmaBps > best {
+			best = st.ewmaBps
+		}
+	}
+	return best
 }
 
 // RecordSuccess updates the mirror's EWMA throughput and latency and clears error cooldowns.
@@ -310,7 +376,17 @@ func (s *mirrorSelector) RecordSuccess(rawURL string, bytes int64, dur time.Dura
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.nowFn()
 	st := s.statsLocked(host)
+	st.consecErrors = 0
+	st.cooldownUntil = time.Time{}
+	st.lastFinish = now
+
+	// Tiny control/metadata responses clear error cooldowns without distorting throughput EWMA.
+	if s.minThroughputBytes > 0 && bytes < s.minThroughputBytes {
+		return
+	}
+
 	if st.samples == 0 {
 		st.ewmaBps = bps
 		st.ewmaDur = dur
@@ -319,8 +395,13 @@ func (s *mirrorSelector) RecordSuccess(rawURL string, bytes int64, dur time.Dura
 		st.ewmaDur = time.Duration(mirrorEWMAAlpha*float64(dur) + (1-mirrorEWMAAlpha)*float64(st.ewmaDur))
 	}
 	st.samples++
-	st.consecErrors = 0
-	st.cooldownUntil = time.Time{}
+
+	bestBps := s.bestActiveBpsLocked(now)
+	if bestBps > 0 && st.ewmaBps < bestBps*mirrorDegradedRatio {
+		st.consecDegraded++
+	} else {
+		st.consecDegraded = 0
+	}
 }
 
 // RecordSlowSample records observed throughput from a slow or hedge-lost request so
@@ -341,6 +422,7 @@ func (s *mirrorSelector) RecordSlowSample(rawURL string, bytes int64, dur time.D
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.nowFn()
 	st := s.statsLocked(host)
 	if st.samples == 0 {
 		st.ewmaBps = bps
@@ -353,9 +435,11 @@ func (s *mirrorSelector) RecordSlowSample(rawURL string, bytes int64, dur time.D
 		}
 	}
 	st.samples++
+	st.consecDegraded++
+	st.lastFinish = now
 }
 
-// RecordFailure penalizes a mirror host with a bounded cooldown, honoring Retry-After when present.
+// RecordFailure penalizes a mirror host with a bounded exponential cooldown, honoring Retry-After when present.
 func (s *mirrorSelector) RecordFailure(rawURL string, retryAfter time.Duration, isRateLimit bool) {
 	if s == nil {
 		return
@@ -367,18 +451,24 @@ func (s *mirrorSelector) RecordFailure(rawURL string, retryAfter time.Duration, 
 	now := s.nowFn()
 	st := s.statsLocked(host)
 	st.consecErrors++
+	st.lastFinish = now
+
+	maxCD := s.maxCooldown
+	if maxCD <= 0 {
+		maxCD = mirrorMaxCooldown
+	}
 
 	var cooldown time.Duration
 	switch {
 	case retryAfter > 0:
 		cooldown = retryAfter
 	case isRateLimit:
-		cooldown = (3 * time.Second) << min(st.consecErrors-1, 4)
+		cooldown = (3 * time.Second) << min(st.consecErrors-1, 8)
 	default:
-		cooldown = mirrorMinCooldown << min(st.consecErrors-1, 3)
+		cooldown = mirrorMinCooldown << min(st.consecErrors-1, 9)
 	}
-	if cooldown > mirrorMaxCooldown {
-		cooldown = mirrorMaxCooldown
+	if cooldown > maxCD {
+		cooldown = maxCD
 	}
 	until := now.Add(cooldown)
 	if until.After(st.cooldownUntil) {

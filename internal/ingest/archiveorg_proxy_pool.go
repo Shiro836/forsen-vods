@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ const (
 	archiveOrgDirectRoute         = "direct"
 	archiveOrgProxyResponseHeader = 35 * time.Second
 )
+
+var errProxyTransferSlow = errors.New("ingest: archive.org proxy transfer too slow compared to healthy routes")
 
 // ParseArchiveOrgProxyURLs parses a comma-separated list of Archive.org egress routes.
 // Each non-empty entry must be "direct" (case-insensitive) or a valid http/https/socks5/socks5h URL.
@@ -214,7 +217,9 @@ func (t *archiveOrgProxyTransport) RoundTrip(req *http.Request) (*http.Response,
 			ReadCloser: resp.Body,
 			selector:   t.selector,
 			routeKey:   chosenKey,
+			routeKeys:  t.routeKeys,
 			start:      start,
+			lastCheck:  start,
 			release:    release,
 		}
 		return resp, nil
@@ -227,20 +232,41 @@ type proxyTrackedBody struct {
 	io.ReadCloser
 	selector  *mirrorSelector
 	routeKey  string
+	routeKeys []string
 	start     time.Time
+	lastCheck time.Time
 	release   func()
 	bytesRead atomic.Int64
 	hadErr    atomic.Bool
+	aborted   atomic.Bool
 	closeOnce sync.Once
 }
 
 func (b *proxyTrackedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	var got int64
 	if n > 0 {
-		b.bytesRead.Add(int64(n))
+		got = b.bytesRead.Add(int64(n))
+	} else {
+		got = b.bytesRead.Load()
 	}
 	if err != nil && err != io.EOF {
 		b.hadErr.Store(true)
+		return n, err
+	}
+	if err == nil && b.selector != nil && len(b.routeKeys) > 1 {
+		now := time.Now()
+		checkInterval := min(time.Second, max(25*time.Millisecond, b.selector.slowAbortMin/3))
+		if now.Sub(b.lastCheck) >= checkInterval {
+			b.lastCheck = now
+			elapsed := now.Sub(b.start)
+			if b.selector.ShouldAbortSlowTransfer(b.routeKey, b.routeKeys, got, elapsed) {
+				b.aborted.Store(true)
+				b.selector.RecordSlowSample(b.routeKey, got, elapsed)
+				_ = b.Close()
+				return n, errProxyTransferSlow
+			}
+		}
 	}
 	return n, err
 }
@@ -248,21 +274,23 @@ func (b *proxyTrackedBody) Read(p []byte) (int, error) {
 func (b *proxyTrackedBody) Close() error {
 	err := b.ReadCloser.Close()
 	b.closeOnce.Do(func() {
-		if b.release != nil {
-			b.release()
-		}
 		elapsed := time.Since(b.start)
 		got := b.bytesRead.Load()
-		if b.hadErr.Load() {
-			if got == 0 {
-				b.selector.RecordFailure(b.routeKey, 0, false)
-			} else {
-				b.selector.RecordSlowSample(b.routeKey, got, elapsed)
+		// Record route health BEFORE releasing in-flight slot so concurrent callers
+		// immediately observe updated throughput/cooldown state.
+		if !b.aborted.Load() {
+			if b.hadErr.Load() {
+				if got == 0 {
+					b.selector.RecordFailure(b.routeKey, 0, false)
+				} else {
+					b.selector.RecordSlowSample(b.routeKey, got, elapsed)
+				}
+			} else if got > 0 {
+				b.selector.RecordSuccess(b.routeKey, got, elapsed)
 			}
-			return
 		}
-		if got > 0 {
-			b.selector.RecordSuccess(b.routeKey, got, elapsed)
+		if b.release != nil {
+			b.release()
 		}
 	})
 	return err

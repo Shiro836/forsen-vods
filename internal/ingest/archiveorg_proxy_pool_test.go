@@ -268,3 +268,204 @@ func TestSingleFileIdleStallAbortsAndRetries(t *testing.T) {
 		t.Fatalf("expected stalled first chunk to retry, total GET attempts=%d", attempts.Load())
 	}
 }
+
+func TestRouteSelector_DeadProxyBacksOffToTenMinutes(t *testing.T) {
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	sel := newRouteSelector()
+	sel.nowFn = func() time.Time { return now }
+
+	dead := "socks5://127.0.0.1:10815"
+	fast := "socks5://127.0.0.1:10811"
+	routes := []string{dead, fast}
+
+	sel.RecordSuccess(fast, 4*1024*1024, 6*time.Second) // ~680 KB/s
+
+	// Simulate 10 consecutive TCP resets on dead proxy -> cooldown must escalate to 10 minutes.
+	for i := 0; i < 10; i++ {
+		sel.RecordFailure(dead, 0, false)
+	}
+	sel.mu.Lock()
+	cd := sel.hosts[dead].cooldownUntil.Sub(now)
+	sel.mu.Unlock()
+	if cd != proxyMaxCooldown {
+		t.Fatalf("dead proxy cooldown after 10 failures = %s, want %s", cd, proxyMaxCooldown)
+	}
+
+	// Advancing 5 minutes must still skip dead proxy (not retry every 16s/60s!).
+	now = now.Add(5 * time.Minute)
+	chosen, _, release := sel.Select(routes, nil)
+	release()
+	if chosen != fast {
+		t.Fatalf("expected fast route while dead proxy is in 10m cooldown, got %s", chosen)
+	}
+
+	// After 10m cooldown expires and dead proxy recovers with a real transfer, errors clear.
+	now = now.Add(6 * time.Minute)
+	sel.RecordSuccess(dead, 4*1024*1024, 6*time.Second)
+	sel.mu.Lock()
+	errs := sel.hosts[dead].consecErrors
+	sel.mu.Unlock()
+	if errs != 0 {
+		t.Fatalf("expected consecErrors reset to 0 after recovery, got %d", errs)
+	}
+}
+
+func TestRouteSelector_DegradedRouteBacksOffFromFinishAndAutoPromotes(t *testing.T) {
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	sel := newRouteSelector()
+	sel.nowFn = func() time.Time { return now }
+
+	fast := "socks5://127.0.0.1:10811"
+	slow := "socks5://127.0.0.1:10812"
+	routes := []string{fast, slow}
+
+	// Fast route: ~680 KB/s; slow route: ~65 KB/s (10x slower, takes 63s for 4 MiB).
+	sel.RecordSuccess(fast, 4*1024*1024, 6*time.Second)
+	chosen, _, rel := sel.Select(routes, nil)
+	if chosen != slow {
+		t.Fatalf("cold start expected slow route probe, got %s", chosen)
+	}
+	// Simulate 63-second slow transfer finishing at t=+63s.
+	now = now.Add(63 * time.Second)
+	sel.RecordSuccess(slow, 4*1024*1024, 63*time.Second)
+	rel()
+
+	// Immediately after finishing (t=+64s), even though lastStart was 64s ago (>60s),
+	// lastFinish was only 1s ago so slow MUST NOT be re-probed immediately!
+	now = now.Add(1 * time.Second)
+	c1, _, r1 := sel.Select(routes, nil)
+	r1()
+	if c1 != fast {
+		t.Fatalf("slow route was immediately re-probed right after finishing: got %s, want %s", c1, fast)
+	}
+
+	// After 1st reprobe interval (60s from lastFinish), slow gets probed once; staying slow
+	// escalates consecDegraded -> next reprobe interval doubles to 2m.
+	now = now.Add(61 * time.Second)
+	c2, _, r2 := sel.Select(routes, nil)
+	if c2 != slow {
+		t.Fatalf("expected 1st degraded reprobe after 60s from finish, got %s", c2)
+	}
+	now = now.Add(63 * time.Second)
+	sel.RecordSuccess(slow, 4*1024*1024, 63*time.Second)
+	r2()
+
+	// 90s after 2nd finish (< 2m escalated backoff) -> must stay on fast route!
+	now = now.Add(90 * time.Second)
+	c3, _, r3 := sel.Select(routes, nil)
+	r3()
+	if c3 != fast {
+		t.Fatalf("expected 2m escalated backoff after 2nd degraded sample, got %s", c3)
+	}
+
+	// Tiny metadata JSON response (2 KB) on fast route must NOT poison its throughput EWMA!
+	sel.RecordSuccess(fast, 2048, 2*time.Second)
+	sel.mu.Lock()
+	fastBps := sel.hosts[fast].ewmaBps
+	sel.mu.Unlock()
+	if fastBps < 500*1024 {
+		t.Fatalf("tiny 2KB metadata response poisoned fast EWMA to %.0f B/s", fastBps)
+	}
+
+	// If slow route later recovers to 680 KB/s on reprobe, consecDegraded resets and it rejoins fast tier.
+	now = now.Add(60 * time.Second) // total 150s > 2m
+	c4, _, r4 := sel.Select(routes, nil)
+	if c4 != slow {
+		t.Fatalf("expected 2nd reprobe after 2m backoff, got %s", c4)
+	}
+	sel.RecordSuccess(slow, 4*1024*1024, 6*time.Second)
+	sel.RecordSuccess(slow, 4*1024*1024, 6*time.Second)
+	sel.RecordSuccess(slow, 4*1024*1024, 6*time.Second)
+	r4()
+	sel.mu.Lock()
+	deg := sel.hosts[slow].consecDegraded
+	sel.mu.Unlock()
+	if deg != 0 {
+		t.Fatalf("expected recovered route consecDegraded=0, got %d", deg)
+	}
+}
+
+func TestArchiveOrgProxyTransport_AbortsSlowProxyMidStream(t *testing.T) {
+	sel := newRouteSelector()
+	sel.slowAbortMin = 80 * time.Millisecond
+	sel.slowAbortMinSamples = 1
+	sel.minThroughputBytes = 0
+
+	fastKey := "socks5://127.0.0.1:10811"
+	slowKey := "socks5://127.0.0.1:10812"
+	// Seed fast route at 10 MB/s.
+	sel.RecordSuccess(fastKey, 1024*1024, 100*time.Millisecond)
+
+	// Slow route trickles 1 KB every 30ms (~33 KB/s << 25% of 10 MB/s).
+	slowReader := func() io.ReadCloser {
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			buf := bytes.Repeat([]byte("S"), 1024)
+			for i := 0; i < 40; i++ {
+				if _, err := pw.Write(buf); err != nil {
+					return
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+		}()
+		return pr
+	}
+
+	routes := []*archiveOrgProxyRoute{
+		{
+			key: fastKey,
+			rt: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("F"), 64*1024))),
+					Request:    r,
+				}, nil
+			}),
+		},
+		{
+			key: slowKey,
+			rt: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       slowReader(),
+					Request:    r,
+				}, nil
+			}),
+		},
+	}
+
+	pool := newArchiveOrgProxyTransport(routes, sel)
+	client := &http.Client{Transport: pool}
+
+	// Cold-start request hits unmeasured slowKey and must abort mid-stream well before 1.2s!
+	start := time.Now()
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://ia801804.us.archive.org/test.ts", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if !errors.Is(readErr, errProxyTransferSlow) {
+		t.Fatalf("expected errProxyTransferSlow abort, got err=%v (elapsed=%s)", readErr, elapsed)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("slow proxy abort took too long: %s", elapsed)
+	}
+
+	// Next request must immediately avoid slowKey and succeed on fastKey.
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://ia801804.us.archive.org/test.ts", nil)
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("second Do failed: %v", err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil || len(body2) != 64*1024 || body2[0] != 'F' {
+		t.Fatalf("expected fast route body after slow abort, got err=%v len=%d", err, len(body2))
+	}
+}
