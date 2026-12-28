@@ -2,7 +2,7 @@
 
 Live Twitch DVR, 1080p60 AV1 VOD archive, synced chat replay, YouTube reaction tracker, and clip cutter powering [vods.forsen.fun](https://vods.forsen.fun).
 
-Streams are captured live at 1080p60 alongside IRC chat, stitched against Twitch VODs if the connection drops, transcoded to 8-bit AV1 with hover preview sprites, and scanned for reacted YouTube links. Everything is open to watch and browse — signing in with Twitch unlocks clipping and personal chat history, while maintainers get moderation and archive management tools.
+Streams are captured live at 1080p60 alongside IRC chat, stitched against Twitch VODs if the connection drops, transcoded to 8-bit AV1 with hover preview sprites, and scanned for reacted YouTube links. Everything is open to watch and browse. Signing in with Twitch unlocks clipping and personal chat history, while maintainers get moderation and archive management tools.
 
 ## Stack
 
@@ -56,6 +56,6 @@ Vendored frontend libraries in `web/static/vendor/`:
 - [htmx](https://github.com/bigskysoftware/htmx) and [htmx-ext-sse](https://github.com/bigskysoftware/htmx-extensions) (0BSD)
 
 Go dependencies of note:
-- [cfbrowse](https://github.com/SP42K/cfbrowse) (MIT) — Cloudflare challenge solver driving headed Chrome over CDP for TwitchTracker chapter lookups.
+- [cfbrowse](https://github.com/SP42K/cfbrowse) (MIT): Cloudflare challenge solver driving headed Chrome over CDP for TwitchTracker chapter lookups.
 
-Licensed under the MIT License — see [LICENSE](LICENSE).
+Licensed under the MIT License. See [LICENSE](LICENSE).
