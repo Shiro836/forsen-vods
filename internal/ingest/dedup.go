@@ -30,8 +30,10 @@ const (
 	fullLengthMinDurationMS = int64(30 * time.Minute / time.Millisecond)
 	smallStubMaxDurationMS  = int64(30 * time.Minute / time.Millisecond)
 	smallStubMaxSizeBytes   = int64(2 * 1024 * 1024 * 1024) // 2 GiB
-	stubContainLeadMargin   = 5 * time.Minute
-	stubContainTailMargin   = 15 * time.Minute
+	stubContainLeadMargin       = 5 * time.Minute
+	stubContainTailMargin       = 15 * time.Minute
+	unenrichedStubMaxSizeBytes  = int64(1 * 1024 * 1024 * 1024) // 1 GiB
+	unenrichedStubTailSkewAllow = 30 * time.Minute              // covers up to ~24m uploader filename clock skew
 
 	// BroadcastQueryPad pads time-window repository fetches so long broadcasts starting
 	// before a window boundary are still loaded for exact interval intersection.
@@ -72,11 +74,25 @@ func IsAdTruncatedDuration(durationMS, sizeBytes int64) bool {
 	return durationMS > 0 && durationMS < adTruncatedMaxDurationMS && sizeBytes > adTruncatedMinSizeBytes
 }
 
+// IsInflatedDuration reports whether durationMS looks like a full-VOD header duration
+// stamped onto a partial split file (implied bitrate <55% of realistic 1080p60 Twitch floor,
+// i.e. < ~3.55 Mbps).
+func IsInflatedDuration(durationMS, sizeBytes int64) bool {
+	if durationMS <= 0 || sizeBytes <= 0 {
+		return false
+	}
+	estMS := (sizeBytes * 1000) / estimatedBroadcastBytesPerSec
+	if estMS >= maxEstimatedBroadcastDurMS {
+		return false
+	}
+	return estMS > 0 && estMS*100 < durationMS*55
+}
+
 // EstimateBroadcastDurationMS returns a trustworthy broadcast duration in milliseconds,
-// falling back to sizeBytes at ~790 KiB/s (capped at 12h) when durationMS is missing
-// or ad-truncated (<2m on a >200 MiB file).
+// falling back to sizeBytes at ~790 KiB/s (capped at 12h) when durationMS is missing,
+// ad-truncated (<2m on a >200 MiB file), or inflated from a full-VOD header on a partial split.
 func EstimateBroadcastDurationMS(durationMS, sizeBytes int64) int64 {
-	if durationMS > 0 && !IsAdTruncatedDuration(durationMS, sizeBytes) {
+	if durationMS > 0 && !IsAdTruncatedDuration(durationMS, sizeBytes) && !IsInflatedDuration(durationMS, sizeBytes) {
 		return durationMS
 	}
 	if sizeBytes <= 0 {
@@ -266,10 +282,11 @@ func canonicalGroupKey(s BroadcastSpan) string {
 // intervalsMatch evaluates Rule 3 (true interval overlap and small-stub containment)
 // between a reference span `ref` and a candidate span `cand`.
 // Returns (overlaps, containedStub) where:
-//   - overlaps is true when intervals share >=50% of the shorter recording, or both are
+//   - overlaps is true when `ref` covers >=50% of `cand`'s duration, or both are
 //     full-length (or missing duration) with |startA - startB| <= 15m;
 //   - containedStub is true when `cand` is a small stub (<30m or <2 GiB) contained inside
-//     a larger `ref`'s [start - 5m, end + 15m] window.
+//     a larger `ref`'s [start - 5m, end + 15m] window (extended to +30m for unenriched
+//     <1 GiB stubs to tolerate uploader filename clock skew).
 func intervalsMatch(ref, cand BroadcastSpan) (overlaps bool, containedStub bool) {
 	startA, endA, durA := ref.Interval()
 	startB, endB, durB := cand.Interval()
@@ -277,16 +294,21 @@ func intervalsMatch(ref, cand BroadcastSpan) (overlaps bool, containedStub bool)
 		return false, false
 	}
 
-	// Check whether `cand` is a small stub falling inside larger `ref`'s [start-5m, end+15m].
+	// Check whether `cand` is a small stub falling inside larger `ref`'s window.
 	if durA >= fullLengthMinDurationMS && cand.IsSmallStub() && (durB == 0 || durA > durB) {
 		winStart := startA.Add(-stubContainLeadMargin)
-		winEnd := endA.Add(stubContainTailMargin)
+		tailMargin := stubContainTailMargin
+		if cand.TwitchVODID == "" && cand.SizeBytes > 0 && cand.SizeBytes < unenrichedStubMaxSizeBytes {
+			tailMargin = unenrichedStubTailSkewAllow
+		}
+		winEnd := endA.Add(tailMargin)
 		if !startB.Before(winStart) && !endB.After(winEnd) {
 			return false, true
 		}
 	}
 
-	// True interval overlap >= 50% of the shorter recording.
+	// True interval coverage: `ref` covers `cand` only when overlap is >= 50% of `cand`'s
+	// duration (preventing a tiny 3m fragment archive from claiming to cover a 4h main VOD).
 	if durA > 0 && durB > 0 {
 		ovStart := startA
 		if startB.After(ovStart) {
@@ -298,8 +320,7 @@ func intervalsMatch(ref, cand BroadcastSpan) (overlaps bool, containedStub bool)
 		}
 		if ovEnd.After(ovStart) {
 			ovMS := ovEnd.Sub(ovStart).Milliseconds()
-			minDur := min(durA, durB)
-			if minDur > 0 && float64(ovMS) >= float64(minDur)*overlapMatchRatio {
+			if float64(ovMS) >= float64(durB)*overlapMatchRatio {
 				return true, false
 			}
 		}
@@ -756,7 +777,9 @@ func (BroadcastMatcher) FindBestHLSMatch(archive *db.Archive, candidates []db.VO
 			consider(c, 2)
 			continue
 		}
-		if overlaps, _ := intervalsMatch(archSpan, cSpan); overlaps {
+		ov1, _ := intervalsMatch(archSpan, cSpan)
+		ov2, _ := intervalsMatch(cSpan, archSpan)
+		if ov1 || ov2 {
 			consider(c, 3)
 		}
 	}

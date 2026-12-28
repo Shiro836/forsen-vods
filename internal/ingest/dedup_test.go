@@ -34,6 +34,18 @@ func TestEstimateBroadcastDurationMS_AdTruncatedGuard(t *testing.T) {
 	if capped := EstimateBroadcastDurationMS(0, 100*1024*1024*1024); capped != maxEstimatedBroadcastDurMS {
 		t.Fatalf("EstimateBroadcastDurationMS(0, 100GiB) = %d, want 12h cap (%d)", capped, maxEstimatedBroadcastDurMS)
 	}
+
+	// Stale full-VOD duration stamped onto a partial split file (e.g. Jan 12 Part 1: 345.7m on 1.96 GiB).
+	jan12Inflated := EstimateBroadcastDurationMS(int64(345.7*60_000), 1_960_000_000)
+	if jan12Inflated < 35*60_000 || jan12Inflated > 46*60_000 {
+		t.Fatalf("EstimateBroadcastDurationMS(345.7m, 1.96GB) = %dms (~%.1fm), want ~40m", jan12Inflated, float64(jan12Inflated)/60_000)
+	}
+	// Legitimate lower-bitrate 1080p stream (~4.5 Mbps ≈ 550 KiB/s -> ~70% of 790 KiB/s) must keep real duration.
+	lowBitrateDur := int64(4 * 3_600_000)
+	lowBitrateSize := int64(4 * 3600 * 550 * 1024)
+	if got := EstimateBroadcastDurationMS(lowBitrateDur, lowBitrateSize); got != lowBitrateDur {
+		t.Fatalf("EstimateBroadcastDurationMS(4h, ~4.5Mbps) = %dms, want exact %dms", got, lowBitrateDur)
+	}
 }
 
 func TestShouldAcceptEnrichedDuration_ProtectsPartialSplitFiles(t *testing.T) {
@@ -315,6 +327,154 @@ func TestDedup_2026RealFailureCases(t *testing.T) {
 		augUpdates := DefaultBroadcastMatcher.ReconcileCatalogEntries(augEntries, []db.Archive{liveArch})
 		if augUpdates[0].Disposition != db.VODCatalogDispositionFragment {
 			t.Fatalf("Aug 6 standalone tail stub against live archive = %q, want fragment", augUpdates[0].Disposition)
+		}
+
+		// Apr 29 unenriched 0.41 GiB tail stub with -23.8m uploader filename clock skew (+16m past HLS end).
+		aprHLSStart := time.Date(2026, 4, 29, 14, 15, 0, 0, time.UTC)
+		aprHLSDur := int64(5*3_600_000 + 49*60_000) // ends 20:04:00
+		aprSkewedTail := time.Date(2026, 4, 29, 20, 20, 27, 0, time.UTC)
+		aprSkewEntries := []db.VODCatalogEntry{
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgHLSSourceName,
+				ExternalID:  "forsen-20260429-141500",
+				TwitchVODID: "2760000001",
+				StartedAt:   aprHLSStart,
+				DurationMS:  aprHLSDur,
+			},
+			{
+				ID:         uuid.New(),
+				SourceName: ArchiveOrgTSSourceName,
+				ExternalID: "Apr29_2026_20_20_27",
+				StartedAt:  aprSkewedTail,
+				DurationMS: 26_230,
+				SizeBytes:  410_000_000, // 0.41 GiB -> ~8.4m -> ends 20:28:51 (< 20:04 + 30m)
+			},
+		}
+		aprSkewUpdates := DefaultBroadcastMatcher.ReconcileCatalogEntries(aprSkewEntries, nil)
+		if aprSkewUpdates[1].Disposition != db.VODCatalogDispositionFragment {
+			t.Fatalf("Apr 29 skewed 0.41 GiB tail stub = %q, want fragment", aprSkewUpdates[1].Disposition)
+		}
+	})
+
+	t.Run("Jan 6: tiny 3.3m tail archive must NOT claim to cover 11.16 GiB main broadcast", func(t *testing.T) {
+		mainStart := time.Date(2026, 1, 6, 15, 0, 38, 0, time.UTC)
+		tailArchStart := time.Date(2026, 1, 6, 19, 19, 0, 0, time.UTC)
+
+		entries := []db.VODCatalogEntry{
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgTSSourceName,
+				ExternalID:  "Jan6_2026_15_00_38",
+				CanonicalID: "archive_org_ts:Jan6_2026_15_00_38",
+				TwitchVODID: "2662722249",
+				StartedAt:   mainStart,
+				DurationMS:  int64(363 * 60_000), // stale full-VOD header or real 3.73h
+				SizeBytes:   11_982_000_000,      // 11.16 GiB (~4h12m -> ends ~19:13..21:03)
+			},
+		}
+		tinyTailArchive := db.Archive{
+			ID:              uuid.New(),
+			ExternalSource:  ArchiveOrgTSSourceName,
+			ExternalID:      strPtr("archive_org_ts:Jan6_2026_19_19_00"),
+			Status:          db.StatusReady,
+			StartedAt:       tailArchStart,
+			DurationMS:      int64(3.3 * 60_000),
+			SourceSizeBytes: 160_000_000,
+		}
+
+		updates := DefaultBroadcastMatcher.ReconcileCatalogEntries(entries, []db.Archive{tinyTailArchive})
+		if updates[0].Disposition != db.VODCatalogDispositionActive || updates[0].ArchiveID != nil {
+			t.Fatalf("Jan 6 main 11.16 GiB entry = (disp=%q arch=%v), want (active, nil)", updates[0].Disposition, updates[0].ArchiveID)
+		}
+	})
+
+	t.Run("Jan 12 & Jan 29: stale inflated full-VOD duration on partial split stays active and unlinked", func(t *testing.T) {
+		jan12P1 := time.Date(2026, 1, 12, 15, 1, 54, 0, time.UTC)
+		jan12P2 := time.Date(2026, 1, 12, 15, 42, 28, 0, time.UTC)
+		jan12ArchID := uuid.New()
+
+		jan29P1 := time.Date(2026, 1, 29, 16, 45, 31, 0, time.UTC)
+		jan29P2 := time.Date(2026, 1, 29, 18, 3, 44, 0, time.UTC)
+		jan29ArchID := uuid.New()
+
+		entries := []db.VODCatalogEntry{
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgTSSourceName,
+				ExternalID:  "Jan12_2026_15_01_54",
+				CanonicalID: "archive_org_ts:Jan12_2026_15_01_54",
+				TwitchVODID: "2668085455",
+				StartedAt:   jan12P1,
+				DurationMS:  int64(345.7 * 60_000), // stale inflated full-VOD duration!
+				SizeBytes:   2_104_000_000,         // 1.96 GiB (~43m)
+			},
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgTSSourceName,
+				ExternalID:  "Jan12_2026_15_42_28",
+				CanonicalID: "archive_org_ts:Jan12_2026_15_42_28",
+				TwitchVODID: "2668085455",
+				StartedAt:   jan12P2,
+				DurationMS:  int64(305.6 * 60_000),
+				SizeBytes:   15_190_000_000,
+			},
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgTSSourceName,
+				ExternalID:  "Jan29_2026_16_45_31",
+				CanonicalID: "archive_org_ts:Jan29_2026_16_45_31",
+				TwitchVODID: "2683501061",
+				StartedAt:   jan29P1,
+				DurationMS:  int64(250.5 * 60_000), // stale inflated full-VOD duration!
+				SizeBytes:   3_994_000_000,         // 3.72 GiB (~82m)
+			},
+			{
+				ID:          uuid.New(),
+				SourceName:  ArchiveOrgTSSourceName,
+				ExternalID:  "Jan29_2026_18_03_44",
+				CanonicalID: "archive_org_ts:Jan29_2026_18_03_44",
+				TwitchVODID: "2683501061",
+				StartedAt:   jan29P2,
+				DurationMS:  int64(172.7 * 60_000),
+				SizeBytes:   8_600_000_000,
+			},
+		}
+		archives := []db.Archive{
+			{
+				ID:              jan12ArchID,
+				ExternalSource:  ArchiveOrgTSSourceName,
+				ExternalID:      strPtr("archive_org_ts:Jan12_2026_15_42_28"),
+				TwitchVODID:     strPtr("2668085455"),
+				Status:          db.StatusReady,
+				StartedAt:       jan12P2,
+				DurationMS:      int64(305.6 * 60_000),
+				SourceSizeBytes: 15_190_000_000,
+			},
+			{
+				ID:              jan29ArchID,
+				ExternalSource:  ArchiveOrgTSSourceName,
+				ExternalID:      strPtr("archive_org_ts:Jan29_2026_18_03_44"),
+				TwitchVODID:     strPtr("2683501061"),
+				Status:          db.StatusReady,
+				StartedAt:       jan29P2,
+				DurationMS:      int64(172.7 * 60_000),
+				SourceSizeBytes: 8_600_000_000,
+			},
+		}
+
+		updates := DefaultBroadcastMatcher.ReconcileCatalogEntries(entries, archives)
+		if updates[0].Disposition != db.VODCatalogDispositionActive || updates[0].ArchiveID != nil {
+			t.Fatalf("Jan 12 Part 1 = (disp=%q arch=%v), want (active, nil)", updates[0].Disposition, updates[0].ArchiveID)
+		}
+		if updates[1].Disposition != db.VODCatalogDispositionActive || updates[1].ArchiveID == nil || *updates[1].ArchiveID != jan12ArchID {
+			t.Fatalf("Jan 12 Part 2 = (disp=%q arch=%v), want (active, %s)", updates[1].Disposition, updates[1].ArchiveID, jan12ArchID)
+		}
+		if updates[2].Disposition != db.VODCatalogDispositionActive || updates[2].ArchiveID != nil {
+			t.Fatalf("Jan 29 Part 1 = (disp=%q arch=%v), want (active, nil)", updates[2].Disposition, updates[2].ArchiveID)
+		}
+		if updates[3].Disposition != db.VODCatalogDispositionActive || updates[3].ArchiveID == nil || *updates[3].ArchiveID != jan29ArchID {
+			t.Fatalf("Jan 29 Part 2 = (disp=%q arch=%v), want (active, %s)", updates[3].Disposition, updates[3].ArchiveID, jan29ArchID)
 		}
 	})
 }
