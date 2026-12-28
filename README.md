@@ -1,12 +1,12 @@
 # BAJ VODS
 
-Forsen's Twitch live DVR, 1080p60 AV1 VOD archive, synced chat replay, YouTube reaction links tracker, and clip cutter powering [vods.forsen.fun](https://vods.forsen.fun).
+Live Twitch DVR, 1080p60 AV1 VOD archive, synced chat replay, YouTube reaction tracker, and clip cutter powering [vods.forsen.fun](https://vods.forsen.fun).
 
-Live streams are recorded at 1080p60 with live IRC chat, gap-stitched against published Twitch VODs when needed, transcoded to 8-bit AV1 CMAF with hover sprites, and scanned for reacted YouTube videos. Viewing is public; creating clips requires Twitch login, and mod/admin roles are stored in PostgreSQL.
+Streams are captured live at 1080p60 alongside IRC chat, stitched against Twitch VODs if the connection drops, transcoded to 8-bit AV1 with hover preview sprites, and scanned for reacted YouTube links. Everything is open to watch and browse — signing in with Twitch unlocks clipping and personal chat history, while maintainers get moderation and archive management tools.
 
 ## Stack
 
-Go 1.24+, PostgreSQL 17 (also runs the DAG job queue), MinIO / S3, FFmpeg (NVIDIA NVENC or CPU `libsvtav1`/`libx264`), HTMX + SSE, and optionally an OpenAI-compatible Vision LLM, YouTube Data API v3, JustLog, and Node.js 20+ for JS tests.
+Go 1.24+, PostgreSQL 17 (metadata and DAG job queue), MinIO / S3, FFmpeg (NVIDIA NVENC or CPU `libsvtav1`/`libx264`), HTMX + SSE, Prometheus + Grafana, and optional Vision LLM, YouTube Data API v3, JustLog, and Node.js 20+ for frontend unit tests.
 
 ## Development
 
@@ -28,23 +28,24 @@ make test
 
 ## CLI
 
-Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets are embedded via `go:embed`.
+Run `./bin/forsen-vods <command> --help` for flags. Templates and static assets are embedded in the binary via `go:embed`.
 
 | Command | Purpose |
 | --- | --- |
-| `serve` | Run HTTP server, live recorder, DAG job workers, clip cutter, reaper, and metrics |
+| `serve` | Run the HTTP server, live recorder, DAG job workers, clip cutter, reaper, and Prometheus metrics |
 | `migrate` | Apply embedded PostgreSQL migrations (`internal/db/migrations/`) |
-| `grant-role` / `revoke-role` | Grant or revoke DB-backed `admin` or `mod` roles |
-| `backfill` | Import past VODs from pluggable sources (`twitch`, `archive_org`, `archive_org_hls`, `archive_org_ts`), chapters, and JustLog chat |
-| `backfill-chapters` | Backfill missing game chapters from TwitchTracker for existing archives (`--archive-id`, `--limit`, `--force`, `--dry-run`) |
-| `sync-catalog` | Discover and store the date-sorted external VOD source map in PostgreSQL for `/admin` |
-| `stitch` | Splice missing Twitch VOD gaps (`>= 15s`) and chat into an archive |
-| `unmute-from-archive` | Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS streams |
-| `extract-links` | Scan Just Chatting (or full VOD) for YouTube links via Vision LLM + YouTube API |
+| `grant-role` / `revoke-role` | Grant or revoke `admin` or `mod` access for a Twitch user |
+| `backfill` | Import past VODs from `twitch`, `archive_org`, `archive_org_hls`, or `archive_org_ts` with chapters and JustLog chat |
+| `backfill-chapters` | Backfill missing game chapters from TwitchTracker for existing archives |
+| `sync-catalog` | Sync and reconcile the external VOD catalog in PostgreSQL for `/admin` |
+| `stitch` | Losslessly splice missing Twitch VOD gaps (`>= 15s`) and chat into an archive |
+| `unmute-from-archive` | Losslessly replace muted AV1 CMAF audio segments from Archive.org HLS or `.ts` backups |
+| `extract-links` | Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube Data API v3 |
 | `backfill-link-views` | Fetch and store YouTube view counts for existing archive links (`--all` to refresh) |
 | `backfill-channel-avatars` | Fetch and mirror YouTube channel avatars to MinIO (`--all` to refresh) |
 | `import-chat` | Import JustLog chat and mirror 7TV/BTTV/FFZ/Twitch emotes for an archive |
-| `transcode` | Generate WebP hover sprites and 1080p60 AV1 CMAF for an archive |
+| `index-chat-users` | Build per-user Twitch `uid` chat indexes (`users.idx.gz` + `users.dat`) |
+| `transcode` | Generate WebP hover sprites, poster thumbnail, and 1080p60 AV1 CMAF for an archive |
 | `bench` | Run encoder + `libvmaf` calibration benchmarks |
 | `reap` | Clean up expired clips, orphaned scratch dirs, and aged H.264 sources |
 
