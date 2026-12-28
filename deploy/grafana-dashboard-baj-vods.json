@@ -24,7 +24,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"baj_vods\"} or vector(0)"
+          "instant": true,
+          "expr": "max(up{job=\"baj_vods\"}) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -51,7 +52,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -63,7 +64,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_live_recording or vector(0)"
+          "instant": true,
+          "expr": "max(baj_vods_live_recording) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -90,7 +92,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -102,7 +104,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_live_viewers or vector(0)"
+          "instant": true,
+          "expr": "max(baj_vods_live_viewers) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -120,7 +123,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -132,6 +135,7 @@
       "targets": [
         {
           "refId": "A",
+          "instant": true,
           "expr": "sum(baj_vods_sse_active_clients) or vector(0)"
         }
       ],
@@ -150,7 +154,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -162,7 +166,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_archives_total{tier=\"av1\"} or vector(0)"
+          "instant": true,
+          "expr": "sum(baj_vods_archives_total{tier=\"av1\"}) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -180,7 +185,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -192,7 +197,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(baj_vods_archive_duration_seconds_total / 3600) or vector(0)"
+          "instant": true,
+          "expr": "(sum(baj_vods_archive_duration_seconds_total) / 3600) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -211,7 +217,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -223,6 +229,7 @@
       "targets": [
         {
           "refId": "A",
+          "instant": true,
           "expr": "sum(baj_vods_links_total) or vector(0)"
         }
       ],
@@ -241,7 +248,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -253,7 +260,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(baj_vods_links_watched_seconds_total / 3600) or vector(0)"
+          "instant": true,
+          "expr": "(sum(baj_vods_links_watched_seconds_total) / 3600) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -272,7 +280,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -284,7 +292,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_archive_bytes_total{tier=\"av1_archived\"} or vector(0)"
+          "instant": true,
+          "expr": "sum(baj_vods_archive_bytes_total{tier=\"av1_archived\"}) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -302,19 +311,20 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
       "id": 11,
-      "title": "AV1 Space Saved",
+      "title": "AV1 Saved",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "gridPos": { "h": 3, "w": 4, "x": 12, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "((1 - (baj_vods_archive_bytes_total{tier=\"av1_archived\"} / clamp_min(baj_vods_archive_bytes_total{tier=\"h264_source\"}, 1))) * 100) or vector(0)"
+          "instant": true,
+          "expr": "((1 - (sum(baj_vods_archive_bytes_total{tier=\"av1_archived\"}) / clamp_min(sum(baj_vods_archive_bytes_total{tier=\"h264_source\"}), 1))) * 100) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -333,7 +343,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -345,7 +355,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_emote_assets_total or vector(0)"
+          "instant": true,
+          "expr": "sum(baj_vods_emote_assets_total) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -363,7 +374,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -375,7 +386,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_clips_total{status=\"ready\"} or vector(0)"
+          "instant": true,
+          "expr": "sum(baj_vods_clips_total{status=\"ready\"}) or vector(0)"
         }
       ],
       "fieldConfig": {
@@ -393,7 +405,7 @@
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 24 }
+        "text": { "titleSize": 12, "valueSize": 22 }
       }
     },
     {
@@ -457,12 +469,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(minio_bucket_traffic_sent_bytes{bucket=\"forsen-vods\"}[5m]) or vector(0)",
+          "expr": "sum(rate(minio_bucket_traffic_sent_bytes{bucket=\"forsen-vods\"}[5m])) or vector(0)",
           "legendFormat": "Video & Chat Out (MinIO)"
         },
         {
           "refId": "B",
-          "expr": "rate(minio_bucket_traffic_received_bytes{bucket=\"forsen-vods\"}[5m]) or vector(0)",
+          "expr": "sum(rate(minio_bucket_traffic_received_bytes{bucket=\"forsen-vods\"}[5m])) or vector(0)",
           "legendFormat": "Archive Ingest In"
         }
       ],
@@ -496,7 +508,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "minio_bucket_usage_total_bytes{bucket=\"forsen-vods\"} or vector(0)",
+          "expr": "sum(minio_bucket_usage_total_bytes{bucket=\"forsen-vods\"}) or vector(0)",
           "legendFormat": "Archive Storage"
         }
       ],
@@ -736,7 +748,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_transcode_realtime_factor or vector(0)"
+              "instant": true,
+              "expr": "max(baj_vods_transcode_realtime_factor) or vector(0)"
             }
           ],
           "fieldConfig": {
@@ -928,21 +941,25 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_unmute_recovered_seconds_total or vector(0)",
+              "instant": true,
+              "expr": "sum(baj_vods_unmute_recovered_seconds_total) or vector(0)",
               "legendFormat": "Recovered (s)"
             },
             {
               "refId": "B",
-              "expr": "baj_vods_archives_feature_count{feature=\"muted_archives\"} or vector(0)",
+              "instant": true,
+              "expr": "sum(baj_vods_archives_feature_count{feature=\"muted_archives\"}) or vector(0)",
               "legendFormat": "Muted Archives"
             },
             {
               "refId": "C",
-              "expr": "baj_vods_archives_feature_count{feature=\"missing_chapters\"} or vector(0)",
+              "instant": true,
+              "expr": "sum(baj_vods_archives_feature_count{feature=\"missing_chapters\"}) or vector(0)",
               "legendFormat": "Missing Chapters"
             },
             {
               "refId": "D",
+              "instant": true,
               "expr": "sum(increase(baj_vods_twitchtracker_requests_total[24h])) or vector(0)",
               "legendFormat": "TT Requests (24h)"
             }
@@ -1017,7 +1034,7 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "rate(baj_vods_chat_live_messages_total[1m]) or vector(0)",
+              "expr": "sum(rate(baj_vods_chat_live_messages_total[1m])) or vector(0)",
               "legendFormat": "Messages / sec"
             }
           ],
@@ -1135,7 +1152,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_clips_running or vector(0)"
+              "instant": true,
+              "expr": "sum(baj_vods_clips_running) or vector(0)"
             }
           ],
           "fieldConfig": {
@@ -1153,7 +1171,7 @@
             "colorMode": "value",
             "graphMode": "none",
             "justifyMode": "auto",
-            "text": { "titleSize": 12, "valueSize": 24 }
+            "text": { "titleSize": 12, "valueSize": 22 }
           }
         },
         {
@@ -1165,7 +1183,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_clips_by_format{format=\"copy\"} or vector(0)"
+              "instant": true,
+              "expr": "sum(baj_vods_clips_by_format{format=\"copy\"}) or vector(0)"
             }
           ],
           "fieldConfig": {
@@ -1183,7 +1202,7 @@
             "colorMode": "value",
             "graphMode": "none",
             "justifyMode": "auto",
-            "text": { "titleSize": 12, "valueSize": 24 }
+            "text": { "titleSize": 12, "valueSize": 22 }
           }
         },
         {
@@ -1195,7 +1214,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_clips_by_format{format=\"h264\"} or vector(0)"
+              "instant": true,
+              "expr": "sum(baj_vods_clips_by_format{format=\"h264\"}) or vector(0)"
             }
           ],
           "fieldConfig": {
@@ -1213,7 +1233,7 @@
             "colorMode": "value",
             "graphMode": "none",
             "justifyMode": "auto",
-            "text": { "titleSize": 12, "valueSize": 24 }
+            "text": { "titleSize": 12, "valueSize": 22 }
           }
         },
         {
@@ -1225,7 +1245,8 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "baj_vods_clips_ready_bytes or vector(0)"
+              "instant": true,
+              "expr": "sum(baj_vods_clips_ready_bytes) or vector(0)"
             }
           ],
           "fieldConfig": {
@@ -1243,7 +1264,7 @@
             "colorMode": "value",
             "graphMode": "none",
             "justifyMode": "auto",
-            "text": { "titleSize": 12, "valueSize": 24 }
+            "text": { "titleSize": 12, "valueSize": 22 }
           }
         },
         {
@@ -1337,12 +1358,12 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "(baj_vods_tmpfs_total_bytes - baj_vods_tmpfs_free_bytes) or vector(0)",
+              "expr": "sum(baj_vods_tmpfs_total_bytes - baj_vods_tmpfs_free_bytes) or vector(0)",
               "legendFormat": "Used"
             },
             {
               "refId": "B",
-              "expr": "baj_vods_tmpfs_free_bytes or vector(0)",
+              "expr": "sum(baj_vods_tmpfs_free_bytes) or vector(0)",
               "legendFormat": "Free"
             }
           ],
@@ -1376,12 +1397,12 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "process_resident_memory_bytes{job=\"baj_vods\"} or vector(0)",
+              "expr": "sum(process_resident_memory_bytes{job=\"baj_vods\"}) or vector(0)",
               "legendFormat": "RSS"
             },
             {
               "refId": "B",
-              "expr": "go_memstats_alloc_bytes{job=\"baj_vods\"} or vector(0)",
+              "expr": "sum(go_memstats_alloc_bytes{job=\"baj_vods\"}) or vector(0)",
               "legendFormat": "Heap"
             }
           ],
@@ -1415,7 +1436,7 @@
           "targets": [
             {
               "refId": "A",
-              "expr": "go_goroutines{job=\"baj_vods\"} or vector(0)",
+              "expr": "sum(go_goroutines{job=\"baj_vods\"}) or vector(0)",
               "legendFormat": "Goroutines"
             }
           ],
