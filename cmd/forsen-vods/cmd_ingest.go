@@ -524,7 +524,7 @@ func runImportChat(args []string) error {
 
 	var timeline *chat.Timeline
 	if *syncArchiveTimeline {
-		extID, matchErr := store.FindArchiveOrgHLSMatch(ctx, archive)
+		extID, matchErr := ingest.FindArchiveOrgHLSMatch(ctx, store, archive)
 		if matchErr != nil {
 			return fmt.Errorf("import-chat: find archive.org HLS match: %w", matchErr)
 		}

@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 func TestParseYouTubeURL(t *testing.T) {
@@ -545,41 +547,14 @@ func TestYouTubeResolverDisambiguatesWithTabTitleHint(t *testing.T) {
 	}
 }
 
-func TestYouTubeResolverOEmbedFallback(t *testing.T) {
-	var oembedCalls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		oembedCalls.Add(1)
-		targetURL := r.URL.Query().Get("url")
-		if strings.HasSuffix(targetURL, "v=r-OLXiI9y8s") {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"title":         "OEmbed Resolved Title",
-				"author_name":   "OEmbed Channel",
-				"author_url":    "https://www.youtube.com/@oembedchannel",
-				"thumbnail_url": "https://i.ytimg.com/vi/r-OLXiI9y8s/hqdefault.jpg",
-			})
-			return
-		}
-		http.Error(w, "Not Found", http.StatusNotFound)
-	}))
-	defer srv.Close()
+func TestYouTubeResolverRequiresAPIKey(t *testing.T) {
+	resolver := NewYouTubeResolver("", nil)
 
-	resolver := NewYouTubeResolver("", srv.Client())
-	resolver.oembedBaseURL = srv.URL
-
-	meta, err := resolver.ResolveCandidateGroup(context.Background(), "r-OLXil9y8s", "")
-	if err != nil {
-		t.Fatalf("oEmbed ResolveCandidateGroup failed: %v", err)
+	if _, err := resolver.ResolveBatch(context.Background(), []string{"r-OLXiI9y8s"}); !errors.Is(err, errYouTubeAPIKeyRequired) {
+		t.Fatalf("ResolveBatch err = %v, want %v", err, errYouTubeAPIKeyRequired)
 	}
-	if meta == nil {
-		t.Fatalf("expected non-nil oEmbed VideoMeta")
-	}
-	if meta.ID != "r-OLXiI9y8s" || meta.Title != "OEmbed Resolved Title" || meta.ChannelName != "OEmbed Channel" {
-		t.Errorf("unexpected oEmbed meta: %+v", meta)
-	}
-	// Must stop early once match is found (should be <= 4 calls, not all 6 candidates).
-	if calls := oembedCalls.Load(); calls >= 6 {
-		t.Errorf("expected early exit in oEmbed fallback, made %d calls", calls)
+	if _, err := resolver.ResolveCandidateGroup(context.Background(), "r-OLXiI9y8s", ""); !errors.Is(err, errYouTubeAPIKeyRequired) {
+		t.Fatalf("ResolveCandidateGroup err = %v, want %v", err, errYouTubeAPIKeyRequired)
 	}
 }
 
@@ -1455,27 +1430,83 @@ func TestExpandSecondaryOCRVariantsAndResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("keyless oEmbed does not invoke second-stage variants", func(t *testing.T) {
-		var oembedCalls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			oembedCalls.Add(1)
-			http.Error(w, "Not Found", http.StatusNotFound)
-		}))
-		defer srv.Close()
-
-		resolver := NewYouTubeResolver("", srv.Client())
-		resolver.oembedBaseURL = srv.URL
-
-		// "cuupEFjmHA0" has only one primary confusable char ('0' -> 4 primary candidates total).
-		meta, err := resolver.ResolveCandidateGroup(context.Background(), "cuupEFjmHA0", "")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	t.Run("recovers all 9 verified 2026 OCR misreads", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			rawID     string
+			realID    string
+			maxCalls  int32
+		}{
+			{"multi I/l/1 x3", "11ZilYfVljA", "1IZiIYfVIjA", 2},
+			{"multi I->l x2 with O/o", "OI18JoeXIVI", "Ol18JoeXlVI", 1},
+			{"multi I->l x2 with 0/Q", "ys0QUI3wCIQ", "ys0QUl3wClQ", 1},
+			{"U->J", "tUbzMqJGH4k", "tJbzMqJGH4k", 2},
+			{"j->i", "9BBGMPe_j30", "9BBGMPe_i30", 2},
+			{"l->J", "0x39ylZvW5g", "0x39yJZvW5g", 2},
+			{"V->y", "SxPVVny4ebY", "SxPVyny4ebY", 2},
+			{"collapsed __ trailing 8", "G2s2SF_MY08", "G2s2SF__MY0", 2},
+			{"collapsed __ trailing A", "8nf_V0XAFAA", "8nf__V0XAFA", 2},
 		}
-		if meta != nil {
-			t.Fatalf("expected nil meta, got %+v", meta)
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					var items []map[string]any
+					for _, id := range strings.Split(r.URL.Query().Get("id"), ",") {
+						if id == tc.realID {
+							items = append(items, map[string]any{
+								"id": tc.realID,
+								"snippet": map[string]any{
+									"title":        "Verified " + tc.realID,
+									"channelId":    "UC_REAL",
+									"channelTitle": "RealChannel",
+								},
+								"contentDetails": map[string]any{"duration": "PT5M0S"},
+							})
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+				}))
+				defer srv.Close()
+
+				resolver := NewYouTubeResolver("test-api-key", srv.Client())
+				resolver.apiBaseURL = srv.URL
+
+				meta, err := resolver.ResolveCandidateGroup(context.Background(), tc.rawID, "")
+				if err != nil {
+					t.Fatalf("ResolveCandidateGroup(%q) err = %v", tc.rawID, err)
+				}
+				if meta == nil || meta.ID != tc.realID {
+					t.Fatalf("ResolveCandidateGroup(%q) = %+v, want %q", tc.rawID, meta, tc.realID)
+				}
+				if gotCalls := calls.Load(); gotCalls > tc.maxCalls {
+					t.Errorf("ResolveCandidateGroup(%q) took %d API calls, want <= %d", tc.rawID, gotCalls, tc.maxCalls)
+				}
+			})
 		}
-		if calls := oembedCalls.Load(); calls != 4 {
-			t.Errorf("oEmbed calls = %d, want 4 (primary homoglyphs only, no stage-2 spam)", calls)
+	})
+
+	t.Run("collapsed single dash and edge cases", func(t *testing.T) {
+		variants := ExpandSecondaryOCRVariants("ab-cdefghij", 50)
+		found := false
+		for _, v := range variants {
+			if v == "ab--cdefghi" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected ab--cdefghi in %v", variants)
+		}
+
+		// Already-doubled "__" must not be expanded to "___".
+		for _, v := range ExpandSecondaryOCRVariants("ab__cdefghi", 50) {
+			if strings.Contains(v, "___") {
+				t.Errorf("unexpected triple underscore in %q", v)
+			}
 		}
 	})
 }
@@ -1505,13 +1536,12 @@ func TestCleanTabTitleHint(t *testing.T) {
 }
 
 func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
-	newTestExtractor := func(apiKey, apiURL, oembedURL string) *Extractor {
+	newTestExtractor := func(apiKey, apiURL string) *Extractor {
 		cfg := config.Defaults()
 		cfg.YouTubeAPIKey = apiKey
 		cfg.LinksMinPresenceSec = 4
 		r := NewYouTubeResolver(apiKey, nil)
 		r.apiBaseURL = apiURL
-		r.oembedBaseURL = oembedURL
 		return NewExtractor(ExtractorDeps{
 			Config:   cfg,
 			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1526,7 +1556,7 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		ext := newTestExtractor("test-key", srv.URL)
 		archiveID := uuid.New()
 		metaCache := make(map[string]*VideoMeta)
 
@@ -1578,11 +1608,12 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 
 	t.Run("short span captures at midpoint and empty hint uses YouTube Video fallback title", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "Not Found", http.StatusNotFound)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
 		}))
 		defer srv.Close()
 
-		ext := newTestExtractor("", srv.URL, srv.URL)
+		ext := newTestExtractor("test-key", srv.URL)
 		archiveID := uuid.New()
 
 		var capturedOffset int64 = -1
@@ -1626,7 +1657,7 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		ext := newTestExtractor("test-key", srv.URL)
 		seg := RawSegment{
 			YouTubeID:    "cUupEFjmHA0",
 			StartMS:      0,
@@ -1647,7 +1678,7 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		ext := newTestExtractor("test-key", srv.URL, srv.URL)
+		ext := newTestExtractor("test-key", srv.URL)
 		archiveID := uuid.New()
 		captureFn := func(_ context.Context, _ int64, hint string) (unavailableFallbackCapture, error) {
 			if hint != "Creeping Out the Cheeseca" {
@@ -1680,7 +1711,7 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("does NOT persist on transient 5xx YouTube API or oEmbed errors", func(t *testing.T) {
+	t.Run("does NOT persist on transient 5xx YouTube API errors", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		}))
@@ -1696,23 +1727,13 @@ func TestResolveAndMirrorSegmentUnavailableFallback(t *testing.T) {
 		}
 
 		// Data API v3 503
-		extAPI := newTestExtractor("test-key", srv.URL, srv.URL)
+		extAPI := newTestExtractor("test-key", srv.URL)
 		cacheAPI := make(map[string]*VideoMeta)
 		if _, ok := extAPI.resolveAndMirrorSegment(context.Background(), uuid.New(), seg, cacheAPI, nil); ok {
 			t.Fatal("expected Data API 503 error NOT to persist unavailable fallback")
 		}
 		if len(cacheAPI) != 0 {
 			t.Errorf("transient API error must not be cached in metaCache, got len=%d", len(cacheAPI))
-		}
-
-		// oEmbed 503
-		extOEmbed := newTestExtractor("", srv.URL, srv.URL)
-		cacheOEmbed := make(map[string]*VideoMeta)
-		if _, ok := extOEmbed.resolveAndMirrorSegment(context.Background(), uuid.New(), seg, cacheOEmbed, nil); ok {
-			t.Fatal("expected oEmbed 503 error NOT to persist unavailable fallback")
-		}
-		if len(cacheOEmbed) != 0 {
-			t.Errorf("transient oEmbed error must not be cached in metaCache, got len=%d", len(cacheOEmbed))
 		}
 	})
 }
@@ -1920,7 +1941,6 @@ func TestRecoverUnavailableMetaFromFrame(t *testing.T) {
 
 		ytResolver := NewYouTubeResolver("test-key", srv.Client())
 		ytResolver.apiBaseURL = srv.URL
-		ytResolver.oembedBaseURL = srv.URL
 		ext := NewExtractor(ExtractorDeps{Config: cfg, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Resolver: ytResolver})
 
 		seg := RawSegment{
@@ -2110,6 +2130,26 @@ func TestLevenshteinDistanceAndMergeAdjacentResolvedLinks(t *testing.T) {
 			t.Fatalf("unresolved merge = %+v", got)
 		}
 	})
+
+	t.Run("homoglyph-normalized merge collapses 3 I/l/1 flips into single verified span", func(t *testing.T) {
+		got := MergeAdjacentResolvedLinks([]db.ArchiveLink{
+			unresolved("11ZilYfVljA", 0, 30_000, "Same Title", ""),
+			verified("1IZiIYfVIjA", 30_000, 90_000, 0),
+			unresolved("11ZilYfVljA", 90_000, 120_000, "Same Title", ""),
+		}, hideMerge)
+		if len(got) != 1 || got[0].YouTubeID != "1IZiIYfVIjA" || got[0].StartMS != 0 || got[0].EndMS != 120_000 || got[0].WatchedMS != 120_000 {
+			t.Fatalf("got %+v, want single merged verified 1IZiIYfVIjA [0..120000]", got)
+		}
+
+		// Two distinct verified IDs with the same normalized homoglyph form must NOT merge.
+		distinct := MergeAdjacentResolvedLinks([]db.ArchiveLink{
+			verified("11ZilYfVljA", 0, 30_000, 0),
+			verified("1IZiIYfVIjA", 30_000, 90_000, 0),
+		}, hideMerge)
+		if len(distinct) != 2 {
+			t.Fatalf("distinct verified len = %d, want 2", len(distinct))
+		}
+	})
 }
 
 func TestLiveSessionMergesCloseUnresolvedOCRTypo(t *testing.T) {
@@ -2187,5 +2227,103 @@ func TestLiveSessionMergesCloseUnresolvedOCRTypo(t *testing.T) {
 	})
 	if len(got2) != 1 || got2[0].YouTubeID != "_l5bZeQ4m9o" || got2[0].ChannelName != "Simenpn93" || got2[0].StartMS != 2750_000 || got2[0].EndMS != 2934_000 {
 		t.Fatalf("unresolved->verified: got %+v", got2)
+	}
+}
+
+func linkCounterVal(t *testing.T, mode, outcome string) float64 {
+	t.Helper()
+	var pb dto.Metric
+	if err := metrics.LinksResolvedTotal.WithLabelValues(mode, outcome).Write(&pb); err != nil {
+		t.Fatalf("write LinksResolvedTotal(%s,%s): %v", mode, outcome, err)
+	}
+	return pb.GetCounter().GetValue()
+}
+
+func TestLinksResolvedTotalOutcomes(t *testing.T) {
+	beforePrimary := linkCounterVal(t, "offline", "api_primary")
+	beforeSecondary := linkCounterVal(t, "offline", "api_secondary")
+	beforeFallback := linkCounterVal(t, "offline", "vision_fallback")
+	beforeDropped := linkCounterVal(t, "offline", "dropped_not_youtube")
+
+	// Mock YouTube Data API v3:
+	// - "primary1111" matches in Stage 1
+	// - "cUupEFjmHA0" matches when Stage 2 flips "cuupEFjmHA0" -> "cUupEFjmHA0"
+	// - "fallback111" and "dropped1111" return empty items
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ids := strings.Split(r.URL.Query().Get("id"), ",")
+		var items []map[string]any
+		for _, id := range ids {
+			if id == "primary1111" || id == "cUupEFjmHA0" {
+				items = append(items, map[string]any{
+					"id": id,
+					"snippet": map[string]any{
+						"title":        "Title " + id,
+						"channelId":    "UC_TEST",
+						"channelTitle": "TestChannel",
+					},
+					"contentDetails": map[string]any{"duration": "PT1M0S"},
+				})
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	}))
+	defer srv.Close()
+
+	cfg := config.Defaults()
+	cfg.YouTubeAPIKey = "test-key"
+	cfg.LinksMinPresenceSec = 4
+	resolver := NewYouTubeResolver("test-key", srv.Client())
+	resolver.apiBaseURL = srv.URL
+	ext := NewExtractor(ExtractorDeps{
+		Config:   cfg,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolver: resolver,
+	})
+	archiveID := uuid.New()
+
+	// 1. api_primary
+	if _, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, RawSegment{
+		YouTubeID: "primary1111", StartMS: 0, EndMS: 6000, WatchedMS: 6000, Observations: 3,
+	}, make(map[string]*VideoMeta), nil); !ok {
+		t.Fatal("expected api_primary segment to resolve")
+	}
+
+	// 2. api_secondary (u -> U case flip)
+	if _, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, RawSegment{
+		YouTubeID: "cuupEFjmHA0", StartMS: 6000, EndMS: 12000, WatchedMS: 6000, Observations: 3,
+	}, make(map[string]*VideoMeta), nil); !ok {
+		t.Fatal("expected api_secondary segment to resolve")
+	}
+
+	// 3. vision_fallback
+	if _, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, RawSegment{
+		YouTubeID: "fallback111", StartMS: 12000, EndMS: 18000, WatchedMS: 6000, TabTitleHint: "Removed Video - YouTube", Observations: 3,
+	}, make(map[string]*VideoMeta), func(_ context.Context, _ int64, _ string) (unavailableFallbackCapture, error) {
+		return unavailableFallbackCapture{FullTitle: "Removed Video"}, nil
+	}); !ok {
+		t.Fatal("expected vision_fallback segment to persist")
+	}
+
+	// 4. dropped_not_youtube
+	if _, ok := ext.resolveAndMirrorSegment(context.Background(), archiveID, RawSegment{
+		YouTubeID: "dropped1111", StartMS: 18000, EndMS: 24000, WatchedMS: 6000, TabTitleHint: "Not YouTube", Observations: 3,
+	}, make(map[string]*VideoMeta), func(_ context.Context, _ int64, _ string) (unavailableFallbackCapture, error) {
+		return unavailableFallbackCapture{NotYouTubePage: true}, nil
+	}); ok {
+		t.Fatal("expected dropped_not_youtube segment to be dropped")
+	}
+
+	if got := linkCounterVal(t, "offline", "api_primary"); got != beforePrimary+1 {
+		t.Errorf("api_primary = %v, want %v", got, beforePrimary+1)
+	}
+	if got := linkCounterVal(t, "offline", "api_secondary"); got != beforeSecondary+1 {
+		t.Errorf("api_secondary = %v, want %v", got, beforeSecondary+1)
+	}
+	if got := linkCounterVal(t, "offline", "vision_fallback"); got != beforeFallback+1 {
+		t.Errorf("vision_fallback = %v, want %v", got, beforeFallback+1)
+	}
+	if got := linkCounterVal(t, "offline", "dropped_not_youtube"); got != beforeDropped+1 {
+		t.Errorf("dropped_not_youtube = %v, want %v", got, beforeDropped+1)
 	}
 }

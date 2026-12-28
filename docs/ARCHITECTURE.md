@@ -107,7 +107,7 @@ flowchart LR
 │   ├── config/              # Env + .env loader, embedded domain sub-configs, mode-scoped validation
 │   ├── dbtx/                # Context-propagated PostgreSQL transaction helper
 │   ├── sqlutil/             # Shared Squirrel Psql builder, recursive/unnest CTEs, row scanners
-│   ├── db/                  # pgxpool store, embedded migrations (001..012), typed domain queries
+│   ├── db/                  # pgxpool store, embedded migrations (001..013), pure typed domain repositories
 │   ├── events/              # In-process pub/sub bus powering /sse live updates
 │   ├── metrics/             # Prometheus collectors, HTTP/SSE middleware, /metrics server
 │   ├── mediautil/           # Shared FFmpeg/FFprobe runners, concat helpers, GPU worker pool, segment index
@@ -183,7 +183,7 @@ Delivery & composition:
 
 ---
 
-## 4. PostgreSQL 17 Schema (`internal/db/migrations/001..012`)
+## 4. PostgreSQL 17 Schema (`internal/db/migrations/001..013`)
 
 PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5440`, `pgcrypto` + `pg_trgm`). Timestamps are `TIMESTAMPTZ` (UTC); media offsets and durations are `BIGINT` milliseconds (`offset_ms`, `duration_ms`).
 
@@ -200,7 +200,7 @@ PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5
 | `clips` | User-requested clip exports (`format IN ('copy','h264')`, `status IN ('queued','running','ready','failed')`, `job_id` FK to `jobs`, `created_by`, `snapped_start_ms`/`snapped_end_ms`, `expires_at`). Indexed for duplicate reuse `(archive_id, start_ms, end_ms, format)` and active per-user caps. Legacy `clip_jobs` and `transcode_jobs` tables are dropped. |
 | `users` | Twitch OAuth2 user profiles (`twitch_user_id UNIQUE`, `twitch_login`, `display_name`, `avatar_url`). |
 | `permissions` | DB-backed RBAC grants (`role IN ('mod','admin')`, `status IN ('granted','denied')`, audit columns `granted_by`, `revoked_by`, `revoked_at`). |
-| `vod_catalog` | Date-sorted map of discovered external/native VOD sources (`UNIQUE (source_name, external_id)`) laterally joined against `archives` in `/admin` to show `Missing` / `Importing` / `Ready` status. |
+| `vod_catalog` | Date-sorted map of discovered external/native VOD sources (`UNIQUE (source_name, external_id)`), explicitly linked to `archives` via `archive_id` FK (`ON DELETE SET NULL`), service-reconciled `disposition IN ('active','superseded','fragment')`, and multi-part `group_key` (zero fuzzy SQL heuristics). |
 | `job_batches` | Logical DAG batch grouping (`name`, optional `archive_id`, `created_by`). |
 | `jobs` | Unified DAG job queue (`job_type`, `payload` JSONB, `status IN ('pending','blocked','running','completed','failed','cancelled')`, `error_class IN ('transient','permanent','cascaded')`, `progress` JSONB, `worker_id`, `attempts`, `max_retries`, `timeout_seconds`, `scheduled_at`, `claimed_at`, `lease_expires_at`, `completed_at`). Trigger `notify_jobs_wakeup` issues `pg_notify('jobs_wakeup', job_type)` when rows become claimable. |
 | `job_dependencies` | Directed acyclic edges `(job_id, depends_on)` enforced cycle-free on batch creation. |
@@ -295,10 +295,10 @@ stateDiagram-v2
 
 ### 7.3 Multi-Source Backfill, Catalog Sync, Gap Stitch & Unmute
 - **Pluggable Sources (`source_*.go`)**: Supports `twitch` (Helix/GQL/Usher), `archive_org` (composite), `archive_org_hls` (automatically upgrading `-muted.ts` to unmuted `.ts` siblings whenever present in item metadata), and `archive_org_ts` (monolithic `.ts` fallback and byte-range unmute source).
-- **VOD Catalog Sync (`catalog_sync.go`)**: Discovers external/native VODs into `vod_catalog` so `/admin` renders a date-sorted availability map with single-VOD or N-VOD batch backfill triggers.
+- **VOD Catalog Sync & Broadcast Deduplication (`catalog_sync.go`, `dedup.go`)**: Discovers external/native VODs into `vod_catalog` and reconciles them in the service layer via `BroadcastMatcher` (exact external/stream IDs, hard `twitch_vod_id` identity boundaries, ad-truncated duration guards, sequential split part grouping, and true interval overlap — never fuzzy `±90m` SQL proximity).
 - **TwitchTracker Chapter Fallback (`internal/twitchtracker/`, `chapter_backfill.go`)**: When Twitch GQL/enrichment yields no chapters for an archive, `ingest` resolves the matching broadcast on TwitchTracker (decoding its embedded `#ecs` timeline JSON) and maps game/title transitions onto the archive clock. `cfbrowse` clears TwitchTracker's Cloudflare managed challenge in headed Chrome (auto-starting a private Xvfb server when `DISPLAY` is unset); `TWITCHTRACKER_ENABLED`, `TWITCHTRACKER_CHROME_BIN`, and `TWITCHTRACKER_SOLVE_TIMEOUT_SEC` tune the fetcher. Chapters are enriched with Helix game box art and persisted atomically via `ReplaceArchiveChapters`.
 - **Lossless Gap Stitcher (`stitch.go`, `stitch_trim.go`)**: Detects `>= 15s` prefix/middle/tail gaps using live PDT timestamps, splices missing Twitch VOD segments as `stitch_XXXXXX.ts` (`TrimMPEGTSStreamCopy` with `-map 0 -dn -c copy` to preserve audio-first PIDs), never overwrites unmuted live segments, shifts `archive_chapters` and `archive_viewer_samples` across all prefix & middle `OffsetShifts`, and merges JustLog chat with boundary deduplication.
-- **Targeted Audio Unmuting (`unmute.go`, `unmute_ts.go`, `internal/transcode/cmaf_audio_patch.go`)**: Matches muted windows on promoted AV1 CMAF archives against unmuted Archive.org HLS or monolithic `.ts` sources (using mid-GOP PES PTS probing), remuxes only the affected audio tracks into `stitch_XXXXXX.m4s` without re-encoding AV1 video, and updates `playlist.m3u8`, `segments.json`, and `muted_segments` atomically.
+- **Targeted Audio Unmuting (`unmute.go`, `unmute_ts.go`, `internal/transcode/cmaf_audio_patch.go`)**: Matches muted windows on promoted AV1 CMAF archives against unmuted Archive.org HLS or monolithic `.ts` sources (calibrating post-ad in-band ID3v2.4 `TDEN` + PES PTS anchors to handle uploader clock skew and pre-roll ad discontinuities), remuxes only the affected audio tracks into `stitch_XXXXXX.m4s` without re-encoding AV1 video, and updates `playlist.m3u8`, `segments.json`, and `muted_segments` atomically.
 
 ---
 
@@ -329,7 +329,7 @@ Live stream tracking (`LiveSession`) and offline VOD scans (`ExtractArchiveLinks
 1. **Raw-1x Top-Chrome Contact Sheets (`contact_sheet.go`, `scan_chunk.go`)**: Crops raw 1x RGB24 `(0, 0, 740, 76)` at `0.5 fps` keyframes covering the 1080p Chrome URL bar and tab title (zero upscaling). L1 RGB diff gating (`frameDiffThreshold = 2.5` + 30s periodic re-checks) selects candidate frames and stacks 1–8 rows vertically in memory with a 40px black gutter, `#FFD400` bitmap row digits, and 4px separators.
 2. **Vision LLM Extraction (`vision.go`)**: Sends contact sheets (batched 8 rows × 2 concurrent offline; 1 row live) with strict `json_schema`, `enable_thinking: false`, and 1-char-per-element `youtube_id_chars` arrays to eliminate BPE character drops.
 3. **Coalescing & Switch Emission (`strip_tracker.go`, `coalesce.go`, `live.go`)**: Tracks presence (`minPresence=4s`, `hideMergeWindow=5m`). Live sessions emit and push `links.updated` on video switch, >5m hide, category exit, or stream end so hiding/reopening never creates duplicates; post-stream scans atomically replace `source='auto'` rows while preserving mod `source='manual'` segments.
-4. **Resolution & Mirroring (`youtube_resolver.go`, `homoglyphs.go`, `avatar_backfill.go`, `frame_capture.go`)**: Batches YouTube Data API v3 lookups (50 IDs/req) with homoglyph candidate expansion (`I`/`l`/`1`/`J`, `O`/`0`/`Q`), post-resolution Levenshtein merging, oEmbed and full-frame Vision fallback for unavailable/private videos, and mirrors video thumbnails (`assets/yt/<id>.jpg`) and channel avatars (`assets/yt/ch/<id>.jpg`) to MinIO.
+4. **Resolution & Mirroring (`youtube_resolver.go`, `homoglyphs.go`, `avatar_backfill.go`, `frame_capture.go`)**: Requires `YOUTUBE_API_KEY` (no keyless `oEmbed` fallback); batches YouTube Data API v3 lookups (50 IDs/req) with BFS homoglyph expansion (`I`/`l`/`1`, `O`/`0`/`Q`, `U`/`J`, `j`/`i`, `V`/`y`, `_`→`__` collapse recovery), homoglyph-normalized post-resolution Levenshtein merging, full-frame Vision fallback for genuinely unavailable/private videos, and mirrors video thumbnails (`assets/yt/<id>.jpg`) and channel avatars (`assets/yt/ch/<id>.jpg`) to MinIO.
 
 ---
 

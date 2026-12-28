@@ -133,7 +133,7 @@ func TestCompositeSourcePriorityAndDedup(t *testing.T) {
 		},
 	}
 
-	comp := NewCompositeSource("archive_org", 90*time.Minute, hlsSrc, tsSrc)
+	comp := NewCompositeSource("archive_org", hlsSrc, tsSrc)
 	got, err := comp.List(context.Background(), SourceListQuery{SortAsc: true})
 	if err != nil {
 		t.Fatalf("CompositeSource.List failed: %v", err)

@@ -9,386 +9,1554 @@
   "panels": [
     {
       "id": 1,
-      "title": "Service Health",
+      "type": "row",
+      "title": "Archive at a Glance",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "title": "Site Status",
       "type": "stat",
-      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"baj_vods\"}"
+          "expr": "up{job=\"baj_vods\"} or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "noValue": "Offline",
           "mappings": [
             {
               "type": "value",
               "options": {
-                "1": { "text": "UP", "color": "green" },
-                "0": { "text": "DOWN", "color": "red" }
+                "1": { "text": "Online", "color": "green" },
+                "0": { "text": "Offline", "color": "red" }
               }
             }
           ]
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
-      "id": 2,
-      "title": "Live Recording",
+      "id": 3,
+      "title": "Stream",
       "type": "stat",
-      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 4, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_live_recording"
+          "expr": "baj_vods_live_recording or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "noValue": "Offline",
           "mappings": [
             {
               "type": "value",
               "options": {
                 "1": { "text": "LIVE", "color": "red" },
-                "0": { "text": "OFFLINE", "color": "blue" }
+                "0": { "text": "Offline", "color": "semi-dark-blue" }
               }
             }
           ]
         },
         "overrides": []
-      }
-    },
-    {
-      "id": 3,
-      "title": "Live Viewers",
-      "type": "stat",
-      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "baj_vods_live_viewers"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        },
-        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 4,
-      "title": "Active HTTP Connections",
+      "title": "Live Viewers",
       "type": "stat",
-      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 8, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_http_active_connections"
+          "expr": "baj_vods_live_viewers or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 5,
-      "title": "Active SSE Clients",
+      "title": "Watching Now",
       "type": "stat",
-      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 12, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(baj_vods_sse_active_clients) or vector(0)",
-          "legendFormat": "SSE Clients"
+          "expr": "sum(baj_vods_sse_active_clients) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 6,
-      "title": "HTTP Request Rate by Status",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "title": "VODs Archived",
+      "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 16, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(baj_vods_http_requests_total[1m])) by (status)",
-          "legendFormat": "{{status}}"
+          "expr": "baj_vods_archives_total{tier=\"av1\"} or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+          "unit": "short",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 7,
-      "title": "HTTP Request Latency (p50 / p95 / p99)",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "title": "Hours Archived",
+      "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 20, "y": 1 },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "p50"
-        },
-        {
-          "refId": "B",
-          "expr": "histogram_quantile(0.95, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "p95"
-        },
-        {
-          "refId": "C",
-          "expr": "histogram_quantile(0.99, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "p99"
+          "expr": "(baj_vods_archive_duration_seconds_total / 3600) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "custom": { "drawStyle": "line", "fillOpacity": 5 }
+          "unit": "suffix: h",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 h"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 8,
-      "title": "VODs Archived",
+      "title": "YouTube Links",
       "type": "stat",
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_archives_total",
-          "legendFormat": "{{tier}}"
+          "expr": "sum(baj_vods_links_total) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 9,
-      "title": "Total Archive Hours",
+      "title": "Hours of Links",
       "type": "stat",
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 4, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_archive_duration_seconds_total / 3600",
-          "legendFormat": "Hours"
+          "expr": "(baj_vods_links_watched_seconds_total / 3600) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "h",
-          "decimals": 1
+          "unit": "suffix: h",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 h"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 10,
-      "title": "H.264 Source vs AV1 Archived Bytes",
+      "title": "Storage Used",
       "type": "stat",
-      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 8, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_archive_bytes_total",
-          "legendFormat": "{{tier}}"
+          "expr": "baj_vods_archive_bytes_total{tier=\"av1_archived\"} or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes"
+          "unit": "bytes",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 B"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 11,
-      "title": "Reacted Links & Clips",
+      "title": "AV1 Space Saved",
       "type": "stat",
-      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 12, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_links_total",
-          "legendFormat": "links:{{kind}}"
-        },
-        {
-          "refId": "B",
-          "expr": "baj_vods_clips_total",
-          "legendFormat": "clips:{{status}}"
+          "expr": "((1 - (baj_vods_archive_bytes_total{tier=\"av1_archived\"} / clamp_min(baj_vods_archive_bytes_total{tier=\"h264_source\"}, 1))) * 100) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "percent",
+          "decimals": 1,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0%"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 12,
-      "title": "DAG Jobs by Status",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 19 },
+      "title": "Emotes Saved",
+      "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 16, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "baj_vods_jobs_by_status",
-          "legendFormat": "{{status}}"
+          "expr": "baj_vods_emote_assets_total or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 13,
-      "title": "Completed & Failed Jobs by Type",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 19 },
+      "title": "Clips Ready",
+      "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 4, "x": 20, "y": 4 },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(baj_vods_jobs_completed_total[15m])) by (job_type, result)",
-          "legendFormat": "{{job_type}} ({{result}})"
+          "expr": "baj_vods_clips_total{status=\"ready\"} or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": { "drawStyle": "bars", "fillOpacity": 50 }
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
         },
         "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 24 }
       }
     },
     {
       "id": 14,
-      "title": "Scratch tmpfs Free GiB",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "baj_vods_tmpfs_free_bytes / 1073741824",
-          "legendFormat": "Free GiB"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "gbytes",
-          "decimals": 1,
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
-        },
-        "overrides": []
-      }
+      "type": "row",
+      "title": "Activity & Archive Health",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 7 },
+      "panels": []
     },
     {
       "id": 15,
-      "title": "MinIO forsen-vods Bucket Usage",
+      "title": "Viewer Activity (per hour)",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 8 },
       "targets": [
         {
           "refId": "A",
-          "expr": "minio_bucket_usage_total_bytes{bucket=\"forsen-vods\"}",
-          "legendFormat": "forsen-vods"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+          "expr": "sum(increase(baj_vods_vod_page_views_total[1h])) or vector(0)",
+          "legendFormat": "VOD Page Views"
         },
-        "overrides": []
-      }
-    },
-    {
-      "id": 16,
-      "title": "Go Resident Memory",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "targets": [
         {
-          "refId": "A",
-          "expr": "process_resident_memory_bytes{job=\"baj_vods\"}",
-          "legendFormat": "RSS"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+          "refId": "B",
+          "expr": "sum(increase(baj_vods_vod_downloads_total[1h])) or vector(0)",
+          "legendFormat": "Full VOD Downloads"
         },
-        "overrides": []
-      }
-    },
-    {
-      "id": 17,
-      "title": "Go Goroutines",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "targets": [
         {
-          "refId": "A",
-          "expr": "go_goroutines{job=\"baj_vods\"}",
-          "legendFormat": "Goroutines"
+          "refId": "C",
+          "expr": "sum(increase(baj_vods_clip_downloads_total[1h])) or vector(0)",
+          "legendFormat": "Clip Downloads"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true
+          }
         },
         "overrides": []
+      },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
       }
+    },
+    {
+      "id": 16,
+      "title": "Streaming Bandwidth",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(minio_bucket_traffic_sent_bytes{bucket=\"forsen-vods\"}[5m]) or vector(0)",
+          "legendFormat": "Video & Chat Out (MinIO)"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(minio_bucket_traffic_received_bytes{bucket=\"forsen-vods\"}[5m]) or vector(0)",
+          "legendFormat": "Archive Ingest In"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Total Archive Storage",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 15 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "minio_bucket_usage_total_bytes{bucket=\"forsen-vods\"} or vector(0)",
+          "legendFormat": "Archive Storage"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+      }
+    },
+    {
+      "id": 18,
+      "title": "Background Tasks",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 15 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(baj_vods_jobs_by_status{status=\"running\"}) or vector(0)",
+          "legendFormat": "Running"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(baj_vods_jobs_by_status{status=~\"pending|blocked\"}) or vector(0)",
+          "legendFormat": "Queued"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(baj_vods_jobs_by_status{status=\"failed\"}) or vector(0)",
+          "legendFormat": "Failed"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": { "mode": "multi", "sort": "desc" },
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+      }
+    },
+    {
+      "id": 19,
+      "type": "row",
+      "title": "Web Traffic & Speed",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "panels": [
+        {
+          "id": 20,
+          "title": "Request Rate",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 23 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rate(baj_vods_http_requests_total[1m])) by (status)",
+              "legendFormat": "{{status}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 21,
+          "title": "Page Response Time",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 23 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.50, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
+              "legendFormat": "p50"
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
+              "legendFormat": "p95"
+            },
+            {
+              "refId": "C",
+              "expr": "histogram_quantile(0.99, sum(rate(baj_vods_http_request_duration_seconds_bucket[5m])) by (le))",
+              "legendFormat": "p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 22,
+          "title": "Most Visited Pages",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 30 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "topk(8, sum(rate(baj_vods_http_requests_total[5m])) by (route))",
+              "legendFormat": "{{route}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 23,
+          "title": "Video Segment Delivery",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 30 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rate(baj_vods_media_requests_total{kind=\"segment\"}[5m])) by (codec, cache)",
+              "legendFormat": "{{codec}} ({{cache}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "row",
+      "title": "Video Processing & Link AI",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 },
+      "panels": [
+        {
+          "id": 25,
+          "title": "Last AV1 Encode Speed",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 6, "x": 0, "y": 24 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_transcode_realtime_factor or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "suffix: x",
+              "decimals": 1,
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0 x"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 28 }
+          }
+        },
+        {
+          "id": 26,
+          "title": "Transcode Duration p95",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 18, "x": 6, "y": 24 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_transcode_duration_seconds_bucket[6h])) by (le, stage))",
+              "legendFormat": "{{stage}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 27,
+          "title": "Vision AI Latency",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 31 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.50, sum(rate(baj_vods_vision_request_duration_seconds_bucket[15m])) by (le, kind))",
+              "legendFormat": "p50 {{kind}}"
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_vision_request_duration_seconds_bucket[15m])) by (le, kind))",
+              "legendFormat": "p95 {{kind}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 28,
+          "title": "YouTube & Twitch API Latency p95",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_youtube_api_duration_seconds_bucket[15m])) by (le, method))",
+              "legendFormat": "yt {{method}}"
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_twitch_api_duration_seconds_bucket[15m])) by (le, api))",
+              "legendFormat": "twitch {{api}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 48,
+          "title": "Link Resolution Outcomes (24h)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 38 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(increase(baj_vods_links_resolved_total{outcome=\"api_primary\"}[24h])) or vector(0)",
+              "legendFormat": "API Primary"
+            },
+            {
+              "refId": "B",
+              "expr": "sum(increase(baj_vods_links_resolved_total{outcome=\"api_secondary\"}[24h])) or vector(0)",
+              "legendFormat": "API Secondary"
+            },
+            {
+              "refId": "C",
+              "expr": "sum(increase(baj_vods_links_resolved_total{outcome=\"vision_fallback\"}[24h])) or vector(0)",
+              "legendFormat": "Vision Fallback"
+            },
+            {
+              "refId": "D",
+              "expr": "sum(increase(baj_vods_links_resolved_total{outcome=\"dropped_not_youtube\"}[24h])) or vector(0)",
+              "legendFormat": "Dropped"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 50,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 49,
+          "title": "Audio Unmuting & TwitchTracker",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 38 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_unmute_recovered_seconds_total or vector(0)",
+              "legendFormat": "Recovered (s)"
+            },
+            {
+              "refId": "B",
+              "expr": "baj_vods_archives_feature_count{feature=\"muted_archives\"} or vector(0)",
+              "legendFormat": "Muted Archives"
+            },
+            {
+              "refId": "C",
+              "expr": "baj_vods_archives_feature_count{feature=\"missing_chapters\"} or vector(0)",
+              "legendFormat": "Missing Chapters"
+            },
+            {
+              "refId": "D",
+              "expr": "sum(increase(baj_vods_twitchtracker_requests_total[24h])) or vector(0)",
+              "legendFormat": "TT Requests (24h)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value_and_name",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 22 }
+          }
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "row",
+      "title": "Live Stream & Chat",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "panels": [
+        {
+          "id": 30,
+          "title": "Live Ingest Segments / min",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 25 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rate(baj_vods_ingest_segments_total[5m])) by (source, result) * 60",
+              "legendFormat": "{{source}} ({{result}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 31,
+          "title": "Live Chat Messages / sec",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 25 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "rate(baj_vods_chat_live_messages_total[1m]) or vector(0)",
+              "legendFormat": "Messages / sec"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 32,
+          "title": "Chat Index Cache Hit Rate",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "((sum(rate(baj_vods_user_chat_cache_total{result=~\"hit|negative_hit\"}[5m])) / clamp_min(sum(rate(baj_vods_user_chat_cache_total[5m])), 0.001)) * 100) or vector(0)",
+              "legendFormat": "Hit Rate"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "min": 0,
+              "max": 100,
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 33,
+          "title": "Live Stability Events (1h)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(increase(baj_vods_live_events_total[1h])) by (event)",
+              "legendFormat": "live: {{event}}"
+            },
+            {
+              "refId": "B",
+              "expr": "sum(increase(baj_vods_stitch_gaps_total[1h])) by (result)",
+              "legendFormat": "stitch: {{result}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 50,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "row",
+      "title": "Clip Studio",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "panels": [
+        {
+          "id": 35,
+          "title": "Running",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 0, "y": 26 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_clips_running or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 24 }
+          }
+        },
+        {
+          "id": 36,
+          "title": "Instant Copy",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 6, "y": 26 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_clips_by_format{format=\"copy\"} or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 24 }
+          }
+        },
+        {
+          "id": 37,
+          "title": "Frame-Accurate H.264",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 12, "y": 26 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_clips_by_format{format=\"h264\"} or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 24 }
+          }
+        },
+        {
+          "id": 38,
+          "title": "Storage Used",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 18, "y": 26 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_clips_ready_bytes or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0 B"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 24 }
+          }
+        },
+        {
+          "id": 39,
+          "title": "Clips Cut / hr",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(increase(baj_vods_clips_cut_total[1h])) by (format, result)",
+              "legendFormat": "{{format}} ({{result}})"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 50,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 40,
+          "title": "Clip Cut Time (p50 / p95)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.50, sum(rate(baj_vods_clip_cut_duration_seconds_bucket[30m])) by (le, format))",
+              "legendFormat": "p50 {{format}}"
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_clip_cut_duration_seconds_bucket[30m])) by (le, format))",
+              "legendFormat": "p95 {{format}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "row",
+      "title": "Server Internals",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+      "panels": [
+        {
+          "id": 42,
+          "title": "Scratch Disk (Used vs Free)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 27 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "(baj_vods_tmpfs_total_bytes - baj_vods_tmpfs_free_bytes) or vector(0)",
+              "legendFormat": "Used"
+            },
+            {
+              "refId": "B",
+              "expr": "baj_vods_tmpfs_free_bytes or vector(0)",
+              "legendFormat": "Free"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 43,
+          "title": "App Memory (RSS & Heap)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 27 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "process_resident_memory_bytes{job=\"baj_vods\"} or vector(0)",
+              "legendFormat": "RSS"
+            },
+            {
+              "refId": "B",
+              "expr": "go_memstats_alloc_bytes{job=\"baj_vods\"} or vector(0)",
+              "legendFormat": "Heap"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 44,
+          "title": "Go Goroutines",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 34 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "go_goroutines{job=\"baj_vods\"} or vector(0)",
+              "legendFormat": "Goroutines"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 45,
+          "title": "PostgreSQL Connection Pool",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 34 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "baj_vods_db_pool_connections",
+              "legendFormat": "{{state}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 46,
+          "title": "MinIO Client Latency p95",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 41 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum(rate(baj_vods_storage_op_duration_seconds_bucket[5m])) by (le, op))",
+              "legendFormat": "{{op}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 12,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        },
+        {
+          "id": 47,
+          "title": "Storage Reaper Cleanups (1h)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 41 },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(increase(baj_vods_reaper_deleted_total[1h])) by (kind)",
+              "legendFormat": "{{kind}}"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "palette-classic" },
+              "custom": {
+                "drawStyle": "bars",
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "fillOpacity": 50,
+                "gradientMode": "opacity",
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "tooltip": { "mode": "multi", "sort": "desc" },
+            "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] }
+          }
+        }
+      ]
     }
   ],
+  "refresh": "30s",
   "schemaVersion": 39,
-  "tags": ["baj-vods"],
-  "templating": { "list": [] },
-  "time": { "from": "now-6h", "to": "now" },
+  "tags": [
+    "baj-vods"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
   "title": "BAJ VODS",
   "uid": "baj-vods"
 }

@@ -274,6 +274,22 @@ func levenshteinDistance(a, b string) int {
 	return prev[len(b)]
 }
 
+func normalizeHomoglyphID(id string) string {
+	if id == "" {
+		return ""
+	}
+	b := []byte(id)
+	for i, c := range b {
+		switch c {
+		case 'l', '1':
+			b[i] = 'I'
+		case '0':
+			b[i] = 'O'
+		}
+	}
+	return string(b)
+}
+
 func classifyAdjacentMerge(prev, cur db.ArchiveLink, hideMergeWindowMS int64) adjacentMergeKind {
 	if prev.Kind != db.LinkKindYouTube || cur.Kind != db.LinkKindYouTube {
 		return adjacentMergeNone
@@ -295,7 +311,7 @@ func classifyAdjacentMerge(prev, cur db.ArchiveLink, hideMergeWindowMS int64) ad
 		return adjacentMergeExtend
 	}
 
-	if levenshteinDistance(prev.YouTubeID, cur.YouTubeID) > maxAdjacentIDEditDistance {
+	if levenshteinDistance(normalizeHomoglyphID(prev.YouTubeID), normalizeHomoglyphID(cur.YouTubeID)) > maxAdjacentIDEditDistance {
 		return adjacentMergeNone
 	}
 	// Never merge two distinct verified YouTube videos.

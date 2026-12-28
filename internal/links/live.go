@@ -199,7 +199,7 @@ func (s *LiveSession) OnSegment(offsetMS int64, _ int64, tsBytes []byte, gameNam
 	default:
 		// Never stall live ingest if CPU is momentarily busy; skipping a single 2s frame
 		// is completely harmless because spans stay open across hideMergeWindowMS.
-		s.extractor.logger.Debug("live links tracker queue full; skipping segment",
+		s.extractor.logger.Warn("live links tracker queue full; skipping segment",
 			"archive_id", s.archiveID,
 			"offset_ms", offsetMS,
 		)
@@ -287,10 +287,10 @@ func (s *LiveSession) run() {
 
 		stripBuf, err := s.extractStripFn(ctx, item.tsBytes, s.layout)
 		if err != nil {
-			s.extractor.logger.Debug("live links keyframe strip extraction failed",
+			s.extractor.logger.Warn("live links keyframe strip extraction failed",
 				"archive_id", s.archiveID,
 				"offset_ms", item.offsetMS,
-				"error", err,
+				"err", err,
 			)
 			cancel()
 			continue
@@ -301,7 +301,7 @@ func (s *LiveSession) run() {
 			s.extractor.logger.Warn("live links observe strip failed",
 				"archive_id", s.archiveID,
 				"offset_ms", item.offsetMS,
-				"error", err,
+				"err", err,
 			)
 			cancel()
 			continue
@@ -315,7 +315,7 @@ func (s *LiveSession) run() {
 }
 
 func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegment) {
-	resolved, ok := s.extractor.resolveAndMirrorSegment(ctx, s.archiveID, seg, s.metaCache, nil)
+	resolved, ok := s.extractor.resolveAndMirrorSegmentOpts(ctx, s.archiveID, seg, s.metaCache, nil, true, "live")
 	if !ok {
 		return
 	}
@@ -342,7 +342,7 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 					"archive_id", s.archiveID,
 					"link_id", prev.ID,
 					"youtube_id", resolved.YouTubeID,
-					"error", err,
+					"err", err,
 				)
 				return
 			}
@@ -366,7 +366,7 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 					"archive_id", s.archiveID,
 					"link_id", prev.ID,
 					"youtube_id", upgraded.YouTubeID,
-					"error", err,
+					"err", err,
 				)
 				return
 			}
@@ -390,7 +390,7 @@ func (s *LiveSession) persistFinalizedSegment(ctx context.Context, seg RawSegmen
 		s.extractor.logger.Warn("live links failed to persist archive link",
 			"archive_id", s.archiveID,
 			"youtube_id", resolved.YouTubeID,
-			"error", err,
+			"err", err,
 		)
 		return
 	}

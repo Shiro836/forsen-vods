@@ -59,34 +59,33 @@ func TestResolveID3TimelineBinarySearchMidStreamGap(t *testing.T) {
 	}
 }
 
-func TestDedupCatalogCandidatesDropsTailFragments(t *testing.T) {
+func TestReconcileDropsTailFragments(t *testing.T) {
 	mainStart := time.Date(2026, 9, 3, 12, 55, 11, 0, time.UTC)
 	tailStart := time.Date(2026, 9, 3, 18, 43, 23, 0, time.UTC) // 5h48m later, still inside main 6h04m VOD
 
-	rows := []db.VODCatalogRow{
+	entries := []db.VODCatalogEntry{
 		{
-			VODCatalogEntry: db.VODCatalogEntry{
-				SourceName: ArchiveOrgHLSSourceName,
-				ExternalID: "forsen-20260903-125511",
-				StartedAt:  mainStart,
-				DurationMS: 21_836_000, // 6h03m56s -> ends 18:59:07
-			},
+			SourceName: ArchiveOrgHLSSourceName,
+			ExternalID: "forsen-20260903-125511",
+			StartedAt:  mainStart,
+			DurationMS: 21_836_000, // 6h03m56s -> ends 18:59:07
 		},
 		{
-			VODCatalogEntry: db.VODCatalogEntry{
-				SourceName: ArchiveOrgTSSourceName,
-				ExternalID: "Sep3_2026_18_43_23",
-				StartedAt:  tailStart,
-				DurationMS: 1_004_000,
-			},
+			SourceName: ArchiveOrgTSSourceName,
+			ExternalID: "Sep3_2026_18_43_23",
+			StartedAt:  tailStart,
+			DurationMS: 1_004_000,
 		},
 	}
 
-	planned := dedupCatalogCandidates(rows, 10)
-	if len(planned) != 1 {
-		t.Fatalf("expected tail fragment to be deduped, got %d planned items: %+v", len(planned), planned)
+	updates := DefaultBroadcastMatcher.ReconcileCatalogEntries(entries, nil)
+	if len(updates) != 2 {
+		t.Fatalf("expected 2 reconcile updates, got %d", len(updates))
 	}
-	if planned[0].Candidate.ExternalID != "forsen-20260903-125511" {
-		t.Errorf("kept unexpected candidate: %+v", planned[0].Candidate)
+	if updates[0].Disposition != db.VODCatalogDispositionActive {
+		t.Errorf("main entry disposition = %q, want active", updates[0].Disposition)
+	}
+	if updates[1].Disposition != db.VODCatalogDispositionFragment {
+		t.Errorf("tail fragment disposition = %q, want fragment", updates[1].Disposition)
 	}
 }

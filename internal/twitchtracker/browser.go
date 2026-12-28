@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/SP42K/cfbrowse"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -210,7 +212,7 @@ func (s *BrowserSource) Fetch(ctx context.Context, rawURL string) (string, error
 			)
 		}
 		if closeErr := s.closeLocked(); closeErr != nil {
-			s.logger.Warn("twitchtracker: reset browser after failed fetch", "err", closeErr)
+			s.logger.Warn("twitchtracker: reset browser after failed fetch", "url", rawURL, "err", closeErr)
 		}
 	}
 	return "", fmt.Errorf("twitchtracker: fetch %s: %w", rawURL, lastErr)
@@ -338,12 +340,19 @@ func (s *BrowserSource) navigateAndReadLocked(ctx context.Context, rawURL, origi
 	if err := ctx.Err(); err != nil {
 		return browserFetchResult{}, err
 	}
+	solveStart := time.Now()
 	if err := s.handle.chrome.Navigate(rawURL); err != nil {
+		metrics.TwitchTrackerRequestDurationSeconds.WithLabelValues("cf_solve").Observe(time.Since(solveStart).Seconds())
+		metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "error").Inc()
 		return browserFetchResult{}, fmt.Errorf("navigate: %w", err)
 	}
 	if _, err := s.handle.chrome.SolveProgress(s.opts.SolveTimeout, nil); err != nil {
+		metrics.TwitchTrackerRequestDurationSeconds.WithLabelValues("cf_solve").Observe(time.Since(solveStart).Seconds())
+		metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "error").Inc()
 		return browserFetchResult{}, fmt.Errorf("solve Cloudflare challenge: %w", err)
 	}
+	metrics.TwitchTrackerRequestDurationSeconds.WithLabelValues("cf_solve").Observe(time.Since(solveStart).Seconds())
+	metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "ok").Inc()
 	s.currentOrigin = origin
 	if err := ctx.Err(); err != nil {
 		return browserFetchResult{}, err

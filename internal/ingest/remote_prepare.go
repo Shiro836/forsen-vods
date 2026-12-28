@@ -185,9 +185,15 @@ func (m *Manager) prepareOneRemoteVOD(
 	var archive *db.Archive
 	if retryArchive != nil {
 		archive = retryArchive
-		_ = m.db.UpdateArchiveVODLink(ctx, archive.ID, video.ID, mergedMuted)
-		_ = m.db.UpdateArchiveProgress(ctx, archive.ID, cursorMS, 0, archive.ChatChunkCount)
-		_ = m.db.MarkArchiveImporting(ctx, archive.ID)
+		if linkErr := m.db.UpdateArchiveVODLink(ctx, archive.ID, video.ID, mergedMuted); linkErr != nil {
+			m.logger.Warn("prepare-remote: update VOD link on retry failed", "archive_id", archive.ID, "err", linkErr)
+		}
+		if progErr := m.db.UpdateArchiveProgress(ctx, archive.ID, cursorMS, 0, archive.ChatChunkCount); progErr != nil {
+			m.logger.Warn("prepare-remote: update progress on retry failed", "archive_id", archive.ID, "err", progErr)
+		}
+		if impErr := m.db.MarkArchiveImporting(ctx, archive.ID); impErr != nil {
+			m.logger.Warn("prepare-remote: mark importing on retry failed", "archive_id", archive.ID, "err", impErr)
+		}
 	} else {
 		vodIDCopy := video.ID
 		created, err := m.db.CreateArchive(ctx, db.CreateArchiveParams{

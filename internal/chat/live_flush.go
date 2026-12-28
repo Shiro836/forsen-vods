@@ -316,7 +316,7 @@ func (r *LiveRecorder) emoteMirrorWorker(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				r.logger.Debug("chat: lazy twitch emote mirror failed",
+				r.logger.Warn("chat: lazy twitch emote mirror failed",
 					"emote_id", ref.id,
 					"code", ref.code,
 					"err", err,

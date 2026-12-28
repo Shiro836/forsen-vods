@@ -29,6 +29,17 @@ type adminVODCatalogViewData struct {
 	HasPipeline  bool
 }
 
+func expandVODCatalogSources(source string) []string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "":
+		return nil
+	case "archive_org":
+		return []string{"archive_org_hls", "archive_org_ts"}
+	default:
+		return []string{strings.ToLower(strings.TrimSpace(source))}
+	}
+}
+
 func parseVODCatalogFilter(r *http.Request) (db.VODCatalogFilter, string) {
 	q := r.URL.Query()
 	source := strings.ToLower(strings.TrimSpace(q.Get("source")))
@@ -59,6 +70,7 @@ func parseVODCatalogFilter(r *http.Request) (db.VODCatalogFilter, string) {
 		}
 	}
 	return db.VODCatalogFilter{
+		Sources: expandVODCatalogSources(source),
 		Source:  source,
 		State:   state,
 		Year:    year,
@@ -73,8 +85,14 @@ func (s *Server) buildAdminVODCatalogView(ctx context.Context, filter db.VODCata
 	if sortDir != "asc" {
 		sortDir = "desc"
 	}
+	selectedSource := strings.ToLower(strings.TrimSpace(filter.Source))
+	if len(filter.Sources) == 0 && selectedSource != "" {
+		filter.Sources = expandVODCatalogSources(selectedSource)
+	}
+	filter.Source = ""
+
 	view := adminVODCatalogViewData{
-		Source:      filter.Source,
+		Source:      selectedSource,
 		State:       filter.State,
 		Year:        filter.Year,
 		Query:       filter.Query,

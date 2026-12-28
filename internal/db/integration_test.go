@@ -255,8 +255,9 @@ func TestPostgres_ArchivesLifecycleAndCatalogQueries(t *testing.T) {
 	if got, err := store.GetActiveRecording(ctx); err != nil || got.ID != aLive.ID {
 		t.Fatalf("GetActiveRecording = (%v, %v)", got, err)
 	}
-	if got, err := store.FindArchiveNearStart(ctx, t2.Add(10*time.Minute), time.Hour); err != nil || got.ID != a2.ID {
-		t.Fatalf("FindArchiveNearStart = (%v, %v)", got, err)
+	inWin, err := store.ListArchivesInTimeWindow(ctx, t2.Add(-time.Hour), t2.Add(time.Hour))
+	if err != nil || len(inWin) != 1 || inWin[0].ID != a2.ID {
+		t.Fatalf("ListArchivesInTimeWindow = (%+v, %v)", inWin, err)
 	}
 
 	// Adjacent navigation.
@@ -684,29 +685,81 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 		t.Fatalf("second RevokeRole u2 err = %v, want ErrNotFound", err)
 	}
 
-	// VOD catalog upsert, map, and lateral join listing.
+	// VOD catalog upsert, pure FK reconciliation, and listing.
 	extMatch := "cat-match-" + uuid.NewString()[:6]
 	extMiss := "cat-miss-" + uuid.NewString()[:6]
+	extSup := "cat-sup-" + uuid.NewString()[:6]
+	extFrag := "cat-frag-" + uuid.NewString()[:6]
+	vodShared := "vod-cat-" + uuid.NewString()[:6]
 	t.Cleanup(func() {
-		_, _ = store.Exec(context.Background(), db.Psql.Delete("vod_catalog").Where("external_id = ANY(?)", []string{extMatch, extMiss}))
+		_, _ = store.Exec(context.Background(), db.Psql.Delete("vod_catalog").Where("external_id = ANY(?)", []string{extMatch, extMiss, extSup, extFrag}))
 	})
 	upserted, err := store.UpsertVODCatalogBatch(ctx, []db.VODCatalogEntry{
-		{SourceName: "archive_org_hls", ExternalID: extMatch, Title: "Matched Stream", StartedAt: archStart.Add(5 * time.Minute), DurationMS: 6 * 3_600_000},
+		{SourceName: "archive_org_hls", ExternalID: extMatch, TwitchVODID: vodShared, Title: "Matched Stream", StartedAt: archStart.Add(5 * time.Minute), DurationMS: 6 * 3_600_000},
+		{SourceName: "archive_org_ts", ExternalID: extSup, TwitchVODID: vodShared, Title: "Superseded TS Stream", StartedAt: archStart.Add(6 * time.Minute), DurationMS: 6 * 3_600_000},
+		{SourceName: "archive_org_ts", ExternalID: extFrag, TwitchVODID: vodShared, Title: "Disconnect Fragment", StartedAt: archStart.Add(5*time.Hour + 50*time.Minute), DurationMS: 60_000},
 		{SourceName: "archive_org_ts", ExternalID: extMiss, Title: "Missing Stream", StartedAt: time.Date(2025, 1, 10, 17, 0, 0, 0, time.UTC), DurationMS: 3_600_000},
 	})
-	if err != nil || upserted != 2 {
+	if err != nil || upserted != 4 {
 		t.Fatalf("UpsertVODCatalogBatch = (%d, %v)", upserted, err)
 	}
 	catMap, err := store.GetVODCatalogMap(ctx)
-	if err != nil || len(catMap) < 2 {
+	if err != nil || len(catMap) < 4 {
 		t.Fatalf("GetVODCatalogMap = (%d, %v)", len(catMap), err)
 	}
-	catList, err := store.ListVODCatalog(ctx, db.VODCatalogFilter{Source: "archive_org", Year: 2026, State: "archived"})
+
+	// Pure FK join: before linking, arch is NOT matched by proximity guessing.
+	unlinkedList, err := store.ListVODCatalog(ctx, db.VODCatalogFilter{
+		Sources: []string{"archive_org_hls", "archive_org_ts"},
+		Year:    2026,
+		State:   "archived",
+	})
+	if err != nil || unlinkedList.Total != 0 {
+		t.Fatalf("ListVODCatalog(archived before link) = (%+v, %v), want 0", unlinkedList, err)
+	}
+
+	// Bulk reconcile via UpdateVODCatalogReconcileBatch.
+	matchEntry := catMap["archive_org_hls:"+extMatch]
+	supEntry := catMap["archive_org_ts:"+extSup]
+	fragEntry := catMap["archive_org_ts:"+extFrag]
+	if err := store.UpdateVODCatalogReconcileBatch(ctx, []db.VODCatalogReconcileUpdate{
+		{ID: matchEntry.ID, ArchiveID: &arch.ID, Disposition: db.VODCatalogDispositionActive, GroupKey: "vod:" + vodShared},
+		{ID: supEntry.ID, ArchiveID: &arch.ID, Disposition: db.VODCatalogDispositionSuperseded, GroupKey: "vod:" + vodShared},
+		{ID: fragEntry.ID, ArchiveID: nil, Disposition: db.VODCatalogDispositionFragment, GroupKey: "vod:" + vodShared},
+	}); err != nil {
+		t.Fatalf("UpdateVODCatalogReconcileBatch: %v", err)
+	}
+
+	catList, err := store.ListVODCatalog(ctx, db.VODCatalogFilter{
+		Sources: []string{"archive_org_hls", "archive_org_ts"},
+		Year:    2026,
+		State:   "archived",
+	})
 	if err != nil || catList.Total != 1 || catList.Items[0].ArchiveID == nil || *catList.Items[0].ArchiveID != arch.ID {
 		t.Fatalf("ListVODCatalog(archived) = (%+v, %v)", catList, err)
 	}
+	if catList.Items[0].State() != "importing" || catList.Items[0].CanImport() {
+		t.Fatalf("matched recorded archive row State=%q CanImport=%v, want importing/false", catList.Items[0].State(), catList.Items[0].CanImport())
+	}
+	if catList.MissingCount != 0 || catList.ArchivedCount != 1 {
+		t.Fatalf("2026 summary counts = (missing=%d archived=%d), want (0, 1)", catList.MissingCount, catList.ArchivedCount)
+	}
 	if len(catList.Sources) < 2 || len(catList.Years) < 2 {
 		t.Fatalf("ListVODCatalog facets missing: sources=%v years=%v", catList.Sources, catList.Years)
+	}
+
+	// Pure repo lookups: GetVODCatalogByArchiveID, ListVODCatalogByTwitchVODID, ListVODCatalogInTimeWindow.
+	byArch, err := store.GetVODCatalogByArchiveID(ctx, "archive_org_hls", arch.ID)
+	if err != nil || byArch.ExternalID != extMatch {
+		t.Fatalf("GetVODCatalogByArchiveID = (%+v, %v)", byArch, err)
+	}
+	byVOD, err := store.ListVODCatalogByTwitchVODID(ctx, "archive_org_hls", vodShared)
+	if err != nil || len(byVOD) != 1 || byVOD[0].ExternalID != extMatch {
+		t.Fatalf("ListVODCatalogByTwitchVODID = (%+v, %v)", byVOD, err)
+	}
+	byWin, err := store.ListVODCatalogInTimeWindow(ctx, "archive_org_hls", archStart.Add(-time.Hour), archStart.Add(time.Hour))
+	if err != nil || len(byWin) != 1 || byWin[0].ExternalID != extMatch {
+		t.Fatalf("ListVODCatalogInTimeWindow = (%+v, %v)", byWin, err)
 	}
 
 	// Public stats aggregate check across all tables.
@@ -834,11 +887,20 @@ func TestPostgres_BackfillPrimitives_EmptyStubCleanupAndMissingCatalog(t *testin
 	if err != nil {
 		t.Fatalf("UpsertVODCatalogBatch: %v", err)
 	}
+	if err := store.LinkVODCatalogArchive(ctx, "archive_org_hls", extFailed, failedArch.ID); err != nil {
+		t.Fatalf("LinkVODCatalogArchive failed: %v", err)
+	}
+	if err := store.LinkVODCatalogArchive(ctx, "archive_org_hls", extImporting, impArch.ID); err != nil {
+		t.Fatalf("LinkVODCatalogArchive importing: %v", err)
+	}
+	if err := store.LinkVODCatalogArchive(ctx, "archive_org_ts", extRecorded, recordedArch.ID); err != nil {
+		t.Fatalf("LinkVODCatalogArchive recorded: %v", err)
+	}
 
 	from := time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2024, 4, 30, 0, 0, 0, 0, time.UTC)
 	missing, err := store.ListMissingVODCatalogCandidates(ctx, db.VODCatalogBackfillQuery{
-		Source:  "archive_org",
+		Sources: []string{"archive_org_hls", "archive_org_ts"},
 		From:    &from,
 		To:      &to,
 		SortAsc: true,
@@ -850,10 +912,10 @@ func TestPostgres_BackfillPrimitives_EmptyStubCleanupAndMissingCatalog(t *testin
 	if len(missing) != 2 {
 		t.Fatalf("expected 2 missing/failed candidates, got %d: %+v", len(missing), missing)
 	}
-	if missing[0].ExternalID != extMiss {
-		t.Fatalf("missing[0] = %q, want %q", missing[0].ExternalID, extMiss)
+	if missing[0].ExternalID != extMiss || !missing[0].CanImport() {
+		t.Fatalf("missing[0] = %+v, want %q importable", missing[0], extMiss)
 	}
-	if missing[1].ExternalID != extFailed || missing[1].ArchiveID == nil || *missing[1].ArchiveID != failedArch.ID || missing[1].ArchiveStatus != db.StatusFailed {
-		t.Fatalf("missing[1] = %+v, want failed archive %s", missing[1], failedArch.ID)
+	if missing[1].ExternalID != extFailed || missing[1].ArchiveID == nil || *missing[1].ArchiveID != failedArch.ID || missing[1].ArchiveStatus != db.StatusFailed || !missing[1].CanImport() {
+		t.Fatalf("missing[1] = %+v, want failed archive %s importable", missing[1], failedArch.ID)
 	}
 }

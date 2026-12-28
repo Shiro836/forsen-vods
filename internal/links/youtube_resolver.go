@@ -3,6 +3,7 @@ package links
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,12 +16,13 @@ import (
 )
 
 const (
-	defaultYouTubeAPIBase    = "https://www.googleapis.com/youtube/v3"
-	defaultYouTubeOEmbedBase = "https://www.youtube.com/oembed"
-	maxYouTubeBatchSize      = 50
+	defaultYouTubeAPIBase = "https://www.googleapis.com/youtube/v3"
+	maxYouTubeBatchSize   = 50
 )
 
-// VideoMeta holds verified YouTube video metadata resolved via YouTube Data API v3 or oEmbed.
+var errYouTubeAPIKeyRequired = errors.New("links: YOUTUBE_API_KEY is required")
+
+// VideoMeta holds verified YouTube video metadata resolved via YouTube Data API v3.
 type VideoMeta struct {
 	ID               string `json:"id"`
 	Title            string `json:"title"`
@@ -29,9 +31,10 @@ type VideoMeta struct {
 	ChannelURL       string `json:"channel_url"`
 	ChannelAvatarKey string `json:"channel_avatar_key,omitempty"`
 	ThumbnailURL     string `json:"thumbnail_url"`
-	DurationMS   int64  `json:"duration_ms"`
-	ViewCount    *int64 `json:"view_count,omitempty"`
-	Verified     bool   `json:"verified"`
+	DurationMS      int64  `json:"duration_ms"`
+	ViewCount       *int64 `json:"view_count,omitempty"`
+	Verified        bool   `json:"verified"`
+	ResolutionStage string `json:"resolution_stage,omitempty"`
 }
 
 // LinkResolver verifies and resolves YouTube video metadata from raw or candidate IDs.
@@ -44,31 +47,32 @@ type LinkResolver interface {
 var _ LinkResolver = (*YouTubeResolver)(nil)
 
 // YouTubeResolver verifies and resolves YouTube video metadata via YouTube Data API v3
-// (batched up to 50 IDs per request) with a keyless YouTube oEmbed fallback.
+// (batched up to 50 IDs per request).
 type YouTubeResolver struct {
-	apiKey        string
-	httpClient    *http.Client
-	apiBaseURL    string
-	oembedBaseURL string
+	apiKey     string
+	httpClient *http.Client
+	apiBaseURL string
 }
 
-// NewYouTubeResolver constructs a YouTubeResolver. When apiKey is empty, resolution
-// automatically falls back to YouTube's keyless oEmbed endpoint.
+// NewYouTubeResolver constructs a YouTubeResolver backed by YouTube Data API v3.
 func NewYouTubeResolver(apiKey string, httpClient *http.Client) *YouTubeResolver {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &YouTubeResolver{
-		apiKey:        strings.TrimSpace(apiKey),
-		httpClient:    httpClient,
-		apiBaseURL:    defaultYouTubeAPIBase,
-		oembedBaseURL: defaultYouTubeOEmbedBase,
+		apiKey:     strings.TrimSpace(apiKey),
+		httpClient: httpClient,
+		apiBaseURL: defaultYouTubeAPIBase,
 	}
 }
 
 // ResolveBatch resolves a slice of candidate YouTube video IDs and returns a map of
 // verified video ID -> VideoMeta for all IDs that exist on YouTube.
 func (r *YouTubeResolver) ResolveBatch(ctx context.Context, candidateIDs []string) (map[string]VideoMeta, error) {
+	if r.apiKey == "" {
+		return nil, errYouTubeAPIKeyRequired
+	}
+
 	seen := make(map[string]struct{}, len(candidateIDs))
 	unique := make([]string, 0, len(candidateIDs))
 	for _, id := range candidateIDs {
@@ -88,89 +92,58 @@ func (r *YouTubeResolver) ResolveBatch(ctx context.Context, candidateIDs []strin
 		return results, nil
 	}
 
-	if r.apiKey != "" {
-		for start := 0; start < len(unique); start += maxYouTubeBatchSize {
-			end := start + maxYouTubeBatchSize
-			if end > len(unique) {
-				end = len(unique)
-			}
-			chunkMeta, err := r.fetchDataAPIBatch(ctx, unique[start:end])
-			if err != nil {
-				return nil, err
-			}
-			for id, meta := range chunkMeta {
-				results[id] = meta
-			}
+	for start := 0; start < len(unique); start += maxYouTubeBatchSize {
+		end := start + maxYouTubeBatchSize
+		if end > len(unique) {
+			end = len(unique)
 		}
-		return results, nil
-	}
-
-	var firstErr error
-	for _, id := range unique {
-		meta, err := r.fetchOEmbed(ctx, id)
+		chunkMeta, err := r.fetchDataAPIBatch(ctx, unique[start:end])
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+			return nil, err
 		}
-		if meta != nil {
-			results[meta.ID] = *meta
+		for id, meta := range chunkMeta {
+			results[id] = meta
 		}
-	}
-	if len(results) == 0 && firstErr != nil {
-		return nil, firstErr
 	}
 	return results, nil
 }
 
-// ResolveCandidateGroup expands OCR homoglyphs for rawID (up to 50 candidates) and resolves
-// the matching YouTube video. When apiKey is configured and primary homoglyphs return 0 matches,
-// a single batched second-stage probe tests single-position same-shape case/glyph flips (<=50 IDs).
-// When multiple candidates exist, tabTitleHint is used to pick the best title match.
+// ResolveCandidateGroup expands OCR homoglyphs for rawID (up to 100 primary candidates
+// in at most 2 batched 50-ID API calls) and resolves the matching YouTube video.
+// When primary homoglyphs return 0 matches, a single batched second-stage probe tests
+// single-position visually similar flips and collapsed double-underscore/dash recovery
+// (<=50 IDs). When multiple candidates exist, tabTitleHint picks the best title match.
 // Returns (nil, nil) if no candidate matches an existing video.
 func (r *YouTubeResolver) ResolveCandidateGroup(ctx context.Context, rawID string, tabTitleHint string) (*VideoMeta, error) {
+	if r.apiKey == "" {
+		return nil, errYouTubeAPIKeyRequired
+	}
+
 	rawID = strings.TrimSpace(rawID)
-	candidates := ExpandHomoglyphs(rawID, defaultMaxCandidates)
+	candidates := ExpandHomoglyphs(rawID, maxPrimaryCandidates)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 
-	// Fast path for keyless oEmbed: probe primary homoglyphs in Hamming-distance order
-	// and stop at the first valid match (never spam oEmbed with secondary variants).
-	if r.apiKey == "" {
-		var firstErr error
-		for _, id := range candidates {
-			if !IsValidYouTubeID(id) {
-				continue
-			}
-			meta, err := r.fetchOEmbed(ctx, id)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			if meta != nil {
-				return meta, nil
-			}
+	// Stage 1: Batched YouTube Data API v3 path resolves up to 100 primary candidates
+	// in chunks of 50, stopping after the first chunk with a match to save API quota.
+	for start := 0; start < len(candidates); start += maxYouTubeBatchSize {
+		end := min(start+maxYouTubeBatchSize, len(candidates))
+		chunk := candidates[start:end]
+		matched, err := r.ResolveBatch(ctx, chunk)
+		if err != nil {
+			return nil, err
 		}
-		if firstErr != nil {
-			return nil, firstErr
+		if len(matched) > 0 {
+			best := pickBestCandidateMatch(chunk, matched, tabTitleHint)
+			if best != nil {
+				best.ResolutionStage = "api_primary"
+			}
+			return best, nil
 		}
-		return nil, nil
 	}
 
-	// Stage 1: Batched YouTube Data API v3 path resolves all <=50 primary candidates in 1 API call.
-	matched, err := r.ResolveBatch(ctx, candidates)
-	if err != nil {
-		return nil, err
-	}
-	if len(matched) > 0 {
-		return pickBestCandidateMatch(candidates, matched, tabTitleHint), nil
-	}
-
-	// Stage 2 (API v3 only): single-edit same-shape case/glyph flips in 1 extra batched call (<=50 IDs).
+	// Stage 2: single-edit visually similar flips + collapsed "__"/"--" recovery in 1 batched call (<=50 IDs).
 	seen := make(map[string]struct{}, len(candidates))
 	for _, id := range candidates {
 		seen[id] = struct{}{}
@@ -191,14 +164,18 @@ func (r *YouTubeResolver) ResolveCandidateGroup(ctx context.Context, rawID strin
 		return nil, nil
 	}
 
-	matched, err = r.ResolveBatch(ctx, secondary)
+	matched, err := r.ResolveBatch(ctx, secondary)
 	if err != nil {
 		return nil, err
 	}
 	if len(matched) == 0 {
 		return nil, nil
 	}
-	return pickBestCandidateMatch(secondary, matched, tabTitleHint), nil
+	best := pickBestCandidateMatch(secondary, matched, tabTitleHint)
+	if best != nil {
+		best.ResolutionStage = "api_secondary"
+	}
+	return best, nil
 }
 
 func pickBestCandidateMatch(candidates []string, matched map[string]VideoMeta, tabTitleHint string) *VideoMeta {
@@ -459,74 +436,6 @@ func (r *YouTubeResolver) FetchChannelAvatars(ctx context.Context, channelIDs []
 		}
 	}
 	return out, nil
-}
-
-type ytOEmbedResponse struct {
-	Title        string `json:"title"`
-	AuthorName   string `json:"author_name"`
-	AuthorURL    string `json:"author_url"`
-	ThumbnailURL string `json:"thumbnail_url"`
-}
-
-func (r *YouTubeResolver) fetchOEmbed(ctx context.Context, videoID string) (*VideoMeta, error) {
-	q := url.Values{}
-	q.Set("url", "https://www.youtube.com/watch?v="+videoID)
-	q.Set("format", "json")
-
-	endpoint := r.oembedBaseURL + "?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("links: build youtube oembed request: %w", err)
-	}
-
-	reqStart := time.Now()
-	resp, err := r.httpClient.Do(req)
-	metrics.YouTubeAPIDurationSeconds.WithLabelValues("oembed").Observe(time.Since(reqStart).Seconds())
-	if err != nil {
-		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
-		return nil, fmt.Errorf("links: youtube oembed request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// 400/401/403/404 from oEmbed mean the video does not exist or is private/unavailable.
-	if resp.StatusCode == http.StatusBadRequest ||
-		resp.StatusCode == http.StatusUnauthorized ||
-		resp.StatusCode == http.StatusForbidden ||
-		resp.StatusCode == http.StatusNotFound {
-		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "not_found").Inc()
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, nil
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
-		return nil, fmt.Errorf("links: read youtube oembed response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "error").Inc()
-		return nil, fmt.Errorf("links: youtube oembed returned status %d", resp.StatusCode)
-	}
-	metrics.YouTubeAPIRequestsTotal.WithLabelValues("oembed", "ok").Inc()
-
-	var decoded ytOEmbedResponse
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, fmt.Errorf("links: decode youtube oembed response: %w", err)
-	}
-	thumbURL := strings.TrimSpace(decoded.ThumbnailURL)
-	if thumbURL == "" {
-		thumbURL = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", videoID)
-	}
-
-	return &VideoMeta{
-		ID:           videoID,
-		Title:        strings.TrimSpace(decoded.Title),
-		ChannelName:  strings.TrimSpace(decoded.AuthorName),
-		ChannelURL:   strings.TrimSpace(decoded.AuthorURL),
-		ThumbnailURL: thumbURL,
-		DurationMS:   0,
-		Verified:     true,
-	}, nil
 }
 
 func scoreTitleHint(title, hint string) float64 {

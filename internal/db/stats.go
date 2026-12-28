@@ -14,11 +14,13 @@ type PublicStats struct {
 	RecordedArchives     int
 	TranscodingArchives  int
 	FailedArchives       int
-	H264RetainedArchives int
-	LinksWarningArchives int
-	ChatArchivedCount    int
-	SpritesReadyCount    int
-	TotalDurationMS      int64
+	H264RetainedArchives   int
+	LinksWarningArchives   int
+	ChatArchivedCount      int
+	SpritesReadyCount      int
+	MutedArchives          int
+	MissingChapterArchives int
+	TotalDurationMS        int64
 	TotalSourceBytes     int64
 	TotalArchivedBytes   int64
 
@@ -70,6 +72,8 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		countFilterInt("links_scan_status IN ('warning', 'failed')"),
 		countFilterInt("chat_chunk_count > 0"),
 		countFilterInt("thumbs_vtt_key <> ''"),
+		countFilterInt("status = 'ready' AND jsonb_array_length(COALESCE(muted_segments, '[]'::jsonb)) > 0"),
+		countFilterInt("status = 'ready' AND NOT EXISTS (SELECT 1 FROM archive_chapters ac WHERE ac.archive_id = archives.id AND ac.game_name <> '')"),
 		"COALESCE(SUM(duration_ms), 0)::bigint",
 		"COALESCE(SUM(source_size_bytes), 0)::bigint",
 		"COALESCE(SUM(archived_size_bytes), 0)::bigint",
@@ -87,6 +91,8 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		&stats.LinksWarningArchives,
 		&stats.ChatArchivedCount,
 		&stats.SpritesReadyCount,
+		&stats.MutedArchives,
+		&stats.MissingChapterArchives,
 		&stats.TotalDurationMS,
 		&stats.TotalSourceBytes,
 		&stats.TotalArchivedBytes,

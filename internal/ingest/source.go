@@ -135,11 +135,12 @@ type ResolvedVOD struct {
 // EnrichedMetadata holds optional metadata (title, Twitch VOD ID, game chapters)
 // hydrated by a MetadataEnricher for raw video sources that lack native chapter data.
 type EnrichedMetadata struct {
-	TwitchVODID string
-	Title       string
-	StartedAt   time.Time
-	DurationMS  int64
-	Chapters    []ChapterSpec
+	TwitchVODID  string
+	Title        string
+	StartedAt    time.Time
+	VODStartedAt time.Time // Authoritative broadcast origin timestamp for Chapters offsets
+	DurationMS   int64
+	Chapters     []ChapterSpec
 }
 
 // VODSource discovers and resolves VODs from a single external or native provider

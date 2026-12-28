@@ -229,27 +229,30 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 		limit = defaultBackfillLimit
 	}
 
-	// Fast SQL path: use synced vod_catalog for Archive.org sources.
+	// Fast SQL path: use reconciled vod_catalog for Archive.org sources.
+	// vod_catalog.disposition = 'active' and vod_catalog.archive_id are already
+	// maintained by BroadcastMatcher during catalog sync/reconciliation.
 	if m.db != nil && isArchiveOrgSource(payload.Source) {
+		sources := ExpandSourceNames(payload.Source)
 		rows, err := m.db.ListMissingVODCatalogCandidates(ctx, db.VODCatalogBackfillQuery{
-			Source:  payload.Source,
+			Sources: sources,
 			VODID:   payload.VODID,
 			From:    payload.From,
 			To:      payload.To,
 			SortAsc: payload.SortAsc,
-			Limit:   max(limit*3, 50),
+			Limit:   limit,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("ingest: plan backfill from vod_catalog: %w", err)
 		}
-		planned := dedupCatalogCandidates(rows, limit)
+		planned := plannedFromCatalogRows(rows, limit)
 		if len(planned) > 0 {
 			return planned, nil
 		}
 		// If the catalog already has entries for this source and no specific ID was asked,
-		// all matching VODs are genuinely already archived/importing.
+		// all matching active VODs are genuinely already archived/importing.
 		if payload.VODID == "" {
-			if hasEntries, err := m.db.HasVODCatalogEntries(ctx, payload.Source); err == nil && hasEntries {
+			if hasEntries, err := m.db.HasVODCatalogEntries(ctx, sources); err == nil && hasEntries {
 				return nil, nil
 			}
 		}
@@ -328,61 +331,15 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 	return planned, nil
 }
 
-// dedupCatalogCandidates collapses duplicate archive_org_hls / archive_org_ts catalog
-// rows for the same broadcast within 90m or overlapping an already-planned broadcast
-// interval [start, end] (rows are already ordered with HLS before TS).
-func dedupCatalogCandidates(rows []db.VODCatalogRow, limit int) []plannedBackfillVOD {
-	type plannedSpan struct {
-		start time.Time
-		end   time.Time
+func plannedFromCatalogRows(rows []db.VODCatalogRow, limit int) []plannedBackfillVOD {
+	if limit <= 0 || limit > len(rows) {
+		limit = len(rows)
 	}
-	out := make([]plannedBackfillVOD, 0, min(limit, len(rows)))
-	seenVODIDs := make(map[string]struct{}, len(rows))
-	var seenSpans []plannedSpan
-
+	out := make([]plannedBackfillVOD, 0, limit)
 	for _, r := range rows {
 		if len(out) >= limit {
 			break
 		}
-		if r.TwitchVODID != "" {
-			if _, dup := seenVODIDs[r.TwitchVODID]; dup {
-				continue
-			}
-		}
-		overlaps := false
-		rStart := r.StartedAt.UTC()
-		rEnd := rStart
-		if r.DurationMS > 0 {
-			rEnd = rStart.Add(time.Duration(r.DurationMS) * time.Millisecond)
-		}
-		for _, prev := range seenSpans {
-			d := rStart.Sub(prev.start)
-			if d < 0 {
-				d = -d
-			}
-			if d <= dbBroadcastDedupWindow {
-				overlaps = true
-				break
-			}
-			if !prev.end.Equal(prev.start) && !rStart.Before(prev.start.Add(-5*time.Minute)) && !rStart.After(prev.end) {
-				overlaps = true
-				break
-			}
-			if !rEnd.Equal(rStart) && !prev.start.Before(rStart.Add(-5*time.Minute)) && !prev.start.After(rEnd) {
-				overlaps = true
-				break
-			}
-		}
-		if overlaps {
-			continue
-		}
-		if r.TwitchVODID != "" {
-			seenVODIDs[r.TwitchVODID] = struct{}{}
-		}
-		if !rStart.IsZero() {
-			seenSpans = append(seenSpans, plannedSpan{start: rStart, end: rEnd})
-		}
-
 		var retryID uuid.UUID
 		if r.ArchiveID != nil && r.ArchiveStatus == db.StatusFailed {
 			retryID = *r.ArchiveID
@@ -434,6 +391,14 @@ func (m *Manager) prepareImportingArchives(ctx context.Context, planned []planne
 				return nil, fmt.Errorf("ingest: mark failed archive %s importing: %w", planned[i].RetryArchiveID, err)
 			}
 			planned[i].ArchiveID = planned[i].RetryArchiveID
+			if err := m.db.LinkVODCatalogArchive(ctx, cand.SourceName, cand.ExternalID, planned[i].RetryArchiveID); err != nil {
+				m.logger.Warn("ingest: link vod_catalog to retried archive failed",
+					"source", cand.SourceName,
+					"external_id", cand.ExternalID,
+					"archive_id", planned[i].RetryArchiveID,
+					"err", err,
+				)
+			}
 			continue
 		}
 
@@ -459,7 +424,21 @@ func (m *Manager) prepareImportingArchives(ctx context.Context, planned []planne
 		}
 		var vodIDPtr *string
 		if v := strings.TrimSpace(cand.TwitchVODID); v != "" {
-			vodIDPtr = &v
+			if existingByVOD, vErr := m.db.GetArchiveByVODID(ctx, v); vErr == nil && existingByVOD != nil {
+				// Sequential split parts of a single Twitch VOD (e.g. archive_org_ts Part 1 + Part 2)
+				// share twitch_vod_id in vod_catalog, while archives.twitch_vod_id is UNIQUE.
+				m.logger.Info("ingest: leaving twitch_vod_id unset on split-part archive stub",
+					"source", cand.SourceName,
+					"external_id", cand.ExternalID,
+					"twitch_vod_id", v,
+					"existing_archive_id", existingByVOD.ID,
+				)
+			} else if vErr == nil || errors.Is(vErr, db.ErrNotFound) {
+				vodIDPtr = &v
+			} else {
+				rollback()
+				return nil, fmt.Errorf("ingest: check twitch_vod_id %s availability: %w", v, vErr)
+			}
 		}
 
 		arch, err := m.db.CreateArchive(ctx, db.CreateArchiveParams{
@@ -480,6 +459,14 @@ func (m *Manager) prepareImportingArchives(ctx context.Context, planned []planne
 		if err != nil {
 			rollback()
 			return nil, fmt.Errorf("ingest: create importing archive stub for %s: %w", cand.ExternalID, err)
+		}
+		if err := m.db.LinkVODCatalogArchive(ctx, cand.SourceName, cand.ExternalID, arch.ID); err != nil {
+			m.logger.Warn("ingest: link vod_catalog to importing archive stub failed",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"archive_id", arch.ID,
+				"err", err,
+			)
 		}
 		planned[i].ArchiveID = arch.ID
 		createdIDs = append(createdIDs, arch.ID)

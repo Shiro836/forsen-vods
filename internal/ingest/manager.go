@@ -370,7 +370,7 @@ func (m *Manager) defaultSourceRegistry() *SourceRegistry {
 	})
 	reg.Register(iaHLS)
 	reg.Register(iaTS)
-	reg.Register(NewCompositeSource("archive_org", defaultCompositeDedupWindow, iaHLS, iaTS))
+	reg.Register(NewCompositeSource(ArchiveOrgCompositeSourceName, iaHLS, iaTS))
 	return reg
 }
 

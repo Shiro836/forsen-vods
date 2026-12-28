@@ -411,7 +411,9 @@ func (r *LiveRecorder) Prepare(ctx context.Context) (*db.Archive, error) {
 	hlsKey := h264PlaylistKey(archive.ID)
 	segIdxKey := h264SegmentIndexKey(archive.ID)
 	if err := r.db.UpdateArchiveHLSKeys(ctx, archive.ID, hlsKey, segIdxKey); err != nil {
-		_ = r.db.MarkArchiveFailed(context.Background(), archive.ID, fmt.Sprintf("update hls keys: %v", err))
+		if failErr := r.db.MarkArchiveFailed(context.Background(), archive.ID, fmt.Sprintf("update hls keys: %v", err)); failErr != nil {
+			r.logger.Warn("failed to mark live archive failed after HLS key error", "archive_id", archive.ID, "err", failErr)
+		}
 		return nil, fmt.Errorf("ingest: persist archive hls keys: %w", err)
 	}
 	archive.HLSH264Key = hlsKey

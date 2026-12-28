@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -173,16 +175,20 @@ func (t *archiveOrgProxyTransport) RoundTrip(req *http.Request) (*http.Response,
 		start := time.Now()
 		resp, err := route.rt.RoundTrip(reqClone)
 		if err != nil {
-			release()
 			if req.Context().Err() != nil {
 				if elapsed := time.Since(start); elapsed >= 3*time.Second {
 					t.selector.RecordSlowSample(chosenKey, 1, elapsed)
 				}
+				release()
 				return nil, err
 			}
+			// Record cooldown BEFORE releasing in-flight count so concurrent callers never
+			// immediately re-select the just-failed route in the gap between release and cooldown.
 			t.selector.RecordFailure(chosenKey, 0, false)
+			release()
 			tried[chosenKey] = struct{}{}
 			if attempt+1 < maxTries && t.selector.HasHealthyAlternate(t.routeKeys, chosenKey) {
+				metrics.ArchiveOrgRouteEventsTotal.WithLabelValues("proxy", "failover").Inc()
 				continue
 			}
 			return nil, err
@@ -194,6 +200,7 @@ func (t *archiveOrgProxyTransport) RoundTrip(req *http.Request) (*http.Response,
 			t.selector.RecordFailure(chosenKey, retryAfter, isRL)
 			tried[chosenKey] = struct{}{}
 			if attempt+1 < maxTries && t.selector.HasHealthyAlternate(t.routeKeys, chosenKey) {
+				metrics.ArchiveOrgRouteEventsTotal.WithLabelValues("proxy", "failover").Inc()
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*1024))
 				_ = resp.Body.Close()
 				release()

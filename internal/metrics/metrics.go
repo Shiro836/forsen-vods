@@ -26,8 +26,10 @@ type SnapshotStats struct {
 	FailedArchives       int
 	H264RetainedArchives int
 	LinksWarningArchives int
-	ChatArchivedCount    int
-	SpritesReadyCount    int
+	ChatArchivedCount      int
+	SpritesReadyCount      int
+	MutedArchives          int64
+	MissingChapterArchives int64
 	TotalDurationMS      int64
 	TotalSourceBytes     int64
 	TotalArchivedBytes   int64
@@ -356,6 +358,8 @@ func UpdateSnapshot(stats *SnapshotStats, freeGiB float64, freeOK bool, liveReco
 		ArchivesFeatureCount.WithLabelValues("links_warning").Set(float64(stats.LinksWarningArchives))
 		ArchivesFeatureCount.WithLabelValues("chat_archived").Set(float64(stats.ChatArchivedCount))
 		ArchivesFeatureCount.WithLabelValues("sprites_ready").Set(float64(stats.SpritesReadyCount))
+		ArchivesFeatureCount.WithLabelValues("muted_archives").Set(float64(stats.MutedArchives))
+		ArchivesFeatureCount.WithLabelValues("missing_chapters").Set(float64(stats.MissingChapterArchives))
 
 		ArchiveDurationSecondsTotal.Set(float64(stats.TotalDurationMS) / 1000.0)
 

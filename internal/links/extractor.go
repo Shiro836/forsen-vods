@@ -336,7 +336,7 @@ func (e *Extractor) extractLinksFromIndex(
 	}
 	defer func() {
 		if rmErr := os.RemoveAll(workDir); rmErr != nil {
-			e.logger.Warn("links extractor failed to remove workdir", "archive_id", archiveID, "workdir", workDir, "error", rmErr)
+			e.logger.Warn("links extractor failed to remove workdir", "archive_id", archiveID, "workdir", workDir, "err", rmErr)
 		}
 	}()
 
@@ -387,14 +387,14 @@ func (e *Extractor) extractLinksFromIndex(
 		if err := ctx.Err(); err != nil {
 			return indexExtractOutcome{}, err
 		}
-		resolved, ok := e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, false)
+		resolved, ok := e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, false, "offline")
 		if !ok {
 			continue
 		}
 		resolvedLinks = append(resolvedLinks, resolved)
 	}
 
-	e.batchMirrorChannelAvatars(ctx, resolvedLinks)
+	e.batchMirrorChannelAvatars(ctx, archiveID, resolvedLinks)
 	resolvedLinks = MergeAdjacentResolvedLinks(resolvedLinks, hideMergeWindowMS)
 
 	return indexExtractOutcome{
@@ -467,13 +467,13 @@ func (e *Extractor) ResolveYouTubeLink(ctx context.Context, rawURL string) (*Vid
 		if err != nil {
 			e.logger.Warn("links failed to mirror manual youtube thumbnail",
 				"youtube_id", meta.ID,
-				"error", err,
+				"err", err,
 			)
 		}
 		if avatarKey, avErr := e.mirrorChannelAvatar(ctx, meta.ChannelID, meta.ChannelURL); avErr != nil {
 			e.logger.Warn("links failed to mirror manual channel avatar",
 				"channel_id", meta.ChannelID,
-				"error", avErr,
+				"err", avErr,
 			)
 		} else {
 			meta.ChannelAvatarKey = avatarKey
@@ -495,7 +495,7 @@ func (e *Extractor) resolveAndMirrorSegment(
 	metaCache map[string]*VideoMeta,
 	fallbackCapture unavailableFallbackFunc,
 ) (db.ArchiveLink, bool) {
-	return e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, true)
+	return e.resolveAndMirrorSegmentOpts(ctx, archiveID, seg, metaCache, fallbackCapture, true, "offline")
 }
 
 func (e *Extractor) resolveAndMirrorSegmentOpts(
@@ -505,9 +505,13 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 	metaCache map[string]*VideoMeta,
 	fallbackCapture unavailableFallbackFunc,
 	mirrorAvatar bool,
+	mode string,
 ) (db.ArchiveLink, bool) {
 	if e.Resolver == nil {
 		return db.ArchiveLink{}, false
+	}
+	if mode == "" {
+		mode = "offline"
 	}
 	rawID := strings.TrimSpace(seg.YouTubeID)
 	cacheKey := rawID + "\x00" + seg.TabTitleHint
@@ -522,10 +526,11 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 		var resolveErr error
 		meta, resolveErr = e.Resolver.ResolveCandidateGroup(ctx, rawID, seg.TabTitleHint)
 		if resolveErr != nil {
+			metrics.LinksResolvedTotal.WithLabelValues(mode, "resolve_error").Inc()
 			e.logger.Warn("links youtube resolve failed",
 				"archive_id", archiveID,
 				"raw_id", rawID,
-				"error", resolveErr,
+				"err", resolveErr,
 			)
 			return db.ArchiveLink{}, false
 		}
@@ -571,10 +576,11 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 					"archive_id", archiveID,
 					"youtube_id", rawID,
 					"offset_ms", captureOffsetMS,
-					"error", capErr,
+					"err", capErr,
 				)
 			} else {
 				if captured.NotYouTubePage {
+					metrics.LinksResolvedTotal.WithLabelValues(mode, "dropped_not_youtube").Inc()
 					e.logger.Info("dropped unverified link after full-frame Vision confirmed no YouTube page",
 						"archive_id", archiveID,
 						"youtube_id", rawID,
@@ -605,6 +611,7 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 			}
 		}
 		if meta == nil {
+			metrics.LinksResolvedTotal.WithLabelValues(mode, "vision_fallback").Inc()
 			if title == "" {
 				title = fmt.Sprintf("YouTube Video (%s)", resolvedID)
 			}
@@ -636,6 +643,12 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 		}
 	}
 
+	outcome := meta.ResolutionStage
+	if outcome != "api_primary" && outcome != "api_secondary" {
+		outcome = "api_primary"
+	}
+	metrics.LinksResolvedTotal.WithLabelValues(mode, outcome).Inc()
+
 	var thumbKey, avatarKey string
 	if e.storage != nil {
 		var thumbErr error
@@ -644,7 +657,7 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 			e.logger.Warn("links failed to mirror youtube thumbnail",
 				"archive_id", archiveID,
 				"youtube_id", meta.ID,
-				"error", thumbErr,
+				"err", thumbErr,
 			)
 		}
 		if mirrorAvatar {
@@ -654,7 +667,7 @@ func (e *Extractor) resolveAndMirrorSegmentOpts(
 				e.logger.Warn("links failed to mirror channel avatar",
 					"archive_id", archiveID,
 					"channel_id", meta.ChannelID,
-					"error", avErr,
+					"err", avErr,
 				)
 			}
 		}
@@ -803,7 +816,7 @@ func ClassifyExtractError(err error) error {
 
 // batchMirrorChannelAvatars resolves all missing YouTube channel avatars across links in a
 // single batched YouTube API lookup, mirrors them concurrently, and stamps ChannelAvatarKey.
-func (e *Extractor) batchMirrorChannelAvatars(ctx context.Context, linksList []db.ArchiveLink) {
+func (e *Extractor) batchMirrorChannelAvatars(ctx context.Context, archiveID uuid.UUID, linksList []db.ArchiveLink) {
 	if e.storage == nil || len(linksList) == 0 {
 		return
 	}
@@ -836,17 +849,17 @@ func (e *Extractor) batchMirrorChannelAvatars(ctx context.Context, linksList []d
 		if fetcher, ok := e.Resolver.(channelAvatarFetcher); ok {
 			avatars, err := fetcher.FetchChannelAvatars(ctx, missingIDs)
 			if err != nil {
-				e.logger.Warn("links batch fetch channel avatars failed", "channels", len(missingIDs), "error", err)
+				e.logger.Warn("links batch fetch channel avatars failed", "archive_id", archiveID, "channels", len(missingIDs), "err", err)
 			} else if len(avatars) > 0 {
 				var mu sync.Mutex
-				_ = mediautil.RunPool(ctx, missingIDs, 6, func(pCtx context.Context, cid string) error {
+				if poolErr := mediautil.RunPool(ctx, missingIDs, 6, func(pCtx context.Context, cid string) error {
 					avatarURL := strings.TrimSpace(avatars[cid])
 					if avatarURL == "" {
 						return nil
 					}
 					key, mErr := MirrorImage(pCtx, e.httpClient, e.storage, ChannelAvatarKey(cid), avatarURL, false)
 					if mErr != nil {
-						e.logger.Warn("links mirror channel avatar failed", "channel_id", cid, "error", mErr)
+						e.logger.Warn("links mirror channel avatar failed", "archive_id", archiveID, "channel_id", cid, "err", mErr)
 						return nil
 					}
 					if key != "" {
@@ -855,7 +868,9 @@ func (e *Extractor) batchMirrorChannelAvatars(ctx context.Context, linksList []d
 						mu.Unlock()
 					}
 					return nil
-				})
+				}); poolErr != nil {
+					e.logger.Warn("links batch mirror channel avatars pool failed", "archive_id", archiveID, "err", poolErr)
+				}
 			}
 		}
 	}

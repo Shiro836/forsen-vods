@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,51 +10,85 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	VODCatalogDispositionActive     = "active"
+	VODCatalogDispositionSuperseded = "superseded"
+	VODCatalogDispositionFragment   = "fragment"
+)
+
 type VODCatalogEntry struct {
-	ID           uuid.UUID `json:"id"`
-	SourceName   string    `json:"source_name"`
-	ExternalID   string    `json:"external_id"`
-	CanonicalID  string    `json:"canonical_id,omitempty"`
-	TwitchVODID  string    `json:"twitch_vod_id,omitempty"`
-	Title        string    `json:"title"`
-	SourceURL    string    `json:"source_url"`
-	StartedAt    time.Time `json:"started_at"`
-	DurationMS   int64     `json:"duration_ms"`
-	SizeBytes    int64     `json:"size_bytes"`
-	ChapterCount int       `json:"chapter_count"`
-	DiscoveredAt time.Time `json:"discovered_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           uuid.UUID  `json:"id"`
+	SourceName   string     `json:"source_name"`
+	ExternalID   string     `json:"external_id"`
+	CanonicalID  string     `json:"canonical_id,omitempty"`
+	TwitchVODID  string     `json:"twitch_vod_id,omitempty"`
+	Title        string     `json:"title"`
+	SourceURL    string     `json:"source_url"`
+	StartedAt    time.Time  `json:"started_at"`
+	DurationMS   int64      `json:"duration_ms"`
+	SizeBytes    int64      `json:"size_bytes"`
+	ChapterCount int        `json:"chapter_count"`
+	ArchiveID    *uuid.UUID `json:"archive_id,omitempty"`
+	Disposition  string     `json:"disposition"`
+	GroupKey     string     `json:"group_key,omitempty"`
+	DiscoveredAt time.Time  `json:"discovered_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type VODCatalogRow struct {
 	VODCatalogEntry
-	ArchiveID     *uuid.UUID `json:"archive_id,omitempty"`
-	ArchiveStatus string     `json:"archive_status,omitempty"`
-	ArchiveCodec  string     `json:"archive_codec,omitempty"`
-	ArchiveTitle  string     `json:"archive_title,omitempty"`
+	ArchiveStatus   string `json:"archive_status,omitempty"`
+	ArchiveCodec    string `json:"archive_codec,omitempty"`
+	ArchiveTitle    string `json:"archive_title,omitempty"`
+	ArchiveHasMedia bool   `json:"-"`
 }
 
+func (r VODCatalogRow) effectiveDisposition() string {
+	d := strings.ToLower(strings.TrimSpace(r.Disposition))
+	if d == "" {
+		return VODCatalogDispositionActive
+	}
+	return d
+}
+
+// State returns the normalized display & filter state aligned with ListVODCatalog SQL filters:
+// missing, importing, ready, failed, superseded, or fragment.
 func (r VODCatalogRow) State() string {
-	switch r.ArchiveStatus {
-	case "":
+	switch r.effectiveDisposition() {
+	case VODCatalogDispositionSuperseded:
+		return VODCatalogDispositionSuperseded
+	case VODCatalogDispositionFragment:
+		return VODCatalogDispositionFragment
+	}
+	if r.ArchiveID == nil || r.ArchiveStatus == "" {
 		return "missing"
+	}
+	switch r.ArchiveStatus {
 	case StatusReady:
 		return "ready"
-	case StatusImporting:
+	case StatusImporting, StatusRecorded, StatusTranscoding, StatusRecording:
 		return "importing"
 	case StatusFailed:
 		return "failed"
 	default:
-		return "queued"
+		return "importing"
 	}
 }
 
+// CanImport reports whether this catalog row is eligible for backfill/retry import.
 func (r VODCatalogRow) CanImport() bool {
-	return r.ArchiveStatus == "" || r.ArchiveStatus == StatusFailed
+	if r.effectiveDisposition() != VODCatalogDispositionActive {
+		return false
+	}
+	if r.ArchiveID == nil {
+		return true
+	}
+	return r.ArchiveStatus == StatusFailed && !r.ArchiveHasMedia
 }
 
 type VODCatalogFilter struct {
-	Source  string
+	Sources []string
+	Source  string // Optional single exact source_name (never expanded by db; prefer Sources)
 	State   string
 	Year    int
 	Query   string
@@ -78,10 +111,27 @@ type VODCatalogListResult struct {
 	LastSyncedAt      *time.Time      `json:"last_synced_at,omitempty"`
 }
 
+type VODCatalogReconcileUpdate struct {
+	ID          uuid.UUID
+	ArchiveID   *uuid.UUID
+	Disposition string
+	GroupKey    string
+}
+
+type VODCatalogBackfillQuery struct {
+	Sources []string
+	VODID   string
+	From    *time.Time
+	To      *time.Time
+	SortAsc bool
+	Limit   int
+}
+
 var (
 	vodCatalogColumns = []string{
 		"id", "source_name", "external_id", "canonical_id", "twitch_vod_id",
 		"title", "source_url", "started_at", "duration_ms", "size_bytes", "chapter_count",
+		"archive_id", "disposition", "group_key",
 		"discovered_at", "updated_at",
 	}
 	vodCatalogUpsertConflict = OnConflictDoUpdate(
@@ -98,59 +148,84 @@ var (
 	)
 )
 
-func vodCatalogArchiveLateralJoin() sq.Sqlizer {
-	inner := sq.Select("a.id", "a.status", "a.active_codec", "a.title", "a.hls_h264_key", "a.hls_av1_key").
-		From("archives a").
-		Where(sq.Or{
-			sq.Expr("(c.canonical_id <> '' AND a.external_id = c.canonical_id)"),
-			sq.Expr("(c.twitch_vod_id <> '' AND a.twitch_vod_id = c.twitch_vod_id)"),
-			sq.Expr("(a.started_at BETWEEN c.started_at - INTERVAL '90 minutes' AND c.started_at + INTERVAL '90 minutes')"),
-			sq.Expr("(c.started_at >= a.started_at - INTERVAL '5 minutes' AND c.started_at <= COALESCE(a.ended_at, a.started_at + (a.duration_ms * INTERVAL '1 millisecond')))"),
-		}).
-		OrderBy(
-			"(c.canonical_id <> '' AND a.external_id = c.canonical_id) DESC",
-			"(c.twitch_vod_id <> '' AND a.twitch_vod_id = c.twitch_vod_id) DESC",
-			"CASE a.status WHEN 'ready' THEN 0 WHEN 'transcoding' THEN 1 WHEN 'recorded' THEN 2 WHEN 'importing' THEN 3 WHEN 'recording' THEN 4 ELSE 5 END ASC",
-			"ABS(EXTRACT(EPOCH FROM (a.started_at - c.started_at))) ASC",
-		).
-		Limit(1)
-	return LateralJoin("ma", inner)
-}
+const (
+	vodCatalogMissingConditionSQL  = "c.disposition = 'active' AND (c.archive_id IS NULL OR (a.status = 'failed' AND a.hls_h264_key = '' AND a.hls_av1_key = ''))"
+	vodCatalogArchivedConditionSQL = "c.disposition = 'active' AND c.archive_id IS NOT NULL AND NOT (a.status = 'failed' AND a.hls_h264_key = '' AND a.hls_av1_key = '')"
+)
 
-type VODCatalogBackfillQuery struct {
-	Source  string
-	VODID   string
-	From    *time.Time
-	To      *time.Time
-	SortAsc bool
-	Limit   int
-}
-
-// ListMissingVODCatalogCandidates queries vod_catalog joined against archives for
-// importable candidates (missing or empty failed rows) matching the backfill filter.
-func (s *Store) ListMissingVODCatalogCandidates(ctx context.Context, filter VODCatalogBackfillQuery) ([]VODCatalogRow, error) {
-	cols := append(
-		PrefixColumns("c", vodCatalogColumns),
-		"ma.id", "COALESCE(ma.status, '')", "COALESCE(ma.active_codec, '')", "COALESCE(ma.title, '')",
+func scanVODCatalogEntry(r Row) (VODCatalogEntry, error) {
+	var e VODCatalogEntry
+	err := r.Scan(
+		&e.ID, &e.SourceName, &e.ExternalID, &e.CanonicalID, &e.TwitchVODID,
+		&e.Title, &e.SourceURL, &e.StartedAt, &e.DurationMS, &e.SizeBytes, &e.ChapterCount,
+		&e.ArchiveID, &e.Disposition, &e.GroupKey,
+		&e.DiscoveredAt, &e.UpdatedAt,
 	)
-	q := Psql.Select(cols...).
+	return e, err
+}
+
+func scanVODCatalogRow(r Row) (VODCatalogRow, error) {
+	var row VODCatalogRow
+	err := r.Scan(
+		&row.ID, &row.SourceName, &row.ExternalID, &row.CanonicalID, &row.TwitchVODID,
+		&row.Title, &row.SourceURL, &row.StartedAt, &row.DurationMS, &row.SizeBytes, &row.ChapterCount,
+		&row.ArchiveID, &row.Disposition, &row.GroupKey,
+		&row.DiscoveredAt, &row.UpdatedAt,
+		&row.ArchiveStatus, &row.ArchiveCodec, &row.ArchiveTitle, &row.ArchiveHasMedia,
+	)
+	return row, err
+}
+
+func vodCatalogRowSelectColumns() []string {
+	return append(
+		PrefixColumns("c", vodCatalogColumns),
+		"COALESCE(a.status, '')",
+		"COALESCE(a.active_codec, '')",
+		"COALESCE(a.title, '')",
+		"(COALESCE(a.hls_h264_key, '') <> '' OR COALESCE(a.hls_av1_key, '') <> '')",
+	)
+}
+
+func normalizeSourceList(sources []string, single string) []string {
+	seen := make(map[string]struct{}, len(sources)+1)
+	out := make([]string, 0, len(sources)+1)
+	for _, s := range sources {
+		v := strings.ToLower(strings.TrimSpace(s))
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		if v := strings.ToLower(strings.TrimSpace(single)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// ListMissingVODCatalogCandidates queries active vod_catalog rows linked via c.archive_id
+// for importable candidates (unarchived or empty failed rows) matching the backfill filter.
+func (s *Store) ListMissingVODCatalogCandidates(ctx context.Context, filter VODCatalogBackfillQuery) ([]VODCatalogRow, error) {
+	q := Psql.Select(vodCatalogRowSelectColumns()...).
 		From("vod_catalog c").
-		JoinClause(vodCatalogArchiveLateralJoin()).
+		LeftJoin("archives a ON a.id = c.archive_id").
+		Where(sq.Eq{"c.disposition": VODCatalogDispositionActive}).
 		Where(sq.Or{
-			sq.Eq{"ma.id": nil},
+			sq.Eq{"c.archive_id": nil},
 			sq.And{
-				sq.Eq{"ma.status": StatusFailed},
-				sq.Eq{"ma.hls_h264_key": ""},
-				sq.Eq{"ma.hls_av1_key": ""},
+				sq.Eq{"a.status": StatusFailed},
+				sq.Eq{"a.hls_h264_key": ""},
+				sq.Eq{"a.hls_av1_key": ""},
 			},
 		})
 
-	if src := strings.ToLower(strings.TrimSpace(filter.Source)); src != "" {
-		if src == "archive_org" {
-			q = q.Where(sq.Eq{"c.source_name": []string{"archive_org_hls", "archive_org_ts"}})
-		} else {
-			q = q.Where(sq.Eq{"c.source_name": src})
-		}
+	if sources := normalizeSourceList(filter.Sources, ""); len(sources) > 0 {
+		q = q.Where(sq.Eq{"c.source_name": sources})
 	}
 	if vodID := strings.TrimSpace(filter.VODID); vodID != "" {
 		q = q.Where(sq.Or{
@@ -167,24 +242,15 @@ func (s *Store) ListMissingVODCatalogCandidates(ctx context.Context, filter VODC
 	}
 
 	if filter.SortAsc {
-		q = q.OrderBy("c.started_at ASC", "CASE WHEN c.source_name = 'archive_org_hls' THEN 0 ELSE 1 END ASC", "c.external_id ASC")
+		q = q.OrderBy("c.started_at ASC", "c.external_id ASC")
 	} else {
-		q = q.OrderBy("c.started_at DESC", "CASE WHEN c.source_name = 'archive_org_hls' THEN 0 ELSE 1 END ASC", "c.external_id DESC")
+		q = q.OrderBy("c.started_at DESC", "c.external_id DESC")
 	}
 	if filter.Limit > 0 {
 		q = q.Limit(uint64(filter.Limit))
 	}
 
-	items, err := CollectRows(ctx, s, q, func(r Row) (VODCatalogRow, error) {
-		var row VODCatalogRow
-		err := r.Scan(
-			&row.ID, &row.SourceName, &row.ExternalID, &row.CanonicalID, &row.TwitchVODID,
-			&row.Title, &row.SourceURL, &row.StartedAt, &row.DurationMS, &row.SizeBytes, &row.ChapterCount,
-			&row.DiscoveredAt, &row.UpdatedAt,
-			&row.ArchiveID, &row.ArchiveStatus, &row.ArchiveCodec, &row.ArchiveTitle,
-		)
-		return row, err
-	})
+	items, err := CollectRows(ctx, s, q, scanVODCatalogRow)
 	if err != nil {
 		return nil, fmt.Errorf("db: list missing vod_catalog candidates: %w", err)
 	}
@@ -285,34 +351,174 @@ func (s *Store) UpsertVODCatalogBatch(ctx context.Context, entries []VODCatalogE
 	return n, nil
 }
 
-// HasVODCatalogEntries reports whether vod_catalog contains at least one entry for source.
-func (s *Store) HasVODCatalogEntries(ctx context.Context, source string) (bool, error) {
-	src := strings.ToLower(strings.TrimSpace(source))
+// UpdateVODCatalogReconcileBatch bulk-updates archive_id, disposition, and group_key
+// on vod_catalog rows via UNNEST.
+func (s *Store) UpdateVODCatalogReconcileBatch(ctx context.Context, updates []VODCatalogReconcileUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	n := len(updates)
+	ids := make([]uuid.UUID, 0, n)
+	archiveIDs := make([]*uuid.UUID, 0, n)
+	dispositions := make([]string, 0, n)
+	groupKeys := make([]string, 0, n)
+	for _, u := range updates {
+		if u.ID == uuid.Nil {
+			continue
+		}
+		disp := strings.ToLower(strings.TrimSpace(u.Disposition))
+		if disp == "" {
+			disp = VODCatalogDispositionActive
+		}
+		var archPtr *uuid.UUID
+		if u.ArchiveID != nil && *u.ArchiveID != uuid.Nil {
+			cp := *u.ArchiveID
+			archPtr = &cp
+		}
+		ids = append(ids, u.ID)
+		archiveIDs = append(archiveIDs, archPtr)
+		dispositions = append(dispositions, disp)
+		groupKeys = append(groupKeys, strings.TrimSpace(u.GroupKey))
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	q := Psql.Update("vod_catalog AS c").
+		PrefixExpr(UnnestCTE("v",
+			UnnestColumn{Name: "id", PGType: "uuid[]", Values: ids},
+			UnnestColumn{Name: "archive_id", PGType: "uuid[]", Values: archiveIDs},
+			UnnestColumn{Name: "disposition", PGType: "text[]", Values: dispositions},
+			UnnestColumn{Name: "group_key", PGType: "text[]", Values: groupKeys},
+		)).
+		Set("archive_id", sq.Expr("v.archive_id")).
+		Set("disposition", sq.Expr("v.disposition")).
+		Set("group_key", sq.Expr("v.group_key")).
+		Set("updated_at", NowExpr).
+		From("v").
+		Where("c.id = v.id").
+		Where(sq.Or{
+			sq.Expr("c.archive_id IS DISTINCT FROM v.archive_id"),
+			sq.Expr("c.disposition IS DISTINCT FROM v.disposition"),
+			sq.Expr("c.group_key IS DISTINCT FROM v.group_key"),
+		})
+	if _, err := s.Exec(ctx, q); err != nil {
+		return fmt.Errorf("db: bulk reconcile %d vod_catalog rows: %w", len(ids), err)
+	}
+	return nil
+}
+
+// LinkVODCatalogArchive sets archive_id on the catalog row identified by (sourceName, externalID).
+func (s *Store) LinkVODCatalogArchive(ctx context.Context, sourceName, externalID string, archiveID uuid.UUID) error {
+	src := strings.TrimSpace(sourceName)
+	extID := strings.TrimSpace(externalID)
+	if src == "" || extID == "" {
+		return nil
+	}
+	var archVal any
+	if archiveID != uuid.Nil {
+		archVal = archiveID
+	}
+	q := Psql.Update("vod_catalog").
+		Set("archive_id", archVal).
+		Set("updated_at", NowExpr).
+		Where(sq.Eq{
+			"source_name": src,
+			"external_id": extID,
+		})
+	if _, err := s.Exec(ctx, q); err != nil {
+		return fmt.Errorf("db: link vod_catalog (%s, %s) -> archive %s: %w", src, extID, archiveID, err)
+	}
+	return nil
+}
+
+// ListVODCatalogEntriesInRange loads vod_catalog entries filtered by optional sources and [from, to)
+// ordered by started_at ASC, external_id ASC.
+func (s *Store) ListVODCatalogEntriesInRange(ctx context.Context, sources []string, from, to time.Time) ([]VODCatalogEntry, error) {
+	q := Psql.Select(vodCatalogColumns...).From("vod_catalog")
+	if norm := normalizeSourceList(sources, ""); len(norm) > 0 {
+		q = q.Where(sq.Eq{"source_name": norm})
+	}
+	if !from.IsZero() {
+		q = q.Where(sq.GtOrEq{"started_at": from.UTC()})
+	}
+	if !to.IsZero() {
+		q = q.Where(sq.Lt{"started_at": to.UTC()})
+	}
+	q = q.OrderBy("started_at ASC", "external_id ASC")
+
+	entries, err := CollectRows(ctx, s, q, scanVODCatalogEntry)
+	if err != nil {
+		return nil, fmt.Errorf("db: list vod_catalog entries in range: %w", err)
+	}
+	return entries, nil
+}
+
+// ListVODCatalogInTimeWindow loads vod_catalog entries for sourceName within [from, to).
+func (s *Store) ListVODCatalogInTimeWindow(ctx context.Context, sourceName string, from, to time.Time) ([]VODCatalogEntry, error) {
+	var sources []string
+	if src := strings.TrimSpace(sourceName); src != "" {
+		sources = []string{src}
+	}
+	return s.ListVODCatalogEntriesInRange(ctx, sources, from, to)
+}
+
+// ListVODCatalogByTwitchVODID loads vod_catalog entries matching twitchVODID (and optional sourceName).
+func (s *Store) ListVODCatalogByTwitchVODID(ctx context.Context, sourceName, twitchVODID string) ([]VODCatalogEntry, error) {
+	vodID := strings.TrimSpace(twitchVODID)
+	if vodID == "" {
+		return nil, nil
+	}
+	q := Psql.Select(vodCatalogColumns...).
+		From("vod_catalog").
+		Where(sq.Eq{"twitch_vod_id": vodID}).
+		OrderBy("started_at ASC", "external_id ASC")
+	if src := strings.TrimSpace(sourceName); src != "" {
+		q = q.Where(sq.Eq{"source_name": src})
+	}
+	entries, err := CollectRows(ctx, s, q, scanVODCatalogEntry)
+	if err != nil {
+		return nil, fmt.Errorf("db: list vod_catalog by twitch_vod_id %q: %w", vodID, err)
+	}
+	return entries, nil
+}
+
+// GetVODCatalogByArchiveID returns the first vod_catalog entry linked to archiveID (and optional sourceName).
+func (s *Store) GetVODCatalogByArchiveID(ctx context.Context, sourceName string, archiveID uuid.UUID) (*VODCatalogEntry, error) {
+	if archiveID == uuid.Nil {
+		return nil, ErrNotFound
+	}
+	q := Psql.Select(vodCatalogColumns...).
+		From("vod_catalog").
+		Where(sq.Eq{"archive_id": archiveID}).
+		OrderBy("started_at ASC", "external_id ASC").
+		Limit(1)
+	if src := strings.TrimSpace(sourceName); src != "" {
+		q = q.Where(sq.Eq{"source_name": src})
+	}
+	e, err := scanVODCatalogEntry(s.QueryRow(ctx, q))
+	if err != nil {
+		return nil, fmt.Errorf("db: get vod_catalog by archive_id %s: %w", archiveID, err)
+	}
+	return &e, nil
+}
+
+// HasVODCatalogEntries reports whether vod_catalog contains at least one entry for any of sources.
+func (s *Store) HasVODCatalogEntries(ctx context.Context, sources []string) (bool, error) {
 	inner := sq.Select("1").From("vod_catalog")
-	switch {
-	case src == "archive_org":
-		inner = inner.Where(sq.Eq{"source_name": []string{"archive_org_hls", "archive_org_ts"}})
-	case src != "":
-		inner = inner.Where(sq.Eq{"source_name": src})
+	if norm := normalizeSourceList(sources, ""); len(norm) > 0 {
+		inner = inner.Where(sq.Eq{"source_name": norm})
 	}
 	var exists bool
 	if err := s.QueryRow(ctx, ExistsQuery(inner)).Scan(&exists); err != nil {
-		return false, fmt.Errorf("db: check vod_catalog entries for %q: %w", source, err)
+		return false, fmt.Errorf("db: check vod_catalog entries for %v: %w", sources, err)
 	}
 	return exists, nil
 }
 
 func (s *Store) GetVODCatalogMap(ctx context.Context) (map[string]VODCatalogEntry, error) {
 	q := Psql.Select(vodCatalogColumns...).From("vod_catalog")
-	entries, err := CollectRows(ctx, s, q, func(r Row) (VODCatalogEntry, error) {
-		var e VODCatalogEntry
-		err := r.Scan(
-			&e.ID, &e.SourceName, &e.ExternalID, &e.CanonicalID, &e.TwitchVODID,
-			&e.Title, &e.SourceURL, &e.StartedAt, &e.DurationMS, &e.SizeBytes, &e.ChapterCount,
-			&e.DiscoveredAt, &e.UpdatedAt,
-		)
-		return e, err
-	})
+	entries, err := CollectRows(ctx, s, q, scanVODCatalogEntry)
 	if err != nil {
 		return nil, fmt.Errorf("db: load vod_catalog map: %w", err)
 	}
@@ -324,12 +530,8 @@ func (s *Store) GetVODCatalogMap(ctx context.Context) (map[string]VODCatalogEntr
 }
 
 func applyVODCatalogFilter(b sq.SelectBuilder, f VODCatalogFilter, includeState bool) sq.SelectBuilder {
-	if src := strings.ToLower(strings.TrimSpace(f.Source)); src != "" {
-		if src == "archive_org" {
-			b = b.Where(sq.Eq{"c.source_name": []string{"archive_org_hls", "archive_org_ts"}})
-		} else {
-			b = b.Where(sq.Eq{"c.source_name": src})
-		}
+	if sources := normalizeSourceList(f.Sources, f.Source); len(sources) > 0 {
+		b = b.Where(sq.Eq{"c.source_name": sources})
 	}
 	if f.Year >= 2013 && f.Year <= 2100 {
 		start := time.Date(f.Year, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -347,15 +549,22 @@ func applyVODCatalogFilter(b sq.SelectBuilder, f VODCatalogFilter, includeState 
 	if includeState {
 		switch strings.ToLower(strings.TrimSpace(f.State)) {
 		case "missing":
-			b = b.Where(sq.Eq{"ma.id": nil})
+			b = b.Where(sq.Expr(vodCatalogMissingConditionSQL))
 		case "archived":
-			b = b.Where(sq.NotEq{"ma.id": nil})
+			b = b.Where(sq.Expr(vodCatalogArchivedConditionSQL))
 		case "ready":
-			b = b.Where(sq.Eq{"ma.status": StatusReady})
+			b = b.Where(sq.Eq{"c.disposition": VODCatalogDispositionActive, "a.status": StatusReady})
 		case "importing":
-			b = b.Where(sq.Eq{"ma.status": []string{StatusImporting, StatusRecorded, StatusTranscoding, StatusRecording}})
+			b = b.Where(sq.Eq{
+				"c.disposition": VODCatalogDispositionActive,
+				"a.status":      []string{StatusImporting, StatusRecorded, StatusTranscoding, StatusRecording},
+			})
 		case "failed":
-			b = b.Where(sq.Eq{"ma.status": StatusFailed})
+			b = b.Where(sq.Eq{"c.disposition": VODCatalogDispositionActive, "a.status": StatusFailed})
+		case VODCatalogDispositionSuperseded:
+			b = b.Where(sq.Eq{"c.disposition": VODCatalogDispositionSuperseded})
+		case VODCatalogDispositionFragment:
+			b = b.Where(sq.Eq{"c.disposition": VODCatalogDispositionFragment})
 		}
 	}
 	return b
@@ -387,7 +596,6 @@ func (s *Store) listVODCatalogFacets(ctx context.Context) (sources []string, yea
 
 func (s *Store) ListVODCatalog(ctx context.Context, filter VODCatalogFilter) (*VODCatalogListResult, error) {
 	page, perPage, _ := Paginate(filter.Page, filter.PerPage, 25, 100)
-	lateralJoin := vodCatalogArchiveLateralJoin()
 
 	res := &VODCatalogListResult{
 		Page:    page,
@@ -397,25 +605,29 @@ func (s *Store) ListVODCatalog(ctx context.Context, filter VODCatalogFilter) (*V
 	stateTotalExpr := "COUNT(*)"
 	switch strings.ToLower(strings.TrimSpace(filter.State)) {
 	case "missing":
-		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.id IS NULL)"
+		stateTotalExpr = "COUNT(*) FILTER (WHERE " + vodCatalogMissingConditionSQL + ")"
 	case "archived":
-		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.id IS NOT NULL)"
+		stateTotalExpr = "COUNT(*) FILTER (WHERE " + vodCatalogArchivedConditionSQL + ")"
 	case "ready":
-		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status = 'ready')"
+		stateTotalExpr = "COUNT(*) FILTER (WHERE c.disposition = 'active' AND a.status = 'ready')"
 	case "importing":
-		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status IN ('importing', 'recorded', 'transcoding', 'recording'))"
+		stateTotalExpr = "COUNT(*) FILTER (WHERE c.disposition = 'active' AND a.status IN ('importing', 'recorded', 'transcoding', 'recording'))"
 	case "failed":
-		stateTotalExpr = "COUNT(*) FILTER (WHERE ma.status = 'failed')"
+		stateTotalExpr = "COUNT(*) FILTER (WHERE c.disposition = 'active' AND a.status = 'failed')"
+	case VODCatalogDispositionSuperseded:
+		stateTotalExpr = "COUNT(*) FILTER (WHERE c.disposition = 'superseded')"
+	case VODCatalogDispositionFragment:
+		stateTotalExpr = "COUNT(*) FILTER (WHERE c.disposition = 'fragment')"
 	}
 
 	summaryQ := applyVODCatalogFilter(
 		Psql.Select(
 			"COUNT(*)",
-			"COUNT(*) FILTER (WHERE ma.id IS NULL)",
-			"COUNT(*) FILTER (WHERE ma.id IS NOT NULL)",
+			"COUNT(*) FILTER (WHERE "+vodCatalogMissingConditionSQL+")",
+			"COUNT(*) FILTER (WHERE "+vodCatalogArchivedConditionSQL+")",
 			"MAX(c.updated_at)",
 			stateTotalExpr,
-		).From("vod_catalog c").JoinClause(lateralJoin),
+		).From("vod_catalog c").LeftJoin("archives a ON a.id = c.archive_id"),
 		filter, false,
 	)
 	if err := s.QueryRow(ctx, summaryQ).Scan(
@@ -440,75 +652,19 @@ func (s *Store) ListVODCatalog(ctx context.Context, filter VODCatalogFilter) (*V
 	if filter.SortAsc {
 		orderBy = []string{"c.started_at ASC", "c.external_id ASC"}
 	}
-	cols := append(
-		PrefixColumns("c", vodCatalogColumns),
-		"ma.id", "COALESCE(ma.status, '')", "COALESCE(ma.active_codec, '')", "COALESCE(ma.title, '')",
-	)
 	rowsQ := applyVODCatalogFilter(
-		Psql.Select(cols...).
+		Psql.Select(vodCatalogRowSelectColumns()...).
 			From("vod_catalog c").
-			JoinClause(lateralJoin),
+			LeftJoin("archives a ON a.id = c.archive_id"),
 		filter, true,
 	).OrderBy(orderBy...).
 		Limit(uint64(perPage)).
 		Offset(uint64((page - 1) * perPage))
 
-	items, err := CollectRows(ctx, s, rowsQ, func(r Row) (VODCatalogRow, error) {
-		var row VODCatalogRow
-		err := r.Scan(
-			&row.ID, &row.SourceName, &row.ExternalID, &row.CanonicalID, &row.TwitchVODID,
-			&row.Title, &row.SourceURL, &row.StartedAt, &row.DurationMS, &row.SizeBytes, &row.ChapterCount,
-			&row.DiscoveredAt, &row.UpdatedAt,
-			&row.ArchiveID, &row.ArchiveStatus, &row.ArchiveCodec, &row.ArchiveTitle,
-		)
-		return row, err
-	})
+	items, err := CollectRows(ctx, s, rowsQ, scanVODCatalogRow)
 	if err != nil {
 		return nil, fmt.Errorf("db: list vod_catalog rows: %w", err)
 	}
 	res.Items = items
 	return res, nil
-}
-
-// FindArchiveOrgHLSMatch finds the Archive.org HLS identifier matching archive from either
-// archive.ExternalID (for archive_org_hls imports) or vod_catalog (by twitch_vod_id or started_at).
-// Returns ("", nil) when no matching archive_org_hls entry exists.
-func (s *Store) FindArchiveOrgHLSMatch(ctx context.Context, archive *Archive) (string, error) {
-	if archive == nil {
-		return "", nil
-	}
-	if strings.EqualFold(strings.TrimSpace(archive.ExternalSource), "archive_org_hls") && archive.ExternalID != nil {
-		raw := strings.TrimSpace(*archive.ExternalID)
-		raw = strings.TrimPrefix(raw, "archive_org_hls:")
-		if raw != "" {
-			return raw, nil
-		}
-	}
-
-	conds := sq.Or{
-		sq.Expr("ABS(EXTRACT(EPOCH FROM (started_at - ?))) < 7200", archive.StartedAt.UTC()),
-	}
-	q := Psql.Select("external_id").
-		From("vod_catalog").
-		Where(sq.Eq{"source_name": "archive_org_hls"})
-
-	if archive.TwitchVODID != nil && strings.TrimSpace(*archive.TwitchVODID) != "" {
-		vodID := strings.TrimSpace(*archive.TwitchVODID)
-		conds = append(conds, sq.Eq{"twitch_vod_id": vodID})
-		q = q.Where(conds).
-			OrderByClause(sq.Expr("(twitch_vod_id = ?) DESC, ABS(EXTRACT(EPOCH FROM (started_at - ?))) ASC", vodID, archive.StartedAt.UTC()))
-	} else {
-		q = q.Where(conds).
-			OrderByClause(sq.Expr("ABS(EXTRACT(EPOCH FROM (started_at - ?))) ASC", archive.StartedAt.UTC()))
-	}
-	q = q.Limit(1)
-
-	var extID string
-	if err := s.QueryRow(ctx, q).Scan(&extID); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return "", nil
-		}
-		return "", fmt.Errorf("db: find archive_org_hls match for archive %s: %w", archive.ID, err)
-	}
-	return strings.TrimSpace(extID), nil
 }

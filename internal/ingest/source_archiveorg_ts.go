@@ -109,7 +109,8 @@ func (s *ArchiveOrgTSSource) List(ctx context.Context, q SourceListQuery) ([]VOD
 			TwitchVODID:   extractTwitchVODIDFromIdentifier(id),
 			Title:         title,
 			StartedAt:     startedAt,
-			DurationMS:    file.durationMS(),
+			DurationMS:    effectiveTSDurationMS(file.durationMS(), file.sizeBytes()),
+			SizeBytes:     file.sizeBytes(),
 			SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
 		}}, nil
 	}
@@ -214,7 +215,7 @@ func (s *ArchiveOrgTSSource) Resolve(ctx context.Context, c VODCandidate) (*Reso
 	return &ResolvedVOD{
 		Kind:                MediaKindSingleFile,
 		StartedAt:           startedAt,
-		DurationMS:          file.durationMS(),
+		DurationMS:          effectiveTSDurationMS(file.durationMS(), file.sizeBytes()),
 		TwitchVODID:         extractTwitchVODIDFromIdentifier(id),
 		FileURL:             fileURLs[0],
 		FileFallbackURLs:    fileURLs[1:],
@@ -316,7 +317,7 @@ func (s *ArchiveOrgTSSource) FindMatchingItems(ctx context.Context, startedAt ti
 		out = append(out, ArchiveOrgTSItem{
 			Identifier: c.ExternalID,
 			StartedAt:  c.StartedAt.UTC(),
-			DurationMS: file.durationMS(),
+			DurationMS: effectiveTSDurationMS(file.durationMS(), file.sizeBytes()),
 			SizeBytes:  file.sizeBytes(),
 			FileExt:    ext,
 			FileURLs:   archiveOrgDirectFileURLs(s.baseURL, meta, c.ExternalID, file.Name),

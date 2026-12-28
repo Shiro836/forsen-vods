@@ -68,11 +68,21 @@
             {{- if eq .State "ready" -}}
               <a class="badge badge-success" href="/vod/{{.ArchiveID}}">Ready{{if .ArchiveCodec}} &middot; {{.ArchiveCodec}}{{end}}</a>
             {{- else if eq .State "importing" -}}
-              <a class="badge badge-info" href="/vod/{{.ArchiveID}}">Importing</a>
-            {{- else if eq .State "queued" -}}
-              <a class="badge badge-accent" href="/vod/{{.ArchiveID}}">{{.ArchiveStatus}}</a>
+              <a class="badge badge-info" href="/vod/{{.ArchiveID}}">{{if eq .ArchiveStatus "importing"}}Importing{{else if .ArchiveStatus}}{{.ArchiveStatus}}{{else}}Importing{{end}}</a>
             {{- else if eq .State "failed" -}}
               <a class="badge badge-danger" href="/vod/{{.ArchiveID}}">Failed</a>
+            {{- else if eq .State "superseded" -}}
+              {{- if .ArchiveID -}}
+              <a class="badge badge-neutral" href="/vod/{{.ArchiveID}}">Superseded</a>
+              {{- else -}}
+              <span class="badge badge-neutral">Superseded</span>
+              {{- end -}}
+            {{- else if eq .State "fragment" -}}
+              {{- if .ArchiveID -}}
+              <a class="badge badge-neutral" href="/vod/{{.ArchiveID}}">Fragment</a>
+              {{- else -}}
+              <span class="badge badge-neutral">Fragment</span>
+              {{- end -}}
             {{- else -}}
               <span class="badge badge-warn">Missing</span>
             {{- end -}}
@@ -92,6 +102,8 @@
             </form>
             {{- else if .ArchiveID -}}
             <a class="btn btn-secondary btn-sm" href="/vod/{{.ArchiveID}}">Watch</a>
+            {{- else -}}
+            &mdash;
             {{- end -}}
           </td>
         </tr>

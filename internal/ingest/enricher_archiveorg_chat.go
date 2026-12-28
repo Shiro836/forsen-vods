@@ -124,7 +124,19 @@ func (e *ArchiveOrgChatHeaderEnricher) Enrich(ctx context.Context, c VODCandidat
 				if diff < 0 {
 					diff = -diff
 				}
-				if diff <= chatHeaderMatchWindow && (best == nil || diff < bestDiff) {
+				// When the chat.json header includes a real VOD duration, avoid matching
+				// a candidate that starts after this VOD already ended (multi-stream days).
+				if meta.DurationMS > 0 {
+					vodEnd := meta.StartedAt.Add(time.Duration(meta.DurationMS)*time.Millisecond + 5*time.Minute)
+					vodStart := meta.StartedAt.Add(-15 * time.Minute)
+					if startUTC.Before(vodStart) || startUTC.After(vodEnd) {
+						continue
+					}
+					if best == nil || diff < bestDiff {
+						best = meta
+						bestDiff = diff
+					}
+				} else if diff <= chatHeaderMatchWindow && (best == nil || diff < bestDiff) {
 					best = meta
 					bestDiff = diff
 				}
@@ -289,11 +301,12 @@ func parseTwitchDownloaderVideoHeader(prefix []byte) (*EnrichedMetadata, bool, e
 	}
 
 	return &EnrichedMetadata{
-		TwitchVODID: strings.TrimSpace(hdr.ID),
-		Title:       strings.TrimSpace(hdr.Title),
-		StartedAt:   startedAt,
-		DurationMS:  hdr.Length * 1000,
-		Chapters:    chapters,
+		TwitchVODID:  strings.TrimSpace(hdr.ID),
+		Title:        strings.TrimSpace(hdr.Title),
+		StartedAt:    startedAt,
+		VODStartedAt: startedAt,
+		DurationMS:   hdr.Length * 1000,
+		Chapters:     chapters,
 	}, true, nil
 }
 

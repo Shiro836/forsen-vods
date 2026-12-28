@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -55,6 +56,9 @@ func (b *BackfillPlanner) SyncVODCatalog(
 	progressFn func(current, total int, msg string),
 ) (*SyncCatalogReport, error) {
 	return b.mgr.SyncVODCatalog(ctx, opts, progressFn)
+}
+func (b *BackfillPlanner) ReconcileVODCatalog(ctx context.Context, from, to time.Time) (int, error) {
+	return b.mgr.ReconcileVODCatalog(ctx, from, to)
 }
 func (b *BackfillPlanner) CleanupCancelledDownloadJobs(ctx context.Context, cancelledJobs []*jobs.Job) {
 	b.mgr.CleanupCancelledDownloadJobs(ctx, cancelledJobs)

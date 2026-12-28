@@ -14,6 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 type fakeChrome struct {
@@ -563,4 +567,97 @@ func TestBrowserSourceCloseUnblocksInFlightFetchAndRemovesProfile(t *testing.T) 
 	if _, err := os.Stat(profileDir); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected profile dir %q to be removed on Close, stat err=%v", profileDir, err)
 	}
+}
+
+func counterVal(t *testing.T, c interface{ Write(*dto.Metric) error }) float64 {
+	t.Helper()
+	var pb dto.Metric
+	if err := c.Write(&pb); err != nil {
+		t.Fatalf("write counter: %v", err)
+	}
+	return pb.GetCounter().GetValue()
+}
+
+func TestTwitchTrackerMetricsRecorded(t *testing.T) {
+	const streamsURL = "https://tracker.test/forsen/streams"
+	const streamURL = "https://tracker.test/forsen/streams/12345"
+
+	beforeCFOK := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "ok"))
+	beforeCFErr := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "error"))
+	beforeListOK := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("streams_list", "ok"))
+	beforePageErr := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("stream_page", "error"))
+
+	// Browser cf_solve ok
+	fakeOK := newFakeChrome(map[string]string{streamsURL: "<html>ok</html>"})
+	srcOK := NewBrowserSource(BrowserOptions{
+		ProfileDir:   t.TempDir(),
+		SolveTimeout: time.Second,
+		IdleTimeout:  time.Hour,
+		Logger:       quietLogger(),
+	})
+	srcOK.starter = func(context.Context) (chromeBrowser, func() error, error) { return fakeOK, nil, nil }
+	if _, err := srcOK.Fetch(context.Background(), streamsURL); err != nil {
+		t.Fatalf("Fetch ok: %v", err)
+	}
+	_ = srcOK.Close()
+
+	// Browser cf_solve error (solveErr causes relaunch, so 2 error attempts)
+	fakeErr := newFakeChrome(nil)
+	fakeErr.solveErr = errors.New("cf failed")
+	srcErr := NewBrowserSource(BrowserOptions{
+		ProfileDir:   t.TempDir(),
+		SolveTimeout: time.Second,
+		IdleTimeout:  time.Hour,
+		Logger:       quietLogger(),
+	})
+	srcErr.starter = func(context.Context) (chromeBrowser, func() error, error) { return fakeErr, nil, nil }
+	if _, err := srcErr.Fetch(context.Background(), streamsURL); err == nil {
+		t.Fatal("expected error when solveErr is set")
+	}
+	_ = srcErr.Close()
+
+	if got := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "ok")); got != beforeCFOK+1 {
+		t.Errorf("cf_solve ok = %v, want %v", got, beforeCFOK+1)
+	}
+	if got := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "error")); got != beforeCFErr+2 {
+		t.Errorf("cf_solve error = %v, want %v", got, beforeCFErr+2)
+	}
+
+	// Fetcher streams_list ok + stream_page error
+	streamsHTML := buildECSHTML([]string{"heatmap", "complicator"}, map[string]string{
+		"heatmap":     `[]`,
+		"complicator": `{"2026-01-01 12:00":{"id":"12345","games":[{"id":509658,"name":"Just Chatting"}]}}`,
+	})
+	page := &metricFakePageSource{
+		pages: map[string]string{
+			streamsURL: streamsHTML,
+		},
+		errs: map[string]error{
+			streamURL: errors.New("timeout"),
+		},
+	}
+	fetcher := NewFetcher(page, WithBaseURL("https://tracker.test"), WithRequestDelay(0))
+	_, _ = fetcher.FetchChaptersForArchive(context.Background(), "forsen", time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), 3600_000, "test")
+
+	if got := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("streams_list", "ok")); got != beforeListOK+1 {
+		t.Errorf("streams_list ok = %v, want %v", got, beforeListOK+1)
+	}
+	if got := counterVal(t, metrics.TwitchTrackerRequestsTotal.WithLabelValues("stream_page", "error")); got != beforePageErr+1 {
+		t.Errorf("stream_page error = %v, want %v", got, beforePageErr+1)
+	}
+}
+
+type metricFakePageSource struct {
+	pages map[string]string
+	errs  map[string]error
+}
+
+func (f *metricFakePageSource) Fetch(_ context.Context, rawURL string) (string, error) {
+	if err, ok := f.errs[rawURL]; ok {
+		return "", err
+	}
+	if body, ok := f.pages[rawURL]; ok {
+		return body, nil
+	}
+	return "", errors.New("not found: " + rawURL)
 }

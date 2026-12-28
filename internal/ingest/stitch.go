@@ -717,12 +717,14 @@ func persistPrefixVODChapters(
 	prep *preparedPrefixChapters,
 ) error {
 	for _, g := range prep.games {
-		_ = store.UpsertGame(ctx, db.Game{
+		if err := store.UpsertGame(ctx, db.Game{
 			GameID:    g.ID,
 			Name:      g.Name,
 			BoxArtURL: g.BoxArtURL,
 			IGDBID:    g.IGDBID,
-		})
+		}); err != nil {
+			slog.Warn("stitch: upsert prefix game cache failed", "archive_id", archiveID, "game_id", g.ID, "err", err)
+		}
 	}
 
 	existingChapters, _ := store.ListChapters(ctx, archiveID)

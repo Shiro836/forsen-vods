@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -225,6 +227,44 @@ var (
 		Help: "Total YouTube links extracted and persisted by source (live, offline).",
 	}, []string{"source"})
 
+	LinksResolvedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_links_resolved_total",
+		Help: "Total YouTube link resolution attempts by mode (live, offline) and outcome (api_primary, api_secondary, vision_fallback, dropped_not_youtube, resolve_error).",
+	}, []string{"mode", "outcome"})
+
+	// Audio unmuting & archive.org routing.
+	UnmuteRunsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_unmute_runs_total",
+		Help: "Total audio unmuting runs by result (patched, metadata_updated, skipped, error).",
+	}, []string{"result"})
+
+	UnmuteWindowsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_unmute_windows_total",
+		Help: "Total muted audio windows processed by source (archive_org_hls, archive_org_ts) and result (patched, already_ok, unrecoverable, error).",
+	}, []string{"source", "result"})
+
+	UnmuteRecoveredSecondsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "baj_vods_unmute_recovered_seconds_total",
+		Help: "Total muted stream seconds recovered by audio unmuting.",
+	})
+
+	ArchiveOrgRouteEventsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_archiveorg_route_events_total",
+		Help: "Total archive.org routing events by layer (proxy, mirror) and event (failover, cooldown, slow_abort, hedge_win).",
+	}, []string{"layer", "event"})
+
+	// TwitchTracker chapter fetcher & Cloudflare browser solver.
+	TwitchTrackerRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_twitchtracker_requests_total",
+		Help: "Total TwitchTracker requests by kind (streams_list, stream_page, cf_solve) and result (ok, error).",
+	}, []string{"kind", "result"})
+
+	TwitchTrackerRequestDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "baj_vods_twitchtracker_request_duration_seconds",
+		Help:    "Duration in seconds of TwitchTracker requests by kind (streams_list, stream_page, cf_solve).",
+		Buckets: []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 90},
+	}, []string{"kind"})
+
 	// Chat recording, emotes, and user chat search cache.
 	ChatLiveMessagesTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "baj_vods_chat_live_messages_total",
@@ -320,7 +360,7 @@ var (
 
 	ArchivesFeatureCount = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "baj_vods_archives_feature_count",
-		Help: "Current count of archives with specific attributes (h264_retained, links_warning, chat_archived, sprites_ready).",
+		Help: "Current count of archives with specific attributes (h264_retained, links_warning, chat_archived, sprites_ready, muted_archives, missing_chapters).",
 	}, []string{"feature"})
 
 	LinksBySource = promauto.NewGaugeVec(prometheus.GaugeOpts{
@@ -537,5 +577,11 @@ func RegisterDBPoolCollector(provider DBPoolStatsProvider) {
 	if provider == nil {
 		return
 	}
-	_ = prometheus.Register(NewDBPoolCollector(provider))
+	if err := prometheus.Register(NewDBPoolCollector(provider)); err != nil {
+		var alreadyRegistered prometheus.AlreadyRegisteredError
+		if errors.As(err, &alreadyRegistered) {
+			return
+		}
+		slog.Warn("metrics: register db pool collector failed", "err", err)
+	}
 }

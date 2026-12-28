@@ -30,6 +30,7 @@ type SyncCatalogReport struct {
 	Enriched   int    `json:"enriched"`
 	Reused     int    `json:"reused"`
 	Upserted   int    `json:"upserted"`
+	Reconciled int    `json:"reconciled"`
 }
 
 // SyncVODCatalog lists downloadable VODs from opts.Source, incrementally hydrates missing
@@ -101,7 +102,7 @@ func (m *Manager) SyncVODCatalog(
 			if (entry.Title == "" || entry.Title == entry.ExternalID) && existing.Title != "" {
 				entry.Title = existing.Title
 			}
-			if entry.DurationMS <= 0 && existing.DurationMS > 0 {
+			if ShouldAcceptEnrichedDuration(entry.DurationMS, entry.SizeBytes, existing.DurationMS) {
 				entry.DurationMS = existing.DurationMS
 			}
 			if entry.ChapterCount == 0 && existing.ChapterCount > 0 {
@@ -148,7 +149,7 @@ func (m *Manager) SyncVODCatalog(
 						if enriched.Title != "" && (e.Title == "" || e.Title == e.ExternalID) {
 							e.Title = enriched.Title
 						}
-						if enriched.DurationMS > 0 && e.DurationMS <= 0 {
+						if ShouldAcceptEnrichedDuration(e.DurationMS, e.SizeBytes, enriched.DurationMS) {
 							e.DurationMS = enriched.DurationMS
 						}
 						if len(enriched.Chapters) > 0 {
@@ -186,11 +187,18 @@ func (m *Manager) SyncVODCatalog(
 		return nil, fmt.Errorf("ingest: sync catalog upsert: %w", err)
 	}
 
+	reportProgress(len(entries), max(len(entries), 1), "Reconciling catalog ownership & deduplication")
+	reconciled, err := m.ReconcileVODCatalog(ctx, opts.From, opts.To)
+	if err != nil {
+		return nil, fmt.Errorf("ingest: sync catalog reconcile: %w", err)
+	}
+
 	m.publishArchiveUpdated(uuid.Nil, map[string]any{
 		"reason":     "vod_catalog_synced",
 		"source":     sourceName,
 		"discovered": len(candidates),
 		"upserted":   upserted,
+		"reconciled": reconciled,
 	})
 
 	rep := &SyncCatalogReport{
@@ -199,6 +207,7 @@ func (m *Manager) SyncVODCatalog(
 		Enriched:   int(enrichedCnt.Load()),
 		Reused:     reusedCnt,
 		Upserted:   upserted,
+		Reconciled: reconciled,
 	}
 	m.logger.Info("vod catalog sync complete",
 		"source", rep.Source,
@@ -206,6 +215,44 @@ func (m *Manager) SyncVODCatalog(
 		"enriched", rep.Enriched,
 		"reused", rep.Reused,
 		"upserted", rep.Upserted,
+		"reconciled", rep.Reconciled,
 	)
 	return rep, nil
+}
+
+// ReconcileVODCatalog loads vod_catalog rows and archives covering [from, to) (padded by
+// BroadcastQueryPad so long streams spanning boundaries are included), computes deterministic
+// archive ownership, dispositions (active/superseded/fragment), and group keys via
+// DefaultBroadcastMatcher, and bulk-persists the result. Zero bounds reconcile the entire catalog.
+func (m *Manager) ReconcileVODCatalog(ctx context.Context, from, to time.Time) (int, error) {
+	if m.db == nil {
+		return 0, errors.New("ingest: Manager requires non-nil db store for catalog reconciliation")
+	}
+
+	var qFrom, qTo time.Time
+	if !from.IsZero() {
+		qFrom = from.UTC().Add(-BroadcastQueryPad)
+	}
+	if !to.IsZero() {
+		qTo = to.UTC().Add(BroadcastQueryPad)
+	}
+
+	entries, err := m.db.ListVODCatalogEntriesInRange(ctx, nil, qFrom, qTo)
+	if err != nil {
+		return 0, fmt.Errorf("ingest: reconcile load vod_catalog entries: %w", err)
+	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	archives, err := m.db.ListArchivesInTimeWindow(ctx, qFrom, qTo)
+	if err != nil {
+		return 0, fmt.Errorf("ingest: reconcile load archives: %w", err)
+	}
+
+	updates := DefaultBroadcastMatcher.ReconcileCatalogEntries(entries, archives)
+	if err := m.db.UpdateVODCatalogReconcileBatch(ctx, updates); err != nil {
+		return 0, fmt.Errorf("ingest: reconcile persist vod_catalog updates: %w", err)
+	}
+	return len(updates), nil
 }

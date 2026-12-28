@@ -1,11 +1,15 @@
 package links
 
-const defaultMaxCandidates = 50
+const (
+	defaultMaxCandidates = 50
+	maxPrimaryCandidates = 100
+)
 
 // ExpandHomoglyphs generates OCR homoglyph candidate variants for rawID in
-// Hamming-distance order (original rawID always at index 0, then 1-char flips,
-// then 2-char flips, etc.), capped at maxCandidates (default 50).
-// Confusable groups: {'I','l','1'} and {'0','O','Q','o'}.
+// strict BFS Hamming-distance order (original rawID always at index 0, then
+// all 1-char flips, then all 2-char flips, etc.), prioritizing {'I','l','1'}
+// positions before {'0','O','Q','o'} positions, capped at maxCandidates
+// (default 50).
 func ExpandHomoglyphs(rawID string, maxCandidates int) []string {
 	if rawID == "" {
 		return nil
@@ -24,12 +28,19 @@ func ExpandHomoglyphs(rawID string, maxCandidates int) []string {
 		idx  int
 		alts []byte
 	}
-	var positions []confPos
+	var il1Positions, zeroOQPositions []confPos
 	for i := 0; i < len(rawID); i++ {
-		if alts := homoglyphAlternatives(rawID[i]); len(alts) > 0 {
-			positions = append(positions, confPos{idx: i, alts: alts})
+		c := rawID[i]
+		if alts := homoglyphAlternatives(c); len(alts) > 0 {
+			cp := confPos{idx: i, alts: alts}
+			if c == 'I' || c == 'l' || c == '1' {
+				il1Positions = append(il1Positions, cp)
+			} else {
+				zeroOQPositions = append(zeroOQPositions, cp)
+			}
 		}
 	}
+	positions := append(il1Positions, zeroOQPositions...)
 	if len(positions) == 0 {
 		return out
 	}
@@ -125,6 +136,24 @@ func ExpandSecondaryOCRVariants(rawID string, maxCandidates int) []string {
 		buf[i] = orig
 	}
 
+	// Stage 2A.5: recover collapsed double-underscore / double-dash sequences
+	// (e.g. "__" read as "_", shifting the remaining characters left by 1 and
+	// hallucinating/duplicating the final character).
+	for i := 0; i < len(rawID)-1 && len(out) < maxCandidates; i++ {
+		ch := rawID[i]
+		if ch != '_' && ch != '-' {
+			continue
+		}
+		if (i > 0 && rawID[i-1] == ch) || rawID[i+1] == ch {
+			continue
+		}
+		cand := rawID[:i] + string([]byte{ch, ch}) + rawID[i+1:len(rawID)-1]
+		if _, dup := seen[cand]; !dup {
+			seen[cand] = struct{}{}
+			out = append(out, cand)
+		}
+	}
+
 	// Stage 2B: if batch slots remain, pair 1 primary homoglyph flip with 1 secondary flip
 	// at a distinct position so simultaneous OCR errors (e.g. 'U'->'u' + '0'->'Q') resolve
 	// within the same single 50-ID API v3 request.
@@ -174,7 +203,7 @@ func secondaryOCRAlternatives(c byte) []byte {
 	case 'u':
 		return []byte{'U'}
 	case 'U':
-		return []byte{'u'}
+		return []byte{'u', 'J'}
 	case 'p':
 		return []byte{'P'}
 	case 'P':
@@ -182,7 +211,9 @@ func secondaryOCRAlternatives(c byte) []byte {
 	case 'v':
 		return []byte{'V'}
 	case 'V':
-		return []byte{'v'}
+		return []byte{'v', 'y'}
+	case 'y':
+		return []byte{'V'}
 	case 'w':
 		return []byte{'W'}
 	case 'W':
@@ -208,17 +239,19 @@ func secondaryOCRAlternatives(c byte) []byte {
 	case 'K':
 		return []byte{'k'}
 	case 'j':
-		return []byte{'J'}
+		return []byte{'J', 'i'}
 	case 'J':
 		// Adjacent underscore + vertical stroke (e.g. "_l", "_I") can read as "_J" at 1x resolution.
-		return []byte{'j', 'l', 'I', '1'}
+		return []byte{'j', 'l', 'I', '1', 'U'}
 	case 'i':
-		return []byte{'l', 'I', '1'}
+		return []byte{'l', 'I', '1', 'j'}
 	case 'l':
-		return []byte{'i', 'L'}
+		return []byte{'i', 'L', 'J'}
 	case 'L':
 		return []byte{'l', 'I', '1'}
-	case 'I', '1':
+	case 'I':
+		return []byte{'i', 'L'}
+	case '1':
 		return []byte{'i'}
 	case '8':
 		return []byte{'B'}

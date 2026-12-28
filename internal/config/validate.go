@@ -462,6 +462,7 @@ func (c LinksConfig) validate(isProd, requireVision bool) []string {
 	if requireVision {
 		requireNonEmpty(&errs, isProd, "VISION_LLM_URL", c.VisionLLMURL)
 		requireNonEmpty(&errs, isProd, "VISION_LLM_MODEL", c.VisionLLMModel)
+		requireNonEmpty(&errs, isProd, "YOUTUBE_API_KEY", c.YouTubeAPIKey)
 	}
 	validateHTTPURL(&errs, "VISION_LLM_URL", c.VisionLLMURL)
 	return errs

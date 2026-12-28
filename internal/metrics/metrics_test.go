@@ -434,8 +434,10 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 		FailedArchives:       1,
 		H264RetainedArchives: 2,
 		LinksWarningArchives: 3,
-		ChatArchivedCount:    9,
-		SpritesReadyCount:    8,
+		ChatArchivedCount:      9,
+		SpritesReadyCount:      8,
+		MutedArchives:          4,
+		MissingChapterArchives: 6,
 		TotalLinks:           50,
 		YouTubeLinks:         45,
 		CustomSegments:       5,
@@ -465,6 +467,8 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 	}{
 		{"ArchivesByStatus(failed)", ArchivesByStatus.WithLabelValues("failed"), 1},
 		{"ArchivesFeatureCount(links_warning)", ArchivesFeatureCount.WithLabelValues("links_warning"), 3},
+		{"ArchivesFeatureCount(muted_archives)", ArchivesFeatureCount.WithLabelValues("muted_archives"), 4},
+		{"ArchivesFeatureCount(missing_chapters)", ArchivesFeatureCount.WithLabelValues("missing_chapters"), 6},
 		{"LinksBySource(auto)", LinksBySource.WithLabelValues("auto"), 42},
 		{"LinksWatchedSecondsTotal", LinksWatchedSecondsTotal, 120},
 		{"ClipsByFormat(h264)", ClipsByFormat.WithLabelValues("h264"), 5},
@@ -520,4 +524,35 @@ type fakePoolStatsProvider struct {
 
 func (f fakePoolStatsProvider) PoolStats() PoolStats {
 	return f.stats
+}
+
+func TestNewOperationalCollectorsRegisteredAndExposed(t *testing.T) {
+	UnmuteRunsTotal.WithLabelValues("patched").Add(0)
+	UnmuteWindowsTotal.WithLabelValues("archive_org_hls", "patched").Add(0)
+	UnmuteRecoveredSecondsTotal.Add(0)
+	LinksResolvedTotal.WithLabelValues("offline", "api_primary").Add(0)
+	TwitchTrackerRequestsTotal.WithLabelValues("cf_solve", "ok").Add(0)
+	TwitchTrackerRequestDurationSeconds.WithLabelValues("cf_solve").Observe(1.5)
+	ArchiveOrgRouteEventsTotal.WithLabelValues("proxy", "failover").Add(0)
+
+	srv := NewMetricsServer("127.0.0.1:0")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"baj_vods_unmute_runs_total",
+		"baj_vods_unmute_windows_total",
+		"baj_vods_unmute_recovered_seconds_total",
+		"baj_vods_links_resolved_total",
+		"baj_vods_twitchtracker_requests_total",
+		"baj_vods_twitchtracker_request_duration_seconds",
+		"baj_vods_archiveorg_route_events_total",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics output missing metric %q", want)
+		}
+	}
 }

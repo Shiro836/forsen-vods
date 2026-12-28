@@ -150,13 +150,13 @@ func (e *Extractor) captureFrameFromIndex(
 			e.logger.Warn("links failed to capture vision fallback frame",
 				"archive_id", archiveID,
 				"offset_ms", offsetMS,
-				"error", err,
+				"err", err,
 			)
 		} else if data, readErr := os.ReadFile(visionJPG); readErr != nil {
 			e.logger.Warn("links failed to read vision fallback frame",
 				"archive_id", archiveID,
 				"offset_ms", offsetMS,
-				"error", readErr,
+				"err", readErr,
 			)
 		} else {
 			visionFrameJPEG = data
@@ -189,7 +189,7 @@ func (e *Extractor) recoverUnavailableMetaFromFrame(
 		e.logger.Warn("links vision metadata extraction failed",
 			"archive_id", archiveID,
 			"offset_ms", offsetMS,
-			"error", err,
+			"err", err,
 		)
 		return "", "", "", false
 	}

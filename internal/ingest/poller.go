@@ -288,7 +288,9 @@ func (m *Manager) finalizeOrphanedArchive(ctx context.Context, archive *db.Archi
 		last := chapters[len(chapters)-1]
 		if last.DurationMS == 0 && idx.TotalDurationMS > last.OffsetMS {
 			last.DurationMS = idx.TotalDurationMS - last.OffsetMS
-			_, _ = m.db.InsertChapterAndClosePrevious(ctx, last)
+			if _, chUpdErr := m.db.InsertChapterAndClosePrevious(ctx, last); chUpdErr != nil {
+				m.logger.Warn("failed to close final chapter on orphaned archive", "archive_id", archive.ID, "err", chUpdErr)
+			}
 		}
 	}
 

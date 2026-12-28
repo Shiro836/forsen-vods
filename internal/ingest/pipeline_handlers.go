@@ -225,7 +225,7 @@ func (m *Manager) handleDownloadVODJob(ctx context.Context, job *jobs.Job) error
 			if cand.StartedAt.IsZero() && !enriched.StartedAt.IsZero() {
 				cand.StartedAt = enriched.StartedAt
 			}
-			if cand.DurationMS <= 0 && enriched.DurationMS > 0 {
+			if ShouldAcceptEnrichedDuration(cand.DurationMS, cand.SizeBytes, enriched.DurationMS) {
 				cand.DurationMS = enriched.DurationMS
 			}
 		}

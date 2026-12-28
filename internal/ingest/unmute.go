@@ -18,6 +18,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 	"github.com/Shiro836/forsen-vods/internal/transcode"
 )
@@ -36,7 +37,9 @@ const (
 type unmuteDB interface {
 	GetArchiveByID(ctx context.Context, id uuid.UUID) (*db.Archive, error)
 	ListReadyAV1ArchivesForUnmute(ctx context.Context) ([]db.Archive, error)
-	FindArchiveOrgHLSMatch(ctx context.Context, archive *db.Archive) (string, error)
+	GetVODCatalogByArchiveID(ctx context.Context, sourceName string, archiveID uuid.UUID) (*db.VODCatalogEntry, error)
+	ListVODCatalogByTwitchVODID(ctx context.Context, sourceName, twitchVODID string) ([]db.VODCatalogEntry, error)
+	ListVODCatalogInTimeWindow(ctx context.Context, sourceName string, from, to time.Time) ([]db.VODCatalogEntry, error)
 	UpdateArchiveMutedAndSize(ctx context.Context, archiveID uuid.UUID, muted []db.MutedSegment, archivedSizeBytes int64) error
 }
 
@@ -255,14 +258,27 @@ type unmuteSubWindow struct {
 	Recoverable bool
 }
 
-func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun bool) UnmuteArchiveResult {
-	res := UnmuteArchiveResult{
+func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun bool) (res UnmuteArchiveResult) {
+	res = UnmuteArchiveResult{
 		ArchiveID: arch.ID,
 		Date:      arch.StartedAt.UTC().Format("2006-01-02"),
 		Source:    arch.Source,
 	}
+	defer func() {
+		if dryRun || res.Status == "" || res.Status == "dry_run" {
+			return
+		}
+		resultLabel := res.Status
+		if resultLabel == "failed" {
+			resultLabel = "error"
+		}
+		metrics.UnmuteRunsTotal.WithLabelValues(resultLabel).Inc()
+		if res.RecoveredSeconds > 0 {
+			metrics.UnmuteRecoveredSecondsTotal.Add(res.RecoveredSeconds)
+		}
+	}()
 
-	aoID, err := u.db.FindArchiveOrgHLSMatch(ctx, arch)
+	aoID, err := FindArchiveOrgHLSMatch(ctx, u.db, arch)
 	if err != nil {
 		res.Status = "failed"
 		res.Error = fmt.Sprintf("catalog lookup: %v", err)
@@ -468,14 +484,17 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 		}
 		patchedFiles, alreadyOK, winErr := u.patchRecoverableWindow(ctx, arch, segIdx, initPath, initMeta, plan, sw, winDir)
 		if winErr != nil {
+			metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgHLSSourceName, "error").Inc()
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("window %d [%ds..%ds]: %v", winIdx, sw.StartMS/1000, sw.EndMS/1000, winErr)
 			return res
 		}
 		if alreadyOK {
+			metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgHLSSourceName, "already_ok").Inc()
 			res.WindowsAlreadyOK++
 			continue
 		}
+		metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgHLSSourceName, "patched").Inc()
 		res.WindowsPatched++
 		res.RecoveredSeconds += float64(sw.EndMS-sw.StartMS) / 1000.0
 		for _, pf := range patchedFiles {
@@ -493,6 +512,7 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 	// Attempt archive_org_ts (@forsenarchive) byte-range recovery for windows not available in HLS.
 	for tsIdx, uw := range unrecoverable {
 		if len(tsItems) == 0 {
+			metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgTSSourceName, "unrecoverable").Inc()
 			remainingMuted = append(remainingMuted, uw)
 			continue
 		}
@@ -504,6 +524,7 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 		}
 		patchedFiles, alreadyOK, tsID, tsErr := u.patchWindowFromArchiveOrgTS(ctx, arch, segIdx, initPath, initMeta, tsItems, uw, winDir)
 		if tsErr != nil {
+			metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgTSSourceName, "error").Inc()
 			u.logger.Warn("unmute: archive_org_ts fallback could not recover window; keeping muted",
 				"archive_id", arch.ID,
 				"date", res.Date,
@@ -515,9 +536,11 @@ func (u *Unmuter) processArchive(ctx context.Context, arch *db.Archive, dryRun b
 			continue
 		}
 		if alreadyOK {
+			metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgTSSourceName, "already_ok").Inc()
 			res.WindowsAlreadyOK++
 			continue
 		}
+		metrics.UnmuteWindowsTotal.WithLabelValues(ArchiveOrgTSSourceName, "patched").Inc()
 		res.WindowsPatched++
 		res.WindowsUnrecover = max(0, res.WindowsUnrecover-1)
 		res.RecoveredSeconds += float64(uw.DurationMS) / 1000.0

@@ -3986,6 +3986,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	}
 
 	syncTime := time.Date(2026, 12, 20, 0, 15, 0, 0, time.UTC)
+	supArchID := uuid.New()
 	fdb.vodCatalogRes = &db.VODCatalogListResult{
 		Items: []db.VODCatalogRow{
 			{
@@ -3999,6 +4000,30 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 					StartedAt:    time.Date(2026, 10, 31, 15, 0, 24, 0, time.UTC),
 					SizeBytes:    14 * 1024 * 1024 * 1024,
 					ChapterCount: 5,
+					Disposition:  db.VODCatalogDispositionActive,
+				},
+			},
+			{
+				VODCatalogEntry: db.VODCatalogEntry{
+					ID:          uuid.New(),
+					SourceName:  "archive_org_ts",
+					ExternalID:  "Oct31_2026_15_00_30",
+					TwitchVODID: "2915802505",
+					Title:       "Games and shit!",
+					StartedAt:   time.Date(2026, 10, 31, 15, 0, 30, 0, time.UTC),
+					ArchiveID:   &supArchID,
+					Disposition: db.VODCatalogDispositionSuperseded,
+				},
+				ArchiveStatus: db.StatusReady,
+			},
+			{
+				VODCatalogEntry: db.VODCatalogEntry{
+					ID:          uuid.New(),
+					SourceName:  "archive_org_ts",
+					ExternalID:  "Oct31_2026_20_55_10",
+					Title:       "Tail stub",
+					StartedAt:   time.Date(2026, 10, 31, 20, 55, 10, 0, time.UTC),
+					Disposition: db.VODCatalogDispositionFragment,
 				},
 			},
 		},
@@ -4079,7 +4104,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 		}
 	}
 
-	// GET /admin/partials/vod-catalog passes filters cleanly.
+	// GET /admin/partials/vod-catalog passes expanded Sources slice cleanly.
 	req = httptest.NewRequest(http.MethodGet, "/admin/partials/vod-catalog?state=missing&source=archive_org&year=2026&sort=asc&q=Games", nil)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
@@ -4087,8 +4112,15 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /admin/partials/vod-catalog status = %d, want 200", rec.Code)
 	}
-	if fdb.lastCatalogFilter.Source != "archive_org" || fdb.lastCatalogFilter.State != "missing" || fdb.lastCatalogFilter.Year != 2026 || !fdb.lastCatalogFilter.SortAsc || fdb.lastCatalogFilter.Query != "Games" {
+	wantSources := []string{"archive_org_hls", "archive_org_ts"}
+	if len(fdb.lastCatalogFilter.Sources) != 2 || fdb.lastCatalogFilter.Sources[0] != wantSources[0] || fdb.lastCatalogFilter.Sources[1] != wantSources[1] || fdb.lastCatalogFilter.Source != "" || fdb.lastCatalogFilter.State != "missing" || fdb.lastCatalogFilter.Year != 2026 || !fdb.lastCatalogFilter.SortAsc || fdb.lastCatalogFilter.Query != "Games" {
 		t.Fatalf("unexpected catalog filter: %+v", fdb.lastCatalogFilter)
+	}
+	partialBody := rec.Body.String()
+	for _, want := range []string{"Superseded", "Fragment"} {
+		if !strings.Contains(partialBody, want) {
+			t.Errorf("GET /admin/partials/vod-catalog missing disposition badge %q", want)
+		}
 	}
 
 	// POST /admin/backfill with modular Archive.org params.

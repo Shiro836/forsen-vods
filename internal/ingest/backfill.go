@@ -26,7 +26,6 @@ const (
 	defaultBackfillConcurrency = 8
 	backfillSegmentTimeout     = 30 * time.Second
 	maxBackfillErrLen          = 1000
-	dbBroadcastDedupWindow     = 90 * time.Minute
 )
 
 // BackfillOptions configures a modular VOD backfill run against any registered VODSource.
@@ -65,26 +64,6 @@ type BackfillReport struct {
 	Failed      int                `json:"failed"`
 	ImportedIDs []uuid.UUID        `json:"imported_ids"`
 	Items       []BackfillPlanItem `json:"items,omitempty"`
-}
-
-// Backfill imports past Twitch archive VODs (1080p source MPEG-TS segments, merged muted ranges,
-// chapters, and historical VOD chat replay) into MinIO and PostgreSQL.
-func (m *Manager) Backfill(ctx context.Context, vodID string, limit int) (BackfillReport, error) {
-	return m.BackfillWithProgress(ctx, vodID, limit, nil)
-}
-
-// BackfillWithProgress runs a native Twitch backfill while reporting incremental progress.
-func (m *Manager) BackfillWithProgress(
-	ctx context.Context,
-	vodID string,
-	limit int,
-	progressFn func(current, total int, msg string),
-) (BackfillReport, error) {
-	return m.BackfillSource(ctx, BackfillOptions{
-		Source: TwitchSourceName,
-		ID:     vodID,
-		Limit:  limit,
-	}, progressFn)
 }
 
 // BackfillSource discovers, deduplicates, enriches, and imports VODs from any registered VODSource.
@@ -175,10 +154,10 @@ func (m *Manager) BackfillSource(
 				if enriched.Title != "" && (cand.Title == "" || cand.Title == cand.ExternalID) {
 					cand.Title = enriched.Title
 				}
-				if !enriched.StartedAt.IsZero() && (cand.StartedAt.IsZero() || strings.EqualFold(cand.SourceName, ArchiveOrgTSSourceName)) {
+				if cand.StartedAt.IsZero() && !enriched.StartedAt.IsZero() {
 					cand.StartedAt = enriched.StartedAt
 				}
-				if cand.DurationMS <= 0 && enriched.DurationMS > 0 {
+				if ShouldAcceptEnrichedDuration(cand.DurationMS, cand.SizeBytes, enriched.DurationMS) {
 					cand.DurationMS = enriched.DurationMS
 				}
 			}
@@ -360,6 +339,9 @@ func (m *Manager) enrichCandidate(ctx context.Context, cand VODCandidate) *Enric
 		if merged.StartedAt.IsZero() && !meta.StartedAt.IsZero() {
 			merged.StartedAt = meta.StartedAt
 		}
+		if merged.VODStartedAt.IsZero() && !meta.VODStartedAt.IsZero() {
+			merged.VODStartedAt = meta.VODStartedAt
+		}
 		if merged.DurationMS <= 0 && meta.DurationMS > 0 {
 			merged.DurationMS = meta.DurationMS
 		}
@@ -371,35 +353,40 @@ func (m *Manager) enrichCandidate(ctx context.Context, cand VODCandidate) *Enric
 }
 
 func (m *Manager) checkExistingArchive(ctx context.Context, cand VODCandidate) (retry *db.Archive, skipReason string, existingID uuid.UUID, err error) {
-	// 1. Exact external_id match (e.g. archive_org_hls:forsen-20261031-150024).
+	seen := make(map[uuid.UUID]struct{})
+	var pool []db.Archive
+	addArchive := func(a *db.Archive) {
+		if a == nil {
+			return
+		}
+		if _, dup := seen[a.ID]; dup {
+			return
+		}
+		seen[a.ID] = struct{}{}
+		pool = append(pool, *a)
+	}
+
+	// 1. Exact external_id lookup.
 	if extID := cand.CanonicalExternalID(); extID != "" {
 		existing, lookupErr := m.db.GetArchiveByExternalID(ctx, extID)
 		if lookupErr == nil && existing != nil {
-			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
-				return nil, fmt.Sprintf("already imported (%s)", existing.Status), existing.ID, nil
-			}
-			return existing, "", existing.ID, nil
-		}
-		if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
+			addArchive(existing)
+		} else if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
 			return nil, "", uuid.Nil, lookupErr
 		}
 	}
 
-	// 2. Exact Twitch VOD ID match.
+	// 2. Exact Twitch VOD ID lookup.
 	if vodID := strings.TrimSpace(cand.TwitchVODID); vodID != "" {
 		existing, lookupErr := m.db.GetArchiveByVODID(ctx, vodID)
 		if lookupErr == nil && existing != nil {
-			if existing.Status != db.StatusFailed || existing.HLSH264Key != "" || existing.HLSAV1Key != "" {
-				return nil, fmt.Sprintf("already present by twitch_vod_id (%s)", existing.Status), existing.ID, nil
-			}
-			return existing, "", existing.ID, nil
-		}
-		if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
+			addArchive(existing)
+		} else if lookupErr != nil && !errors.Is(lookupErr, db.ErrNotFound) {
 			return nil, "", uuid.Nil, lookupErr
 		}
 	}
 
-	// 3. Exact Twitch stream ID match (live capture not yet linked to VOD ID).
+	// 3. Exact Twitch stream ID lookup (live capture not yet linked to VOD ID).
 	if streamID := strings.TrimSpace(cand.StreamID); streamID != "" {
 		byStream, sErr := m.db.GetArchiveByStreamID(ctx, streamID)
 		if sErr == nil && byStream != nil {
@@ -412,9 +399,8 @@ func (m *Manager) checkExistingArchive(ctx context.Context, cand VODCandidate) (
 					)
 				}
 			}
-			return nil, "already captured live (stream_id match)", byStream.ID, nil
-		}
-		if sErr != nil && !errors.Is(sErr, db.ErrNotFound) {
+			addArchive(byStream)
+		} else if sErr != nil && !errors.Is(sErr, db.ErrNotFound) {
 			m.logger.Warn("backfill: lookup archive by stream_id failed",
 				"stream_id", streamID,
 				"err", sErr,
@@ -422,20 +408,26 @@ func (m *Manager) checkExistingArchive(ctx context.Context, cand VODCandidate) (
 		}
 	}
 
-	// 4. Cross-source broadcast proximity deduplication (±90m around StartedAt) so imports from
-	// Archive.org / Twitch / live captures never duplicate the same broadcast.
+	// 4. Pure repository time-window fetch for deterministic BroadcastMatcher evaluation.
 	if cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() {
-		near, nErr := m.db.FindArchiveNearStart(ctx, cand.StartedAt, dbBroadcastDedupWindow)
-		if nErr == nil && near != nil {
-			if near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "" {
-				return nil, fmt.Sprintf("already present within 90m (%s at %s)", near.Status, near.StartedAt.UTC().Format("2006-01-02 15:04Z")), near.ID, nil
-			}
-		} else if nErr != nil && !errors.Is(nErr, db.ErrNotFound) {
-			return nil, "", uuid.Nil, nErr
+		startUTC := cand.StartedAt.UTC()
+		inWin, wErr := m.db.ListArchivesInTimeWindow(ctx, startUTC.Add(-BroadcastQueryPad), startUTC.Add(BroadcastQueryPad))
+		if wErr != nil {
+			return nil, "", uuid.Nil, wErr
+		}
+		for i := range inWin {
+			addArchive(&inWin[i])
 		}
 	}
 
-	return nil, "", uuid.Nil, nil
+	matched, reason := DefaultBroadcastMatcher.MatchCandidateToArchive(cand, pool, uuid.Nil)
+	if matched == nil {
+		return nil, "", uuid.Nil, nil
+	}
+	if matched.Status != db.StatusFailed || matched.HLSH264Key != "" || matched.HLSAV1Key != "" {
+		return nil, reason, matched.ID, nil
+	}
+	return matched, "", matched.ID, nil
 }
 
 func (m *Manager) importOneCandidate(
@@ -583,30 +575,44 @@ func (m *Manager) importCandidate(
 	}
 
 	// If in-band ID3 TDEN revealed a significantly different start time than the coarse
-	// filename (e.g. uploader clock skew on a reconnect tail fragment), re-check proximity
-	// dedup before creating an archive row or downloading media — including for empty
-	// pre-created DAG backfill stubs so duplicate tail fragments are never imported.
+	// filename (e.g. uploader clock skew on a reconnect tail fragment), re-check deterministic
+	// interval matching before creating an archive row or downloading media — including for
+	// empty pre-created DAG backfill stubs so duplicate tail fragments are never imported.
 	isFreshOrEmptyStub := retryArchive == nil || (retryArchive.HLSH264Key == "" && retryArchive.HLSAV1Key == "")
 	if isFreshOrEmptyStub && cand.SourceName != TwitchSourceName && !cand.StartedAt.IsZero() &&
 		abs64(startedAt.Sub(cand.StartedAt.UTC()).Milliseconds()) > int64(2*time.Minute/time.Millisecond) {
-		if near, nErr := m.db.FindArchiveNearStart(ctx, startedAt, dbBroadcastDedupWindow); nErr == nil && near != nil {
+		inWin, wErr := m.db.ListArchivesInTimeWindow(ctx, startedAt.Add(-BroadcastQueryPad), startedAt.Add(BroadcastQueryPad))
+		if wErr == nil && len(inWin) > 0 {
 			selfID := uuid.Nil
 			if retryArchive != nil {
 				selfID = retryArchive.ID
 			}
-			if near.ID != selfID && (near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "") {
-				if retryArchive != nil {
-					_, _ = m.db.DeleteEmptyImportingArchive(ctx, retryArchive.ID)
+			recheckCand := cand
+			recheckCand.StartedAt = startedAt
+			recheckCand.TwitchVODID = twitchVODID
+			if resolved.DurationMS > 0 {
+				recheckCand.DurationMS = resolved.DurationMS
+			}
+			if near, _ := DefaultBroadcastMatcher.MatchCandidateToArchive(recheckCand, inWin, selfID); near != nil {
+				if near.Status != db.StatusFailed || near.HLSH264Key != "" || near.HLSAV1Key != "" {
+					if retryArchive != nil {
+						_, _ = m.db.DeleteEmptyImportingArchive(ctx, retryArchive.ID)
+					}
+					return uuid.Nil, jobs.NewPermanentError(fmt.Errorf("ingest: resolved ID3 start time %s overlaps existing archive %s (%s)",
+						startedAt.Format(time.RFC3339), near.ID, near.Status))
 				}
-				return uuid.Nil, jobs.NewPermanentError(fmt.Errorf("ingest: resolved ID3 start time %s overlaps existing archive %s (%s)",
-					startedAt.Format(time.RFC3339), near.ID, near.Status))
 			}
 		}
 	}
 
 	chapters := resolved.Chapters
+	var chaptersOriginStart time.Time
 	if len(chapters) == 0 && enriched != nil && len(enriched.Chapters) > 0 {
 		chapters = enriched.Chapters
+		chaptersOriginStart = enriched.VODStartedAt
+		if chaptersOriginStart.IsZero() {
+			chaptersOriginStart = enriched.StartedAt
+		}
 	}
 
 	archiveSource := cand.ArchiveSource
@@ -634,17 +640,30 @@ func (m *Manager) importCandidate(
 	}
 	var vodIDPtr *string
 	if twitchVODID != "" {
-		vodIDPtr = &twitchVODID
+		selfID := uuid.Nil
+		if retryArchive != nil {
+			selfID = retryArchive.ID
+		}
+		if existingByVOD, vErr := m.db.GetArchiveByVODID(ctx, twitchVODID); vErr == nil && existingByVOD != nil && existingByVOD.ID != selfID {
+			m.logger.Info("backfill: leaving twitch_vod_id unset on split-part archive",
+				"source", cand.SourceName,
+				"external_id", cand.ExternalID,
+				"twitch_vod_id", twitchVODID,
+				"existing_archive_id", existingByVOD.ID,
+			)
+		} else {
+			vodIDPtr = &twitchVODID
+		}
 	}
 
 	var archive *db.Archive
 	if retryArchive != nil {
 		archive = retryArchive
-		if twitchVODID != "" {
-			if linkErr := m.db.UpdateArchiveVODLink(ctx, archive.ID, twitchVODID, resolved.MutedSegments); linkErr != nil {
+		if vodIDPtr != nil {
+			if linkErr := m.db.UpdateArchiveVODLink(ctx, archive.ID, *vodIDPtr, resolved.MutedSegments); linkErr != nil {
 				m.logger.Warn("backfill: update archive VOD link on retry failed",
 					"archive_id", archive.ID,
-					"twitch_vod_id", twitchVODID,
+					"twitch_vod_id", *vodIDPtr,
 					"err", linkErr,
 				)
 			}
@@ -679,6 +698,14 @@ func (m *Manager) importCandidate(
 			return uuid.Nil, fmt.Errorf("ingest: create archive row for %s: %w", label, cErr)
 		}
 		archive = created
+	}
+	if err := m.db.LinkVODCatalogArchive(ctx, cand.SourceName, cand.ExternalID, archive.ID); err != nil {
+		m.logger.Warn("backfill: link vod_catalog to archive failed",
+			"source", cand.SourceName,
+			"external_id", cand.ExternalID,
+			"archive_id", archive.ID,
+			"err", err,
+		)
 	}
 
 	failArchive := func(cause error) (uuid.UUID, error) {
@@ -808,7 +835,7 @@ func (m *Manager) importCandidate(
 	}
 
 	reportProgress(len(entries), len(entries), fmt.Sprintf("Persisting chapters for %s", label))
-	if err := m.importChapterSpecs(ctx, archive.ID, title, chapters, cursorMS, startedAt, true); err != nil {
+	if err := m.importChapterSpecsWithOrigin(ctx, archive.ID, title, chapters, cursorMS, startedAt, chaptersOriginStart, true); err != nil {
 		if ctx.Err() != nil {
 			return failArchive(ctx.Err())
 		}
@@ -868,6 +895,14 @@ func (m *Manager) importCandidate(
 		ChatChunkCount:  chatChunks,
 	}); err != nil {
 		return failArchive(fmt.Errorf("ingest: finalize backfilled archive %s: %w", archive.ID, err))
+	}
+	if err := m.db.LinkVODCatalogArchive(ctx, cand.SourceName, cand.ExternalID, archive.ID); err != nil {
+		m.logger.Warn("backfill: link vod_catalog after finalize failed",
+			"source", cand.SourceName,
+			"external_id", cand.ExternalID,
+			"archive_id", archive.ID,
+			"err", err,
+		)
 	}
 
 	m.logger.Info("backfill: completed candidate import",
@@ -1068,6 +1103,114 @@ func (m *Manager) importChapterSpecs(
 	startedAt time.Time,
 	allowExternalFallback bool,
 ) error {
+	return m.importChapterSpecsWithOrigin(ctx, archiveID, defaultTitle, specs, totalDurationMS, startedAt, time.Time{}, allowExternalFallback)
+}
+
+// alignAndClampChapterSpecs shifts chapter offsets when chaptersOriginStart differs from
+// archiveStartedAt by >2m (e.g. a split-part archive inheriting chapters from the full VOD's
+// chat.json), collapses the active game at offset 0, drops chapters outside [0, totalDurationMS),
+// and clamps every chapter's DurationMS so offset_ms + duration_ms <= totalDurationMS.
+func alignAndClampChapterSpecs(
+	specs []ChapterSpec,
+	totalDurationMS int64,
+	archiveStartedAt time.Time,
+	chaptersOriginStart time.Time,
+) []ChapterSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	sortedSpecs := make([]ChapterSpec, len(specs))
+	copy(sortedSpecs, specs)
+	sort.SliceStable(sortedSpecs, func(i, j int) bool {
+		return sortedSpecs[i].OffsetMS < sortedSpecs[j].OffsetMS
+	})
+
+	var shiftMS int64
+	if !chaptersOriginStart.IsZero() && !archiveStartedAt.IsZero() {
+		delta := chaptersOriginStart.UTC().Sub(archiveStartedAt.UTC()).Milliseconds()
+		if abs64(delta) > int64(2*time.Minute/time.Millisecond) {
+			shiftMS = delta
+		}
+	}
+
+	aligned := make([]ChapterSpec, 0, len(sortedSpecs))
+	for i, ch := range sortedSpecs {
+		origStart := max(int64(0), ch.OffsetMS)
+		var origEnd int64
+		hasKnownEnd := false
+		if ch.DurationMS > 0 {
+			origEnd = origStart + ch.DurationMS
+			hasKnownEnd = true
+		} else if i+1 < len(sortedSpecs) {
+			origEnd = max(origStart, sortedSpecs[i+1].OffsetMS)
+			hasKnownEnd = true
+		}
+
+		sStart := origStart + shiftMS
+		sEnd := origEnd + shiftMS
+		if totalDurationMS > 0 && sStart >= totalDurationMS {
+			continue
+		}
+		if hasKnownEnd && sEnd <= 0 {
+			continue
+		}
+
+		adj := ch
+		if sStart < 0 {
+			adj.OffsetMS = 0
+			if hasKnownEnd {
+				adj.DurationMS = sEnd
+			} else if totalDurationMS > 0 {
+				adj.DurationMS = totalDurationMS
+			} else {
+				adj.DurationMS = 0
+			}
+		} else {
+			adj.OffsetMS = sStart
+			if hasKnownEnd {
+				adj.DurationMS = max(int64(0), sEnd-sStart)
+			} else {
+				adj.DurationMS = 0
+			}
+		}
+
+		if n := len(aligned); n > 0 && aligned[n-1].OffsetMS == adj.OffsetMS {
+			aligned[n-1] = adj
+			continue
+		}
+		aligned = append(aligned, adj)
+	}
+
+	// Fill open-ended durations and clamp every chapter so offset_ms + duration_ms <= totalDurationMS.
+	for i := range aligned {
+		if aligned[i].DurationMS <= 0 {
+			var endMS int64
+			if i+1 < len(aligned) {
+				endMS = aligned[i+1].OffsetMS
+			} else {
+				endMS = totalDurationMS
+			}
+			if endMS > aligned[i].OffsetMS {
+				aligned[i].DurationMS = endMS - aligned[i].OffsetMS
+			}
+		}
+		if totalDurationMS > 0 && aligned[i].OffsetMS+aligned[i].DurationMS > totalDurationMS {
+			aligned[i].DurationMS = max(int64(0), totalDurationMS-aligned[i].OffsetMS)
+		}
+	}
+	return aligned
+}
+
+func (m *Manager) importChapterSpecsWithOrigin(
+	ctx context.Context,
+	archiveID uuid.UUID,
+	defaultTitle string,
+	specs []ChapterSpec,
+	totalDurationMS int64,
+	startedAt time.Time,
+	chaptersOriginStart time.Time,
+	allowExternalFallback bool,
+) error {
 	if allowExternalFallback && len(specs) == 0 && !startedAt.IsZero() && totalDurationMS > 0 {
 		ttSpecs, ttErr := m.fetchTwitchTrackerChapterSpecs(ctx, startedAt, totalDurationMS, defaultTitle)
 		if ttErr != nil {
@@ -1081,14 +1224,17 @@ func (m *Manager) importChapterSpecs(
 			)
 		} else if len(ttSpecs) > 0 {
 			specs = ttSpecs
+			chaptersOriginStart = time.Time{}
 		}
 	}
-	if len(specs) == 0 {
+
+	alignedSpecs := alignAndClampChapterSpecs(specs, totalDurationMS, startedAt, chaptersOriginStart)
+	if len(alignedSpecs) == 0 {
 		fallback := []db.ArchiveChapter{
 			{
 				ArchiveID:  archiveID,
 				OffsetMS:   0,
-				DurationMS: totalDurationMS,
+				DurationMS: max(int64(0), totalDurationMS),
 				Title:      defaultTitle,
 			},
 		}
@@ -1096,9 +1242,9 @@ func (m *Manager) importChapterSpecs(
 	}
 
 	// Cache all referenced games in PostgreSQL via Helix GetGames when available.
-	gameIDs := make([]string, 0, len(specs))
-	seenGameID := make(map[string]struct{}, len(specs))
-	for _, ch := range specs {
+	gameIDs := make([]string, 0, len(alignedSpecs))
+	seenGameID := make(map[string]struct{}, len(alignedSpecs))
+	for _, ch := range alignedSpecs {
 		id := strings.TrimSpace(ch.GameID)
 		if id == "" {
 			continue
@@ -1129,14 +1275,8 @@ func (m *Manager) importChapterSpecs(
 		}
 	}
 
-	sortedSpecs := make([]ChapterSpec, len(specs))
-	copy(sortedSpecs, specs)
-	sort.SliceStable(sortedSpecs, func(i, j int) bool {
-		return sortedSpecs[i].OffsetMS < sortedSpecs[j].OffsetMS
-	})
-
-	chapters := make([]db.ArchiveChapter, 0, len(sortedSpecs))
-	for _, ch := range sortedSpecs {
+	chapters := make([]db.ArchiveChapter, 0, len(alignedSpecs))
+	for _, ch := range alignedSpecs {
 		offsetMS := max(int64(0), ch.OffsetMS)
 		gameID := strings.TrimSpace(ch.GameID)
 		gameName := strings.TrimSpace(ch.GameName)
@@ -1162,6 +1302,9 @@ func (m *Manager) importChapterSpecs(
 			title = defaultTitle
 		}
 		durMS := max(int64(0), ch.DurationMS)
+		if totalDurationMS > 0 && offsetMS+durMS > totalDurationMS {
+			durMS = max(int64(0), totalDurationMS-offsetMS)
+		}
 
 		if n := len(chapters); n > 0 && chapters[n-1].OffsetMS == offsetMS {
 			chapters[n-1].GameID = gameID
@@ -1183,21 +1326,6 @@ func (m *Manager) importChapterSpecs(
 			Title:      title,
 			BoxArtURL:  boxArt,
 		})
-	}
-
-	for i := range chapters {
-		if chapters[i].DurationMS > 0 {
-			continue
-		}
-		var endMS int64
-		if i+1 < len(chapters) {
-			endMS = chapters[i+1].OffsetMS
-		} else {
-			endMS = totalDurationMS
-		}
-		if endMS > chapters[i].OffsetMS {
-			chapters[i].DurationMS = endMS - chapters[i].OffsetMS
-		}
 	}
 
 	return m.db.ReplaceArchiveChapters(ctx, archiveID, chapters)

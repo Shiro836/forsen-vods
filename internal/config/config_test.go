@@ -21,6 +21,7 @@ func validServeEnv() map[string]string {
 		"CUT_NVENC_GPUS":           "0, 1",
 		"VISION_LLM_URL":           "http://127.0.0.1:8080/v1",
 		"VISION_LLM_MODEL":         "qwen36-hauhau",
+		"YOUTUBE_API_KEY":          "test-youtube-api-key",
 	}
 }
 
@@ -247,6 +248,18 @@ func TestValidateInvariants(t *testing.T) {
 			want:   "VISION_LLM_URL",
 		},
 		{
+			name:   "reject missing YOUTUBE_API_KEY in prod serve when links extract enabled",
+			mode:   ModeServe,
+			mutate: func(c *Config) { c.YouTubeAPIKey = "" },
+			want:   "YOUTUBE_API_KEY",
+		},
+		{
+			name:   "reject missing YOUTUBE_API_KEY in extract-links mode",
+			mode:   ModeExtractLinks,
+			mutate: func(c *Config) { c.YouTubeAPIKey = "" },
+			want:   "YOUTUBE_API_KEY",
+		},
+		{
 			name:   "reject invalid VISION_LLM_URL scheme",
 			mode:   ModeExtractLinks,
 			mutate: func(c *Config) { c.VisionLLMURL = "ftp://127.0.0.1:8080" },
@@ -371,6 +384,7 @@ func TestValidateVisionOptionalWhenLinksDisabled(t *testing.T) {
 	cfg.LinksExtractEnabled = false
 	cfg.VisionLLMURL = ""
 	cfg.VisionLLMModel = ""
+	cfg.YouTubeAPIKey = ""
 	if err := cfg.Validate(ModeServe); err != nil {
 		t.Fatalf("expected ModeServe to pass when LinksExtractEnabled=false without Vision LLM, got: %v", err)
 	}

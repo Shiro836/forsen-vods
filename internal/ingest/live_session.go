@@ -87,7 +87,9 @@ func (m *Manager) startSession(ctx context.Context, broadcasterID string, stream
 	if err != nil {
 		if resumeArchive == nil {
 			failCtx, cancelFail := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = m.db.MarkArchiveFailed(failCtx, archive.ID, fmt.Sprintf("init live chat recorder: %v", err))
+			if failErr := m.db.MarkArchiveFailed(failCtx, archive.ID, fmt.Sprintf("init live chat recorder: %v", err)); failErr != nil {
+				m.logger.Warn("failed to mark archive failed after chat init error", "archive_id", archive.ID, "err", failErr)
+			}
 			cancelFail()
 		}
 		return fmt.Errorf("ingest: init live chat recorder: %w", err)

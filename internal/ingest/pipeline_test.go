@@ -850,20 +850,37 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 	})
 }
 
-func TestDedupCatalogCandidates(t *testing.T) {
+func TestPlannedFromCatalogRows(t *testing.T) {
 	tBase := time.Date(2026, 2, 12, 15, 0, 0, 0, time.UTC)
 	failedArchID := uuid.New()
 	rows := []db.VODCatalogRow{
-		{SourceName: ArchiveOrgHLSSourceName, ExternalID: "hls-1", TwitchVODID: "100", Title: "Stream 1", StartedAt: tBase},
-		// Same broadcast within 90m (TS fallback) -> should be deduplicated away
-		{SourceName: ArchiveOrgTSSourceName, ExternalID: "ts-1", TwitchVODID: "100", Title: "Stream 1 TS", StartedAt: tBase.Add(5 * time.Minute)},
-		// Distinct stream 3h later with an existing failed archive -> should preserve RetryArchiveID
-		{SourceName: ArchiveOrgHLSSourceName, ExternalID: "hls-2", TwitchVODID: "101", Title: "Stream 2", StartedAt: tBase.Add(3 * time.Hour), ArchiveID: &failedArchID, ArchiveStatus: db.StatusFailed},
+		{
+			VODCatalogEntry: db.VODCatalogEntry{
+				SourceName:  ArchiveOrgHLSSourceName,
+				ExternalID:  "hls-1",
+				TwitchVODID: "100",
+				Title:       "Stream 1",
+				StartedAt:   tBase,
+				Disposition: db.VODCatalogDispositionActive,
+			},
+		},
+		{
+			VODCatalogEntry: db.VODCatalogEntry{
+				SourceName:  ArchiveOrgHLSSourceName,
+				ExternalID:  "hls-2",
+				TwitchVODID: "101",
+				Title:       "Stream 2",
+				StartedAt:   tBase.Add(3 * time.Hour),
+				ArchiveID:   &failedArchID,
+				Disposition: db.VODCatalogDispositionActive,
+			},
+			ArchiveStatus: db.StatusFailed,
+		},
 	}
 
-	planned := dedupCatalogCandidates(rows, 5)
+	planned := plannedFromCatalogRows(rows, 5)
 	if len(planned) != 2 {
-		t.Fatalf("expected 2 deduplicated candidates, got %d", len(planned))
+		t.Fatalf("expected 2 planned candidates, got %d", len(planned))
 	}
 	if planned[0].Candidate.ExternalID != "hls-1" || planned[0].RetryArchiveID != uuid.Nil {
 		t.Fatalf("planned[0] = %+v", planned[0])

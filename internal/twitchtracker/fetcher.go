@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -137,8 +139,11 @@ func (f *Fetcher) FetchChaptersForArchive(
 			}
 		}
 		streamURL := f.baseURL + "/" + url.PathEscape(channel) + "/streams/" + url.PathEscape(ref.ID)
+		reqStart := time.Now()
 		rawHTML, err := f.page.Fetch(ctx, streamURL)
+		metrics.TwitchTrackerRequestDurationSeconds.WithLabelValues("stream_page").Observe(time.Since(reqStart).Seconds())
 		if err != nil {
+			metrics.TwitchTrackerRequestsTotal.WithLabelValues("stream_page", "error").Inc()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -147,6 +152,7 @@ func (f *Fetcher) FetchChaptersForArchive(
 			}
 			continue
 		}
+		metrics.TwitchTrackerRequestsTotal.WithLabelValues("stream_page", "ok").Inc()
 		page, err := ParseStreamPage(rawHTML)
 		if err != nil {
 			if firstErr == nil {
@@ -196,10 +202,14 @@ func (f *Fetcher) streamsForChannel(ctx context.Context, channel string) ([]Stre
 	}
 
 	rawURL := f.baseURL + "/" + url.PathEscape(channel) + "/streams"
+	reqStart := time.Now()
 	rawHTML, err := f.page.Fetch(ctx, rawURL)
+	metrics.TwitchTrackerRequestDurationSeconds.WithLabelValues("streams_list").Observe(time.Since(reqStart).Seconds())
 	if err != nil {
+		metrics.TwitchTrackerRequestsTotal.WithLabelValues("streams_list", "error").Inc()
 		return nil, fmt.Errorf("fetch streams list for %s: %w", channel, err)
 	}
+	metrics.TwitchTrackerRequestsTotal.WithLabelValues("streams_list", "ok").Inc()
 	streams, err := ParseStreamsList(rawHTML)
 	if err != nil {
 		return nil, fmt.Errorf("parse streams list for %s: %w", channel, err)

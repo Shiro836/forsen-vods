@@ -229,32 +229,23 @@ func (s *Store) GetAdjacentArchives(ctx context.Context, id uuid.UUID, startedAt
 	return prev, next, nil
 }
 
-// FindArchiveNearStart returns the closest archive whose started_at is within +/-window of startedAt,
-// or whose broadcast interval contains startedAt (catching mid-stream reconnect splits).
-// Non-failed archives are preferred over failed/importing rows.
-func (s *Store) FindArchiveNearStart(ctx context.Context, startedAt time.Time, window time.Duration) (*Archive, error) {
-	if startedAt.IsZero() || window <= 0 {
-		return nil, ErrNotFound
+// ListArchivesInTimeWindow returns archives whose started_at falls within [from, to)
+// ordered by started_at ASC, id ASC. Zero bounds omit the corresponding boundary.
+func (s *Store) ListArchivesInTimeWindow(ctx context.Context, from, to time.Time) ([]Archive, error) {
+	q := selectArchives()
+	if !from.IsZero() {
+		q = q.Where(sq.GtOrEq{"started_at": from.UTC()})
 	}
-	startUTC := startedAt.UTC()
-	low := startUTC.Add(-window)
-	high := startUTC.Add(window)
-	q := selectArchives().
-		Where(sq.Or{
-			sq.And{
-				sq.GtOrEq{"started_at": low},
-				sq.LtOrEq{"started_at": high},
-			},
-			sq.Expr("started_at <= ?::timestamptz AND COALESCE(ended_at, started_at + (duration_ms * INTERVAL '1 millisecond')) >= ?::timestamptz", startUTC, startUTC),
-		}).
-		OrderByClause(sq.Expr("CASE WHEN status = 'failed' THEN 2 WHEN status = 'importing' THEN 1 ELSE 0 END ASC, ABS(EXTRACT(EPOCH FROM (started_at - ?::timestamptz))) ASC", startUTC)).
-		Limit(1)
+	if !to.IsZero() {
+		q = q.Where(sq.Lt{"started_at": to.UTC()})
+	}
+	q = q.OrderBy("started_at ASC", "id ASC")
 
-	a, err := scanArchive(s.QueryRow(ctx, q))
+	out, err := CollectRows(ctx, s, q, scanArchiveValue)
 	if err != nil {
-		return nil, fmt.Errorf("db: find archive near %s: %w", startUTC.Format(time.RFC3339), err)
+		return nil, fmt.Errorf("db: list archives in time window: %w", err)
 	}
-	return a, nil
+	return out, nil
 }
 
 func (s *Store) CountPendingH264Archives(ctx context.Context) (int, error) {

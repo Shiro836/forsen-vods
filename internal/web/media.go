@@ -368,7 +368,7 @@ func (s *Server) serveMinIOObject(
 
 	rc, info, err := s.store.GetStream(r.Context(), key)
 	if err != nil {
-		s.logger.Debug("dev media proxy object fetch failed", "key", key, "error", err)
+		s.logger.Warn("dev media proxy object fetch failed", "key", key, "err", err)
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return "", false
 	}

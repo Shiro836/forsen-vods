@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 )
 
 const (
@@ -77,6 +79,7 @@ type mirrorSelector struct {
 	hosts               map[string]*mirrorHostStats
 	nowFn               func() time.Time
 	keyFn               func(string) string
+	metricLayer         string
 	reprobeWindow       time.Duration
 	hedgeMin            time.Duration
 	hedgeMax            time.Duration
@@ -91,6 +94,7 @@ func newMirrorSelector() *mirrorSelector {
 		hosts:               make(map[string]*mirrorHostStats, 4),
 		nowFn:               time.Now,
 		keyFn:               mirrorHostKey,
+		metricLayer:         "mirror",
 		reprobeWindow:       mirrorReprobeInterval,
 		hedgeMin:            mirrorHedgeMinDelay,
 		hedgeMax:            mirrorHedgeMaxDelay,
@@ -104,6 +108,7 @@ func newMirrorSelector() *mirrorSelector {
 func newRouteSelector() *mirrorSelector {
 	s := newMirrorSelector()
 	s.keyFn = func(raw string) string { return raw }
+	s.metricLayer = "proxy"
 	return s
 }
 
@@ -379,6 +384,9 @@ func (s *mirrorSelector) RecordFailure(rawURL string, retryAfter time.Duration, 
 	if until.After(st.cooldownUntil) {
 		st.cooldownUntil = until
 	}
+	if layer := s.metricLayer; layer != "" {
+		metrics.ArchiveOrgRouteEventsTotal.WithLabelValues(layer, "cooldown").Inc()
+	}
 }
 
 // HedgeCandidate returns a backup mirror URL and trigger delay if a healthy alternate mirror
@@ -475,7 +483,13 @@ func (s *mirrorSelector) ShouldAbortSlowTransfer(currentURL string, urls []strin
 		return false
 	}
 	curBps := float64(gotBytes) / elapsed.Seconds()
-	return curBps < bestAltBps*mirrorSlowAbortRatio
+	if curBps < bestAltBps*mirrorSlowAbortRatio {
+		if layer := s.metricLayer; layer != "" {
+			metrics.ArchiveOrgRouteEventsTotal.WithLabelValues(layer, "slow_abort").Inc()
+		}
+		return true
+	}
+	return false
 }
 
 // HeaderStallTimeout returns a tighter response-header stall limit when a healthy measured

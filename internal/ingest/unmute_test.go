@@ -97,10 +97,25 @@ func (f *fakeUnmuteDB) ListReadyAV1ArchivesForUnmute(_ context.Context) ([]db.Ar
 	return out, nil
 }
 
-func (f *fakeUnmuteDB) FindArchiveOrgHLSMatch(_ context.Context, archive *db.Archive) (string, error) {
+func (f *fakeUnmuteDB) GetVODCatalogByArchiveID(_ context.Context, sourceName string, archiveID uuid.UUID) (*db.VODCatalogEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.aoMatches[archive.ID], nil
+	if extID, ok := f.aoMatches[archiveID]; ok && extID != "" {
+		return &db.VODCatalogEntry{
+			SourceName: sourceName,
+			ExternalID: extID,
+			ArchiveID:  &archiveID,
+		}, nil
+	}
+	return nil, db.ErrNotFound
+}
+
+func (f *fakeUnmuteDB) ListVODCatalogByTwitchVODID(_ context.Context, _, _ string) ([]db.VODCatalogEntry, error) {
+	return nil, nil
+}
+
+func (f *fakeUnmuteDB) ListVODCatalogInTimeWindow(_ context.Context, _ string, _, _ time.Time) ([]db.VODCatalogEntry, error) {
+	return nil, nil
 }
 
 func (f *fakeUnmuteDB) UpdateArchiveMutedAndSize(_ context.Context, archiveID uuid.UUID, muted []db.MutedSegment, archivedSizeBytes int64) error {
