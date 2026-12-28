@@ -503,11 +503,18 @@ func (s *Store) GetVODCatalogByArchiveID(ctx context.Context, sourceName string,
 	return &e, nil
 }
 
-// HasVODCatalogEntries reports whether vod_catalog contains at least one entry for any of sources.
-func (s *Store) HasVODCatalogEntries(ctx context.Context, sources []string) (bool, error) {
+// HasVODCatalogEntries reports whether vod_catalog contains at least one entry for any of sources
+// within the optional [from, to) UTC window.
+func (s *Store) HasVODCatalogEntries(ctx context.Context, sources []string, from, to *time.Time) (bool, error) {
 	inner := sq.Select("1").From("vod_catalog")
 	if norm := normalizeSourceList(sources, ""); len(norm) > 0 {
 		inner = inner.Where(sq.Eq{"source_name": norm})
+	}
+	if from != nil && !from.IsZero() {
+		inner = inner.Where(sq.GtOrEq{"started_at": from.UTC()})
+	}
+	if to != nil && !to.IsZero() {
+		inner = inner.Where(sq.Lt{"started_at": to.UTC()})
 	}
 	var exists bool
 	if err := s.QueryRow(ctx, ExistsQuery(inner)).Scan(&exists); err != nil {

@@ -833,6 +833,42 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		if p1.MaxPendingH264 != 3 {
 			t.Fatalf("dl1 MaxPendingH264 = %d, want 3", p1.MaxPendingH264)
 		}
+		if dl0.TimeoutSeconds != 7200 {
+			t.Fatalf("twitch download_vod TimeoutSeconds = %d, want 7200", dl0.TimeoutSeconds)
+		}
+	})
+
+	t.Run("archive_org_ts backfill uses 6h download_vod timeout for monolithic TS captures", func(t *testing.T) {
+		mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{TranscodeEnabled: true})
+		defer bus.Close()
+
+		t2025 := time.Date(2025, 12, 2, 15, 0, 33, 0, time.UTC)
+		reg := NewSourceRegistry()
+		reg.Register(&fakeVODSource{
+			name: ArchiveOrgTSSourceName,
+			candidates: []VODCandidate{
+				{SourceName: ArchiveOrgTSSourceName, ExternalID: "Dec2_2025_15_00_33", Title: "Games and shit!", StartedAt: t2025, SizeBytes: 17_115_559_856},
+			},
+		})
+		mgr.sources = reg
+
+		batch, err := mgr.EnqueueBackfillSourceBatch(ctx, BackfillVODPayload{
+			Source: ArchiveOrgTSSourceName,
+			Limit:  1,
+		})
+		if err != nil {
+			t.Fatalf("EnqueueBackfillSourceBatch failed: %v", err)
+		}
+		batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch failed: %v", err)
+		}
+		if len(batchJobs) == 0 || batchJobs[0].JobType != jobs.TypeDownloadVOD {
+			t.Fatalf("unexpected jobs: %+v", batchJobs)
+		}
+		if batchJobs[0].TimeoutSeconds != 21600 {
+			t.Fatalf("archive_org_ts download_vod TimeoutSeconds = %d, want 21600", batchJobs[0].TimeoutSeconds)
+		}
 	})
 
 	t.Run("no missing candidates returns ErrNoBackfillCandidates", func(t *testing.T) {

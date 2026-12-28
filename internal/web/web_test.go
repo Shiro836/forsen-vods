@@ -4098,7 +4098,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 		t.Fatalf("GET /admin status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"VOD Source Map", "vc-backfill-limit", "Backfill Missing", "Sync Catalog", "forsen-20261031-150024", "https://archive.org/details/forsen-20261031-150024"} {
+	for _, want := range []string{"VOD Source Map", "vc-backfill-limit", "Backfill Missing", "Sync Catalog", `<option value="2025">2025</option>`, "forsen-20261031-150024", "https://archive.org/details/forsen-20261031-150024"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /admin missing %q", want)
 		}
@@ -4144,8 +4144,8 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 		t.Fatalf("unexpected BackfillRequest: %+v", fpc.lastBackfillReq)
 	}
 
-	// POST /admin/backfill/sync queues catalog sync batch.
-	syncForm := url.Values{"source": {"archive_org"}, "year": {"2026"}}
+	// POST /admin/backfill/sync queues catalog sync batch for 2025 as well.
+	syncForm := url.Values{"source": {"archive_org"}, "year": {"2025"}}
 	req = httptest.NewRequest(http.MethodPost, "/admin/backfill/sync", strings.NewReader(syncForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -4155,7 +4155,7 @@ func TestAdminVODCatalogAndModularBackfill(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), syncBatch.ID.String()) {
 		t.Fatalf("POST /admin/backfill/sync status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if fpc.lastSyncReq.Source != "archive_org" || fpc.lastSyncReq.From == nil || fpc.lastSyncReq.From.Year() != 2026 {
+	if fpc.lastSyncReq.Source != "archive_org" || fpc.lastSyncReq.From == nil || fpc.lastSyncReq.From.Year() != 2025 || fpc.lastSyncReq.To == nil || fpc.lastSyncReq.To.Year() != 2026 {
 		t.Fatalf("unexpected SyncVODCatalogRequest: %+v", fpc.lastSyncReq)
 	}
 }

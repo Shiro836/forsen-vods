@@ -116,52 +116,119 @@ func (s *ArchiveOrgTSSource) List(ctx context.Context, q SourceListQuery) ([]VOD
 	}
 
 	var out []VODCandidate
-	const hitsPerPage = 500
-	for page := 1; page <= 20; page++ {
-		params := url.Values{}
-		params.Set("page_type", "account_details")
-		params.Set("page_target", s.account)
-		params.Set("page_elements", `["uploads"]`)
-		params.Set("hits_per_page", fmt.Sprintf("%d", hitsPerPage))
-		params.Set("page", fmt.Sprintf("%d", page))
-
-		apiURL := fmt.Sprintf("%s/services/search/beta/page_production/?%s", s.baseURL, params.Encode())
-		var resp archiveOrgPageProductionResp
-		if _, err := fetchArchiveOrgJSON(ctx, s.httpClient, apiURL, &resp); err != nil {
-			return nil, fmt.Errorf("ingest: archive_org_ts list %s page %d: %w", s.account, page, err)
+	if s.uploader != "" {
+		searchQuery := fmt.Sprintf(`uploader:%q`, s.uploader)
+		if !q.From.IsZero() || !q.To.IsZero() {
+			fromStr := "*"
+			if !q.From.IsZero() {
+				fromStr = q.From.UTC().AddDate(0, 0, -2).Format("2006-01-02")
+			}
+			toStr := "*"
+			if !q.To.IsZero() {
+				// Pad upper publicdate generously for late uploads; MatchesTimeWindow filters exact stream timestamps.
+				toStr = q.To.UTC().AddDate(0, 0, 30).Format("2006-01-02")
+			}
+			searchQuery = fmt.Sprintf(`%s AND publicdate:[%s TO %s]`, searchQuery, fromStr, toStr)
 		}
 
-		hitsObj := resp.Response.Body.PageElements.Uploads.Hits
-		if len(hitsObj.Hits) == 0 {
-			break
+		const rowsPerPage = 500
+		for page := 1; ; page++ {
+			params := url.Values{}
+			params.Set("q", searchQuery)
+			params.Add("fl[]", "identifier")
+			params.Add("fl[]", "title")
+			params.Add("fl[]", "date")
+			params.Add("fl[]", "publicdate")
+			params.Add("fl[]", "item_size")
+			params.Set("rows", fmt.Sprintf("%d", rowsPerPage))
+			params.Set("page", fmt.Sprintf("%d", page))
+			params.Set("output", "json")
+			params.Add("sort[]", "publicdate desc")
+
+			searchURL := fmt.Sprintf("%s/advancedsearch.php?%s", s.baseURL, params.Encode())
+			var resp archiveOrgAdvancedSearchResp
+			if _, err := fetchArchiveOrgJSON(ctx, s.httpClient, searchURL, &resp); err != nil {
+				return nil, fmt.Errorf("ingest: archive_org_ts search %s page %d: %w", s.account, page, err)
+			}
+			if len(resp.Response.Docs) == 0 {
+				break
+			}
+			for _, doc := range resp.Response.Docs {
+				id := strings.TrimSpace(doc.Identifier)
+				if id == "" || doc.ItemSize < archiveOrgMinVideoBytes {
+					continue
+				}
+				startedAt := parseArchiveOrgTimestamp(id, doc.Date, doc.PublicDate)
+				if !q.MatchesTimeWindow(startedAt) {
+					continue
+				}
+				title := strings.TrimSpace(fmt.Sprint(doc.Title))
+				if title == "" || title == "<nil>" {
+					title = id
+				}
+				out = append(out, VODCandidate{
+					SourceName:    ArchiveOrgTSSourceName,
+					ArchiveSource: db.SourceExternalImport,
+					ExternalID:    id,
+					TwitchVODID:   extractTwitchVODIDFromIdentifier(id),
+					Title:         title,
+					StartedAt:     startedAt,
+					SizeBytes:     doc.ItemSize,
+					SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
+				})
+			}
+			if page*rowsPerPage >= resp.Response.NumFound {
+				break
+			}
 		}
-		for _, h := range hitsObj.Hits {
-			f := h.Fields
-			id := strings.TrimSpace(f.Identifier)
-			if id == "" || f.ItemSize < archiveOrgMinVideoBytes {
-				continue
+	} else {
+		const hitsPerPage = 500
+		for page := 1; page <= 20; page++ {
+			params := url.Values{}
+			params.Set("page_type", "account_details")
+			params.Set("page_target", s.account)
+			params.Set("page_elements", `["uploads"]`)
+			params.Set("hits_per_page", fmt.Sprintf("%d", hitsPerPage))
+			params.Set("page", fmt.Sprintf("%d", page))
+
+			apiURL := fmt.Sprintf("%s/services/search/beta/page_production/?%s", s.baseURL, params.Encode())
+			var resp archiveOrgPageProductionResp
+			if _, err := fetchArchiveOrgJSON(ctx, s.httpClient, apiURL, &resp); err != nil {
+				return nil, fmt.Errorf("ingest: archive_org_ts list %s page %d: %w", s.account, page, err)
 			}
-			startedAt := parseArchiveOrgTimestamp(id, f.Date, f.PublicDate)
-			if !q.MatchesTimeWindow(startedAt) {
-				continue
+
+			hitsObj := resp.Response.Body.PageElements.Uploads.Hits
+			if len(hitsObj.Hits) == 0 {
+				break
 			}
-			title := strings.TrimSpace(fmt.Sprint(f.Title))
-			if title == "" || title == "<nil>" {
-				title = id
+			for _, h := range hitsObj.Hits {
+				f := h.Fields
+				id := strings.TrimSpace(f.Identifier)
+				if id == "" || f.ItemSize < archiveOrgMinVideoBytes {
+					continue
+				}
+				startedAt := parseArchiveOrgTimestamp(id, f.Date, f.PublicDate)
+				if !q.MatchesTimeWindow(startedAt) {
+					continue
+				}
+				title := strings.TrimSpace(fmt.Sprint(f.Title))
+				if title == "" || title == "<nil>" {
+					title = id
+				}
+				out = append(out, VODCandidate{
+					SourceName:    ArchiveOrgTSSourceName,
+					ArchiveSource: db.SourceExternalImport,
+					ExternalID:    id,
+					TwitchVODID:   extractTwitchVODIDFromIdentifier(id),
+					Title:         title,
+					StartedAt:     startedAt,
+					SizeBytes:     f.ItemSize,
+					SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
+				})
 			}
-			out = append(out, VODCandidate{
-				SourceName:    ArchiveOrgTSSourceName,
-				ArchiveSource: db.SourceExternalImport,
-				ExternalID:    id,
-				TwitchVODID:   extractTwitchVODIDFromIdentifier(id),
-				Title:         title,
-				StartedAt:     startedAt,
-				SizeBytes:     f.ItemSize,
-				SourceURL:     archiveOrgDetailsURL(s.baseURL, id),
-			})
-		}
-		if page*hitsPerPage >= hitsObj.Total {
-			break
+			if page*hitsPerPage >= hitsObj.Total {
+				break
+			}
 		}
 	}
 

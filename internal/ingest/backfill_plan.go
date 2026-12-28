@@ -165,10 +165,16 @@ func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload Backfi
 			DurationMS:     p.Candidate.DurationMS,
 			MaxPendingH264: payload.MaxPendingH264,
 		}
+		dlTimeoutSec := 7200
+		if strings.EqualFold(p.Candidate.SourceName, ArchiveOrgTSSourceName) {
+			// Monolithic raw .ts captures (e.g. 2025 @forsenarchive 18-22 GiB files) need
+			// headroom over throttled Archive.org routes without tripping the 2h cap.
+			dlTimeoutSec = 21600
+		}
 		jDL := b.Add(jobs.TypeDownloadVOD, vodLabel, dlPayload).
 			WithArchiveID(p.ArchiveID).
 			WithRetries(2).
-			WithTimeout(7200)
+			WithTimeout(dlTimeoutSec)
 
 		b.Add(jobs.TypeImportChat, vodLabel, ArchiveJobPayload{ArchiveID: p.ArchiveID}).
 			WithArchiveID(p.ArchiveID).
@@ -249,10 +255,10 @@ func (m *Manager) planBackfillCandidates(ctx context.Context, payload BackfillVO
 		if len(planned) > 0 {
 			return planned, nil
 		}
-		// If the catalog already has entries for this source and no specific ID was asked,
+		// If the catalog already has entries for this source/window and no specific ID was asked,
 		// all matching active VODs are genuinely already archived/importing.
 		if payload.VODID == "" {
-			if hasEntries, err := m.db.HasVODCatalogEntries(ctx, sources); err == nil && hasEntries {
+			if hasEntries, err := m.db.HasVODCatalogEntries(ctx, sources, payload.From, payload.To); err == nil && hasEntries {
 				return nil, nil
 			}
 		}

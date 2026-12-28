@@ -347,19 +347,32 @@ func TestArchiveOrgHLSSourcePrefersUnmutedSiblings(t *testing.T) {
 }
 
 func TestArchiveOrgTSSourceListAndResolve(t *testing.T) {
+	var seenAdvancedQ string
+	var seenPageProd bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/advancedsearch.php":
+			seenAdvancedQ = r.URL.Query().Get("q")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"response": map[string]any{
+					"numFound": 3,
+					"docs": []map[string]any{
+						{"identifier": "Jan10_2026_15_02_58", "title": "Jan10_2026_15_02_58", "date": "2026-01-10", "publicdate": "2026-01-10T22:00:00Z", "item_size": 17_000_000_000},
+						{"identifier": "explanationForNoStreams", "title": "note", "date": "2025-03-08", "publicdate": "2025-03-08T18:31:40Z", "item_size": 500},
+						{"identifier": "Dec1_2025_15_01_27", "title": "Dec1_2025_15_01_27", "date": "2025-12-01", "publicdate": "2025-12-01T21:00:00Z", "item_size": 16_000_000_000},
+					},
+				},
+			})
 		case r.URL.Path == "/services/search/beta/page_production/":
+			seenPageProd = true
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"response": map[string]any{
 					"body": map[string]any{
 						"page_elements": map[string]any{
 							"uploads": map[string]any{
 								"hits": map[string]any{
-									"total": 3,
+									"total": 1,
 									"hits": []map[string]any{
-										{"fields": map[string]any{"identifier": "Jan10_2026_15_02_58", "title": "Jan10_2026_15_02_58", "date": "2026-01-10", "item_size": 17_000_000_000}},
-										{"fields": map[string]any{"identifier": "explanationForNoStreams", "title": "note", "date": "2026-01-11", "item_size": 500}},
 										{"fields": map[string]any{"identifier": "Dec1_2025_15_01_27", "title": "Dec1_2025_15_01_27", "date": "2025-12-01", "item_size": 16_000_000_000}},
 									},
 								},
@@ -393,8 +406,40 @@ func TestArchiveOrgTSSourceListAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
+	if !strings.Contains(seenAdvancedQ, `uploader:"forsenarchival@gmail.com"`) || !strings.Contains(seenAdvancedQ, "publicdate:[2025-12-30 TO 2026-03-03]") {
+		t.Fatalf("unexpected advancedsearch query: %q", seenAdvancedQ)
+	}
 	if len(cands) != 1 || cands[0].ExternalID != "Jan10_2026_15_02_58" {
 		t.Fatalf("unexpected candidates: %+v", cands)
+	}
+
+	// Verify 2025 window works cleanly via advancedsearch date pushdown.
+	cands2025, err := src.List(context.Background(), SourceListQuery{
+		From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("List 2025 failed: %v", err)
+	}
+	if !strings.Contains(seenAdvancedQ, "publicdate:[2024-12-30 TO 2026-01-31]") {
+		t.Fatalf("unexpected 2025 advancedsearch query: %q", seenAdvancedQ)
+	}
+	if len(cands2025) != 1 || cands2025[0].ExternalID != "Dec1_2025_15_01_27" {
+		t.Fatalf("unexpected 2025 candidates: %+v", cands2025)
+	}
+
+	// Custom account without uploader email still uses page_production.
+	customSrc := NewArchiveOrgTSSource(ArchiveOrgTSSourceConfig{
+		BaseURL:    srv.URL,
+		Account:    "@customarchive",
+		HTTPClient: srv.Client(),
+	})
+	customCands, err := customSrc.List(context.Background(), SourceListQuery{
+		From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		To:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil || !seenPageProd || len(customCands) != 1 {
+		t.Fatalf("custom account List failed: err=%v seenPageProd=%v cands=%+v", err, seenPageProd, customCands)
 	}
 
 	res, err := src.Resolve(context.Background(), cands[0])

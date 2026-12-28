@@ -47,7 +47,7 @@
           <div class="form-row">
             <div class="form-group">
               <label class="label" for="backfill-from">From (UTC)</label>
-              <input id="backfill-from" class="input tabular-nums" type="date" name="from" value="2026-01-01">
+              <input id="backfill-from" class="input tabular-nums" type="date" name="from">
             </div>
             <div class="form-group">
               <label class="label" for="backfill-to">To (UTC)</label>
@@ -168,10 +168,8 @@
           <label class="label" for="vc-year">Year</label>
           <select id="vc-year" class="select" name="year">
             <option value="">All years</option>
-            {{if .VODCatalog.Result}}
-            {{range .VODCatalog.Result.Years}}
-            <option value="{{.}}">{{.}}</option>
-            {{end}}
+            {{range .VODCatalog.SelectableYears}}
+            <option value="{{.}}"{{if eq $.VODCatalog.Year .}} selected{{end}}>{{.}}</option>
             {{end}}
           </select>
         </div>

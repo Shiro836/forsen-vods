@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -11,22 +12,44 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
-const defaultVODCatalogPerPage = 25
+const (
+	defaultVODCatalogPerPage = 25
+	minCatalogSelectableYear = 2020
+)
 
 type adminVODCatalogViewData struct {
-	Result       *db.VODCatalogListResult
-	Source       string
-	State        string
-	Year         int
-	Query        string
-	Sort         string // "desc" | "asc"
-	Page         int
-	PrevPage     int
-	NextPage     int
-	HasPrev      bool
-	HasNext      bool
-	Error        string
-	HasPipeline  bool
+	Result          *db.VODCatalogListResult
+	SelectableYears []int
+	Source          string
+	State           string
+	Year            int
+	Query           string
+	Sort            string // "desc" | "asc"
+	Page            int
+	PrevPage        int
+	NextPage        int
+	HasPrev         bool
+	HasNext         bool
+	Error           string
+	HasPipeline     bool
+}
+
+func buildSelectableCatalogYears(existing []int, nowYear int) []int {
+	seen := make(map[int]struct{}, len(existing)+8)
+	for _, yr := range existing {
+		if yr >= 2013 && yr <= 2100 {
+			seen[yr] = struct{}{}
+		}
+	}
+	for yr := nowYear; yr >= minCatalogSelectableYear; yr-- {
+		seen[yr] = struct{}{}
+	}
+	years := make([]int, 0, len(seen))
+	for yr := range seen {
+		years = append(years, yr)
+	}
+	slices.SortFunc(years, func(a, b int) int { return b - a })
+	return years
 }
 
 func expandVODCatalogSources(source string) []string {
@@ -92,13 +115,14 @@ func (s *Server) buildAdminVODCatalogView(ctx context.Context, filter db.VODCata
 	filter.Source = ""
 
 	view := adminVODCatalogViewData{
-		Source:      selectedSource,
-		State:       filter.State,
-		Year:        filter.Year,
-		Query:       filter.Query,
-		Sort:        sortDir,
-		Page:        max(filter.Page, 1),
-		HasPipeline: s.pipeline != nil,
+		SelectableYears: buildSelectableCatalogYears(nil, time.Now().UTC().Year()),
+		Source:          selectedSource,
+		State:           filter.State,
+		Year:            filter.Year,
+		Query:           filter.Query,
+		Sort:            sortDir,
+		Page:            max(filter.Page, 1),
+		HasPipeline:     s.pipeline != nil,
 	}
 	if s.db == nil {
 		view.Error = "Database unavailable."
@@ -113,6 +137,7 @@ func (s *Server) buildAdminVODCatalogView(ctx context.Context, filter db.VODCata
 	}
 	view.Result = res
 	if res != nil {
+		view.SelectableYears = buildSelectableCatalogYears(res.Years, time.Now().UTC().Year())
 		view.Page = res.Page
 		view.HasPrev = res.Page > 1
 		view.PrevPage = max(res.Page-1, 1)
