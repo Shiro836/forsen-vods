@@ -674,3 +674,93 @@ func TestIsTSAudioSliceShortfall(t *testing.T) {
 		t.Fatal("nil error should not trigger retry")
 	}
 }
+
+func TestFindTSByteOffsetFromAnchor_MidStreamPTSResetUsesID3(t *testing.T) {
+	// Simulate a 16 GB monolithic .ts (~20,000s at 800 KiB/s) where PES PTS resets back
+	// to 10s halfway through (at 8 GB = 10,000s), while Twitch ID3 TDEN wall clock stays
+	// strictly monotonic. Without ID3 recovery, seeking 15,000s..15,300s wraps PTS by
+	// +26.5h and produces inverted/enormous byte ranges (Feb 14 / Feb 17 / Feb 22 bug).
+	const (
+		totalBytes = int64(16_000_000_000)
+		bytesPerS  = 800_000.0
+		resetByte  = int64(8_000_000_000)
+	)
+	anchorWall := time.Date(2026, 2, 17, 15, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rangeStart, rangeEnd int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &rangeStart, &rangeEnd); err != nil {
+			http.Error(w, "bad range", http.StatusBadRequest)
+			return
+		}
+		length := rangeEnd - rangeStart + 1
+		sec := float64(rangeStart) / bytesPerS
+		var ptsSec float64
+		if rangeStart < resetByte {
+			ptsSec = 500.0 + sec
+		} else {
+			// Mid-stream PTS reset back to 10s!
+			ptsSec = 10.0 + float64(rangeStart-resetByte)/bytesPerS
+		}
+		var buf bytes.Buffer
+		// Emit PES audio packet with PTS at offset 0 followed by valid TS null packets so
+		// 188-byte sync detection succeeds.
+		buf.Write(wrapTSUnmutePES(0x0100, 0xC0, int64(ptsSec*90000), bytes.Repeat([]byte{0xAA}, 64)))
+		// Emit non-ad ID3 TDEN packet only in the wider 4 MiB probe to specifically exercise
+		// the PTS-discontinuity -> 4 MiB ID3 fallback path.
+		if length >= tsID3AnchorProbeBytes {
+			wall := anchorWall.Add(time.Duration(math.Round(sec*1000)) * time.Millisecond)
+			tden := append([]byte{0x03}, []byte(wall.Format("2006-01-02T15:04:05")+"\x00")...)
+			id3 := makeTSUnmuteID3v24Tag(makeTSUnmuteID3v24Frame("TDEN", tden))
+			buf.Write(wrapTSUnmutePES(0x0102, 0xBD, int64(ptsSec*90000), id3))
+		}
+		buf.Write(makeTSNullPaddingPackets(1024))
+		// Pad response to requested length.
+		out := make([]byte, length)
+		copy(out, buf.Bytes())
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rangeStart, rangeEnd, totalBytes))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(out)
+	}))
+	defer srv.Close()
+
+	u := &Unmuter{
+		httpClient: srv.Client(),
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	item := ArchiveOrgTSItem{
+		Identifier: "Feb17_2026_15_00_26",
+		SizeBytes:  totalBytes,
+		FileURLs:   []string{srv.URL + "/stream.ts"},
+	}
+	anchor := tsItemAnchor{
+		calibrated:     true,
+		anchorByte:     0,
+		anchorPTS:      500.0,
+		anchorWallUTC:  anchorWall,
+		estDurationSec: float64(totalBytes) / bytesPerS,
+		remDurationSec: float64(totalBytes) / bytesPerS,
+	}
+	sel := newMirrorSelector()
+
+	bStart, err := u.findTSByteOffsetFromAnchor(context.Background(), sel, item, anchor, 15000.0)
+	if err != nil {
+		t.Fatalf("findTSByteOffsetFromAnchor(15000s) failed: %v", err)
+	}
+	bEnd, err := u.findTSByteOffsetFromAnchor(context.Background(), sel, item, anchor, 15300.0)
+	if err != nil {
+		t.Fatalf("findTSByteOffsetFromAnchor(15300s) failed: %v", err)
+	}
+
+	wantStart := int64(15000.0 * bytesPerS)
+	wantEnd := int64(15300.0 * bytesPerS)
+	if bEnd <= bStart {
+		t.Fatalf("inverted byte range [%d..%d] after mid-stream PTS reset", bStart, bEnd)
+	}
+	if abs64(bStart-wantStart) > 8*1024*1024 {
+		t.Fatalf("bStart = %d, want ~%d (diff=%d)", bStart, wantStart, abs64(bStart-wantStart))
+	}
+	if abs64(bEnd-wantEnd) > 8*1024*1024 {
+		t.Fatalf("bEnd = %d, want ~%d (diff=%d)", bEnd, wantEnd, abs64(bEnd-wantEnd))
+	}
+}

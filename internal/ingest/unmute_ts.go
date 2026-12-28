@@ -267,7 +267,7 @@ func (u *Unmuter) patchWindowFromArchiveOrgTS(
 		newTFDTs     []int64
 		perSegFrames [][]transcode.AACFrame
 	)
-	margins := []float64{tsMarginSec, tsMarginSec * 2}
+	margins := []float64{tsMarginSec, tsMarginSec * 2, tsMarginSec * 4}
 	for attempt, marginSec := range margins {
 		paddingBytes := int64(tsRangePaddingBytes) * int64(attempt+1)
 
@@ -372,8 +372,9 @@ func (u *Unmuter) patchWindowFromArchiveOrgTS(
 
 		newTFDTs, perSegFrames, err = transcode.SliceAudioFramesForSegments(parsedSegs, nextSegAudioTFDT, audioTrack, srcStartSample)
 		if err != nil {
-			if attempt+1 < len(margins) && isTSAudioSliceShortfall(err) {
-				u.log().Warn("unmute: archive_org_ts audio slice ran dry; retrying with doubled margin",
+			canExpand := !(byteStart == minSafeByte && srcStartSample < 0)
+			if attempt+1 < len(margins) && canExpand && isTSAudioSliceShortfall(err) {
+				u.log().Warn("unmute: archive_org_ts audio slice ran dry; retrying with larger margin",
 					"archive_id", arch.ID,
 					"ts_item", chosenItem.Identifier,
 					"prev_margin_sec", marginSec,
@@ -835,7 +836,45 @@ func (u *Unmuter) alignWindowAgainstTSSlice(
 	return 0, "", fmt.Errorf("could not verify ts slice alignment (beforeCorr=%.4f afterCorr=%.4f)", beforeCorr, afterCorr)
 }
 
-func (u *Unmuter) probeTSRelativeSec(ctx context.Context, selector *mirrorSelector, item ArchiveOrgTSItem, basePTS float64, byteOff int64) (float64, error) {
+func nonAdID3WallTime(data []byte) (time.Time, bool) {
+	for _, tag := range mediautil.ParseTwitchID3Tags(data) {
+		if tag.IsAd {
+			continue
+		}
+		if wt := tag.WallTime(); !wt.IsZero() {
+			return wt.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// probeTSID3WallSec reads an authoritative non-ad Twitch ID3 TDEN/TDTG wall-clock
+// timestamp near byteOff (stepping forward past any mid-stream ad slate). Used whenever
+// PES PTS resets mid-stream or a probe lands inside a mid-stream ad discontinuity.
+func (u *Unmuter) probeTSID3WallSec(ctx context.Context, selector *mirrorSelector, item ArchiveOrgTSItem, anchor tsItemAnchor, byteOff int64) (float64, bool, error) {
+	if !anchor.calibrated || anchor.anchorWallUTC.IsZero() {
+		return 0, false, nil
+	}
+	step := int64(tsID3AnchorProbeBytes)
+	start := max(anchor.anchorByte, (byteOff/188)*188)
+	for try := 0; try < 3 && start < item.SizeBytes; try++ {
+		end := min(item.SizeBytes-1, start+step-1)
+		if end <= start {
+			break
+		}
+		data, err := fetchHTTPByteRangeAdaptive(ctx, u.httpClient, selector, item.FileURLs, start, end)
+		if err != nil {
+			return 0, false, err
+		}
+		if wt, ok := nonAdID3WallTime(data); ok {
+			return max(0.0, wt.Sub(anchor.anchorWallUTC).Seconds()), true, nil
+		}
+		start = ((end + 1) / 188) * 188
+	}
+	return 0, false, nil
+}
+
+func (u *Unmuter) probeTSRelativeSec(ctx context.Context, selector *mirrorSelector, item ArchiveOrgTSItem, anchor tsItemAnchor, byteOff int64) (float64, error) {
 	start := max(int64(0), (byteOff/188)*188)
 	end := min(item.SizeBytes-1, start+tsProbeBytes-1)
 	if end <= start {
@@ -845,13 +884,53 @@ func (u *Unmuter) probeTSRelativeSec(ctx context.Context, selector *mirrorSelect
 	if err != nil {
 		return 0, err
 	}
+
+	// Fast path: if this 256 KiB slice already contains a non-ad Twitch ID3 wall-clock tag,
+	// prefer it directly since UTC wall clock is immune to mid-stream PTS resets and drift.
+	if anchor.calibrated && !anchor.anchorWallUTC.IsZero() {
+		if wt, ok := nonAdID3WallTime(data); ok {
+			return max(0.0, wt.Sub(anchor.anchorWallUTC).Seconds()), nil
+		}
+		if anyAdTag(mediautil.ParseTwitchID3Tags(data)) {
+			if wallSec, ok, wErr := u.probeTSID3WallSec(ctx, selector, item, anchor, start); wErr != nil {
+				return 0, wErr
+			} else if ok {
+				return wallSec, nil
+			}
+		}
+	}
+
 	pts, ok := transcode.ParseMPEGTSFirstPTSSec(data)
 	if !ok {
+		if wallSec, wOk, wErr := u.probeTSID3WallSec(ctx, selector, item, anchor, start); wErr == nil && wOk {
+			return wallSec, nil
+		}
 		return 0, fmt.Errorf("no valid MPEG-TS PTS found at byte %d", start)
 	}
-	rel := pts - basePTS
-	if rel < -10.0 {
+
+	rel := pts - anchor.anchorPTS
+	nearPTSWrap := tsPTSWrapSec-anchor.anchorPTS < 24*3600
+	if rel < -10.0 && nearPTSWrap {
 		rel += tsPTSWrapSec
+	}
+
+	// Guard against mid-stream OBS/Twitch PTS resets (which make rel negative, >24h, or far
+	// below the physical byte offset) by falling back to a 4 MiB ID3 TDEN wall-clock probe.
+	expectedSec := 0.0
+	if byteOff > anchor.anchorByte {
+		expectedSec = float64(byteOff-anchor.anchorByte) / tsEstimatedBytesPerSec
+	}
+	ptsDiscontinuous := rel < -10.0 || rel > 24*3600 || (expectedSec > 1800 && rel < expectedSec*0.35)
+	if ptsDiscontinuous {
+		if wallSec, wOk, wErr := u.probeTSID3WallSec(ctx, selector, item, anchor, start); wErr != nil {
+			return 0, wErr
+		} else if wOk {
+			return wallSec, nil
+		}
+		// Uncalibrated file without ID3: keep legacy 33-bit wrap fallback if rel < -10.
+		if rel < -10.0 {
+			rel += tsPTSWrapSec
+		}
 	}
 	return max(0.0, rel), nil
 }
@@ -877,13 +956,13 @@ func (u *Unmuter) findTSByteOffsetFromAnchor(ctx context.Context, selector *mirr
 		} else {
 			mid = lo + (hi-lo)/2
 		}
-		sec, err := u.probeTSRelativeSec(ctx, selector, item, anchor.anchorPTS, mid)
+		sec, err := u.probeTSRelativeSec(ctx, selector, item, anchor, mid)
 		if err != nil {
 			nudge := min(item.SizeBytes-tsProbeBytes, mid+512*1024)
 			if nudge < anchor.anchorByte {
 				nudge = anchor.anchorByte
 			}
-			sec, err = u.probeTSRelativeSec(ctx, selector, item, anchor.anchorPTS, nudge)
+			sec, err = u.probeTSRelativeSec(ctx, selector, item, anchor, nudge)
 			if err != nil {
 				return 0, err
 			}
