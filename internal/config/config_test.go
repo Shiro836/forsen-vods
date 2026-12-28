@@ -278,6 +278,18 @@ func TestValidateInvariants(t *testing.T) {
 			want:   "JUSTLOG_BASE_URL",
 		},
 		{
+			name:   "reject invalid secondary JUSTLOG_BASE_URL mirror",
+			mode:   ModeBackfill,
+			mutate: func(c *Config) { c.JustLogBaseURL = "https://logs.ivr.fi,ftp://bad.mirror" },
+			want:   "JUSTLOG_BASE_URL",
+		},
+		{
+			name:   "reject empty entry in JUSTLOG_BASE_URL list",
+			mode:   ModeBackfill,
+			mutate: func(c *Config) { c.JustLogBaseURL = "https://logs.ivr.fi," },
+			want:   "JUSTLOG_BASE_URL",
+		},
+		{
 			name:   "reject short SESSION_SECRET in production",
 			mode:   ModeServe,
 			mutate: func(c *Config) { c.SessionSecret = "too-short" },

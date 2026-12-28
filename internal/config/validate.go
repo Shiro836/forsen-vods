@@ -282,7 +282,16 @@ func (c ChatConfig) validateBase() []string {
 	if c.ChatChunkDurationMS < 1000 {
 		errs = append(errs, fmt.Sprintf("CHAT_CHUNK_DURATION_MS must be >= 1000, got %d", c.ChatChunkDurationMS))
 	}
-	validateHTTPURL(&errs, "JUSTLOG_BASE_URL", c.JustLogBaseURL)
+	if raw := strings.TrimSpace(c.JustLogBaseURL); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			u := strings.TrimSpace(part)
+			if u == "" {
+				errs = append(errs, "JUSTLOG_BASE_URL must not contain empty entries")
+				continue
+			}
+			validateHTTPURL(&errs, "JUSTLOG_BASE_URL", u)
+		}
+	}
 	return errs
 }
 

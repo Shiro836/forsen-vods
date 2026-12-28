@@ -116,10 +116,7 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		}
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.JustLogBaseURL), "/")
-	if baseURL == "" {
-		baseURL = DefaultJustLogBaseURL
-	}
+	mirrors := ParseJustLogBaseURLs(cfg.JustLogBaseURL)
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
@@ -155,7 +152,8 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 		}
 	}
 
-	// 2. Fetch gap messages from JustLog across unique UTC calendar days covering validWindows.
+	// 2. Fetch gap messages from JustLog across unique UTC calendar days covering validWindows,
+	// failing over across configured mirrors on errors/404s or empty windows.
 	seenTwitchEmotes := make(map[string]string)
 	var gapMsgs []Message
 	if len(validWindows) > 0 {
@@ -165,10 +163,39 @@ func MergeChatGaps(ctx context.Context, cfg MergeChatGapsParams) (MergeChatResul
 			if err := ctx.Err(); err != nil {
 				return MergeChatResult{}, err
 			}
-			dayURL := justLogDayURL(baseURL, channel, day)
-			dayMsgs, err := fetchJustLogDayForWindows(ctx, httpClient, dayURL, newStartEpochMS, validWindows, seenTwitchEmotes)
-			if err != nil {
-				return MergeChatResult{}, fmt.Errorf("chat: fetch justlog gap day %s: %w", dayURL, err)
+			var (
+				dayMsgs     []Message
+				dayOK       bool
+				allNotFound = true
+				lastErr     error
+				lastURL     string
+			)
+			for _, mirror := range mirrors {
+				dayURL := justLogDayURL(mirror, channel, day)
+				lastURL = dayURL
+				msgs, fetchErr := fetchJustLogDayForWindows(ctx, httpClient, dayURL, newStartEpochMS, validWindows, seenTwitchEmotes)
+				if fetchErr != nil {
+					if errors.Is(fetchErr, errJustLogNotFound) {
+						continue
+					}
+					allNotFound = false
+					lastErr = fetchErr
+					logger.Warn("chat: justlog gap-merge mirror failed, trying next mirror",
+						"archive_id", cfg.ArchiveID,
+						"mirror", mirror,
+						"err", fetchErr,
+					)
+					continue
+				}
+				allNotFound = false
+				dayOK = true
+				dayMsgs = msgs
+				if len(msgs) > 0 {
+					break
+				}
+			}
+			if !dayOK && !allNotFound && lastErr != nil {
+				return MergeChatResult{}, fmt.Errorf("chat: fetch justlog gap day %s: %w", lastURL, lastErr)
 			}
 			gapMsgs = append(gapMsgs, dayMsgs...)
 		}

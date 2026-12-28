@@ -376,13 +376,11 @@ type JustLogDayUserIDs struct {
 	ByUser  map[string]string // lower(display-name or nick) -> user-id
 }
 
-// FetchJustLogDayUserIDs downloads a raw UTC calendar day from JustLog and extracts
-// message-ID -> user-id and username -> user-id lookup maps.
+// FetchJustLogDayUserIDs downloads a raw UTC calendar day from one or more configured
+// JustLog mirrors (comma-separated in baseURL) and extracts message-ID -> user-id and
+// username -> user-id lookup maps, failing over across mirrors on error/404/empty.
 func FetchJustLogDayUserIDs(ctx context.Context, httpClient *http.Client, baseURL, channel string, day time.Time) (*JustLogDayUserIDs, error) {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
-		baseURL = DefaultJustLogBaseURL
-	}
+	mirrors := ParseJustLogBaseURLs(baseURL)
 	channel = strings.ToLower(strings.TrimSpace(channel))
 	if channel == "" {
 		return nil, errors.New("chat: channel is required")
@@ -391,30 +389,53 @@ func FetchJustLogDayUserIDs(ctx context.Context, httpClient *http.Client, baseUR
 		httpClient = &http.Client{Timeout: 60 * time.Second}
 	}
 
-	dayURL := justLogDayURL(baseURL, channel, day)
 	out := &JustLogDayUserIDs{
 		ByMsgID: make(map[string]string),
 		ByUser:  make(map[string]string),
 	}
-	if err := scanJustLogDay(ctx, httpClient, dayURL, func(ircMsg *IRCMessage) {
-		uid := NormalizeUserID(ircMsg.Tags["user-id"])
-		if uid == "" {
-			return
+	var (
+		succeeded   bool
+		allNotFound = true
+		lastErr     error
+		lastURL     string
+	)
+	for _, mirror := range mirrors {
+		dayURL := justLogDayURL(mirror, channel, day)
+		lastURL = dayURL
+		err := scanJustLogDay(ctx, httpClient, dayURL, func(ircMsg *IRCMessage) {
+			uid := NormalizeUserID(ircMsg.Tags["user-id"])
+			if uid == "" {
+				return
+			}
+			if id := strings.TrimSpace(ircMsg.Tags["id"]); id != "" {
+				out.ByMsgID[id] = uid
+			}
+			if dn := strings.ToLower(strings.TrimSpace(ircMsg.Tags["display-name"])); dn != "" {
+				out.ByUser[dn] = uid
+			}
+			if nick := strings.ToLower(strings.TrimSpace(ircMsg.Nick())); nick != "" {
+				out.ByUser[nick] = uid
+			}
+			if login := strings.ToLower(strings.TrimSpace(ircMsg.Tags["login"])); login != "" {
+				out.ByUser[login] = uid
+			}
+		})
+		if err != nil {
+			if errors.Is(err, errJustLogNotFound) {
+				continue
+			}
+			allNotFound = false
+			lastErr = err
+			continue
 		}
-		if id := strings.TrimSpace(ircMsg.Tags["id"]); id != "" {
-			out.ByMsgID[id] = uid
+		allNotFound = false
+		succeeded = true
+		if len(out.ByMsgID) > 0 || len(out.ByUser) > 0 {
+			return out, nil
 		}
-		if dn := strings.ToLower(strings.TrimSpace(ircMsg.Tags["display-name"])); dn != "" {
-			out.ByUser[dn] = uid
-		}
-		if nick := strings.ToLower(strings.TrimSpace(ircMsg.Nick())); nick != "" {
-			out.ByUser[nick] = uid
-		}
-		if login := strings.ToLower(strings.TrimSpace(ircMsg.Tags["login"])); login != "" {
-			out.ByUser[login] = uid
-		}
-	}); err != nil {
-		return nil, fmt.Errorf("chat: fetch justlog %s: %w", dayURL, err)
+	}
+	if !succeeded && !allNotFound && lastErr != nil {
+		return nil, fmt.Errorf("chat: fetch justlog %s: %w", lastURL, lastErr)
 	}
 	return out, nil
 }

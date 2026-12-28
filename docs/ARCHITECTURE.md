@@ -305,7 +305,7 @@ stateDiagram-v2
 ## 8. Chat Replay, Emote Mirroring & User Index (`internal/chat/`)
 
 - **Live Chat (`live_ws.go`, `live_recorder.go`, `live_flush.go`, `live_sse.go`)**: Anonymous Twitch IRC WebSocket (`twitch.tv/tags`, `twitch.tv/commands`) timestamps messages against a smooth sub-segment live offset clock, broadcasts live messages immediately over `/sse?topic=chat` for real-time playback, flushes the active 5-min gzip chunk every `20s`, resumes active chunk/manifest state cleanly across daemon restarts, and builds `users.dat` + `users.idx.gz` on finalize.
-- **VOD Chat Import & Merge (`justlog.go`, `vod_import.go`, `merge.go`, `merge_justlog.go`)**: Imports historical VOD chat from JustLog (`logs.ivr.fi`, avoiding Twitch GQL Kasada blocks), merges stitched gap windows cleanly, and builds the per-user `uid` index automatically on every ingest path.
+- **VOD Chat Import & Merge (`justlog.go`, `vod_import.go`, `merge.go`, `merge_justlog.go`)**: Imports historical VOD chat from one or more configured JustLog mirrors (`JUSTLOG_BASE_URL`, comma-separated — e.g. `logs.ivr.fi`, `logs.susgee.dev`, `logs.spanix.team`, avoiding Twitch GQL Kasada blocks) with automatic day-level failover and targeted empty-chunk gap-filling from secondary mirrors, merges stitched gap windows cleanly, and builds the per-user `uid` index automatically on every ingest path.
 - **Emote & Badge Mirroring (`emote_mirror.go`, `emote_providers.go`)**: Snapshots Twitch badges + 7TV/BTTV/FFZ channel & global sets (plus lazily encountered Twitch native emotes), deduplicating assets in `emote_assets` + MinIO `assets/` and freezing per-archive lookup maps in `chat/manifest.json`.
 
 ---

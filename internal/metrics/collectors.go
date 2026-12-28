@@ -296,6 +296,16 @@ var (
 		Help: "Current number of archive entries cached in the user chat index LRU cache.",
 	})
 
+	JustLogRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_justlog_requests_total",
+		Help: "Total JustLog day fetch requests by mirror host and result (ok, not_found, error).",
+	}, []string{"host", "result"})
+
+	JustLogGapFillsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_justlog_gap_fills_total",
+		Help: "Total JustLog multi-mirror empty-chunk gap-fill attempts by result (recovered, partial, unfilled).",
+	}, []string{"result"})
+
 	// External clients: MinIO S3 & Twitch Helix/GQL.
 	StorageOpsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "baj_vods_storage_ops_total",
