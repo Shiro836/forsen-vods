@@ -21,7 +21,7 @@ import (
 
 const (
 	tsProbeBytes            = 256 * 1024
-	tsID3AnchorProbeBytes   = 12 * 1024 * 1024 // Spans ~11–15s of raw Twitch TS, crossing at least one ID3 segment boundary
+	tsID3AnchorProbeBytes   = 4 * 1024 * 1024 // Spans ~5.2s of raw Twitch TS (~2-3 live 2s ID3 boundaries) while staying fast on throttled Archive.org nodes
 	tsBinarySearchStopBytes = 4 * 1024 * 1024
 	tsPostAdStopBytes       = 512 * 1024
 	tsRangePaddingBytes     = 8 * 1024 * 1024
@@ -29,7 +29,7 @@ const (
 	tsMaxSliceBytes         = 1024 * 1024 * 1024 // 1 GiB safety cap per window
 	tsMarginSec             = 60.0
 	tsPTSWrapSec            = float64(int64(1)<<33) / 90000.0
-	tsRangeTimeout          = 60 * time.Second
+	tsRangeTimeout          = 120 * time.Second
 	tsAdTruncatedMaxDurMS   = int64(120_000)
 	tsAdTruncatedMinBytes   = int64(200 * 1024 * 1024)
 	tsEstimatedBytesPerSec  = 790.0 * 1024.0 // 790 KiB/s ≈ 6.32 Mbps raw Twitch stream

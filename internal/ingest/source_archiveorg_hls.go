@@ -501,8 +501,8 @@ func collectArchiveOrgMutedRanges(segs []ArchiveOrgHLSSegment, raw bool) []db.Mu
 }
 
 const (
-	archiveOrgProbeTotalTimeout   = 180 * time.Second
-	archiveOrgProbeAttemptTimeout = 60 * time.Second
+	archiveOrgProbeTotalTimeout   = 360 * time.Second
+	archiveOrgProbeAttemptTimeout = 180 * time.Second
 )
 
 func (s *ArchiveOrgHLSSource) probeSegmentZero(ctx context.Context, segURLs []string) (int, int, float64, error) {
