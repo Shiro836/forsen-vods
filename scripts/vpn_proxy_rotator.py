@@ -453,6 +453,58 @@ def hunt_slots(
     return [(needed_ports[i], found[i][0], found[i][1], found[i][2]) for i in range(len(found))]
 
 
+def evaluate_slot_health(
+    slots: list[tuple[int, VLESSNode, str, float]],
+    strikes: dict[str, int],
+    cooldowns: dict[str, float],
+    drain_kbps: float,
+    drain_strikes: int,
+    test_urls: list[str],
+    probe_port_fn: Callable[[int, list[str]], tuple[str, float]] = probe_socks_port,
+    now_fn: Callable[[], float] = time.time,
+) -> tuple[list[tuple[int, VLESSNode, str, float]], bool]:
+    """Check active slots; evict dead tunnels immediately and slow ones after drain_strikes."""
+    kept: list[tuple[int, VLESSNode, str, float]] = []
+    changed = False
+    for port, node, old_ip, _old_kbps in slots:
+        if _stop_requested:
+            kept.append((port, node, old_ip, _old_kbps))
+            continue
+        ip, kbps = probe_port_fn(port, test_urls)
+        now = now_fn()
+        if not ip:
+            log(f"drain: port={port} {node.label} ({old_ip}) unreachable -> cooldown 30m")
+            cooldowns[node.host] = now + 1800
+            if old_ip:
+                cooldowns[old_ip] = now + 1800
+            strikes.pop(node.key, None)
+            changed = True
+            continue
+        if kbps < drain_kbps:
+            count = strikes.get(node.key, 0) + 1
+            strikes[node.key] = count
+            if count >= drain_strikes:
+                log(
+                    f"drain: port={port} {node.label} ({ip}) stayed at {kbps:.0f} KB/s "
+                    f"({count}/{drain_strikes} strikes < {drain_kbps:.0f} KB/s) -> cooldown 60m"
+                )
+                cooldowns[node.host] = now + 3600
+                cooldowns[ip] = now + 3600
+                strikes.pop(node.key, None)
+                changed = True
+            else:
+                log(
+                    f"warn: port={port} {node.label} ({ip}) dipped to {kbps:.0f} KB/s "
+                    f"({count}/{drain_strikes} strikes); keeping slot"
+                )
+                kept.append((port, node, ip, kbps))
+        else:
+            strikes.pop(node.key, None)
+            log(f"healthy: port={port} {node.label} ({ip}) speed={kbps:.0f} KB/s")
+            kept.append((port, node, ip, kbps))
+    return kept, changed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Demand-driven multi-slot Xray proxy rotator")
     parser.add_argument("--sub-url", default=os.environ.get("VPN_SUB_URL", ""), help="Plain HTTPS subscription URL")
@@ -462,8 +514,9 @@ def main() -> int:
     parser.add_argument("--base-port", type=int, default=10821, help="First loopback SOCKS5 port")
     parser.add_argument("--probe-port", type=int, default=10899, help="Temporary port for sequential node probes")
     parser.add_argument("--min-kbps", type=float, default=120.0, help="Min Archive.org KB/s to select a node")
-    parser.add_argument("--drain-kbps", type=float, default=80.0, help="Below this KB/s a live slot is rotated out")
-    parser.add_argument("--check-interval", type=int, default=300, help="Seconds between live slot health checks")
+    parser.add_argument("--drain-kbps", type=float, default=40.0, help="Below this KB/s for --drain-strikes checks a live slot is rotated out")
+    parser.add_argument("--drain-strikes", type=int, default=2, help="Consecutive low health checks required before evicting a live slot")
+    parser.add_argument("--check-interval", type=int, default=600, help="Seconds between live slot health checks")
     parser.add_argument("--idle-stop-sec", type=int, default=600, help="Stop Xray after N idle seconds")
     parser.add_argument("--metrics-url", default="http://127.0.0.1:8188/metrics")
     parser.add_argument("--always-active", action="store_true", help="Keep slots active even when no jobs are detected")
@@ -484,6 +537,7 @@ def main() -> int:
     all_ports = [args.base_port + i for i in range(args.slots)]
     mgr = XraySlotManager(args.xray_bin, args.xray_cfg_path, args.base_port)
     cooldowns: dict[str, float] = {}
+    drain_strikes: dict[str, int] = {}
     dry_backoff_steps = [900, 1800, 3600]  # 15m -> 30m -> 60m
     dry_step = 0
     next_hunt_at = 0.0
@@ -535,21 +589,14 @@ def main() -> int:
             current = list(mgr.active_nodes)
             if current and (now - last_check_at) >= args.check_interval:
                 last_check_at = now
-                kept: list[tuple[int, VLESSNode, str, float]] = []
-                for port, node, old_ip, _old_kbps in current:
-                    if _stop_requested:
-                        break
-                    ip, kbps = probe_socks_port(port, DEFAULT_TEST_URLS)
-                    if not ip or kbps < args.drain_kbps:
-                        log(f"drain: port={port} {node.label} ({old_ip}) dropped to {kbps:.0f} KB/s -> cooldown 60m")
-                        cooldowns[node.host] = time.time() + 3600
-                        if old_ip:
-                            cooldowns[old_ip] = time.time() + 3600
-                        changed = True
-                    else:
-                        log(f"healthy: port={port} {node.label} ({ip}) speed={kbps:.0f} KB/s")
-                        kept.append((port, node, ip, kbps))
-                current = kept
+                current, changed = evaluate_slot_health(
+                    current,
+                    drain_strikes,
+                    cooldowns,
+                    args.drain_kbps,
+                    max(1, args.drain_strikes),
+                    DEFAULT_TEST_URLS,
+                )
                 if changed:
                     # Tear down drained outbounds BEFORE probing replacements so total
                     # concurrent VPN connections (active + 1 probe) never exceed --slots.

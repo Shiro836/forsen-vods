@@ -156,5 +156,72 @@ class TestHuntSlots(unittest.TestCase):
         self.assertEqual(cooldowns["198.51.100.9"], now + 3600)
 
 
+class TestEvaluateSlotHealth(unittest.TestCase):
+    def test_requires_two_strikes_for_slow_and_evicts_dead_immediately(self) -> None:
+        n1 = _make_node("DE 3", "198.51.100.11")
+        n2 = _make_node("PL 1", "198.51.100.12")
+        n3 = _make_node("US 1", "198.51.100.13")
+        slots = [
+            (10821, n1, "203.0.113.11", 250.0),
+            (10822, n2, "203.0.113.12", 200.0),
+            (10823, n3, "203.0.113.13", 180.0),
+        ]
+        strikes: dict[str, int] = {}
+        cooldowns: dict[str, float] = {}
+        now = 50_000.0
+
+        # Check 1: n1 dips (< 40), n2 healthy, n3 unreachable (evicted immediately).
+        r1 = {
+            10821: ("203.0.113.11", 32.0),
+            10822: ("203.0.113.12", 65.0),
+            10823: ("", 0.0),
+        }
+        kept, changed = rot.evaluate_slot_health(
+            slots, strikes, cooldowns, 40.0, 2, ["https://example.invalid/a.ts"],
+            probe_port_fn=lambda p, _u: r1[p], now_fn=lambda: now,
+        )
+        self.assertTrue(changed)
+        self.assertEqual([p for p, _, _, _ in kept], [10821, 10822])
+        self.assertEqual(strikes[n1.key], 1)
+        self.assertEqual(cooldowns["198.51.100.13"], now + 1800)
+        self.assertEqual(cooldowns["203.0.113.13"], now + 1800)
+
+        # Check 2: n1 stays low -> strike 2 evicts it; n2 stays healthy.
+        r2 = {
+            10821: ("203.0.113.11", 25.0),
+            10822: ("203.0.113.12", 55.0),
+        }
+        kept2, changed2 = rot.evaluate_slot_health(
+            kept, strikes, cooldowns, 40.0, 2, ["https://example.invalid/a.ts"],
+            probe_port_fn=lambda p, _u: r2[p], now_fn=lambda: now + 600,
+        )
+        self.assertTrue(changed2)
+        self.assertEqual([p for p, _, _, _ in kept2], [10822])
+        self.assertNotIn(n1.key, strikes)
+        self.assertEqual(cooldowns["198.51.100.11"], now + 600 + 3600)
+        self.assertEqual(cooldowns["203.0.113.11"], now + 600 + 3600)
+
+    def test_recovery_resets_drain_strike_counter(self) -> None:
+        n1 = _make_node("DE 3", "198.51.100.11")
+        slots = [(10821, n1, "203.0.113.11", 250.0)]
+        strikes: dict[str, int] = {}
+        cooldowns: dict[str, float] = {}
+
+        kept, changed = rot.evaluate_slot_health(
+            slots, strikes, cooldowns, 40.0, 2, ["https://example.invalid/a.ts"],
+            probe_port_fn=lambda _p, _u: ("203.0.113.11", 30.0), now_fn=lambda: 1000.0,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(strikes[n1.key], 1)
+
+        kept2, changed2 = rot.evaluate_slot_health(
+            kept, strikes, cooldowns, 40.0, 2, ["https://example.invalid/a.ts"],
+            probe_port_fn=lambda _p, _u: ("203.0.113.11", 90.0), now_fn=lambda: 1600.0,
+        )
+        self.assertFalse(changed2)
+        self.assertEqual(len(kept2), 1)
+        self.assertNotIn(n1.key, strikes)
+
+
 if __name__ == "__main__":
     unittest.main()
