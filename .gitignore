@@ -16,10 +16,13 @@
 /STATE.md
 /PLANS.md
 /deploy.sh
+/.agents/skills/orchestrator/
 /backups/
 backup_*.sql
 /tmp/
 /data/
+/rewind/
+/waytoodank/
 /testdata/links_golden/
 *.ts
 *.m4s
