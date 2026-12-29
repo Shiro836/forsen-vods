@@ -1,5 +1,6 @@
 import {
   assignWire,
+  buildTimelineTicks,
   clampDay,
   clearWireDraft,
   createKeypadDraft,
@@ -40,6 +41,20 @@ function syncTimelineForm(form) {
     const hidden = form.querySelector('.linkle-date-iso');
     if (hidden) hidden.value = iso;
   }
+
+  const ticksEl = form.querySelector('[data-timeline-ticks]');
+  if (ticksEl && ticksEl.dataset.ticksRendered !== '1') {
+    const ticks = buildTimelineTicks(slider.dataset.minDate || '', max, 5);
+    ticksEl.replaceChildren();
+    for (const tick of ticks) {
+      const span = document.createElement('span');
+      span.className = 'linkle-slider-tick';
+      span.textContent = tick.label;
+      span.dataset.day = String(tick.day);
+      ticksEl.append(span);
+    }
+    ticksEl.dataset.ticksRendered = '1';
+  }
 }
 
 /* ============================================================================
@@ -47,8 +62,6 @@ function syncTimelineForm(form) {
    ============================================================================ */
 
 function initWireBoard(board) {
-  // Preserve SSR-rendered revealed matches on completed/lost games.
-  if (board.dataset.wireActive !== '1') return;
   const lockedPairs = {};
   const requiredDossiers = [];
   const badgeByDossier = {};
@@ -68,6 +81,18 @@ function initWireBoard(board) {
     if (tk) labelByTarget[tk] = el.dataset.wireTargetLabel || tk;
   }
 
+  // Preserve SSR-rendered revealed matches on completed/lost games,
+  // while ensuring locked target badges keep their color-coding attribute.
+  if (board.dataset.wireActive !== '1') {
+    for (const el of board.querySelectorAll('[data-wire-target]')) {
+      const lockedBy = el.dataset.wireTargetLockedBy || '';
+      if (lockedBy) {
+        el.dataset.wireColorBadge = badgeByDossier[lockedBy] || el.dataset.wireColorBadge || '';
+      }
+    }
+    return;
+  }
+
   const firstUnlocked = requiredDossiers.find((dk) => !Object.prototype.hasOwnProperty.call(lockedPairs, dk)) || null;
   const ctx = {
     state: createWireState(lockedPairs),
@@ -77,6 +102,47 @@ function initWireBoard(board) {
     labelByTarget,
   };
   wireBoards.set(board, ctx);
+  renderWireBoard(board, ctx);
+}
+
+function handleWireTargetClick(board, ctx, tk) {
+  if (!tk) return;
+  if (Object.values(ctx.state.locked).includes(tk)) return;
+
+  if (!ctx.activeDossier) {
+    // All dossiers already wired: clicking an already-wired target un-assigns it and activates its dossier.
+    const wiredDossier = Object.keys(ctx.state.pairs).find(
+      (dk) => ctx.state.pairs[dk] === tk && !Object.prototype.hasOwnProperty.call(ctx.state.locked, dk)
+    );
+    if (!wiredDossier) return;
+    ctx.state = assignWire(ctx.state, wiredDossier, '');
+    ctx.activeDossier = wiredDossier;
+    renderWireBoard(board, ctx);
+    return;
+  }
+
+  const dk = ctx.activeDossier;
+  if (Object.prototype.hasOwnProperty.call(ctx.state.locked, dk)) {
+    ctx.activeDossier =
+      ctx.requiredDossiers.find(
+        (k) => !Object.prototype.hasOwnProperty.call(ctx.state.locked, k) && !ctx.state.pairs[k]
+      ) || null;
+    renderWireBoard(board, ctx);
+    return;
+  }
+
+  const current = ctx.state.pairs[dk];
+  if (current === tk) {
+    ctx.state = assignWire(ctx.state, dk, '');
+    ctx.activeDossier = dk;
+  } else {
+    ctx.state = assignWire(ctx.state, dk, tk);
+    // Auto-advance to the next unassigned unlocked dossier, or clear activeDossier once all 4 are wired.
+    ctx.activeDossier =
+      ctx.requiredDossiers.find(
+        (k) => !Object.prototype.hasOwnProperty.call(ctx.state.locked, k) && !ctx.state.pairs[k]
+      ) || null;
+  }
   renderWireBoard(board, ctx);
 }
 
@@ -102,15 +168,34 @@ function renderWireBoard(board, ctx) {
 
   for (const el of board.querySelectorAll('[data-wire-target]')) {
     const tk = el.dataset.wireTarget;
+    const lockedBy = el.dataset.wireTargetLockedBy || '';
+    const isLocked = Boolean(lockedBy);
     const assignedDossier = targetToDossier[tk] || '';
-    const isLocked = Boolean(el.dataset.wireTargetLockedBy);
+    const colorBadge = isLocked
+      ? (badgeByDossier[lockedBy] || el.dataset.wireColorBadge || '')
+      : (assignedDossier ? (badgeByDossier[assignedDossier] || assignedDossier) : '');
+
     el.classList.toggle('is-wired', !isLocked && Boolean(assignedDossier));
+    el.dataset.wireColorBadge = colorBadge;
 
     const stamp = el.querySelector(`[data-wire-stamp-for="${CSS.escape(tk)}"]`);
     if (stamp && !isLocked) {
-      stamp.textContent = assignedDossier ? (badgeByDossier[assignedDossier] || assignedDossier) : '';
+      stamp.textContent = colorBadge;
       stamp.classList.toggle('is-wired', Boolean(assignedDossier));
     }
+  }
+
+  for (const dk of requiredDossiers) {
+    const pill = board.querySelector(`[data-wire-pill-for="${CSS.escape(dk)}"]`);
+    if (!pill) continue;
+    const badge = badgeByDossier[dk] || dk;
+    const isLocked = Object.prototype.hasOwnProperty.call(state.locked, dk);
+    const tk = state.pairs[dk] || '';
+    const targetLabel = tk ? (labelByTarget[tk] || tk) : '?';
+    pill.textContent = `${badge} → ${targetLabel}`;
+    pill.classList.toggle('is-locked', isLocked);
+    pill.classList.toggle('is-wired', !isLocked && Boolean(tk));
+    pill.classList.toggle('is-active', isActive && !isLocked && dk === activeDossier);
   }
 
   const statusEl = board.querySelector('[data-wire-status]');
@@ -230,6 +315,20 @@ function initOrderBoard(board) {
   renderOrderBoard(board, ctx);
 }
 
+function handleOrderTapSwap(board, ctx, item) {
+  const idx = ctx.keys.indexOf(item.dataset.orderKey || '');
+  if (idx < 0 || ctx.lockedIndices.has(idx)) return;
+  if (ctx.selectedIdx < 0) {
+    ctx.selectedIdx = idx;
+  } else if (ctx.selectedIdx === idx) {
+    ctx.selectedIdx = -1;
+  } else {
+    ctx.keys = swapOrderItems(ctx.keys, ctx.lockedIndices, ctx.selectedIdx, idx);
+    ctx.selectedIdx = -1;
+  }
+  renderOrderBoard(board, ctx);
+}
+
 function renderOrderBoard(board, ctx) {
   const list = board.querySelector('[data-order-list]');
   if (!list) return;
@@ -315,35 +414,50 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  // WireGrid: select active dossier
-  const selectDossierBtn = target.closest('[data-wire-select-dossier]');
+  // WireGrid: select active dossier (button or sticky bar pill)
+  const selectDossierBtn = target.closest('[data-wire-select-dossier], [data-wire-pill-for]');
   if (selectDossierBtn) {
     const board = selectDossierBtn.closest('[data-wire-board]');
     const ctx = board && wireBoards.get(board);
-    if (ctx) {
-      ctx.activeDossier = selectDossierBtn.dataset.wireSelectDossier || null;
+    const dk = selectDossierBtn.dataset.wireSelectDossier || selectDossierBtn.dataset.wirePillFor || '';
+    if (ctx && dk && !Object.prototype.hasOwnProperty.call(ctx.state.locked, dk)) {
+      ctx.activeDossier = dk;
       renderWireBoard(board, ctx);
     }
     return;
   }
 
-  // WireGrid: stamp target card
+  // WireGrid: whole-card click on an unlocked dossier selects it
+  const wireDossierCard = target.closest('[data-wire-dossier]');
+  if (wireDossierCard && !target.closest('a, audio, video, input, select, textarea')) {
+    const board = wireDossierCard.closest('[data-wire-board]');
+    const ctx = board && wireBoards.get(board);
+    const dk = wireDossierCard.dataset.wireDossier || '';
+    if (ctx && dk && !Object.prototype.hasOwnProperty.call(ctx.state.locked, dk)) {
+      ctx.activeDossier = dk;
+      renderWireBoard(board, ctx);
+    }
+    return;
+  }
+
+  // WireGrid: stamp target card (button)
   const pickTargetBtn = target.closest('[data-wire-pick-target]');
   if (pickTargetBtn) {
     const board = pickTargetBtn.closest('[data-wire-board]');
     const ctx = board && wireBoards.get(board);
-    if (ctx && ctx.activeDossier) {
-      const tk = pickTargetBtn.dataset.wirePickTarget || '';
-      const current = ctx.state.pairs[ctx.activeDossier];
-      ctx.state = assignWire(ctx.state, ctx.activeDossier, current === tk ? '' : tk);
-      // Auto-advance to the next unassigned unlocked dossier for fast wiring.
-      const nextOpen = ctx.requiredDossiers.find(
-        (dk) => !Object.prototype.hasOwnProperty.call(ctx.state.locked, dk) && !ctx.state.pairs[dk]
-      );
-      if (nextOpen) {
-        ctx.activeDossier = nextOpen;
-      }
-      renderWireBoard(board, ctx);
+    if (ctx) {
+      handleWireTargetClick(board, ctx, pickTargetBtn.dataset.wirePickTarget || '');
+    }
+    return;
+  }
+
+  // WireGrid: whole-card click on an unlocked target wires (or un-assigns when all 4 wired)
+  const wireTargetCard = target.closest('[data-wire-target]');
+  if (wireTargetCard && !target.closest('a, audio, video, input, select, textarea')) {
+    const board = wireTargetCard.closest('[data-wire-board]');
+    const ctx = board && wireBoards.get(board);
+    if (ctx) {
+      handleWireTargetClick(board, ctx, wireTargetCard.dataset.wireTarget || '');
     }
     return;
   }
@@ -414,24 +528,25 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  // OrderList: Tap-to-swap
+  // OrderList: Tap-to-swap button
   const swapBtn = target.closest('[data-order-select]');
   if (swapBtn) {
     const board = swapBtn.closest('[data-order-board]');
     const item = swapBtn.closest('[data-order-item]');
     const ctx = board && orderBoards.get(board);
-    if (ctx && item) {
-      const idx = ctx.keys.indexOf(item.dataset.orderKey || '');
-      if (idx < 0 || ctx.lockedIndices.has(idx)) return;
-      if (ctx.selectedIdx < 0) {
-        ctx.selectedIdx = idx;
-      } else if (ctx.selectedIdx === idx) {
-        ctx.selectedIdx = -1;
-      } else {
-        ctx.keys = swapOrderItems(ctx.keys, ctx.lockedIndices, ctx.selectedIdx, idx);
-        ctx.selectedIdx = -1;
-      }
-      renderOrderBoard(board, ctx);
+    if (ctx && item && board.dataset.orderActive === '1') {
+      handleOrderTapSwap(board, ctx, item);
+    }
+    return;
+  }
+
+  // OrderList: Whole-card tap-to-swap on unlocked cards
+  const orderItem = target.closest('[data-order-item]');
+  if (orderItem && !target.closest('a, button, audio, input')) {
+    const board = orderItem.closest('[data-order-board]');
+    const ctx = board && orderBoards.get(board);
+    if (ctx && board.dataset.orderActive === '1') {
+      handleOrderTapSwap(board, ctx, orderItem);
     }
     return;
   }
@@ -476,6 +591,26 @@ document.addEventListener('click', (event) => {
       );
     }
   }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.defaultPrevented || event.repeat) return;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+
+  const target = event.target;
+  if (target instanceof Element) {
+    if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (target.closest('a, [data-keypad-clear], [data-keypad-submit]')) return;
+    if (target.closest('button') && !target.closest('[data-keypad-board]')) return;
+  }
+
+  const board = document.querySelector('[data-keypad-board]');
+  if (!board) return;
+  const submitBtn = board.querySelector('[data-keypad-submit]');
+  if (!submitBtn || submitBtn.disabled) return;
+
+  event.preventDefault();
+  submitBtn.click();
 });
 
 document.addEventListener('htmx:afterSwap', (event) => {

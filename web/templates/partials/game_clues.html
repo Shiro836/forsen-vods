@@ -1,29 +1,82 @@
 {{define "game_clues"}}
 {{if .View.Clues}}
-<div class="linkle-clues-section">
-  <div class="linkle-clues-grid">
-    {{range .View.Clues}}
-      {{template "game_clue_card" .}}
-    {{end}}
-  </div>
+{{$unlockedCount := 0}}
+{{$firstLockedIdx := -1}}
+{{range $i, $c := .View.Clues}}
+  {{if not $c.Locked}}
+    {{$unlockedCount = add $unlockedCount 1}}
+  {{else if eq $firstLockedIdx -1}}
+    {{$firstLockedIdx = $i}}
+  {{end}}
+{{end}}
 
-  {{if and .View.CanUnlockClue (ne .View.BoardType "cards")}}
-  <div class="linkle-unlock-bar">
-    <form class="linkle-inline-form"
+<div class="linkle-clues-section">
+  <div class="linkle-clue-rail" aria-label="Clue progression">
+    <div class="linkle-clue-rail-pills">
+      {{range $i, $c := .View.Clues}}
+        {{if not $c.Locked}}
+        <span class="linkle-clue-pill is-unlocked">
+          <span class="linkle-clue-pill-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        {{else if and (eq $i $firstLockedIdx) $.View.CanUnlockClue (ne $.View.BoardType "cards") (eq $.View.Status "active") (not $.View.RoundRevealed)}}
+        <form class="linkle-inline-form"
+              method="post"
+              action="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
+              hx-post="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
+              hx-target="#game-stage"
+              hx-swap="outerHTML">
+          <input type="hidden" name="kind" value="unlock_clue">
+          <button type="submit" class="linkle-clue-pill is-next-unlock">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.08 2.5 10 3.24 10.35 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>Unlock {{$c.Label}}{{if gt $c.Cost 0}} (-{{$c.Cost}}){{end}}</span>
+          </button>
+        </form>
+        {{else}}
+        <span class="linkle-clue-pill is-locked" aria-label="{{$c.Label}} locked">
+          <span class="linkle-clue-pill-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.38 2.5 10.5 3.73 10.5 5.25V7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          {{if gt $c.Cost 0}}<span class="linkle-clue-pill-cost tabular-nums">-{{$c.Cost}}</span>{{end}}
+        </span>
+        {{end}}
+      {{end}}
+    </div>
+
+    {{if and (eq .View.BoardType "cards") (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue}}
+    <form class="linkle-inline-form linkle-clue-rail-action"
           method="post"
           action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
           hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
           hx-target="#game-stage"
           hx-swap="outerHTML">
-      <input type="hidden" name="kind" value="unlock_clue">
-      <button type="submit" class="btn btn-sm">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
-          <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.08 2.5 10 3.24 10.35 4.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      <input type="hidden" name="kind" value="skip_clue">
+      <button type="submit" class="btn btn-xs linkle-skip-rail-btn">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4 3.5L9.5 8L4 12.5V3.5ZM11.5 3.5V12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <span>Unlock {{if .View.NextClueLabel}}{{.View.NextClueLabel}}{{else}}Next Clue{{end}}{{if gt .View.NextClueCost 0}} (-{{.View.NextClueCost}} pts){{end}}</span>
+        <span>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
       </button>
     </form>
+    {{end}}
+  </div>
+
+  {{if gt $unlockedCount 0}}
+  <div class="linkle-clues-showcase {{if eq $unlockedCount 1}}is-single{{else if eq $unlockedCount 2}}is-pair{{else}}is-multi{{end}}">
+    {{range .View.Clues}}
+      {{if not .Locked}}
+        {{template "game_clue_card" .}}
+      {{end}}
+    {{end}}
   </div>
   {{end}}
 </div>
@@ -31,22 +84,7 @@
 {{end}}
 
 {{define "game_clue_card"}}
-{{if .Locked}}
-<article class="linkle-clue-card is-locked" aria-label="{{.Label}} (locked)">
-  <div class="linkle-clue-locked-inner">
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
-      <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.38 2.5 10.5 3.73 10.5 5.25V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-    </svg>
-    <span class="linkle-clue-locked-label">{{.Label}}</span>
-    {{if gt .Cost 0}}
-    <span class="badge badge-neutral tabular-nums">-{{.Cost}} pts</span>
-    {{else}}
-    <span class="badge badge-neutral">Locked</span>
-    {{end}}
-  </div>
-</article>
-{{else}}
+{{if not .Locked}}
 <article class="linkle-clue-card is-{{.Kind}}">
   <header class="linkle-clue-head">
     <span class="linkle-clue-label">{{.Label}}</span>

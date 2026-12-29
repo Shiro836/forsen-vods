@@ -8,32 +8,37 @@
   {{if .View}}
   <div class="linkle-hud">
     <div class="linkle-hud-prompt">
+      <div class="linkle-hud-kicker">
+        <span>{{upper .Game.Name}}</span>
+        <span class="linkle-hud-kicker-sep" aria-hidden="true">&middot;</span>
+        <span>{{if eq .View.Status "won"}}SOLVED{{else if eq .View.Status "lost"}}FINISHED{{else}}{{upper .View.Mode}}{{end}}</span>
+      </div>
       {{if .View.PromptTitle}}<h2 class="linkle-hud-title">{{.View.PromptTitle}}</h2>{{end}}
       {{if .View.PromptSub}}<p class="linkle-hud-sub">{{.View.PromptSub}}</p>{{end}}
     </div>
 
-    <div class="linkle-hud-metrics" aria-label="Session status">
+    <div class="linkle-hud-scoreboard" aria-label="Game scoreboard">
       {{if gt .View.RoundCount 1}}
-      <div class="linkle-hud-chip">
-        <span class="linkle-hud-chip-label">Round</span>
-        <span class="linkle-hud-chip-val tabular-nums">{{add .View.RoundIndex 1}} / {{.View.RoundCount}}</span>
+      <div class="linkle-score-block">
+        <span class="linkle-score-label">Round</span>
+        <span class="linkle-score-val tabular-nums">{{add .View.RoundIndex 1}} <span class="linkle-score-denom">/ {{.View.RoundCount}}</span></span>
       </div>
       {{end}}
       {{if gt .View.MaxAttempts 0}}
-      <div class="linkle-hud-chip">
-        <span class="linkle-hud-chip-label">Tries</span>
-        <span class="linkle-hud-chip-val tabular-nums">{{.View.Attempt}} / {{.View.MaxAttempts}}</span>
+      <div class="linkle-score-block">
+        <span class="linkle-score-label">Tries</span>
+        <span class="linkle-score-val tabular-nums">{{.View.Attempt}} <span class="linkle-score-denom">/ {{.View.MaxAttempts}}</span></span>
       </div>
       {{end}}
-
-      <div class="linkle-hud-chip">
-        <span class="linkle-hud-chip-label">Score</span>
-        <span class="linkle-hud-chip-val tabular-nums">{{.View.Score}}{{if gt .View.MaxScore 0}} / {{.View.MaxScore}}{{end}}</span>
+      <div class="linkle-score-block is-score">
+        <span class="linkle-score-label">Score</span>
+        <span class="linkle-score-val tabular-nums">{{.View.Score}}{{if gt .View.MaxScore 0}} <span class="linkle-score-denom">/ {{.View.MaxScore}}</span>{{end}}</span>
       </div>
-
-      <span class="badge {{if eq .View.Status "won"}}badge-success{{else if eq .View.Status "lost"}}badge-danger{{else}}badge-accent{{end}}">
-        {{if eq .View.Status "won"}}Solved{{else if eq .View.Status "lost"}}Finished{{else}}Active{{end}}
-      </span>
+      <div class="linkle-score-status">
+        <span class="badge {{if eq .View.Status "won"}}badge-success{{else if eq .View.Status "lost"}}badge-danger{{else}}badge-accent{{end}}">
+          {{if eq .View.Status "won"}}Solved{{else if eq .View.Status "lost"}}Finished{{else}}Active{{end}}
+        </span>
+      </div>
     </div>
   </div>
 
@@ -180,7 +185,7 @@
             hx-target="#game-stage"
             hx-swap="outerHTML">
         <input type="hidden" name="kind" value="next_round">
-        <button type="submit" class="btn btn-sm linkle-next-round-btn">
+        <button type="submit" class="btn btn-sm linkle-submit-btn linkle-next-round-btn">
           <span>Next Round</span>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
@@ -202,7 +207,7 @@
                 data-copy-text="{{.View.Reveal.ShareOneLine}}"
                 data-copy-label="Copy Twitch 1-Line">Copy Twitch 1-Line</button>
         {{end}}
-        <a class="btn btn-sm" href="/games/{{.Game.ID}}?new=1">Play Again</a>
+        <a class="btn btn-sm linkle-submit-btn" href="/games/{{.Game.ID}}?new=1">Play Again</a>
       {{end}}
     </div>
   </section>

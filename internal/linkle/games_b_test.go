@@ -1063,7 +1063,7 @@ func TestHearTheChatDeterministicAndZeroLeak(t *testing.T) {
 
 	// Try 1 zero-leak checks:
 	// - 4.5s audio unlocked, 7.5s audio locked with ZERO URL
-	// - chat targets have Top-4 emotes, ONLY 1 chat line, ZERO Title, ZERO WatchURL, ZERO ThumbURL!
+	// - chat targets have Top-4 emotes, 2 chat lines on Try 1, ZERO Title, ZERO WatchURL, ZERO ThumbURL!
 	for _, d := range view.Wire.Dossiers {
 		if len(d.Clues) != 2 {
 			t.Fatalf("expected 2 audio clue slots on %s, got %d", d.Key, len(d.Clues))
@@ -1079,8 +1079,8 @@ func TestHearTheChatDeterministicAndZeroLeak(t *testing.T) {
 		if len(ct.Emotes) != 4 {
 			t.Fatalf("expected 4 emotes on %s, got %d", ct.Key, len(ct.Emotes))
 		}
-		if len(ct.Chat) != 1 {
-			t.Fatalf("expected 1 chat line on Try 1 for %s, got %d", ct.Key, len(ct.Chat))
+		if len(ct.Chat) != 2 {
+			t.Fatalf("expected 2 chat lines on Try 1 for %s, got %d", ct.Key, len(ct.Chat))
 		}
 		if ct.Title != "" || ct.WatchURL != "" || ct.ThumbURL != "" {
 			t.Fatalf("Try 1 leaked secret on %s: title=%q watch=%q thumb=%q", ct.Key, ct.Title, ct.WatchURL, ct.ThumbURL)
@@ -1507,5 +1507,66 @@ func TestHearTheChatEmoteSampleCapAndNilCluesOnTry3(t *testing.T) {
 	}
 	if st3.ClueTier != 3 {
 		t.Fatalf("expected ClueTier=3 after 2 misses, got %d", st3.ClueTier)
+	}
+}
+
+func TestHearTheChatRichChatPrioritizationAndMaxCapture(t *testing.T) {
+	plugin := NewHearTheChat()
+	pool, clues := gbBuildHearTheChatFixture()
+
+	// Seed every archive with bare single-emote lines first, followed by rich multi-token & multi-word lines.
+	for aid := range clues.chatByArch {
+		clues.chatByArch[aid] = []ChatBurstMsg{
+			{DtMS: 0, BajNum: 1, Tokens: []ChatToken{{Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
+			{DtMS: 100, BajNum: 2, Tokens: []ChatToken{{Text: "what a throw"}, {Emote: "OMEGALUL", EmoteURL: "/media/omegalul.webp"}}},
+			{DtMS: 200, BajNum: 3, Tokens: []ChatToken{{Emote: "Aware", EmoteURL: "/media/aware.webp"}}},
+			{DtMS: 300, BajNum: 4, Tokens: []ChatToken{{Text: "this video is actually insane"}}},
+			{DtMS: 400, BajNum: 5, Tokens: []ChatToken{{Text: "classic"}, {Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
+		}
+	}
+
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModePractice,
+		SeedKey: "htc-rich-chat",
+		RNG:     SeededRNG("htc-rich-chat"),
+		Pool:    pool,
+		Clues:   clues,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard failed: %v", err)
+	}
+
+	var st htcBoardState
+	if err := json.Unmarshal(res.InitialBoard, &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, tgt := range st.Targets {
+		if len(tgt.Chat) != htcMaxChatLines {
+			t.Fatalf("expected BuildBoard to capture %d chat lines on %s, got %d", htcMaxChatLines, tgt.Key, len(tgt.Chat))
+		}
+		// First 3 lines must be the 3 rich lines (Baj #2, #4, #5), followed by fallback single-emote Baj #1.
+		gotBajs := []int{tgt.Chat[0].BajNum, tgt.Chat[1].BajNum, tgt.Chat[2].BajNum, tgt.Chat[3].BajNum}
+		wantBajs := []int{2, 4, 5, 1}
+		for i := range wantBajs {
+			if gotBajs[i] != wantBajs[i] {
+				t.Fatalf("target %s chat order = %v, want %v (rich lines first)", tgt.Key, gotBajs, wantBajs)
+			}
+		}
+	}
+
+	view1, err := plugin.RenderPublicView(ViewParams{
+		Session: gbSessionFor(GameHearTheChat, res.InitialBoard, db.LinkleStatusActive, 0),
+		Signer:  gbTestSigner,
+	})
+	if err != nil {
+		t.Fatalf("RenderPublicView Try 1 failed: %v", err)
+	}
+	for _, ct := range view1.Wire.ChatTargets {
+		if len(ct.Chat) != 2 {
+			t.Fatalf("expected 2 chat lines on Try 1 for %s, got %d", ct.Key, len(ct.Chat))
+		}
+		if ct.Chat[0].BajNum != 2 || ct.Chat[1].BajNum != 4 {
+			t.Fatalf("expected Try 1 to show top 2 rich lines (Baj #2 & #4), got #%d & #%d", ct.Chat[0].BajNum, ct.Chat[1].BajNum)
+		}
 	}
 }

@@ -7,7 +7,7 @@
   <div class="linkle-order-header">
     <span class="badge badge-accent">{{.View.Order.MetricLabel}}</span>
     {{if eq .View.Status "active"}}
-    <span class="text-muted">Tap two unlocked cards to swap, or use Up/Down controls.</span>
+    <span class="text-muted">Click any two unlocked cards to swap, or use Up/Down controls.</span>
     {{end}}
   </div>
 
@@ -28,10 +28,17 @@
   </div>
   {{end}}
 
+  <div class="linkle-order-anchor is-high" aria-hidden="true">
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path d="M8 12.5V3.5M4.5 7L8 3.5L11.5 7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>HIGHEST VIEWS (#1)</span>
+  </div>
+
   <ol class="linkle-order-list" data-order-list>
     {{range $idx, $item := .View.Order.Items}}
     {{$isLocked := gt $item.LockedSlot 0}}
-    <li class="panel linkle-order-item{{if $isLocked}} is-locked{{else if $item.Feedback}} is-{{$item.Feedback}}{{end}}"
+    <li class="panel linkle-order-item{{if $isLocked}} is-locked{{else if $item.Feedback}} is-{{$item.Feedback}}{{end}}{{if and (eq $.View.Status "active") (not $isLocked)}} is-clickable{{end}}"
         data-order-item
         data-order-key="{{$item.Key}}"
         data-order-locked="{{if $isLocked}}1{{else}}0{{end}}">
@@ -100,6 +107,13 @@
     </li>
     {{end}}
   </ol>
+
+  <div class="linkle-order-anchor is-low" aria-hidden="true">
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path d="M8 3.5V12.5M4.5 9L8 12.5L11.5 9" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>LOWEST VIEWS (#{{len .View.Order.Items}})</span>
+  </div>
 
   {{if eq .View.Status "active"}}
   <form class="linkle-order-submit-bar"

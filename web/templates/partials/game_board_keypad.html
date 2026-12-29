@@ -33,6 +33,7 @@
     </div>
   </article>
 
+  {{if .View.Keypad.Rows}}
   <div class="linkle-keypad-history" aria-label="Guess history">
     {{range $rowIdx, $row := .View.Keypad.Rows}}
     <div class="linkle-keypad-row">
@@ -47,6 +48,7 @@
     </div>
     {{end}}
   </div>
+  {{end}}
 
   {{if eq .View.Status "active"}}
   <form class="panel linkle-keypad-draft-bar"

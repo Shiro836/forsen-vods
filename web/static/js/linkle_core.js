@@ -2,35 +2,74 @@
 // Tested offline via `node --test web/static/js/linkle_core.test.mjs`.
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/**
- * Convert a UTC YYYY-MM-DD base date plus an integer day offset into YYYY-MM-DD.
- * Uses pure UTC calendar arithmetic so local DST transitions never skew days.
- */
-export function dayOffsetToISO(minDateISO, dayOffset) {
-  if (typeof minDateISO !== 'string') return '';
-  const match = ISO_DATE_RE.exec(minDateISO.trim());
-  if (!match) return '';
+function parseUTCDateISO(iso) {
+  if (typeof iso !== 'string') return null;
+  const match = ISO_DATE_RE.exec(iso.trim());
+  if (!match) return null;
 
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const offset = Number.isFinite(Number(dayOffset)) ? Math.trunc(Number(dayOffset)) : 0;
-
   const base = new Date(Date.UTC(year, month - 1, day));
   if (
     base.getUTCFullYear() !== year ||
     base.getUTCMonth() !== month - 1 ||
     base.getUTCDate() !== day
   ) {
-    return '';
+    return null;
   }
+  return { year, month, day };
+}
 
-  const shifted = new Date(Date.UTC(year, month - 1, day + offset));
+/**
+ * Convert a UTC YYYY-MM-DD base date plus an integer day offset into YYYY-MM-DD.
+ * Uses pure UTC calendar arithmetic so local DST transitions never skew days.
+ */
+export function dayOffsetToISO(minDateISO, dayOffset) {
+  const parsed = parseUTCDateISO(minDateISO);
+  if (!parsed) return '';
+
+  const offset = Number.isFinite(Number(dayOffset)) ? Math.trunc(Number(dayOffset)) : 0;
+  const shifted = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + offset));
   const y = String(shifted.getUTCFullYear()).padStart(4, '0');
   const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
   const d = String(shifted.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+/**
+ * Build evenly spaced month/year tick labels (e.g. "Nov 25", "Feb 26") across [0, maxDay].
+ */
+export function buildTimelineTicks(minDateISO, maxDay, count = 5) {
+  const parsed = parseUTCDateISO(minDateISO);
+  if (!parsed) return [];
+
+  const span = Number.isFinite(Number(maxDay)) ? Math.max(0, Math.trunc(Number(maxDay))) : 0;
+  const n = Number.isFinite(Number(count)) ? Math.trunc(Number(count)) : 5;
+  if (n <= 0) return [];
+
+  const formatTick = (day) => {
+    const shifted = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + day));
+    const mon = SHORT_MONTHS[shifted.getUTCMonth()];
+    const yy = String(shifted.getUTCFullYear() % 100).padStart(2, '0');
+    return { day, label: `${mon} ${yy}` };
+  };
+
+  if (n === 1 || span === 0) {
+    return [formatTick(0)];
+  }
+
+  const ticks = [];
+  const seenDays = new Set();
+  for (let i = 0; i < n; i++) {
+    const day = Math.round((i * span) / (n - 1));
+    if (seenDays.has(day)) continue;
+    seenDays.add(day);
+    ticks.push(formatTick(day));
+  }
+  return ticks;
 }
 
 /**

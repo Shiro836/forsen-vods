@@ -2,22 +2,6 @@
 <div class="linkle-cards-board">
   {{template "game_clues" .}}
 
-  {{if and (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue}}
-  <div class="linkle-skip-bar">
-    <form class="linkle-inline-form"
-          method="post"
-          action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-          hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-          hx-target="#game-stage"
-          hx-swap="outerHTML">
-      <input type="hidden" name="kind" value="skip_clue">
-      <button type="submit" class="btn btn-sm">
-        <span>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
-      </button>
-    </form>
-  </div>
-  {{end}}
-
   <div class="linkle-cards-grid" role="list" aria-label="Candidate links">
     {{range .View.Options}}
     <div class="linkle-card-slot" role="listitem">

@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   assignWire,
+  buildTimelineTicks,
   clampDay,
   clearWireDraft,
   createKeypadDraft,
@@ -25,6 +26,34 @@ test('dayOffsetToISO computes exact UTC dates across month, year, and leap bound
   assert.equal(dayOffsetToISO('2026-10-25', 1), '2026-10-26'); // EU DST transition day
   assert.equal(dayOffsetToISO('not-a-date', 5), '');
   assert.equal(dayOffsetToISO('2025-02-29', 0), ''); // invalid non-leap date
+});
+
+test('buildTimelineTicks produces evenly spaced UTC month/year ticks', () => {
+  assert.deepEqual(buildTimelineTicks('2025-11-01', 400, 5), [
+    { day: 0, label: 'Nov 25' },
+    { day: 100, label: 'Feb 26' },
+    { day: 200, label: 'May 26' },
+    { day: 300, label: 'Aug 26' },
+    { day: 400, label: 'Dec 26' },
+  ]);
+
+  // Default count = 5
+  assert.equal(buildTimelineTicks('2024-01-01', 365).length, 5);
+  assert.deepEqual(buildTimelineTicks('2024-01-01', 365)[0], { day: 0, label: 'Jan 24' });
+  assert.deepEqual(buildTimelineTicks('2024-01-01', 365)[4], { day: 365, label: 'Dec 24' });
+
+  // Deduplicates when span < count - 1
+  assert.deepEqual(buildTimelineTicks('2026-01-01', 2, 5), [
+    { day: 0, label: 'Jan 26' },
+    { day: 1, label: 'Jan 26' },
+    { day: 2, label: 'Jan 26' },
+  ]);
+
+  // Edge cases: zero span, count <= 1, invalid date
+  assert.deepEqual(buildTimelineTicks('2026-03-15', 0, 5), [{ day: 0, label: 'Mar 26' }]);
+  assert.deepEqual(buildTimelineTicks('2026-03-15', 100, 1), [{ day: 0, label: 'Mar 26' }]);
+  assert.deepEqual(buildTimelineTicks('2026-03-15', 100, 0), []);
+  assert.deepEqual(buildTimelineTicks('bad-date', 100, 5), []);
 });
 
 test('clampDay clamps bounds cleanly and handles floats/strings', () => {

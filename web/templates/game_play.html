@@ -1,5 +1,18 @@
 {{define "title"}}{{.Game.Name}} &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-game-play{{end}}
+{{define "layout_mode"}}full{{end}}
+
+{{define "header_nav"}}
+<nav class="header-watch-nav" aria-label="Primary">
+  {{template "nav_header_links" .}}
+</nav>
+{{end}}
+
+{{define "shell"}}
+<main id="main-content" class="linkle-arena-shell">
+  {{block "content" .}}{{end}}
+</main>
+{{end}}
 
 {{define "content"}}
 <div class="linkle-play-shell">

@@ -36,11 +36,76 @@
   {{range .Games}}
   <article class="panel linkle-hub-card">
     <div class="linkle-hub-card-head">
+      <div class="linkle-hub-icon" aria-hidden="true">
+        {{if eq .Spec.ID "forsguesser"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M10 5.5V10L13 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        {{else if eq .Spec.ID "classic"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        {{else if eq .Spec.ID "linkgrid"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <circle cx="4.5" cy="5.5" r="2" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="4.5" cy="14.5" r="2" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="15.5" cy="5.5" r="2" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="15.5" cy="14.5" r="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M6.5 5.5L13.5 14.5M6.5 14.5L13.5 5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+        {{else if eq .Spec.ID "emotle"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="7.5" cy="8.5" r="0.9" fill="currentColor"/>
+          <circle cx="12.5" cy="8.5" r="0.9" fill="currentColor"/>
+          <path d="M7 12.25C7.8 13.6 9 14.1 10 14.1C11 14.1 12.2 13.6 13 12.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        {{else if eq .Spec.ID "rankle"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <rect x="3" y="10.5" width="3.5" height="6.5" rx="0.75" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="8.25" y="6.5" width="3.5" height="10.5" rx="0.75" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="13.5" y="3" width="3.5" height="14" rx="0.75" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        {{else if eq .Spec.ID "hear_the_chat"}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <path d="M3 10V10.01M6.5 7V13M10 4V16M13.5 6.5V13.5M17 9V11" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+        </svg>
+        {{else}}
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <rect x="3" y="3" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="11" y="3" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="3" y="11" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="11" y="11" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        {{end}}
+      </div>
+
       <div class="linkle-hub-card-titles">
         <h2 class="linkle-hub-card-title">{{.Spec.Name}}</h2>
         <div class="linkle-badge-row">
+          {{if eq .Spec.ID "forsguesser"}}
+          <span class="badge badge-neutral">5 Rounds</span>
+          <span class="badge badge-neutral">Links &amp; Chapters</span>
+          {{else if eq .Spec.ID "classic"}}
+          <span class="badge badge-neutral">5 Tries</span>
+          <span class="badge badge-neutral">8 Links</span>
+          {{else if eq .Spec.ID "linkgrid"}}
+          <span class="badge badge-neutral">4 Tries</span>
+          <span class="badge badge-neutral">Match 4 of 6</span>
+          {{else if eq .Spec.ID "emotle"}}
+          <span class="badge badge-neutral">5 Tries</span>
+          <span class="badge badge-neutral">Top 3 Emotes</span>
+          {{else if eq .Spec.ID "rankle"}}
+          <span class="badge badge-neutral">5 Tries</span>
+          <span class="badge badge-neutral">Rank 5 Links</span>
+          {{else if eq .Spec.ID "hear_the_chat"}}
+          <span class="badge badge-neutral">4 Tries</span>
+          <span class="badge badge-neutral">Audio Match</span>
+          {{else}}
           <span class="badge badge-neutral">{{if eq .Spec.Entity "both"}}Links &amp; Chapters{{else if eq .Spec.Entity "chapter"}}Chapters{{else}}Links{{end}}</span>
-          <span class="badge badge-info">{{.Spec.BoardType}}</span>
+          {{end}}
           {{if and .Spec.SupportsDaily .Config.DailyEnabled}}
           <span class="badge badge-success">Daily</span>
           {{end}}
@@ -62,7 +127,12 @@
     {{end}}
 
     <div class="linkle-hub-card-actions">
-      <a class="btn btn-sm" href="/games/{{.Spec.ID}}?new=1">Play</a>
+      <a class="btn btn-sm linkle-play-cta" href="/games/{{.Spec.ID}}?new=1">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M5 3.5L12.5 8L5 12.5V3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>Play</span>
+      </a>
       {{if and .Spec.SupportsDaily (or .Config.DailyEnabled (and $.User $.User.IsAdmin))}}
       <a class="btn btn-sm" href="/games/{{.Spec.ID}}?mode=daily">Daily</a>
       {{end}}

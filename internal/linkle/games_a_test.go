@@ -715,6 +715,9 @@ func TestForsGuesserZeroLeakAndFullFiveRoundFlow(t *testing.T) {
 	if view.Reveal != nil || view.RoundRevealed {
 		t.Fatalf("LEAK: Reveal must be nil before guess")
 	}
+	if view.Attempt != 0 || view.MaxAttempts != 0 {
+		t.Fatalf("expected ForsGuesser Attempt=0 and MaxAttempts=0 so HUD hides TRIES chip, got %d/%d", view.Attempt, view.MaxAttempts)
+	}
 	if len(view.Clues) != 5 {
 		t.Fatalf("expected 5 clues on rich link round, got %d", len(view.Clues))
 	}

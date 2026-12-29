@@ -23,7 +23,9 @@ const (
 	htcShortAudioMS     = 4500
 	htcLongAudioMS      = 7500
 	htcChatWindowMS     = 12000
-	htcMaxChatLines     = 3
+	htcTry1ChatLines    = 2
+	htcTry2ChatLines    = 3
+	htcMaxChatLines     = 4
 	htcTargetEmoteN     = 4
 )
 
@@ -163,10 +165,7 @@ func (p hearTheChatPlugin) BuildBoard(ctx context.Context, bp BuildParams) (*Bui
 				defer wg.Done()
 				centerMS := htcPeakCenterMS(cand)
 				if msgs, err := bp.Clues.LoadCleanChatBurst(ctx, cand.ArchiveID, centerMS, htcChatWindowMS, cand.Title, cand.ChannelName); err == nil && len(msgs) > 0 {
-					if len(msgs) > htcMaxChatLines {
-						msgs = msgs[:htcMaxChatLines]
-					}
-					targetChats[idx] = msgs
+					targetChats[idx] = htcSelectRichChatLines(msgs, htcMaxChatLines)
 				}
 			}(tIdx, c)
 		}
@@ -383,7 +382,7 @@ func (hearTheChatPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Acti
 		}
 		switch state.ClueTier {
 		case 2:
-			notice = fmt.Sprintf("Locked %d/4 (+%d). Unlocked +2 chat lines per dossier!", lockedCount, newlyLocked)
+			notice = fmt.Sprintf("Locked %d/4 (+%d). Unlocked +1 chat line per dossier!", lockedCount, newlyLocked)
 		case 3:
 			notice = fmt.Sprintf("Locked %d/4 (+%d). Unlocked 7.5s audio & cropped thumbnails!", lockedCount, newlyLocked)
 		default:
@@ -465,10 +464,7 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 	}
 
 	// Project 6 chat targets with strict clue-tier & lock-in zero-leak rules.
-	visibleChatLimit := 1
-	if clueTier >= 2 || isFinished {
-		visibleChatLimit = htcMaxChatLines
-	}
+	visibleChatLimit := htcChatLinesForTier(clueTier, isFinished)
 
 	chatTargets := make([]WireChatTarget, 0, len(state.Targets))
 	targetByKey := make(map[string]htcTargetState, len(state.Targets))
@@ -571,6 +567,59 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 	}
 
 	return view, nil
+}
+
+func htcChatLinesForTier(clueTier int, isFinished bool) int {
+	if clueTier >= 2 || isFinished {
+		return htcTry2ChatLines
+	}
+	return htcTry1ChatLines
+}
+
+// htcIsRichChatLine returns true for readable chat messages (multi-token or multi-word
+// plain text) rather than bare single-emote or single-word spam lines.
+func htcIsRichChatLine(m ChatBurstMsg) bool {
+	if len(m.Tokens) >= 2 {
+		return true
+	}
+	if len(m.Tokens) == 1 {
+		tok := m.Tokens[0]
+		if tok.Emote == "" && !tok.Masked && len(strings.Fields(tok.Text)) >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// htcSelectRichChatLines captures up to limit chat lines, placing rich multi-token /
+// non-single-emote messages ahead of bare single-emote lines while preserving order.
+func htcSelectRichChatLines(msgs []ChatBurstMsg, limit int) []ChatBurstMsg {
+	if len(msgs) == 0 || limit <= 0 {
+		return nil
+	}
+	rich := make([]ChatBurstMsg, 0, len(msgs))
+	rest := make([]ChatBurstMsg, 0, len(msgs))
+	for _, m := range msgs {
+		if htcIsRichChatLine(m) {
+			rich = append(rich, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	out := make([]ChatBurstMsg, 0, min(limit, len(msgs)))
+	for _, m := range rich {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, m)
+	}
+	for _, m := range rest {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func htcSamplePool(deduped []db.LinkPoolItem, limit int, rng *rand.Rand) []db.LinkPoolItem {
