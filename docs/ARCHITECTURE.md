@@ -379,7 +379,7 @@ Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segme
 - **Watch Page ES Modules**:
   - `player_core.js` / `chat_core.js` / `player_storage.js` / `vod_shared.js`: Pure, DOM-free deterministic FSMs (autoplay lifecycle, keyboard/focus routing, single authoritative `vod:seeked`, Option C zoomed link segment focus mode, controls visibility FSM, live SSE chat release & scroll-anchor preservation, localStorage resume LRU) tested via `node --test`.
   - Thin browser adapters (`player.js`, `player_hls.js`, `player_controls.js`, `player_segments.js`, `player_timeline.js`, `player_vtt.js`, `player_sse.js`, `player_stats.js`, `chat.js`, `chat_render.js`, `chat_ui.js`, `chat_mychat.js`, `cutter.js`, `app.js`).
-- **Games Engine ES Modules**: `linkle_core.js` (pure DOM-free date-slider, WireGrid, EmoteKeypad, and OrderList state helpers tested via `node --test`) + thin delegated HTMX adapter `linkle.js` and `@layer`-scoped `web/static/css/linkle.css`.
+- **Games Engine ES Modules**: `linkle_core.js` (pure DOM-free date-slider, WireGrid, EmoteKeypad, OrderList, clue-tab, drop-target, and `TurnEffect` diff helpers tested via `node --test`), `linkle_fx.js` (compositor-only WAAPI + FLIP/`moveBefore` animations), and `linkle.js` (stateful in-place JSON arena controller with persistent `<audio>`, live SVG Bézier wiring + pointer drag, and Rankle drag/FLIP reordering) paired with `@layer`-scoped `web/static/css/linkle.css`.
 
 ---
 

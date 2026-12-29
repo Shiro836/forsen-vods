@@ -273,3 +273,342 @@ export function formatSharePct(share) {
   if (!Number.isFinite(n) || n <= 0) return '';
   return `${Math.round(Math.min(1, n) * 100)}%`;
 }
+
+/**
+ * Build a canonical session URL by setting `session`, stripping `new`, and preserving
+ * other query parameters (`mode`, `entity`, `filter`, etc.).
+ */
+export function buildSessionURL(pathname, search, sessionID) {
+  const basePath = typeof pathname === 'string' ? pathname : '';
+  const params = new URLSearchParams(typeof search === 'string' ? search : '');
+  params.delete('new');
+  const sid = typeof sessionID === 'string' ? sessionID.trim() : '';
+  if (sid) {
+    params.set('session', sid);
+  } else {
+    params.delete('session');
+  }
+  const qs = params.toString();
+  return qs ? `${basePath}?${qs}` : basePath;
+}
+
+/**
+ * Pick the active clue tab ID:
+ * 1. Focus a newly unlocked clue if present.
+ * 2. Otherwise preserve `prevActiveID` if it is still unlocked.
+ * 3. Otherwise pick the first unlocked secondary clue (index > 0), falling back to the first unlocked clue.
+ */
+export function resolveActiveClueTab(clues, prevActiveID, unlockedIDs = []) {
+  if (!Array.isArray(clues) || clues.length === 0) return '';
+  const unlocked = clues.filter((c) => c && !c.locked && typeof c.id === 'string' && c.id.length > 0);
+  if (unlocked.length === 0) return '';
+
+  const unlockedSet = new Set(unlocked.map((c) => c.id));
+  if (Array.isArray(unlockedIDs)) {
+    for (let i = unlockedIDs.length - 1; i >= 0; i--) {
+      const id = unlockedIDs[i];
+      if (typeof id === 'string' && unlockedSet.has(id)) {
+        return id;
+      }
+    }
+  }
+
+  if (typeof prevActiveID === 'string' && unlockedSet.has(prevActiveID)) {
+    return prevActiveID;
+  }
+
+  for (let i = 1; i < clues.length; i++) {
+    const c = clues[i];
+    if (c && !c.locked && typeof c.id === 'string' && c.id.length > 0) {
+      return c.id;
+    }
+  }
+
+  return unlocked[0].id;
+}
+
+/**
+ * Compute the best unlocked drop slot index from item vertical midpoints, skipping locked slots.
+ */
+export function computeDropIndexFromMidpoints(midpointsY, pointerY, lockedIndices) {
+  if (!Array.isArray(midpointsY) || midpointsY.length === 0) return -1;
+  const locked = toLockedIndexSet(lockedIndices);
+  const py = Number(pointerY);
+
+  let bestIdx = -1;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < midpointsY.length; i++) {
+    if (locked.has(i)) continue;
+    const mid = Number(midpointsY[i]);
+    if (!Number.isFinite(mid)) continue;
+    if (!Number.isFinite(py)) return i;
+    const dist = Math.abs(py - mid);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
+}
+
+/**
+ * Move an unlocked item from `fromIdx` to `toIdx`, shifting other unlocked items cleanly
+ * while pinning every locked slot in place.
+ */
+export function reorderUnlockedToSlot(order, fromIdx, toIdx, lockedSet) {
+  const next = Array.isArray(order) ? [...order] : [];
+  const locked = toLockedIndexSet(lockedSet);
+  const from = Math.trunc(Number(fromIdx));
+  const to = Math.trunc(Number(toIdx));
+
+  if (
+    next.length === 0 ||
+    !Number.isInteger(from) ||
+    !Number.isInteger(to) ||
+    from === to ||
+    from < 0 ||
+    to < 0 ||
+    from >= next.length ||
+    to >= next.length ||
+    locked.has(from) ||
+    locked.has(to)
+  ) {
+    return next;
+  }
+
+  const unlockedIndices = [];
+  const unlockedItems = [];
+  for (let i = 0; i < next.length; i++) {
+    if (!locked.has(i)) {
+      unlockedIndices.push(i);
+      unlockedItems.push(next[i]);
+    }
+  }
+
+  const uFrom = unlockedIndices.indexOf(from);
+  const uTo = unlockedIndices.indexOf(to);
+  if (uFrom < 0 || uTo < 0 || uFrom === uTo) {
+    return next;
+  }
+
+  const [moved] = unlockedItems.splice(uFrom, 1);
+  unlockedItems.splice(uTo, 0, moved);
+
+  for (let j = 0; j < unlockedIndices.length; j++) {
+    next[unlockedIndices[j]] = unlockedItems[j];
+  }
+  return next;
+}
+
+function collectOrderLockedKeys(orderView) {
+  const set = new Set();
+  if (!orderView || typeof orderView !== 'object') return set;
+  if (Array.isArray(orderView.items)) {
+    for (const item of orderView.items) {
+      if (item && Number(item.locked_slot) > 0 && item.key) {
+        set.add(item.key);
+      }
+    }
+  }
+  if (orderView.locked_keys && typeof orderView.locked_keys === 'object') {
+    for (const key of Object.values(orderView.locked_keys)) {
+      if (typeof key === 'string' && key) {
+        set.add(key);
+      }
+    }
+  }
+  return set;
+}
+
+/**
+ * Pure client fallback matching the backend TurnEffect shape by diffing two PublicBoardView snapshots.
+ */
+export function diffBoardViews(prevView, nextView, action = null) {
+  const actionKind = action && typeof action.kind === 'string' ? action.kind : '';
+  const effect = {
+    action_kind: actionKind,
+    round_changed: false,
+    round_revealed: false,
+    status_changed: false,
+    score_delta: 0,
+    unlocked_clue_ids: [],
+    eliminated_key: '',
+    exact_key: '',
+    locked_keys: [],
+    wrong_keys: [],
+    revealed_row: 0,
+    reordered_to_true: false,
+  };
+
+  if (!nextView || typeof nextView !== 'object') {
+    return effect;
+  }
+
+  const hasPrev = Boolean(prevView && typeof prevView === 'object');
+  const prevScore = hasPrev ? Number(prevView.score || 0) : 0;
+  const nextScore = Number(nextView.score || 0);
+  effect.score_delta = nextScore - prevScore;
+
+  if (hasPrev) {
+    effect.round_changed =
+      (prevView.session_id !== undefined &&
+        nextView.session_id !== undefined &&
+        prevView.session_id !== nextView.session_id) ||
+      prevView.round_index !== nextView.round_index ||
+      actionKind === 'next_round';
+    effect.status_changed = prevView.status !== nextView.status;
+  }
+
+  effect.round_revealed = Boolean(nextView.round_revealed) && !(hasPrev && prevView.round_revealed);
+
+  if (effect.round_changed) {
+    return effect;
+  }
+
+  // 1. Newly unlocked clues (top-level clue deck + wire dossiers)
+  const unlockedSet = new Set();
+  if (hasPrev && Array.isArray(nextView.clues)) {
+    const prevClues = new Map();
+    if (Array.isArray(prevView.clues)) {
+      for (const c of prevView.clues) {
+        if (c && c.id) prevClues.set(c.id, Boolean(c.locked));
+      }
+    }
+    for (const c of nextView.clues) {
+      if (!c || !c.id || c.locked) continue;
+      if (prevClues.get(c.id) === true || !prevClues.has(c.id)) {
+        unlockedSet.add(c.id);
+      }
+    }
+  }
+  if (hasPrev && nextView.wire && Array.isArray(nextView.wire.dossiers)) {
+    const prevDossierClues = new Map();
+    if (prevView.wire && Array.isArray(prevView.wire.dossiers)) {
+      for (const d of prevView.wire.dossiers) {
+        if (!d || !Array.isArray(d.clues)) continue;
+        for (const c of d.clues) {
+          if (c && c.id) prevDossierClues.set(`${d.key}:${c.id}`, Boolean(c.locked));
+        }
+      }
+    }
+    for (const d of nextView.wire.dossiers) {
+      if (!d || !Array.isArray(d.clues)) continue;
+      for (const c of d.clues) {
+        if (!c || !c.id || c.locked) continue;
+        const mapKey = `${d.key}:${c.id}`;
+        if (prevDossierClues.get(mapKey) === true || !prevDossierClues.has(mapKey)) {
+          unlockedSet.add(c.id);
+        }
+      }
+    }
+  }
+  effect.unlocked_clue_ids = Array.from(unlockedSet);
+
+  // 2. Cards (options): eliminated_key and exact_key
+  if (Array.isArray(nextView.options)) {
+    const prevOpts = new Map();
+    if (hasPrev && Array.isArray(prevView.options)) {
+      for (const opt of prevView.options) {
+        if (opt && opt.key) prevOpts.set(opt.key, opt);
+      }
+    }
+    const newlyEliminated = [];
+    const newlyExact = [];
+    for (const opt of nextView.options) {
+      if (!opt || !opt.key) continue;
+      const prevOpt = prevOpts.get(opt.key);
+      if (opt.eliminated && !(prevOpt && prevOpt.eliminated)) {
+        newlyEliminated.push(opt.key);
+      }
+      if (opt.feedback === 'exact' && !(prevOpt && prevOpt.feedback === 'exact')) {
+        newlyExact.push(opt.key);
+      }
+    }
+    const preferredKey = action && typeof action.option_key === 'string' ? action.option_key : '';
+    if (preferredKey && newlyEliminated.includes(preferredKey)) {
+      effect.eliminated_key = preferredKey;
+    } else if (newlyEliminated.length > 0) {
+      effect.eliminated_key = newlyEliminated[0];
+    }
+    if (preferredKey && newlyExact.includes(preferredKey)) {
+      effect.exact_key = preferredKey;
+    } else if (newlyExact.length > 0) {
+      effect.exact_key = newlyExact[0];
+    }
+  }
+
+  const attemptAdvanced = hasPrev && Number(nextView.attempt || 0) > Number(prevView.attempt || 0);
+  const isGuessTurn = actionKind === 'guess' || attemptAdvanced;
+
+  // 3. Wire: newly locked and wrong dossier keys
+  if (nextView.wire && Array.isArray(nextView.wire.dossiers)) {
+    const prevDossiers = new Map();
+    if (hasPrev && prevView.wire && Array.isArray(prevView.wire.dossiers)) {
+      for (const d of prevView.wire.dossiers) {
+        if (d && d.key) prevDossiers.set(d.key, d);
+      }
+    }
+    for (const d of nextView.wire.dossiers) {
+      if (!d || !d.key) continue;
+      const prevD = prevDossiers.get(d.key);
+      if (d.locked && !(prevD && prevD.locked)) {
+        effect.locked_keys.push(d.key);
+      } else if (!d.locked && isGuessTurn && d.last_result === 'wrong') {
+        effect.wrong_keys.push(d.key);
+      }
+    }
+  }
+
+  // 4. Order: newly locked, wrong feedback, and reordered_to_true on finish
+  if (nextView.order && Array.isArray(nextView.order.items)) {
+    const prevLocked = hasPrev ? collectOrderLockedKeys(prevView.order) : new Set();
+    const nextLocked = collectOrderLockedKeys(nextView.order);
+
+    for (const item of nextView.order.items) {
+      if (!item || !item.key) continue;
+      const isLockedNow = nextLocked.has(item.key);
+      if (isLockedNow && !prevLocked.has(item.key)) {
+        effect.locked_keys.push(item.key);
+      } else if (
+        !isLockedNow &&
+        isGuessTurn &&
+        (item.feedback === 'near' || item.feedback === 'far' || item.feedback === 'wrong')
+      ) {
+        effect.wrong_keys.push(item.key);
+      }
+    }
+
+    if (hasPrev && prevView.status === 'active' && nextView.status !== 'active') {
+      const submittedOrder =
+        action && Array.isArray(action.order) && action.order.length > 0
+          ? action.order
+          : action && Array.isArray(action.order_keys) && action.order_keys.length > 0
+            ? action.order_keys
+            : Array.isArray(prevView.order?.items)
+              ? prevView.order.items.map((it) => it.key)
+              : [];
+      const nextOrder = nextView.order.items.map((it) => it.key);
+      if (
+        submittedOrder.length !== nextOrder.length ||
+        nextOrder.some((k, idx) => submittedOrder[idx] !== k)
+      ) {
+        effect.reordered_to_true = true;
+      }
+    }
+  }
+
+  // 5. Keypad: newly appended row number (1-based matching backend TurnEffect.RevealedRow, 0 when none)
+  if (nextView.keypad && Array.isArray(nextView.keypad.rows)) {
+    const prevLen = hasPrev && prevView.keypad && Array.isArray(prevView.keypad.rows)
+      ? prevView.keypad.rows.length
+      : 0;
+    const nextLen = nextView.keypad.rows.length;
+    if (nextLen > prevLen) {
+      effect.revealed_row = nextLen;
+    }
+  }
+
+  return effect;
+}

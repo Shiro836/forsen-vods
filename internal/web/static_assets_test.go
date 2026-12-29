@@ -203,6 +203,16 @@ func TestStaticAssetsRewritesESModuleImportsAndRevalidatesUnversioned(t *testing
 		t.Fatalf("player.js missing versioned player_controls.js import (want hash %s)", controlsHash)
 	}
 
+	linkleBody := string(assets["/static/js/linkle.js"].raw)
+	linkleCoreHash := assets["/static/js/linkle_core.js"].hash
+	linkleFXHash := assets["/static/js/linkle_fx.js"].hash
+	if !strings.Contains(linkleBody, "'./linkle_core.js?v="+linkleCoreHash+"'") {
+		t.Fatalf("linkle.js missing versioned linkle_core.js import (want hash %s)", linkleCoreHash)
+	}
+	if !strings.Contains(linkleBody, "'./linkle_fx.js?v="+linkleFXHash+"'") {
+		t.Fatalf("linkle.js missing versioned linkle_fx.js import (want hash %s)", linkleFXHash)
+	}
+
 	// Unversioned JS requests must revalidate via ETag instead of max-age=3600.
 	h := staticAssetsHandler(assets)
 	req := httptest.NewRequest(http.MethodGet, "/static/js/player_hls.js", nil)

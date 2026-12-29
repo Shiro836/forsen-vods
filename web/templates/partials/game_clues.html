@@ -1,84 +1,77 @@
-{{define "game_clues"}}
-{{if .View.Clues}}
-{{$unlockedCount := 0}}
-{{$firstLockedIdx := -1}}
-{{range $i, $c := .View.Clues}}
-  {{if not $c.Locked}}
-    {{$unlockedCount = add $unlockedCount 1}}
-  {{else if eq $firstLockedIdx -1}}
-    {{$firstLockedIdx = $i}}
+{{define "game_clue_content"}}
+{{if or (eq .Kind "link_card") (eq .Kind "chapter_card")}}
+<div class="linkle-clue-entity-card{{if eq .Kind "chapter_card"}} is-chapter{{end}}">
+  {{if .AssetURL}}
+  <img class="linkle-clue-thumb" src="{{.AssetURL}}" alt="" loading="lazy">
   {{end}}
-{{end}}
+  <div class="linkle-clue-entity-meta">
+    {{if .Title}}<div class="linkle-clue-entity-title">{{.Title}}</div>{{end}}
+    {{if .Subtitle}}<div class="linkle-clue-entity-sub">{{.Subtitle}}</div>{{end}}
+    {{if .MetaLine}}<div class="linkle-clue-entity-info tabular-nums">{{.MetaLine}}</div>{{end}}
+  </div>
+</div>
 
-<div class="linkle-clues-section">
-  <div class="linkle-clue-rail" aria-label="Clue progression">
-    <div class="linkle-clue-rail-pills">
-      {{range $i, $c := .View.Clues}}
-        {{if not $c.Locked}}
-        <span class="linkle-clue-pill is-unlocked">
-          <span class="linkle-clue-pill-num tabular-nums">{{add $i 1}}.</span>
-          <span>{{$c.Label}}</span>
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </span>
-        {{else if and (eq $i $firstLockedIdx) $.View.CanUnlockClue (ne $.View.BoardType "cards") (eq $.View.Status "active") (not $.View.RoundRevealed)}}
-        <form class="linkle-inline-form"
-              method="post"
-              action="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
-              hx-post="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
-              hx-target="#game-stage"
-              hx-swap="outerHTML">
-          <input type="hidden" name="kind" value="unlock_clue">
-          <button type="submit" class="linkle-clue-pill is-next-unlock">
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
-              <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.08 2.5 10 3.24 10.35 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-            </svg>
-            <span>Unlock {{$c.Label}}{{if gt $c.Cost 0}} (-{{$c.Cost}}){{end}}</span>
-          </button>
-        </form>
-        {{else}}
-        <span class="linkle-clue-pill is-locked" aria-label="{{$c.Label}} locked">
-          <span class="linkle-clue-pill-num tabular-nums">{{add $i 1}}.</span>
-          <span>{{$c.Label}}</span>
-          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
-            <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.38 2.5 10.5 3.73 10.5 5.25V7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-          </svg>
-          {{if gt $c.Cost 0}}<span class="linkle-clue-pill-cost tabular-nums">-{{$c.Cost}}</span>{{end}}
-        </span>
-        {{end}}
+{{else if eq .Kind "emote_profile"}}
+<ul class="linkle-emote-bars">
+  {{range .Emotes}}
+  <li class="linkle-emote-bar-row">
+    <div class="linkle-emote-bar-id">
+      {{if .AssetURL}}
+      <img class="linkle-emote" src="{{.AssetURL}}" alt="{{.Code}}" loading="lazy">
       {{end}}
+      <span class="linkle-emote-code">{{.Code}}</span>
     </div>
+    <div class="linkle-emote-track" aria-hidden="true">
+      <div class="linkle-emote-fill" style="--share: {{printf "%.4f" .Share}};"></div>
+    </div>
+    <span class="linkle-emote-pct tabular-nums" data-share="{{printf "%.4f" .Share}}">{{if gt .UniqueUsers 0}}{{.UniqueUsers}}{{else if gt .Lift 0.0}}{{printf "%.1fx" .Lift}}{{end}}</span>
+  </li>
+  {{end}}
+</ul>
 
-    {{if and (eq .View.BoardType "cards") (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue}}
-    <form class="linkle-inline-form linkle-clue-rail-action"
-          method="post"
-          action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-          hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-          hx-target="#game-stage"
-          hx-swap="outerHTML">
-      <input type="hidden" name="kind" value="skip_clue">
-      <button type="submit" class="btn btn-xs linkle-skip-rail-btn">
-        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M4 3.5L9.5 8L4 12.5V3.5ZM11.5 3.5V12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
-      </button>
-    </form>
-    {{end}}
-  </div>
-
-  {{if gt $unlockedCount 0}}
-  <div class="linkle-clues-showcase {{if eq $unlockedCount 1}}is-single{{else if eq $unlockedCount 2}}is-pair{{else}}is-multi{{end}}">
-    {{range .View.Clues}}
-      {{if not .Locked}}
-        {{template "game_clue_card" .}}
-      {{end}}
-    {{end}}
+{{else if eq .Kind "chat_burst"}}
+<div class="linkle-chat-feed" role="log" aria-label="{{.Label}}">
+  {{range .Chat}}
+  <div class="linkle-chat-line">
+    <span class="linkle-chat-user" style="color: {{if .Color}}{{.Color}}{{else}}var(--color-accent){{end}};">Baj #{{.BajNum}}</span><span class="linkle-chat-sep">:</span>
+    <span class="linkle-chat-tokens">
+      {{- range .Tokens -}}
+        {{- if .Masked -}}
+          <span class="linkle-redacted" aria-label="redacted"></span>
+        {{- else if .EmoteURL -}}
+          <img class="linkle-chat-emote" src="{{.EmoteURL}}" alt="{{.Emote}}" title="{{.Emote}}" loading="lazy">
+        {{- else if .Emote -}}
+          <span class="linkle-chat-emote-text">{{.Emote}}</span>
+        {{- else -}}
+          <span>{{.Text}}</span>
+        {{- end -}}
+      {{- end -}}
+    </span>
   </div>
   {{end}}
+</div>
+
+{{else if or (eq .Kind "cam_crop") (eq .Kind "yt_logo_crop") (eq .Kind "player_frame") (eq .Kind "thumb_crop")}}
+<figure class="linkle-media-frame is-{{.Kind}}">
+  {{if .AssetURL}}
+  <img class="linkle-clue-img" src="{{.AssetURL}}" alt="{{.Label}}" loading="lazy">
+  {{end}}
+  {{if .MetaLine}}
+  <figcaption class="linkle-media-caption tabular-nums">{{.MetaLine}}</figcaption>
+  {{end}}
+</figure>
+
+{{else if eq .Kind "audio_slice"}}
+<div class="linkle-audio-panel-note">
+  <span class="linkle-clue-label">{{.Label}}</span>
+  {{if .MetaLine}}<p class="linkle-meta-line">{{.MetaLine}}</p>{{end}}
+</div>
+
+{{else}}
+<div class="linkle-meta-card">
+  {{if .Title}}<div class="linkle-clue-entity-title">{{.Title}}</div>{{end}}
+  {{if .Subtitle}}<div class="linkle-clue-entity-sub">{{.Subtitle}}</div>{{end}}
+  {{if .MetaLine}}<div class="linkle-meta-pill tabular-nums">{{.MetaLine}}</div>{{end}}
 </div>
 {{end}}
 {{end}}
@@ -96,86 +89,208 @@
     <span class="badge badge-neutral">{{if gt .MaskedCount 0}}Frame (Giveaways Hidden){{else}}Frame{{end}}</span>
     {{end}}
   </header>
-
   <div class="linkle-clue-body">
-    {{if or (eq .Kind "link_card") (eq .Kind "chapter_card")}}
-    <div class="linkle-clue-entity-card {{if eq .Kind "chapter_card"}}is-chapter{{end}}">
-      {{if .AssetURL}}
-      <img class="linkle-clue-thumb" src="{{.AssetURL}}" alt="" loading="lazy">
-      {{end}}
-      <div class="linkle-clue-entity-meta">
-        {{if .Title}}<div class="linkle-clue-entity-title">{{.Title}}</div>{{end}}
-        {{if .Subtitle}}<div class="linkle-clue-entity-sub">{{.Subtitle}}</div>{{end}}
-        {{if .MetaLine}}<div class="linkle-clue-entity-info tabular-nums">{{.MetaLine}}</div>{{end}}
-      </div>
-    </div>
-
-    {{else if eq .Kind "emote_profile"}}
-    <ul class="linkle-emote-bars">
-      {{range .Emotes}}
-      <li class="linkle-emote-bar-row">
-        <div class="linkle-emote-bar-id">
-          {{if .AssetURL}}
-          <img class="linkle-emote" src="{{.AssetURL}}" alt="{{.Code}}" loading="lazy">
-          {{end}}
-          <span class="linkle-emote-code">{{.Code}}</span>
-        </div>
-        <div class="linkle-emote-track" aria-hidden="true">
-          <div class="linkle-emote-fill" style="--share: {{printf "%.4f" .Share}};"></div>
-        </div>
-        <span class="linkle-emote-pct tabular-nums" data-share="{{printf "%.4f" .Share}}">{{if gt .UniqueUsers 0}}{{.UniqueUsers}}{{else if gt .Lift 0.0}}{{printf "%.1fx" .Lift}}{{end}}</span>
-      </li>
-      {{end}}
-    </ul>
-
-    {{else if eq .Kind "chat_burst"}}
-    <div class="linkle-chat-feed" role="log" aria-label="{{.Label}}">
-      {{range .Chat}}
-      <div class="linkle-chat-line">
-        <span class="linkle-chat-user" style="color: {{if .Color}}{{.Color}}{{else}}var(--color-accent){{end}};">Baj #{{.BajNum}}</span><span class="linkle-chat-sep">:</span>
-        <span class="linkle-chat-tokens">
-          {{- range .Tokens -}}
-            {{- if .Masked -}}
-              <span class="linkle-redacted" aria-label="redacted"></span>
-            {{- else if .EmoteURL -}}
-              <img class="linkle-chat-emote" src="{{.EmoteURL}}" alt="{{.Emote}}" title="{{.Emote}}" loading="lazy">
-            {{- else if .Emote -}}
-              <span class="linkle-chat-emote-text">{{.Emote}}</span>
-            {{- else -}}
-              <span>{{.Text}}</span>
-            {{- end -}}
-          {{- end -}}
-        </span>
-      </div>
-      {{end}}
-    </div>
-
-    {{else if or (eq .Kind "cam_crop") (eq .Kind "yt_logo_crop") (eq .Kind "player_frame") (eq .Kind "thumb_crop")}}
-    <figure class="linkle-media-frame is-{{.Kind}}">
-      {{if .AssetURL}}
-      <img class="linkle-clue-img" src="{{.AssetURL}}" alt="{{.Label}}" loading="lazy">
-      {{end}}
-      {{if .MetaLine}}
-      <figcaption class="linkle-media-caption tabular-nums">{{.MetaLine}}</figcaption>
-      {{end}}
-    </figure>
-
-    {{else if eq .Kind "audio_slice"}}
+    {{if eq .Kind "audio_slice"}}
     <div class="linkle-audio-wrap">
       {{if .AudioURL}}
-      <audio class="linkle-audio" controls preload="metadata" src="{{.AudioURL}}"></audio>
+      <audio class="linkle-audio" controls preload="metadata" data-clue-audio-id="{{.ID}}" src="{{.AudioURL}}"></audio>
       {{end}}
       {{if .MetaLine}}<p class="linkle-meta-line">{{.MetaLine}}</p>{{end}}
     </div>
-
     {{else}}
-    <div class="linkle-meta-card">
-      {{if .Title}}<div class="linkle-clue-entity-title">{{.Title}}</div>{{end}}
-      {{if .Subtitle}}<div class="linkle-clue-entity-sub">{{.Subtitle}}</div>{{end}}
-      {{if .MetaLine}}<div class="linkle-meta-pill tabular-nums">{{.MetaLine}}</div>{{end}}
-    </div>
+    {{template "game_clue_content" .}}
     {{end}}
   </div>
 </article>
+{{end}}
+{{end}}
+
+{{define "game_clue_deck_vertical"}}
+{{$firstLockedIdx := -1}}
+{{$activeTabID := ""}}
+{{$hasAudio := false}}
+{{range $i, $c := .View.Clues}}
+  {{if and (eq $c.Kind "audio_slice") (not $c.Locked) $c.AudioURL}}{{$hasAudio = true}}{{end}}
+  {{if and (gt $i 0) (not $c.Locked)}}
+    {{$activeTabID = $c.ID}}
+  {{else if and (gt $i 0) $c.Locked (eq $firstLockedIdx -1)}}
+    {{$firstLockedIdx = $i}}
+  {{end}}
+{{end}}
+
+<section class="linkle-clue-deck is-vertical" data-clue-deck aria-label="Evidence deck">
+  <div class="linkle-pinned-clue" data-pinned-clue>
+    {{if .View.Clues}}
+      {{$c0 := index .View.Clues 0}}
+      {{if not $c0.Locked}}
+        {{template "game_clue_content" $c0}}
+      {{end}}
+    {{end}}
+  </div>
+
+  <div class="linkle-clue-tabs" data-clue-tabs role="tablist" aria-label="Evidence clues">
+    {{range $i, $c := .View.Clues}}
+      {{if gt $i 0}}
+        {{if not $c.Locked}}
+        <button type="button"
+                class="linkle-clue-tab is-unlocked{{if eq $c.ID $activeTabID}} is-active{{end}}"
+                role="tab"
+                aria-selected="{{if eq $c.ID $activeTabID}}true{{else}}false{{end}}"
+                data-clue-tab="{{$c.ID}}">
+          <span class="linkle-clue-tab-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+        </button>
+        {{else if and (eq $i $firstLockedIdx) $.View.CanUnlockClue (eq $.View.Status "active") (not $.View.RoundRevealed)}}
+        <button type="button"
+                class="linkle-clue-tab is-next-unlock"
+                data-action="unlock-clue"
+                data-clue-id="{{$c.ID}}">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="3" y="7.5" width="10" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M5.5 7.5V5.25C5.5 3.73 6.62 2.5 8 2.5C9.08 2.5 10 3.24 10.35 4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span>Unlock {{$c.Label}}{{if gt $c.Cost 0}} (-{{$c.Cost}}){{end}}</span>
+        </button>
+        {{else}}
+        <span class="linkle-clue-tab is-locked" data-clue-locked="{{$c.ID}}" aria-label="{{$c.Label}} locked">
+          <span class="linkle-clue-tab-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+          {{if gt $c.Cost 0}}<span class="linkle-clue-tab-cost tabular-nums">-{{$c.Cost}}</span>{{end}}
+        </span>
+        {{end}}
+      {{end}}
+    {{end}}
+  </div>
+
+  <div class="linkle-clue-viewport" data-clue-panels>
+    {{range $i, $c := .View.Clues}}
+      {{if gt $i 0}}
+      <div class="linkle-clue-panel is-{{$c.Kind}}"
+           role="tabpanel"
+           data-clue-panel="{{$c.ID}}"
+           {{if or $c.Locked (ne $c.ID $activeTabID)}}hidden{{end}}>
+        {{if not $c.Locked}}
+          {{template "game_clue_content" $c}}
+        {{end}}
+      </div>
+      {{end}}
+    {{end}}
+
+    <div class="linkle-clue-empty-hint" data-clue-empty-hint{{if ne $activeTabID ""}} hidden{{end}}>
+      <span>Unlock Clue 2 from the rail above for additional visual or chat evidence.</span>
+    </div>
+
+    <div class="linkle-clue-audio-dock" data-clue-audio-dock{{if not $hasAudio}} hidden{{end}}>
+      {{range .View.Clues}}
+        {{if eq .Kind "audio_slice"}}
+        <div class="linkle-clue-audio-slot" data-clue-audio-slot="{{.ID}}"{{if or .Locked (not .AudioURL)}} hidden{{end}}>
+          <span class="linkle-clue-label">{{.Label}}</span>
+          <audio class="linkle-audio" controls preload="metadata" data-clue-audio-id="{{.ID}}"{{if and (not .Locked) .AudioURL}} src="{{.AudioURL}}"{{end}}></audio>
+        </div>
+        {{end}}
+      {{end}}
+    </div>
+  </div>
+</section>
+{{end}}
+
+{{define "game_clue_deck_dual"}}
+{{$activeTabID := ""}}
+{{$hasAudio := false}}
+{{range $i, $c := .View.Clues}}
+  {{if and (eq $c.Kind "audio_slice") (not $c.Locked) $c.AudioURL}}{{$hasAudio = true}}{{end}}
+  {{if and (gt $i 0) (not $c.Locked)}}
+    {{$activeTabID = $c.ID}}
+  {{end}}
+{{end}}
+
+<section class="linkle-clue-deck is-dual" data-clue-deck aria-label="Evidence deck">
+  <div class="linkle-clue-stepper" data-clue-tabs>
+    <div class="linkle-clue-stepper-tabs" role="tablist" aria-label="Unlocked clues">
+      {{range $i, $c := .View.Clues}}
+        {{if eq $i 0}}
+        <span class="linkle-clue-tab is-pinned is-unlocked" data-clue-pinned="{{$c.ID}}">
+          <span class="linkle-clue-tab-num tabular-nums">1.</span>
+          <span>{{$c.Label}}</span>
+        </span>
+        {{else if not $c.Locked}}
+        <button type="button"
+                class="linkle-clue-tab is-unlocked{{if eq $c.ID $activeTabID}} is-active{{end}}"
+                role="tab"
+                aria-selected="{{if eq $c.ID $activeTabID}}true{{else}}false{{end}}"
+                data-clue-tab="{{$c.ID}}">
+          <span class="linkle-clue-tab-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+        </button>
+        {{else}}
+        <span class="linkle-clue-tab is-locked" data-clue-locked="{{$c.ID}}" aria-label="{{$c.Label}} locked">
+          <span class="linkle-clue-tab-num tabular-nums">{{add $i 1}}.</span>
+          <span>{{$c.Label}}</span>
+        </span>
+        {{end}}
+      {{end}}
+    </div>
+
+    <div class="linkle-clue-stepper-action">
+      <button type="button"
+              class="btn btn-xs linkle-skip-rail-btn"
+              data-action="skip-clue"
+              {{if not (and (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue)}}disabled{{end}}>
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4 3.5L9.5 8L4 12.5V3.5ZM11.5 3.5V12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span data-skip-clue-label>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="linkle-clue-dual-body">
+    <div class="linkle-pinned-clue is-emote-pane" data-pinned-clue>
+      {{if .View.Clues}}
+        {{$c0 := index .View.Clues 0}}
+        {{if not $c0.Locked}}
+          <div class="linkle-pane-kicker">{{$c0.Label}}</div>
+          {{template "game_clue_content" $c0}}
+        {{end}}
+      {{end}}
+    </div>
+
+    <div class="linkle-clue-viewport is-dual-right" data-clue-panels>
+      {{range $i, $c := .View.Clues}}
+        {{if gt $i 0}}
+        <div class="linkle-clue-panel is-{{$c.Kind}}"
+             role="tabpanel"
+             data-clue-panel="{{$c.ID}}"
+             {{if or $c.Locked (ne $c.ID $activeTabID)}}hidden{{end}}>
+          {{if not $c.Locked}}
+            <div class="linkle-pane-kicker">{{$c.Label}}</div>
+            {{template "game_clue_content" $c}}
+          {{end}}
+        </div>
+        {{end}}
+      {{end}}
+
+      <div class="linkle-clue-empty-hint" data-clue-empty-hint{{if ne $activeTabID ""}} hidden{{end}}>
+        <span>Pick a candidate below or click Skip (+1 Clue) to reveal more evidence.</span>
+      </div>
+
+      <div class="linkle-clue-audio-dock" data-clue-audio-dock{{if not $hasAudio}} hidden{{end}}>
+        {{range .View.Clues}}
+          {{if eq .Kind "audio_slice"}}
+          <div class="linkle-clue-audio-slot" data-clue-audio-slot="{{.ID}}"{{if or .Locked (not .AudioURL)}} hidden{{end}}>
+            <span class="linkle-clue-label">{{.Label}}</span>
+            <audio class="linkle-audio" controls preload="metadata" data-clue-audio-id="{{.ID}}"{{if and (not .Locked) .AudioURL}} src="{{.AudioURL}}"{{end}}></audio>
+          </div>
+          {{end}}
+        {{end}}
+      </div>
+    </div>
+  </div>
+</section>
+{{end}}
+
+{{define "game_clues"}}
+{{if .View.Clues}}
+  {{template "game_clue_deck_vertical" .}}
 {{end}}
 {{end}}

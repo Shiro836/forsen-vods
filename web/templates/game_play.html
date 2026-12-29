@@ -15,7 +15,7 @@
 {{end}}
 
 {{define "content"}}
-<div class="linkle-play-shell">
+<div class="linkle-play-shell" data-board-kind="{{if .View}}{{.View.BoardType}}{{else}}{{.Game.BoardType}}{{end}}">
   <header class="linkle-topbar">
     <div class="linkle-topbar-left">
       <a class="btn btn-sm linkle-back-btn" href="/games" aria-label="Back to Games">
@@ -28,7 +28,7 @@
         <h1 class="linkle-topbar-title">{{.Game.Name}}</h1>
         <div class="linkle-badge-row">
           {{if .View}}
-          <span class="badge {{if eq .View.Mode "daily"}}badge-success{{else if eq .View.Mode "custom"}}badge-accent{{else}}badge-neutral{{end}}">{{upper .View.Mode}}</span>
+          <span class="badge {{if eq .View.Mode "daily"}}badge-success{{else if eq .View.Mode "custom"}}badge-accent{{else}}badge-neutral{{end}}" data-topbar-mode>{{upper .View.Mode}}</span>
           {{end}}
           {{if .CustomFilter}}
           <span class="badge badge-info linkle-filter-badge" title="{{.CustomFilter}}">Filter: {{truncate .CustomFilter 42}}</span>
@@ -62,7 +62,12 @@
         <input type="hidden" name="mode" value="{{if .CustomFilter}}custom{{else}}practice{{end}}">
         {{if .EntityMode}}<input type="hidden" name="entity" value="{{.EntityMode}}">{{end}}
         {{if .CustomFilter}}<input type="hidden" name="filter" value="{{.CustomFilter}}">{{end}}
-        <button type="submit" class="btn btn-sm">New Round</button>
+        <button type="submit"
+                class="btn btn-sm"
+                data-action="new-session"
+                data-mode="{{if .CustomFilter}}custom{{else}}practice{{end}}"
+                {{if .EntityMode}}data-entity="{{.EntityMode}}"{{end}}
+                {{if .CustomFilter}}data-filter="{{.CustomFilter}}"{{end}}>New Round</button>
       </form>
 
       {{if and .User .User.IsAdmin}}
@@ -74,8 +79,8 @@
   {{if .View}}
     {{template "game_stage" .}}
   {{else}}
-    <section id="game-stage" class="linkle-stage">
-      <div class="panel linkle-error-panel">
+    <section id="game-stage" class="linkle-stage" data-game-id="{{.Game.ID}}" data-board-kind="{{.Game.BoardType}}" data-status="error">
+      <div class="linkle-error-panel">
         <h2 class="panel-title">Could not start session</h2>
         <p class="panel-copy">{{if .ErrorMsg}}{{.ErrorMsg}}{{else}}No eligible puzzle items matched this filter.{{end}}</p>
         <div class="linkle-reveal-actions">
@@ -86,6 +91,10 @@
         </div>
       </div>
     </section>
+  {{end}}
+
+  {{if .InitialState}}
+  <script id="linkle-state" type="application/json">{{toJSON .InitialState}}</script>
   {{end}}
 </div>
 {{end}}

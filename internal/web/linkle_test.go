@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -525,7 +526,7 @@ func TestLinkleAdminEndToEndAndPublicToggle(t *testing.T) {
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	eng.submitErr = nil
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "id=\"game-stage\"") || !strings.Contains(rec.Body.String(), "linkle-alert is-error") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "id=\"game-stage\"") || !strings.Contains(rec.Body.String(), "is-error") || !strings.Contains(rec.Body.String(), "Another move was submitted") {
 		t.Fatalf("version conflict turn = %d body=%q", rec.Code, rec.Body.String())
 	}
 
@@ -703,9 +704,210 @@ func TestLinkleGamesHubPreservesSidebarNav(t *testing.T) {
 		t.Fatalf("GET /games/forsguesser = %d, want 200", rec.Code)
 	}
 	playHTML := rec.Body.String()
-	for _, want := range []string{`data-layout="full"`, `linkle-arena-shell`} {
+	for _, want := range []string{`data-layout="full"`, `linkle-arena-shell`, `id="linkle-state"`, `data-timeline-ticks`} {
 		if !strings.Contains(playHTML, want) {
 			t.Errorf("GET /games/forsguesser missing %q", want)
 		}
+	}
+}
+
+func TestBuildSSRTimelineTicks(t *testing.T) {
+	ticks := buildSSRTimelineTicks("2024-01-01", 0, 1095)
+	if len(ticks) != 5 {
+		t.Fatalf("len(ticks) = %d, want 5 (%+v)", len(ticks), ticks)
+	}
+	if ticks[0].DayOffset != 0 || ticks[0].Label != "2024-01" || ticks[0].Pct != 0 {
+		t.Fatalf("first tick = %+v, want DayOffset=0 Label=2024-01 Pct=0", ticks[0])
+	}
+	if ticks[2].Pct != 50 {
+		t.Fatalf("middle tick pct = %v, want 50 (%+v)", ticks[2].Pct, ticks[2])
+	}
+	if ticks[4].DayOffset != 1095 || ticks[4].Label != "2026-12" || ticks[4].Pct != 100 {
+		t.Fatalf("last tick = %+v, want DayOffset=1095 Label=2026-12 Pct=100", ticks[4])
+	}
+
+	// Zero-day span returns single tick without divide-by-zero.
+	single := buildSSRTimelineTicks("2026-03-15", 0, 0)
+	if len(single) != 1 || single[0].Label != "2026-03" || single[0].Pct != 0 {
+		t.Fatalf("zero-span ticks = %+v", single)
+	}
+
+	// Invalid date returns nil safely.
+	if bad := buildSSRTimelineTicks("not-a-date", 0, 100); bad != nil {
+		t.Fatalf("invalid date ticks = %+v, want nil", bad)
+	}
+}
+
+func TestLinkleJSONSessionAndTurnAPI(t *testing.T) {
+	srv, _, _, _, eng := newLinkleTestServer(t)
+	adminCookie := makeAuthCookie(t, srv, "admin-1", "adminuser")
+	viewerCookie := makeAuthCookie(t, srv, "viewer-99", "regularviewer")
+
+	// 1. JSON POST /games/forsguesser/sessions -> 200 OK with session_url + view.
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/games/forsguesser/sessions",
+		strings.NewReader(`{"mode":"practice","entity":"link"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("JSON POST /sessions = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	var startResp gameCreateSessionJSONResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode start JSON: %v (body=%q)", err, rec.Body.String())
+	}
+	if !startResp.OK || startResp.View == nil || startResp.View.SessionID == uuid.Nil {
+		t.Fatalf("unexpected start JSON: %+v", startResp)
+	}
+	if !strings.HasPrefix(startResp.SessionURL, "/games/forsguesser?") || !strings.Contains(startResp.SessionURL, "entity=link") {
+		t.Fatalf("session_url = %q, want /games/forsguesser?...entity=link", startResp.SessionURL)
+	}
+	sid := startResp.View.SessionID.String()
+
+	// Non-JSON form POST /games/forsguesser/sessions keeps 303 See Other redirect.
+	formReq := httptest.NewRequest(http.MethodPost, "/games/forsguesser/sessions", strings.NewReader("mode=practice"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formReq.Header.Set("Origin", "https://vods.forsen.fun")
+	formReq.AddCookie(adminCookie)
+	formRec := httptest.NewRecorder()
+	srv.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusSeeOther {
+		t.Fatalf("form POST /sessions = %d, want 303", formRec.Code)
+	}
+
+	// 2. Valid JSON turn -> 200 OK with view + TurnEffect.
+	turnPath := "/games/forsguesser/sessions/" + sid + "/turn"
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"guess","date_iso":"2026-01-12"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("JSON POST /turn = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	var turnResp gameTurnJSONResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &turnResp); err != nil {
+		t.Fatalf("decode turn JSON: %v", err)
+	}
+	if !turnResp.OK || turnResp.View == nil || turnResp.Effect == nil {
+		t.Fatalf("turn JSON missing ok/view/effect: %+v", turnResp)
+	}
+	if turnResp.Effect.ActionKind != "guess" || !turnResp.Effect.RoundRevealed || turnResp.Effect.ScoreDelta != 920 {
+		t.Fatalf("unexpected TurnEffect: %+v", turnResp.Effect)
+	}
+
+	// 3. Invalid action -> 422 Unprocessable Entity preserving current view.
+	eng.submitErr = fmt.Errorf("%w: pick a valid date", linkle.ErrInvalidAction)
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"guess","date_iso":"bad"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	eng.submitErr = nil
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid action JSON POST /turn = %d, want 422 (body=%q)", rec.Code, rec.Body.String())
+	}
+	var errResp gameTurnJSONResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 422 JSON: %v", err)
+	}
+	if errResp.OK || errResp.View == nil || errResp.View.SessionID.String() != sid || !strings.Contains(errResp.ErrorMsg, "pick a valid date") {
+		t.Fatalf("unexpected 422 JSON payload: %+v", errResp)
+	}
+
+	// 4. Version conflict -> 409 Conflict preserving current view.
+	eng.submitErr = linkle.ErrVersionConflict
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"guess","date_iso":"2026-01-12"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	eng.submitErr = nil
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("version conflict JSON POST /turn = %d, want 409", rec.Code)
+	}
+	errResp = gameTurnJSONResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 409 JSON: %v", err)
+	}
+	if errResp.OK || errResp.View == nil || errResp.ErrorMsg == "" {
+		t.Fatalf("unexpected 409 JSON payload: %+v", errResp)
+	}
+
+	// 5. Vision busy -> 503 Service Unavailable.
+	eng.submitErr = linkle.ErrVisionBusy
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"unlock_clue"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	eng.submitErr = nil
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("vision busy JSON POST /turn = %d, want 503", rec.Code)
+	}
+
+	// 6. Unauthenticated JSON request -> 401 Unauthorized with redirect URL.
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"guess","date_iso":"2026-01-12"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth JSON POST /turn = %d, want 401 (body=%q)", rec.Code, rec.Body.String())
+	}
+	errResp = gameTurnJSONResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 401 JSON: %v", err)
+	}
+	if errResp.OK || !strings.HasPrefix(errResp.Redirect, "/login") || errResp.ErrorMsg != "Sign-in required" {
+		t.Fatalf("unexpected 401 JSON payload: %+v", errResp)
+	}
+
+	// 7. Authenticated non-admin viewer JSON request -> 403 Forbidden.
+	req = httptest.NewRequest(http.MethodPost, turnPath, strings.NewReader(`{"kind":"guess","date_iso":"2026-01-12"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(viewerCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer JSON POST /turn = %d, want 403 (body=%q)", rec.Code, rec.Body.String())
+	}
+	errResp = gameTurnJSONResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 403 JSON: %v", err)
+	}
+	if errResp.OK || errResp.ErrorMsg != "Access denied" {
+		t.Fatalf("unexpected 403 JSON payload: %+v", errResp)
+	}
+
+	// 8. StartSession pool-too-narrow error on JSON POST /sessions -> 422 JSON.
+	eng.startErr = linkle.ErrPoolTooNarrow
+	req = httptest.NewRequest(http.MethodPost, "/games/forsguesser/sessions", strings.NewReader(`{"mode":"custom","filter":"views > 999999999"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", "https://vods.forsen.fun")
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	eng.startErr = nil
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("pool too narrow JSON POST /sessions = %d, want 422", rec.Code)
 	}
 }

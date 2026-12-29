@@ -16,6 +16,7 @@ description: "HTMX-first templates, zero-JS-by-default patterns, full-site multi
   - `player.js` / `player_core.js` / `player_*.js` (HLS.js video player, custom scrub bar, hover sprites, Option C zoomed segment focus mode, autoplay, shared watch-page `EventSource` hook)
   - `chat.js` / `chat_core.js` / `chat_render.js` (synchronized chat + 7TV/BTTV/FFZ/Twitch emote replay)
   - `cutter.js` (timeline drag handles & clip range picker)
+  - `linkle.js` / `linkle_core.js` / `linkle_fx.js` (stateful BAJ Games arena controller, pure DOM-free board state & view-diff helpers tested via `node --test`, and compositor-only WAAPI/FLIP animations)
   - `app.js` (theme cookie + View Transition toggle, local `<time>` formatting, poster sprite fallback)
 
 ## Full-Site SSE Discipline

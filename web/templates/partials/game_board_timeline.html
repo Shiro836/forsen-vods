@@ -1,53 +1,125 @@
 {{define "game_board_timeline"}}
-<div class="linkle-timeline-board">
-  {{template "game_clues" .}}
+{{$isRevealed := or .View.RoundRevealed (ne .View.Status "active")}}
+<div class="linkle-timeline-split">
+  {{template "game_clue_deck_vertical" .}}
 
-  {{if and (eq .View.Status "active") (not .View.RoundRevealed) .View.Timeline}}
-  <form class="panel linkle-timeline-panel"
+  {{if .View.Timeline}}
+  <form class="linkle-timeline-console"
         method="post"
         action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-        hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
-        hx-target="#game-stage"
-        hx-swap="outerHTML"
-        data-timeline-form>
+        data-timeline-board>
     <input type="hidden" name="kind" value="guess">
-    <input type="hidden" name="date_iso" class="linkle-date-iso" value="{{.View.Timeline.DefaultDate}}">
+    <input type="hidden" name="date_iso" data-timeline-date-input value="{{.View.Timeline.DefaultDate}}">
 
-    <div class="linkle-slider-head">
-      <label class="linkle-slider-label" for="linkle-date-slider-{{.View.SessionID}}">Select Stream Date</label>
+    <div class="linkle-timeline-console-head">
+      <div class="linkle-timeline-console-meta">
+        <label class="linkle-slider-label" for="linkle-date-slider-{{.View.SessionID}}">Chronometer</label>
+        {{if .View.Timeline.EntityKind}}
+        <span class="badge badge-neutral" data-timeline-entity>{{if eq .View.Timeline.EntityKind "chapter"}}Chapter{{else}}Link{{end}}</span>
+        {{end}}
+      </div>
       <output class="linkle-date-output tabular-nums"
               for="linkle-date-slider-{{.View.SessionID}}"
-              data-date-output>{{.View.Timeline.DefaultDate}}</output>
+              data-timeline-readout>
+        {{- if and $isRevealed .View.Reveal .View.Reveal.GuessedDate -}}{{.View.Reveal.GuessedDate}}{{- else -}}{{.View.Timeline.DefaultDate}}{{- end -}}
+      </output>
     </div>
 
-    <div class="linkle-slider-wrap">
-      <input id="linkle-date-slider-{{.View.SessionID}}"
-             class="linkle-date-slider"
-             type="range"
-             min="{{.View.Timeline.MinDay}}"
-             max="{{.View.Timeline.MaxDay}}"
-             step="1"
-             value="{{.View.Timeline.DefaultDay}}"
-             data-min-date="{{.View.Timeline.MinDate}}"
-             aria-valuetext="{{.View.Timeline.DefaultDate}}"
-             style="--slider-min: {{.View.Timeline.MinDay}}; --slider-max: {{.View.Timeline.MaxDay}}; --slider-val: {{.View.Timeline.DefaultDay}};">
-    </div>
+    <div class="linkle-timeline-dial">
+      <div class="linkle-timeline-track-wrap" data-timeline-track>
+        <div class="linkle-timeline-delta-span"
+             data-delta-span
+             {{if not (and $isRevealed .View.Reveal)}}hidden{{end}}
+             {{if and $isRevealed .View.Reveal}}style="--actual-pct: {{printf "%.2f" .View.Reveal.ActualPct}}%; --guessed-pct: {{printf "%.2f" .View.Reveal.GuessedPct}}%;"{{end}}></div>
 
-    <div class="linkle-slider-ticks tabular-nums" data-timeline-ticks aria-hidden="true"></div>
+        <input id="linkle-date-slider-{{.View.SessionID}}"
+               class="linkle-date-slider"
+               type="range"
+               data-timeline-slider
+               min="{{.View.Timeline.MinDay}}"
+               max="{{.View.Timeline.MaxDay}}"
+               step="1"
+               value="{{.View.Timeline.DefaultDay}}"
+               data-min-date="{{.View.Timeline.MinDate}}"
+               data-max-date="{{.View.Timeline.MaxDate}}"
+               aria-valuetext="{{.View.Timeline.DefaultDate}}"
+               style="--slider-min: {{.View.Timeline.MinDay}}; --slider-max: {{.View.Timeline.MaxDay}}; --slider-val: {{.View.Timeline.DefaultDay}};"
+               {{if $isRevealed}}disabled{{end}}>
 
-    <div class="linkle-slider-bounds tabular-nums">
-      <span>{{.View.Timeline.MinDate}}</span>
-      <span>{{.View.Timeline.MaxDate}}</span>
-    </div>
+        <div class="linkle-timeline-pin is-guess"
+             data-guess-pin
+             {{if not (and $isRevealed .View.Reveal)}}hidden{{end}}
+             {{if and $isRevealed .View.Reveal}}style="--pin-pct: {{printf "%.2f" .View.Reveal.GuessedPct}}%;" title="Your guess: {{.View.Reveal.GuessedDate}}"{{end}}></div>
 
-    <div class="linkle-slider-actions">
-      <div class="linkle-nudge-group" role="group" aria-label="Nudge date">
-        <button type="button" class="btn btn-xs" data-date-nudge="-7">-7d</button>
-        <button type="button" class="btn btn-xs" data-date-nudge="-1">-1d</button>
-        <button type="button" class="btn btn-xs" data-date-nudge="1">+1d</button>
-        <button type="button" class="btn btn-xs" data-date-nudge="7">+7d</button>
+        <div class="linkle-timeline-pin is-actual"
+             data-actual-pin
+             {{if not (and $isRevealed .View.Reveal)}}hidden{{end}}
+             {{if and $isRevealed .View.Reveal}}style="--pin-pct: {{printf "%.2f" .View.Reveal.ActualPct}}%;" title="Actual: {{.View.Reveal.ActualDate}}"{{end}}></div>
       </div>
-      <button type="submit" class="btn btn-sm linkle-submit-btn">Lock In Date</button>
+
+      <div class="linkle-slider-ticks tabular-nums" data-timeline-ticks aria-hidden="true">
+        {{- if .TimelineTicks -}}
+          {{- range .TimelineTicks -}}
+          <span class="linkle-slider-tick" data-day="{{.DayOffset}}" style="--tick-pct: {{printf "%.2f" .Pct}}%;">{{.Label}}</span>
+          {{- end -}}
+        {{- else -}}
+          <span class="linkle-slider-tick" data-day="{{.View.Timeline.MinDay}}" style="--tick-pct: 0%;">{{.View.Timeline.MinDate}}</span>
+          <span class="linkle-slider-tick" data-day="{{.View.Timeline.MaxDay}}" style="--tick-pct: 100%;">{{.View.Timeline.MaxDate}}</span>
+        {{- end -}}
+      </div>
+
+      <div class="linkle-nudge-group" role="group" aria-label="Nudge date">
+        <button type="button" class="btn btn-xs" data-timeline-nudge="-7"{{if $isRevealed}} disabled{{end}}>-7d</button>
+        <button type="button" class="btn btn-xs" data-timeline-nudge="-1"{{if $isRevealed}} disabled{{end}}>-1d</button>
+        <button type="button" class="btn btn-xs" data-timeline-nudge="1"{{if $isRevealed}} disabled{{end}}>+1d</button>
+        <button type="button" class="btn btn-xs" data-timeline-nudge="7"{{if $isRevealed}} disabled{{end}}>+7d</button>
+      </div>
+    </div>
+
+    <div class="linkle-timeline-footer">
+      <div class="linkle-timeline-active-actions" data-timeline-active-actions{{if $isRevealed}} hidden{{end}}>
+        <button type="submit" class="btn btn-sm linkle-submit-btn" data-action="submit-timeline">Lock In Date</button>
+      </div>
+
+      <div class="linkle-timeline-reveal-summary" data-timeline-reveal-summary{{if not (and $isRevealed .View.Reveal)}} hidden{{end}}>
+        <div class="linkle-timeline-reveal-metrics tabular-nums">
+          <span class="badge badge-success" data-timeline-reveal-pts>{{if .View.Reveal}}+{{.View.Reveal.Score}} pts{{end}}</span>
+          <span class="badge badge-neutral" data-timeline-reveal-days>
+            {{- if .View.Reveal -}}
+              {{- if eq .View.Reveal.DaysOff 0 -}}Exact day{{- else if eq .View.Reveal.DaysOff 1 -}}1 day off{{- else -}}{{.View.Reveal.DaysOff}} days off{{- end -}}
+            {{- end -}}
+          </span>
+          <span class="linkle-timeline-actual-date" data-timeline-actual-date>{{if and .View.Reveal .View.Reveal.ActualDate}}Actual: {{.View.Reveal.ActualDate}}{{end}}</span>
+        </div>
+
+        <div class="linkle-timeline-reveal-btns">
+          <a class="btn btn-xs linkle-watch-btn"
+             data-timeline-watch
+             href="{{if and .View.Reveal .View.Reveal.WatchURL}}{{.View.Reveal.WatchURL}}{{else}}#{{end}}"
+             target="_blank"
+             rel="noopener noreferrer"
+             {{if or (not .View.Reveal) (not .View.Reveal.WatchURL)}}hidden{{end}}>Watch &#8599;</a>
+
+          <button type="button"
+                  class="btn btn-xs linkle-submit-btn"
+                  data-action="next-round"
+                  data-timeline-next
+                  {{if not .View.HasNextRound}}hidden{{end}}>Next Round</button>
+
+          <button type="button"
+                  class="btn btn-xs"
+                  data-copy-text="{{if and .View.Reveal .View.Reveal.ShareText}}{{.View.Reveal.ShareText}}{{end}}"
+                  data-copy-label="Copy Share"
+                  data-timeline-share
+                  {{if or (eq .View.Status "active") (not .View.Reveal) (not .View.Reveal.ShareText)}}hidden{{end}}>Copy Share</button>
+
+          <button type="button"
+                  class="btn btn-xs linkle-submit-btn"
+                  data-action="new-session"
+                  data-timeline-play-again
+                  {{if eq .View.Status "active"}}hidden{{end}}>Play Again</button>
+        </div>
+      </div>
     </div>
   </form>
   {{end}}

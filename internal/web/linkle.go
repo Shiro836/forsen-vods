@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -34,22 +36,64 @@ type GamesHubData struct {
 	SignalStats *db.LinkSignalsStats
 }
 
+// TimelineTick is a precomputed SSR axis tick for ForsGuesser's date slider.
+type TimelineTick struct {
+	DayOffset int     `json:"day_offset"`
+	Label     string  `json:"label"`
+	Pct       float64 `json:"pct"`
+}
+
+// LinkleInitialState is serialized into game_play.html to bootstrap the client controller.
+type LinkleInitialState struct {
+	Game         linkle.GameSpec         `json:"game"`
+	EntityMode   string                  `json:"entity_mode,omitempty"`
+	CustomFilter string                  `json:"custom_filter,omitempty"`
+	SessionURL   string                  `json:"session_url,omitempty"`
+	View         *linkle.PublicBoardView `json:"view"`
+	ErrorMsg     string                  `json:"error_msg,omitempty"`
+}
+
 // GamePlayData is the view model for GET /games/{slug}.
 type GamePlayData struct {
 	baseViewData
-	Game         linkle.GameSpec
-	Config       db.LinkleGameConfig
-	View         *linkle.PublicBoardView
-	EntityMode   string
-	CustomFilter string
-	ErrorMsg     string
+	Game          linkle.GameSpec
+	Config        db.LinkleGameConfig
+	View          *linkle.PublicBoardView
+	EntityMode    string
+	CustomFilter  string
+	ErrorMsg      string
+	TimelineTicks []TimelineTick
+	InitialState  *LinkleInitialState
 }
 
 // GameStageData is the view model for the HTMX game_stage partial.
 type GameStageData struct {
-	Game     linkle.GameSpec
-	View     *linkle.PublicBoardView
-	ErrorMsg string
+	Game          linkle.GameSpec
+	View          *linkle.PublicBoardView
+	ErrorMsg      string
+	TimelineTicks []TimelineTick
+}
+
+type gameTurnJSONResponse struct {
+	OK       bool                    `json:"ok"`
+	View     *linkle.PublicBoardView `json:"view,omitempty"`
+	Effect   *linkle.TurnEffect      `json:"effect,omitempty"`
+	ErrorMsg string                  `json:"error_msg,omitempty"`
+	Redirect string                  `json:"redirect,omitempty"`
+}
+
+type gameCreateSessionJSONRequest struct {
+	Mode   string `json:"mode"`
+	Entity string `json:"entity"`
+	Filter string `json:"filter"`
+}
+
+type gameCreateSessionJSONResponse struct {
+	OK         bool                    `json:"ok"`
+	SessionURL string                  `json:"session_url,omitempty"`
+	View       *linkle.PublicBoardView `json:"view,omitempty"`
+	ErrorMsg   string                  `json:"error_msg,omitempty"`
+	Redirect   string                  `json:"redirect,omitempty"`
 }
 
 // AdminGamesData is the view model for GET /admin/games.
@@ -117,11 +161,120 @@ func (s *Server) resolvePlayerKey(w http.ResponseWriter, r *http.Request, u *Ses
 	return "g:" + hex.EncodeToString(sum[:])
 }
 
+func wantsJSON(r *http.Request) bool {
+	return r != nil && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
+}
+
+func isJSONRequest(r *http.Request) bool {
+	return r != nil && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
+}
+
+func buildSSRTimelineTicks(minDateISO string, minDay, maxDay int) []TimelineTick {
+	minDate, err := time.Parse("2006-01-02", strings.TrimSpace(minDateISO))
+	if err != nil {
+		return nil
+	}
+	if maxDay < minDay {
+		maxDay = minDay
+	}
+	span := maxDay - minDay
+	const count = 5
+
+	formatTick := func(day int) TimelineTick {
+		dt := minDate.AddDate(0, 0, day-minDay)
+		pct := 0.0
+		if span > 0 {
+			pct = math.Round((float64(day-minDay)/float64(span))*1000) / 10
+		}
+		return TimelineTick{
+			DayOffset: day,
+			Label:     dt.UTC().Format("2006-01"),
+			Pct:       pct,
+		}
+	}
+
+	if span == 0 {
+		return []TimelineTick{formatTick(minDay)}
+	}
+
+	ticks := make([]TimelineTick, 0, count)
+	seen := make(map[int]struct{}, count)
+	for i := 0; i < count; i++ {
+		day := minDay + int(math.Round(float64(i*span)/float64(count-1)))
+		if _, dup := seen[day]; dup {
+			continue
+		}
+		seen[day] = struct{}{}
+		ticks = append(ticks, formatTick(day))
+	}
+	return ticks
+}
+
+func timelineTicksForView(view *linkle.PublicBoardView) []TimelineTick {
+	if view == nil || view.Timeline == nil {
+		return nil
+	}
+	return buildSSRTimelineTicks(view.Timeline.MinDate, view.Timeline.MinDay, view.Timeline.MaxDay)
+}
+
+func buildGameSessionURL(gameID string, sessionID uuid.UUID, mode, entityMode, customFilter string) string {
+	q := url.Values{}
+	if sessionID != uuid.Nil {
+		q.Set("session", sessionID.String())
+	}
+	if entityMode != "" {
+		q.Set("entity", entityMode)
+	}
+	if customFilter != "" {
+		q.Set("filter", customFilter)
+	}
+	if mode != "" && mode != db.LinkleModePractice {
+		q.Set("mode", mode)
+	}
+	base := "/games/" + url.PathEscape(gameID)
+	if enc := q.Encode(); enc != "" {
+		return base + "?" + enc
+	}
+	return base
+}
+
+func linkleTurnErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, linkle.ErrVersionConflict), errors.Is(err, linkle.ErrSessionNotActive):
+		return http.StatusConflict
+	case errors.Is(err, linkle.ErrInvalidAction):
+		return http.StatusUnprocessableEntity
+	case errors.Is(err, linkle.ErrVisionBusy), errors.Is(err, linkle.ErrVisionUnavailable):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func linkleStartErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, linkle.ErrPoolTooNarrow), errors.Is(err, linkle.ErrInvalidAction):
+		return http.StatusUnprocessableEntity
+	case errors.Is(err, linkle.ErrVisionBusy), errors.Is(err, linkle.ErrVisionUnavailable):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 func (s *Server) handleGamesForbidden(w http.ResponseWriter, r *http.Request, user *SessionUser) {
 	if user == nil {
 		loginURL := "/login"
 		if nextPath := sanitizeNextPath(r.URL.RequestURI()); nextPath != "" {
 			loginURL += "?next=" + url.QueryEscape(nextPath)
+		}
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusUnauthorized, gameTurnJSONResponse{
+				OK:       false,
+				Redirect: loginURL,
+				ErrorMsg: "Sign-in required",
+			})
+			return
 		}
 		if r.Header.Get("HX-Request") == "true" {
 			w.Header().Set("HX-Redirect", loginURL)
@@ -133,6 +286,13 @@ func (s *Server) handleGamesForbidden(w http.ResponseWriter, r *http.Request, us
 			return
 		}
 		http.Error(w, "Sign-in required", http.StatusUnauthorized)
+		return
+	}
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusForbidden, gameTurnJSONResponse{
+			OK:       false,
+			ErrorMsg: "Access denied",
+		})
 		return
 	}
 	s.renderError(w, r, http.StatusForbidden, "Access Denied",
@@ -299,6 +459,24 @@ func (s *Server) handleGamePlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var sessionURL string
+	if view != nil {
+		effectiveMode := view.Mode
+		if effectiveMode == "" {
+			effectiveMode = mode
+		}
+		sessionURL = buildGameSessionURL(entry.Spec.ID, view.SessionID, effectiveMode, entityMode, customFilter)
+	}
+
+	initialState := &LinkleInitialState{
+		Game:         entry.Spec,
+		EntityMode:   entityMode,
+		CustomFilter: customFilter,
+		SessionURL:   sessionURL,
+		View:         view,
+		ErrorMsg:     errMsg,
+	}
+
 	s.renderPage(w, "game_play", http.StatusOK, GamePlayData{
 		baseViewData: baseViewData{
 			ColorScheme: themeColorScheme(r),
@@ -306,17 +484,27 @@ func (s *Server) handleGamePlay(w http.ResponseWriter, r *http.Request) {
 			Live:        s.ingest.LiveState(),
 			User:        user,
 		},
-		Game:         entry.Spec,
-		Config:       entry.Config,
-		View:         view,
-		EntityMode:   entityMode,
-		CustomFilter: customFilter,
-		ErrorMsg:     errMsg,
+		Game:          entry.Spec,
+		Config:        entry.Config,
+		View:          view,
+		EntityMode:    entityMode,
+		CustomFilter:  customFilter,
+		ErrorMsg:      errMsg,
+		TimelineTicks: timelineTicksForView(view),
+		InitialState:  initialState,
 	})
 }
 
 func (s *Server) handleGameCreateSession(w http.ResponseWriter, r *http.Request) {
+	jsonResp := wantsJSON(r)
 	if s.games == nil {
+		if jsonResp {
+			writeJSON(w, http.StatusServiceUnavailable, gameCreateSessionJSONResponse{
+				OK:       false,
+				ErrorMsg: "Game engine unavailable.",
+			})
+			return
+		}
 		http.Error(w, "Game engine unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -329,24 +517,64 @@ func (s *Server) handleGameCreateSession(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		switch {
 		case errors.Is(err, linkle.ErrUnknownGame):
+			if jsonResp {
+				writeJSON(w, http.StatusNotFound, gameCreateSessionJSONResponse{
+					OK:       false,
+					ErrorMsg: "Unknown game.",
+				})
+				return
+			}
 			http.Error(w, "Unknown game", http.StatusNotFound)
 		case errors.Is(err, linkle.ErrGameForbidden):
 			s.handleGamesForbidden(w, r, user)
 		default:
 			s.logger.Error("linkle create session get game failed", "game_id", slug, "err", err)
+			if jsonResp {
+				writeJSON(w, http.StatusInternalServerError, gameCreateSessionJSONResponse{
+					OK:       false,
+					ErrorMsg: "Internal Server Error",
+				})
+				return
+			}
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		}
 		return
 	}
 
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
-		return
+	var mode, customFilter, entityMode string
+	if isJSONRequest(r) {
+		var payload gameCreateSessionJSONRequest
+		if decErr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); decErr != nil && !errors.Is(decErr, io.EOF) {
+			if jsonResp {
+				writeJSON(w, http.StatusBadRequest, gameCreateSessionJSONResponse{
+					OK:       false,
+					ErrorMsg: "Invalid JSON payload.",
+				})
+				return
+			}
+			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+		mode = strings.ToLower(strings.TrimSpace(payload.Mode))
+		customFilter = strings.TrimSpace(payload.Filter)
+		entityMode = strings.ToLower(strings.TrimSpace(payload.Entity))
+	} else {
+		if err := r.ParseForm(); err != nil {
+			if jsonResp {
+				writeJSON(w, http.StatusBadRequest, gameCreateSessionJSONResponse{
+					OK:       false,
+					ErrorMsg: "Invalid form data.",
+				})
+				return
+			}
+			http.Error(w, "Invalid form data", http.StatusBadRequest)
+			return
+		}
+		mode = strings.ToLower(strings.TrimSpace(r.FormValue("mode")))
+		customFilter = strings.TrimSpace(r.FormValue("filter"))
+		entityMode = strings.ToLower(strings.TrimSpace(r.FormValue("entity")))
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(r.FormValue("mode")))
-	customFilter := strings.TrimSpace(r.FormValue("filter"))
-	entityMode := strings.ToLower(strings.TrimSpace(r.FormValue("entity")))
 	if mode == "" {
 		if customFilter != "" {
 			mode = db.LinkleModeCustom
@@ -378,6 +606,13 @@ func (s *Server) handleGameCreateSession(w http.ResponseWriter, r *http.Request)
 		}
 		s.logger.Warn("linkle create session failed", "game_id", entry.Spec.ID, "mode", mode, "err", err)
 		errMsg := linkleUserError(err)
+		if jsonResp {
+			writeJSON(w, linkleStartErrorStatus(err), gameCreateSessionJSONResponse{
+				OK:       false,
+				ErrorMsg: errMsg,
+			})
+			return
+		}
 		if r.Header.Get("HX-Request") == "true" {
 			s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
 				Game:     entry.Spec,
@@ -397,23 +632,26 @@ func (s *Server) handleGameCreateSession(w http.ResponseWriter, r *http.Request)
 			EntityMode:   entityMode,
 			CustomFilter: customFilter,
 			ErrorMsg:     errMsg,
+			InitialState: &LinkleInitialState{
+				Game:         entry.Spec,
+				EntityMode:   entityMode,
+				CustomFilter: customFilter,
+				ErrorMsg:     errMsg,
+			},
 		})
 		return
 	}
 
-	q := url.Values{}
-	q.Set("session", view.SessionID.String())
-	if entityMode != "" {
-		q.Set("entity", entityMode)
-	}
-	if customFilter != "" {
-		q.Set("filter", customFilter)
-	}
-	if mode != "" && mode != db.LinkleModePractice {
-		q.Set("mode", mode)
-	}
-	target := "/games/" + url.PathEscape(entry.Spec.ID) + "?" + q.Encode()
+	target := buildGameSessionURL(entry.Spec.ID, view.SessionID, mode, entityMode, customFilter)
 
+	if jsonResp {
+		writeJSON(w, http.StatusOK, gameCreateSessionJSONResponse{
+			OK:         true,
+			SessionURL: target,
+			View:       view,
+		})
+		return
+	}
 	if r.Header.Get("HX-Request") == "true" {
 		w.Header().Set("HX-Redirect", target)
 		w.WriteHeader(http.StatusOK)
@@ -423,7 +661,15 @@ func (s *Server) handleGameCreateSession(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
+	jsonResp := wantsJSON(r)
 	if s.games == nil {
+		if jsonResp {
+			writeJSON(w, http.StatusServiceUnavailable, gameTurnJSONResponse{
+				OK:       false,
+				ErrorMsg: "Game engine unavailable.",
+			})
+			return
+		}
 		http.Error(w, "Game engine unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -431,6 +677,13 @@ func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	sessionID, err := uuid.Parse(strings.TrimSpace(r.PathValue("id")))
 	if err != nil {
+		if jsonResp {
+			writeJSON(w, http.StatusBadRequest, gameTurnJSONResponse{
+				OK:       false,
+				ErrorMsg: "Invalid session ID.",
+			})
+			return
+		}
 		http.Error(w, "Invalid session ID", http.StatusBadRequest)
 		return
 	}
@@ -442,11 +695,25 @@ func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, linkle.ErrUnknownGame):
+			if jsonResp {
+				writeJSON(w, http.StatusNotFound, gameTurnJSONResponse{
+					OK:       false,
+					ErrorMsg: "Unknown game.",
+				})
+				return
+			}
 			http.Error(w, "Unknown game", http.StatusNotFound)
 		case errors.Is(err, linkle.ErrGameForbidden):
 			s.handleGamesForbidden(w, r, user)
 		default:
 			s.logger.Error("linkle submit turn get game failed", "game_id", slug, "err", err)
+			if jsonResp {
+				writeJSON(w, http.StatusInternalServerError, gameTurnJSONResponse{
+					OK:       false,
+					ErrorMsg: "Internal Server Error",
+				})
+				return
+			}
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		}
 		return
@@ -454,25 +721,75 @@ func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
 
 	playerKey := s.resolvePlayerKey(w, r, user)
 
-	if err := r.ParseForm(); err != nil {
-		curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
-		s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
-			Game:     entry.Spec,
-			View:     curView,
-			ErrorMsg: "Invalid form payload.",
-		})
-		return
+	var action linkle.TurnAction
+	if isJSONRequest(r) {
+		if decErr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&action); decErr != nil {
+			curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
+			if jsonResp {
+				writeJSON(w, http.StatusBadRequest, gameTurnJSONResponse{
+					OK:       false,
+					View:     curView,
+					ErrorMsg: "Invalid JSON payload.",
+				})
+				return
+			}
+			s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
+				Game:          entry.Spec,
+				View:          curView,
+				ErrorMsg:      "Invalid JSON payload.",
+				TimelineTicks: timelineTicksForView(curView),
+			})
+			return
+		}
+		action.Kind = strings.TrimSpace(action.Kind)
+		action.OptionKey = strings.TrimSpace(action.OptionKey)
+		action.DateISO = strings.TrimSpace(action.DateISO)
+	} else {
+		if err := r.ParseForm(); err != nil {
+			curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
+			if jsonResp {
+				writeJSON(w, http.StatusBadRequest, gameTurnJSONResponse{
+					OK:       false,
+					View:     curView,
+					ErrorMsg: "Invalid form payload.",
+				})
+				return
+			}
+			s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
+				Game:          entry.Spec,
+				View:          curView,
+				ErrorMsg:      "Invalid form payload.",
+				TimelineTicks: timelineTicksForView(curView),
+			})
+			return
+		}
+
+		var parseErr error
+		action, parseErr = parseTurnActionForm(r)
+		if parseErr != nil {
+			curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
+			if jsonResp {
+				writeJSON(w, http.StatusBadRequest, gameTurnJSONResponse{
+					OK:       false,
+					View:     curView,
+					ErrorMsg: parseErr.Error(),
+				})
+				return
+			}
+			s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
+				Game:          entry.Spec,
+				View:          curView,
+				ErrorMsg:      parseErr.Error(),
+				TimelineTicks: timelineTicksForView(curView),
+			})
+			return
+		}
 	}
 
-	action, parseErr := parseTurnActionForm(r)
-	if parseErr != nil {
-		curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
-		s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
-			Game:     entry.Spec,
-			View:     curView,
-			ErrorMsg: parseErr.Error(),
-		})
-		return
+	var prevView *linkle.PublicBoardView
+	if jsonResp {
+		// Best-effort pre-turn snapshot for TurnEffect diff; SubmitTurn enforces auth/existence below.
+		prevView, _ = s.games.GetSessionView(ctx, sessionID, role, playerKey)
 	}
 
 	view, err := s.games.SubmitTurn(ctx, sessionID, role, playerKey, action)
@@ -482,6 +799,13 @@ func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, db.ErrNotFound) {
+			if jsonResp {
+				writeJSON(w, http.StatusNotFound, gameTurnJSONResponse{
+					OK:       false,
+					ErrorMsg: "Session not found.",
+				})
+				return
+			}
 			http.Error(w, "Session not found", http.StatusNotFound)
 			return
 		}
@@ -492,17 +816,38 @@ func (s *Server) handleGameSubmitTurn(w http.ResponseWriter, r *http.Request) {
 			"err", err,
 		)
 		curView, _ := s.games.GetSessionView(ctx, sessionID, role, playerKey)
+		errMsg := linkleUserError(err)
+		if jsonResp {
+			writeJSON(w, linkleTurnErrorStatus(err), gameTurnJSONResponse{
+				OK:       false,
+				View:     curView,
+				ErrorMsg: errMsg,
+			})
+			return
+		}
 		s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
-			Game:     entry.Spec,
-			View:     curView,
-			ErrorMsg: linkleUserError(err),
+			Game:          entry.Spec,
+			View:          curView,
+			ErrorMsg:      errMsg,
+			TimelineTicks: timelineTicksForView(curView),
+		})
+		return
+	}
+
+	if jsonResp {
+		effect := linkle.DiffTurnEffect(prevView, view, action)
+		writeJSON(w, http.StatusOK, gameTurnJSONResponse{
+			OK:     true,
+			View:   view,
+			Effect: effect,
 		})
 		return
 	}
 
 	s.renderPartial(w, "game_stage", http.StatusOK, GameStageData{
-		Game: entry.Spec,
-		View: view,
+		Game:          entry.Spec,
+		View:          view,
+		TimelineTicks: timelineTicksForView(view),
 	})
 }
 

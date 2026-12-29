@@ -3,15 +3,20 @@ import test from 'node:test';
 
 import {
   assignWire,
+  buildSessionURL,
   buildTimelineTicks,
   clampDay,
   clearWireDraft,
+  computeDropIndexFromMidpoints,
   createKeypadDraft,
   createWireState,
   dayOffsetToISO,
+  diffBoardViews,
   formatSharePct,
   isWireComplete,
   moveOrderItem,
+  reorderUnlockedToSlot,
+  resolveActiveClueTab,
   swapOrderItems,
   toggleKeypadCode,
 } from './linkle_core.js';
@@ -177,4 +182,245 @@ test('formatSharePct formats 0..1 fractions cleanly', () => {
   assert.equal(formatSharePct(0), '');
   assert.equal(formatSharePct(-0.2), '');
   assert.equal(formatSharePct('bad'), '');
+});
+
+test('buildSessionURL sets session, removes new=1, and preserves mode/entity/filter', () => {
+  assert.equal(
+    buildSessionURL('/games/forsguesser', '?new=1&entity=link&filter=views%20%3E%201000', 'sess-123'),
+    '/games/forsguesser?entity=link&filter=views+%3E+1000&session=sess-123'
+  );
+  assert.equal(
+    buildSessionURL('/games/classic', '?session=old-id&mode=daily', 'new-id'),
+    '/games/classic?session=new-id&mode=daily'
+  );
+  assert.equal(
+    buildSessionURL('/games/rankle', '?new=1', 'abc'),
+    '/games/rankle?session=abc'
+  );
+  assert.equal(
+    buildSessionURL('/games/rankle', '', 'abc'),
+    '/games/rankle?session=abc'
+  );
+  assert.equal(
+    buildSessionURL('/games/rankle', '?new=1&session=old', ''),
+    '/games/rankle'
+  );
+});
+
+test('resolveActiveClueTab prioritizes newly unlocked, then valid previous, then first unlocked secondary', () => {
+  const onlyFirst = [
+    { id: 'c0', locked: false },
+    { id: 'c1', locked: true },
+    { id: 'c2', locked: true },
+  ];
+  assert.equal(resolveActiveClueTab(onlyFirst, '', []), 'c0');
+
+  const withSecondary = [
+    { id: 'c0', locked: false },
+    { id: 'c1', locked: false },
+    { id: 'c2', locked: true },
+  ];
+  // Picks first unlocked secondary when no prevActiveID
+  assert.equal(resolveActiveClueTab(withSecondary, '', []), 'c1');
+  // Preserves valid previous active tab even if it is c0
+  assert.equal(resolveActiveClueTab(withSecondary, 'c0', []), 'c0');
+  // Falls back to first unlocked secondary if previous tab is locked or stale
+  assert.equal(resolveActiveClueTab(withSecondary, 'c2', []), 'c1');
+  assert.equal(resolveActiveClueTab(withSecondary, 'stale', []), 'c1');
+
+  const threeUnlocked = [
+    { id: 'c0', locked: false },
+    { id: 'c1', locked: false },
+    { id: 'c2', locked: false },
+  ];
+  // Newly unlocked overrides prevActiveID
+  assert.equal(resolveActiveClueTab(threeUnlocked, 'c1', ['c2']), 'c2');
+  // Multiple unlocked picks latest unlocked valid ID
+  assert.equal(resolveActiveClueTab(threeUnlocked, 'c0', ['c1', 'c2']), 'c2');
+  // Ignores unknown/locked IDs in unlockedIDs
+  assert.equal(resolveActiveClueTab(withSecondary, 'c1', ['c2']), 'c1');
+
+  // Empty / all locked
+  assert.equal(resolveActiveClueTab([], 'c0', []), '');
+  assert.equal(resolveActiveClueTab([{ id: 'c0', locked: true }], 'c0', []), '');
+});
+
+test('computeDropIndexFromMidpoints picks nearest unlocked slot and skips locked indices', () => {
+  const midpoints = [50, 150, 250, 350, 450];
+  const locked = new Set([1, 3]);
+
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 10, locked), 0);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 90, locked), 0);
+  // Over locked slot 1 (150): 140 closer to 50 -> 0; 160 closer to 250 -> 2
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 140, locked), 0);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 160, locked), 2);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 260, locked), 2);
+  // Over locked slot 3 (350): 340 -> 2; 360 -> 4
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 340, locked), 2);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 360, locked), 4);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 999, locked), 4);
+
+  // Array form & edge cases
+  assert.equal(computeDropIndexFromMidpoints(midpoints, 240, [1, 3]), 2);
+  assert.equal(computeDropIndexFromMidpoints(midpoints, Number.NaN, [0, 1]), 2);
+  assert.equal(computeDropIndexFromMidpoints([], 100, []), -1);
+  assert.equal(computeDropIndexFromMidpoints([50, 150], 100, [0, 1]), -1);
+});
+
+test('reorderUnlockedToSlot shifts unlocked items cleanly while pinning locked slots', () => {
+  const order = ['A', 'LOCK1', 'B', 'LOCK3', 'C'];
+  const locked = new Set([1, 3]);
+
+  // Drag top unlocked item (0) to bottom unlocked slot (4)
+  assert.deepEqual(reorderUnlockedToSlot(order, 0, 4, locked), ['B', 'LOCK1', 'C', 'LOCK3', 'A']);
+  // Drag bottom unlocked item (4) to top unlocked slot (0)
+  assert.deepEqual(reorderUnlockedToSlot(order, 4, 0, locked), ['C', 'LOCK1', 'A', 'LOCK3', 'B']);
+  // Drag middle unlocked item (2) to top (0)
+  assert.deepEqual(reorderUnlockedToSlot(order, 2, 0, locked), ['B', 'LOCK1', 'A', 'LOCK3', 'C']);
+
+  // No-op when source or target is locked, equal, or out of bounds
+  assert.deepEqual(reorderUnlockedToSlot(order, 1, 4, locked), order);
+  assert.deepEqual(reorderUnlockedToSlot(order, 0, 3, locked), order);
+  assert.deepEqual(reorderUnlockedToSlot(order, 2, 2, locked), order);
+  assert.deepEqual(reorderUnlockedToSlot(order, -1, 2, locked), order);
+  assert.deepEqual(reorderUnlockedToSlot(order, 0, 99, locked), order);
+
+  // Without locked slots: standard splice-shift
+  assert.deepEqual(reorderUnlockedToSlot(['k0', 'k1', 'k2', 'k3'], 0, 2, []), ['k1', 'k2', 'k0', 'k3']);
+  // Input not mutated
+  assert.deepEqual(order, ['A', 'LOCK1', 'B', 'LOCK3', 'C']);
+});
+
+test('diffBoardViews detects clues, cards, wire, keypad, order, and round transitions', () => {
+  // 1. Cards elimination + clue unlock + score delta
+  const prevCards = {
+    session_id: 's1',
+    round_index: 0,
+    status: 'active',
+    attempt: 0,
+    score: 1000,
+    clues: [
+      { id: 'c0', locked: false },
+      { id: 'c1', locked: true },
+    ],
+    options: [
+      { key: 'opt_0', eliminated: false, feedback: '' },
+      { key: 'opt_1', eliminated: false, feedback: '' },
+    ],
+  };
+  const nextCards = {
+    ...prevCards,
+    attempt: 1,
+    score: 800,
+    clues: [
+      { id: 'c0', locked: false },
+      { id: 'c1', locked: false },
+    ],
+    options: [
+      { key: 'opt_0', eliminated: true, feedback: 'cold' },
+      { key: 'opt_1', eliminated: false, feedback: '' },
+    ],
+  };
+  const eCards = diffBoardViews(prevCards, nextCards, { kind: 'guess', option_key: 'opt_0' });
+  assert.equal(eCards.action_kind, 'guess');
+  assert.equal(eCards.score_delta, -200);
+  assert.deepEqual(eCards.unlocked_clue_ids, ['c1']);
+  assert.equal(eCards.eliminated_key, 'opt_0');
+  assert.equal(eCards.exact_key, '');
+  assert.equal(eCards.round_changed, false);
+
+  // Exact card win
+  const winCards = {
+    ...nextCards,
+    status: 'won',
+    round_revealed: true,
+    options: [
+      { key: 'opt_0', eliminated: true, feedback: 'cold' },
+      { key: 'opt_1', eliminated: false, feedback: 'exact' },
+    ],
+  };
+  const eWin = diffBoardViews(nextCards, winCards, { kind: 'guess', option_key: 'opt_1' });
+  assert.equal(eWin.exact_key, 'opt_1');
+  assert.equal(eWin.status_changed, true);
+  assert.equal(eWin.round_revealed, true);
+
+  // 2. Wire: newly locked + wrong dossiers + dossier clue unlock
+  const prevWire = {
+    session_id: 's2',
+    round_index: 0,
+    status: 'active',
+    attempt: 0,
+    score: 0,
+    wire: {
+      dossiers: [
+        { key: 'd_0', locked: false, clues: [{ id: 'a0', locked: false }, { id: 'a1', locked: true }] },
+        { key: 'd_1', locked: false, clues: [{ id: 'b0', locked: false }, { id: 'b1', locked: true }] },
+      ],
+    },
+  };
+  const nextWire = {
+    session_id: 's2',
+    round_index: 0,
+    status: 'active',
+    attempt: 1,
+    score: 250,
+    wire: {
+      dossiers: [
+        { key: 'd_0', locked: true, locked_to: 't_1', clues: [{ id: 'a0', locked: false }, { id: 'a1', locked: true }] },
+        { key: 'd_1', locked: false, last_result: 'wrong', clues: [{ id: 'b0', locked: false }, { id: 'b1', locked: false }] },
+      ],
+    },
+  };
+  const eWire = diffBoardViews(prevWire, nextWire, { kind: 'guess' });
+  assert.deepEqual(eWire.locked_keys, ['d_0']);
+  assert.deepEqual(eWire.wrong_keys, ['d_1']);
+  assert.deepEqual(eWire.unlocked_clue_ids, ['b1']);
+  assert.equal(eWire.score_delta, 250);
+
+  // 3. Keypad row reveal (1-based matching backend TurnEffect.RevealedRow, 0 when none)
+  const prevKeypad = { session_id: 's3', round_index: 0, status: 'active', keypad: { rows: [[]] } };
+  const nextKeypad = { session_id: 's3', round_index: 0, status: 'active', keypad: { rows: [[], [{ code: 'LULE', state: 'exact' }]] } };
+  assert.equal(diffBoardViews(prevKeypad, nextKeypad, { kind: 'guess' }).revealed_row, 2);
+  assert.equal(diffBoardViews(nextKeypad, nextKeypad, { kind: 'guess' }).revealed_row, 0);
+
+  // 4. Order: newly locked, wrong feedback, and reordered_to_true on finish
+  const prevOrder = {
+    session_id: 's4',
+    round_index: 0,
+    status: 'active',
+    attempt: 3,
+    order: {
+      items: [
+        { key: 'k0', locked_slot: 1, feedback: 'locked' },
+        { key: 'k1', locked_slot: 0, feedback: '' },
+        { key: 'k2', locked_slot: 0, feedback: '' },
+      ],
+    },
+  };
+  const nextOrder = {
+    session_id: 's4',
+    round_index: 0,
+    status: 'lost',
+    attempt: 4,
+    order: {
+      items: [
+        { key: 'k0', locked_slot: 1, feedback: 'locked' },
+        { key: 'k2', locked_slot: 0, feedback: 'near' },
+        { key: 'k1', locked_slot: 0, feedback: 'far' },
+      ],
+    },
+  };
+  const eOrder = diffBoardViews(prevOrder, nextOrder, { kind: 'guess', order: ['k0', 'k1', 'k2'] });
+  assert.equal(eOrder.reordered_to_true, true);
+  assert.deepEqual(eOrder.wrong_keys, ['k2', 'k1']);
+  assert.equal(eOrder.status_changed, true);
+
+  // 5. Round transition clears clue/card diff noise
+  const eNextRound = diffBoardViews(
+    { session_id: 's1', round_index: 0, status: 'active', round_revealed: true, clues: [{ id: 'old', locked: false }] },
+    { session_id: 's1', round_index: 1, status: 'active', round_revealed: false, clues: [{ id: 'new', locked: false }] },
+    { kind: 'next_round' }
+  );
+  assert.equal(eNextRound.round_changed, true);
+  assert.deepEqual(eNextRound.unlocked_clue_ids, []);
 });
