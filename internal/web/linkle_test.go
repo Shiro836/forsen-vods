@@ -670,3 +670,42 @@ func TestLinkleNavJobTypeAndMetricsNormalization(t *testing.T) {
 		t.Fatalf("pipelineUserError did not map ErrNoSignalsCandidates")
 	}
 }
+
+func TestLinkleGamesHubPreservesSidebarNav(t *testing.T) {
+	srv, _, _, _, _ := newLinkleTestServer(t)
+	adminCookie := makeAuthCookie(t, srv, "admin-1", "adminuser")
+
+	// /games hub is a normal entry page and must keep the sidebar nav shell
+	// so HTMX #tabs navigation works cleanly to/from it.
+	req := httptest.NewRequest(http.MethodGet, "/games", nil)
+	req.AddCookie(adminCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /games = %d, want 200", rec.Code)
+	}
+	hubHTML := rec.Body.String()
+	for _, want := range []string{`data-layout="sidebar"`, `id="tabs"`, `class="tab-content"`, `linkle-hub-grid`} {
+		if !strings.Contains(hubHTML, want) {
+			t.Errorf("GET /games missing %q", want)
+		}
+	}
+	if strings.Contains(hubHTML, `linkle-arena-shell`) {
+		t.Errorf("GET /games should not replace sidebar shell with linkle-arena-shell")
+	}
+
+	// Individual game play pages stay full-bleed arena so the game board has room.
+	req = httptest.NewRequest(http.MethodGet, "/games/forsguesser", nil)
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /games/forsguesser = %d, want 200", rec.Code)
+	}
+	playHTML := rec.Body.String()
+	for _, want := range []string{`data-layout="full"`, `linkle-arena-shell`} {
+		if !strings.Contains(playHTML, want) {
+			t.Errorf("GET /games/forsguesser missing %q", want)
+		}
+	}
+}

@@ -1,21 +1,7 @@
 {{define "title"}}Games &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-games{{end}}
-{{define "layout_mode"}}full{{end}}
-
-{{define "header_nav"}}
-<nav class="header-watch-nav" aria-label="Primary">
-  {{template "nav_header_links" .}}
-</nav>
-{{end}}
-
-{{define "shell"}}
-<main id="main-content" class="linkle-arena-shell">
-  {{block "content" .}}{{end}}
-</main>
-{{end}}
 
 {{define "content"}}
-<div class="linkle-play-shell">
 <div class="page-head">
   <div>
     <h1 class="page-title">BAJ Games</h1>
@@ -143,5 +129,4 @@
   <p class="empty-copy">Check back soon for daily stream puzzles.</p>
 </div>
 {{end}}
-</div>
 {{end}}

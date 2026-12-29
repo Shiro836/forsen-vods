@@ -1,11 +1,9 @@
 @layer layout {
   /* Full-Focus Game Arena Shell (mirrors body.page-vod compact sticky header) */
-  body.page-games,
   body.page-game-play {
     --arena-header-height: 3.5rem;
   }
 
-  body.page-games .site-header,
   body.page-game-play .site-header {
     position: sticky;
     block-size: var(--arena-header-height);
@@ -16,18 +14,15 @@
     -webkit-backdrop-filter: none;
   }
 
-  body.page-games .header-container,
   body.page-game-play .header-container {
     max-width: 86rem;
     padding: 0 1.25rem;
   }
 
-  body.page-games .header-inner,
   body.page-game-play .header-inner {
     padding: 0;
   }
 
-  body.page-games .brand-text,
   body.page-game-play .brand-text {
     font-size: 1.2rem;
     line-height: 1.5rem;
@@ -40,7 +35,6 @@
   }
 
   @media (max-width: 640px) {
-    body.page-games .header-container,
     body.page-game-play .header-container {
       padding: 0 0.85rem;
     }
