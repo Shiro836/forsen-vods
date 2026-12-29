@@ -340,7 +340,8 @@ function renderOrderBoard(board, ctx) {
     list.append(item);
     const rankEl = item.querySelector('[data-order-rank]');
     if (rankEl) rankEl.textContent = `#${idx + 1}`;
-    const isSelected = idx === selectedIdx && !lockedIndices.has(idx);
+    const isLocked = lockedIndices.has(idx);
+    const isSelected = idx === selectedIdx && !isLocked;
     item.classList.toggle('is-selected', isSelected);
     const swapBtn = item.querySelector('[data-order-select]');
     if (swapBtn) {
@@ -348,6 +349,24 @@ function renderOrderBoard(board, ctx) {
       swapBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
       swapBtn.textContent = isSelected ? 'Cancel' : 'Swap';
     }
+    let canMoveUp = false;
+    for (let j = idx - 1; j >= 0; j--) {
+      if (!lockedIndices.has(j)) {
+        canMoveUp = true;
+        break;
+      }
+    }
+    let canMoveDown = false;
+    for (let j = idx + 1; j < keys.length; j++) {
+      if (!lockedIndices.has(j)) {
+        canMoveDown = true;
+        break;
+      }
+    }
+    const upBtn = item.querySelector('[data-order-move="-1"]');
+    if (upBtn) upBtn.disabled = isLocked || !canMoveUp;
+    const downBtn = item.querySelector('[data-order-move="1"]');
+    if (downBtn) downBtn.disabled = isLocked || !canMoveDown;
   });
 
   const input = board.querySelector('.linkle-order-keys-json');
@@ -514,7 +533,7 @@ document.addEventListener('click', (event) => {
 
   // OrderList: Up / Down arrow move
   const moveBtn = target.closest('[data-order-move]');
-  if (moveBtn) {
+  if (moveBtn && !moveBtn.disabled) {
     const board = moveBtn.closest('[data-order-board]');
     const item = moveBtn.closest('[data-order-item]');
     const ctx = board && orderBoards.get(board);

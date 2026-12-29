@@ -20,7 +20,10 @@
         {{if .View.Keypad.PromptCard.ViewsText}}<span class="badge badge-neutral tabular-nums">{{.View.Keypad.PromptCard.ViewsText}} views</span>{{end}}
       </div>
       {{if .View.Keypad.AudioURL}}
-      <audio class="linkle-audio" controls preload="metadata" src="{{.View.Keypad.AudioURL}}"></audio>
+      <div class="linkle-audio-wrap">
+        <span class="linkle-clue-label">4s Reaction Audio</span>
+        <audio class="linkle-audio" controls preload="metadata" src="{{.View.Keypad.AudioURL}}"></audio>
+      </div>
       {{end}}
       {{if .View.Keypad.PromptCard.WatchURL}}
       <a class="linkle-option-watch" href="{{.View.Keypad.PromptCard.WatchURL}}" target="_blank" rel="noopener noreferrer">

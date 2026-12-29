@@ -32,7 +32,7 @@ func (ranklePlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameRankle,
 		Name:          "Views Rankle",
-		Tagline:       "Order 5 log-spaced links from highest to lowest YouTube views in 4 tries with Wordle positional lock-in.",
+		Tagline:       "Order 5 links from highest to lowest YouTube views in 4 tries with Wordle positional lock-in.",
 		Entity:        "link",
 		BoardType:     BoardTypeOrder,
 		BaseFilterDSL: `ready && kind == "youtube" && available && has_views && views > 0`,

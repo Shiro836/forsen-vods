@@ -1,9 +1,11 @@
 @layer layout {
   /* Full-Focus Game Arena Shell (mirrors body.page-vod compact sticky header) */
+  body.page-games,
   body.page-game-play {
     --arena-header-height: 3.5rem;
   }
 
+  body.page-games .site-header,
   body.page-game-play .site-header {
     position: sticky;
     block-size: var(--arena-header-height);
@@ -14,15 +16,18 @@
     -webkit-backdrop-filter: none;
   }
 
+  body.page-games .header-container,
   body.page-game-play .header-container {
     max-width: 86rem;
     padding: 0 1.25rem;
   }
 
+  body.page-games .header-inner,
   body.page-game-play .header-inner {
     padding: 0;
   }
 
+  body.page-games .brand-text,
   body.page-game-play .brand-text {
     font-size: 1.2rem;
     line-height: 1.5rem;
@@ -31,16 +36,17 @@
   .linkle-arena-shell {
     flex: 1 0 auto;
     inline-size: 100%;
-    padding: 1.25rem 1.25rem 3.5rem;
+    padding: 0.75rem 1.25rem 2rem;
   }
 
   @media (max-width: 640px) {
+    body.page-games .header-container,
     body.page-game-play .header-container {
       padding: 0 0.85rem;
     }
 
     .linkle-arena-shell {
-      padding: 0.9rem 0.75rem 2.75rem;
+      padding: 0.75rem 0.75rem 2rem;
     }
   }
 }
@@ -57,10 +63,10 @@
   .linkle-arena-shell,
   .linkle-stage,
   .linkle-hub-grid {
-    --linkle-arena-bg: #f8fafc;
-    --linkle-zone-bg: #ffffff;
+    --linkle-arena-bg: #f1f5f9;
     --linkle-hud-bg: #ffffff;
-    --linkle-border-frame: rgb(15 23 42 / 0.14);
+    --linkle-zone-bg: #ffffff;
+    --linkle-border-frame: #cbd5e1;
 
     /* 4 Distinct Flat Wire Dossier Accent Colors (A..D) */
     --wire-a: #a855f7;
@@ -80,10 +86,10 @@
     --wire-d-text: #be123c;
 
     @media (prefers-color-scheme: dark) {
-      --linkle-arena-bg: #111b31;
-      --linkle-zone-bg: #0c1426;
-      --linkle-hud-bg: #0d1629;
-      --linkle-border-frame: rgb(248 250 252 / 0.10);
+      --linkle-arena-bg: #080d1a;
+      --linkle-hud-bg: #15223b;
+      --linkle-zone-bg: #121d33;
+      --linkle-border-frame: #293957;
 
       --wire-a-soft: rgb(168 85 247 / 0.16);
       --wire-a-text: #c084fc;
@@ -99,10 +105,10 @@
     }
 
     @supports (color: light-dark(white, black)) {
-      --linkle-arena-bg: light-dark(#f8fafc, #111b31);
-      --linkle-zone-bg: light-dark(#ffffff, #0c1426);
-      --linkle-hud-bg: light-dark(#ffffff, #0d1629);
-      --linkle-border-frame: light-dark(rgb(15 23 42 / 0.14), rgb(248 250 252 / 0.10));
+      --linkle-arena-bg: light-dark(#f1f5f9, #080d1a);
+      --linkle-hud-bg: light-dark(#ffffff, #15223b);
+      --linkle-zone-bg: light-dark(#ffffff, #121d33);
+      --linkle-border-frame: light-dark(#cbd5e1, #293957);
 
       --wire-a-soft: light-dark(rgb(168 85 247 / 0.12), rgb(168 85 247 / 0.16));
       --wire-a-text: light-dark(#7e22ce, #c084fc);
@@ -139,15 +145,23 @@
   }
 
   .linkle-submit-btn {
-    padding: 0.48rem 1.15rem;
+    padding: 0.5rem 1.25rem;
     font-size: 0.88rem;
-  }
-
-  .linkle-submit-btn:not(:disabled),
-  .linkle-play-cta {
-    border-color: var(--accent);
+    font-weight: 700;
+    border: 2px solid var(--accent);
     background: transparent;
     color: var(--text-primary);
+  }
+
+  .linkle-submit-btn:disabled {
+    border-color: var(--border-btn);
+  }
+
+  .linkle-play-cta {
+    border: 2px solid var(--accent);
+    background: transparent;
+    color: var(--text-primary);
+    font-weight: 700;
   }
 
   /* Coverage Stats Bar */
@@ -193,7 +207,9 @@
     display: flex;
     flex-direction: column;
     gap: 0.85rem;
+    background: var(--linkle-zone-bg);
     border-color: var(--linkle-border-frame);
+    border-block-start: 2px solid var(--accent);
     transition: border-color 140ms ease;
   }
 
@@ -559,11 +575,16 @@
     margin-inline: auto;
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 0.7rem;
   }
 
   .linkle-play-shell:has([data-board-type="wire"]) {
     max-inline-size: 82rem;
+  }
+
+  .linkle-play-shell:has([data-board-type="order"]),
+  .linkle-play-shell:has([data-board-type="timeline"]) {
+    max-inline-size: 58rem;
   }
 
   .linkle-topbar {
@@ -616,12 +637,12 @@
   .linkle-stage {
     display: flex;
     flex-direction: column;
-    gap: 1.05rem;
+    gap: 0.75rem;
     background: var(--linkle-arena-bg);
     border: 1px solid var(--linkle-border-frame);
     border-block-start: 2px solid var(--accent);
     border-radius: 6px;
-    padding: 1.2rem;
+    padding: 0.9rem 1rem;
   }
 
   .linkle-stage .panel {
@@ -631,8 +652,8 @@
 
   @media (max-width: 640px) {
     .linkle-stage {
-      padding: 0.85rem;
-      gap: 0.85rem;
+      padding: 0.75rem;
+      gap: 0.75rem;
     }
   }
 
@@ -642,8 +663,8 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.85rem 1.25rem;
-    padding: 0.9rem 1.1rem;
+    gap: 0.75rem 1.25rem;
+    padding: 0.75rem 1rem;
     background: var(--linkle-hud-bg);
     border: 1px solid var(--linkle-border-frame);
     border-radius: 6px;
@@ -697,14 +718,14 @@
     justify-content: center;
     gap: 0.1rem;
     padding: 0.35rem 0.75rem;
-    min-inline-size: 5.5rem;
-    border: 1px solid var(--linkle-border-frame);
+    min-inline-size: 6.25rem;
+    border: 1.5px solid var(--linkle-border-frame);
     border-radius: var(--radius-btn);
     background: var(--linkle-arena-bg);
   }
 
   .linkle-score-block.is-score {
-    border-color: var(--accent);
+    border: 2px solid var(--accent);
   }
 
   .linkle-score-label {
@@ -717,10 +738,10 @@
 
   .linkle-score-val {
     font-family: var(--font-mono);
-    font-size: 1.02rem;
+    font-size: 1.35rem;
     font-weight: 800;
     color: var(--text-primary);
-    line-height: 1.25;
+    line-height: 1.15;
   }
 
   .linkle-score-denom {
@@ -760,7 +781,7 @@
   .linkle-clues-section {
     display: flex;
     flex-direction: column;
-    gap: 0.8rem;
+    gap: 0.6rem;
   }
 
   .linkle-clue-rail {
@@ -924,7 +945,7 @@
 
   /* Generous Hero Styling when 1 clue is unlocked */
   .linkle-clues-showcase.is-single .linkle-clue-card {
-    padding: 1.1rem 1.2rem;
+    padding: 0.85rem 1rem;
   }
 
   .linkle-clues-showcase.is-single .linkle-clue-thumb {
@@ -942,10 +963,6 @@
 
   .linkle-clues-showcase.is-single .linkle-clue-entity-sub {
     font-size: 0.9rem;
-  }
-
-  .linkle-clues-showcase.is-single .linkle-emote-bars {
-    max-inline-size: 44rem;
   }
 
   @media (max-width: 600px) {
@@ -1166,6 +1183,8 @@
     display: flex;
     flex-direction: column;
     gap: 0.9rem;
+    background: var(--linkle-zone-bg);
+    border-color: var(--linkle-border-frame);
   }
 
   .linkle-slider-head {
@@ -1355,13 +1374,13 @@
   .linkle-cards-board {
     display: flex;
     flex-direction: column;
-    gap: 1rem;
+    gap: 0.75rem;
   }
 
   .linkle-cards-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(14.5rem, 1fr));
-    gap: 0.85rem;
+    gap: 0.75rem;
   }
 
   .linkle-card-form {
@@ -1432,6 +1451,11 @@
     position: absolute;
     inset-block-start: 0.35rem;
     inset-inline-start: 0.35rem;
+    background: rgb(8 13 26 / 0.92);
+    color: #f8fafc;
+    border: 1.5px solid rgb(248 250 252 / 0.35);
+    font-family: var(--font-mono);
+    font-weight: 800;
   }
 
   .linkle-option-feedback {
@@ -1523,7 +1547,7 @@
   .linkle-wire-board {
     display: flex;
     flex-direction: column;
-    gap: 0.85rem;
+    gap: 0.65rem;
   }
 
   .linkle-wire-hint {
@@ -1566,14 +1590,15 @@
   .linkle-wire-dossier-list {
     display: flex;
     flex-direction: column;
-    gap: 0.6rem;
+    gap: 0.55rem;
   }
 
   .linkle-wire-dossier {
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 0.45rem;
     padding: 0.65rem 0.75rem;
+    background: var(--linkle-zone-bg);
     border: 2px solid var(--linkle-border-frame);
     transition: border-color 140ms ease;
   }
@@ -1689,10 +1714,14 @@
 
   /* Compact inner clue blocks inside wire dossiers so all 4 fit cleanly on 1 viewport */
   .linkle-wire-dossier .linkle-clue-card {
-    padding: 0.5rem 0.6rem;
-    gap: 0.4rem;
-    background: var(--linkle-arena-bg);
-    border-color: var(--border-ui);
+    padding: 0;
+    border: 0;
+    background: transparent;
+    gap: 0.35rem;
+  }
+
+  .linkle-wire-dossier .linkle-clue-card:only-child .linkle-clue-head {
+    display: none;
   }
 
   .linkle-wire-dossier .linkle-emote-bars {
@@ -1705,12 +1734,32 @@
     font-size: 0.77rem;
   }
 
+  @media (min-width: 640px) {
+    .linkle-wire-dossier .linkle-emote-bars,
+    .linkle-clues-showcase.is-single .linkle-emote-bars {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.3rem 0.75rem;
+    }
+
+    .linkle-wire-dossier .linkle-emote-bar-row,
+    .linkle-clues-showcase.is-single .linkle-emote-bar-row {
+      grid-template-columns: minmax(5.5rem, auto) 1fr auto;
+      gap: 0.4rem;
+    }
+  }
+
   .linkle-wire-dossier .linkle-emote {
     block-size: 1.25rem;
   }
 
   .linkle-wire-dossier .linkle-clue-img {
     max-block-size: 8.5rem;
+  }
+
+  .is-chat-target .linkle-chat-feed {
+    max-block-size: 6.25rem;
+    overflow-y: auto;
   }
 
   .linkle-wire-target-grid {
@@ -1736,6 +1785,7 @@
     flex-direction: column;
     gap: 0.5rem;
     padding: 0.6rem;
+    background: var(--linkle-zone-bg);
     border: 2px solid var(--linkle-border-frame);
     transition: border-color 140ms ease;
   }
@@ -1896,6 +1946,8 @@
     flex-wrap: wrap;
     gap: 1.1rem;
     align-items: flex-start;
+    background: var(--linkle-zone-bg);
+    border-color: var(--linkle-border-frame);
   }
 
   .linkle-keypad-thumb-wrap {
@@ -2240,6 +2292,7 @@
     align-items: center;
     gap: 0.85rem;
     padding: 0.7rem 0.85rem;
+    background: var(--linkle-zone-bg);
     border: 2px solid var(--linkle-border-frame);
     transition: border-color 140ms ease;
   }

@@ -8,11 +8,13 @@
   {{if .View}}
   <div class="linkle-hud">
     <div class="linkle-hud-prompt">
+      {{if ne .View.Status "active"}}
       <div class="linkle-hud-kicker">
         <span>{{upper .Game.Name}}</span>
         <span class="linkle-hud-kicker-sep" aria-hidden="true">&middot;</span>
-        <span>{{if eq .View.Status "won"}}SOLVED{{else if eq .View.Status "lost"}}FINISHED{{else}}{{upper .View.Mode}}{{end}}</span>
+        <span>{{if eq .View.Status "won"}}SOLVED{{else}}FINISHED{{end}}</span>
       </div>
+      {{end}}
       {{if .View.PromptTitle}}<h2 class="linkle-hud-title">{{.View.PromptTitle}}</h2>{{end}}
       {{if .View.PromptSub}}<p class="linkle-hud-sub">{{.View.PromptSub}}</p>{{end}}
     </div>
@@ -34,11 +36,13 @@
         <span class="linkle-score-label">Score</span>
         <span class="linkle-score-val tabular-nums">{{.View.Score}}{{if gt .View.MaxScore 0}} <span class="linkle-score-denom">/ {{.View.MaxScore}}</span>{{end}}</span>
       </div>
+      {{if ne .View.Status "active"}}
       <div class="linkle-score-status">
-        <span class="badge {{if eq .View.Status "won"}}badge-success{{else if eq .View.Status "lost"}}badge-danger{{else}}badge-accent{{end}}">
-          {{if eq .View.Status "won"}}Solved{{else if eq .View.Status "lost"}}Finished{{else}}Active{{end}}
+        <span class="badge {{if eq .View.Status "won"}}badge-success{{else}}badge-danger{{end}}">
+          {{if eq .View.Status "won"}}Solved{{else}}Finished{{end}}
         </span>
       </div>
+      {{end}}
     </div>
   </div>
 

@@ -1,7 +1,21 @@
 {{define "title"}}Games &middot; BAJ VODS{{end}}
 {{define "body_class"}}page-games{{end}}
+{{define "layout_mode"}}full{{end}}
+
+{{define "header_nav"}}
+<nav class="header-watch-nav" aria-label="Primary">
+  {{template "nav_header_links" .}}
+</nav>
+{{end}}
+
+{{define "shell"}}
+<main id="main-content" class="linkle-arena-shell">
+  {{block "content" .}}{{end}}
+</main>
+{{end}}
 
 {{define "content"}}
+<div class="linkle-play-shell">
 <div class="page-head">
   <div>
     <h1 class="page-title">BAJ Games</h1>
@@ -13,23 +27,6 @@
     {{end}}
   </div>
 </div>
-
-{{if .SignalStats}}
-<div class="linkle-stats-bar" aria-label="Archive puzzle coverage">
-  <div class="linkle-stat-item">
-    <span class="linkle-stat-label">Indexed Links</span>
-    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedLinks}} / {{formatCount .SignalStats.TotalLinks}}</span>
-  </div>
-  <div class="linkle-stat-item">
-    <span class="linkle-stat-label">Indexed Chapters</span>
-    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedChapters}} / {{formatCount .SignalStats.TotalChapters}}</span>
-  </div>
-  <div class="linkle-stat-item">
-    <span class="linkle-stat-label">Cached Layouts</span>
-    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.CachedFrameLayouts}}</span>
-  </div>
-</div>
-{{end}}
 
 {{if .Games}}
 <div class="linkle-hub-grid">
@@ -98,7 +95,7 @@
           <span class="badge badge-neutral">5 Tries</span>
           <span class="badge badge-neutral">Top 3 Emotes</span>
           {{else if eq .Spec.ID "rankle"}}
-          <span class="badge badge-neutral">5 Tries</span>
+          <span class="badge badge-neutral">4 Tries</span>
           <span class="badge badge-neutral">Rank 5 Links</span>
           {{else if eq .Spec.ID "hear_the_chat"}}
           <span class="badge badge-neutral">4 Tries</span>
@@ -146,4 +143,5 @@
   <p class="empty-copy">Check back soon for daily stream puzzles.</p>
 </div>
 {{end}}
+</div>
 {{end}}
