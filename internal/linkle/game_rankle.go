@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -123,6 +124,26 @@ func (p ranklePlugin) BuildBoard(ctx context.Context, bp BuildParams) (*BuildRes
 		perm[0], perm[len(perm)-1] = perm[len(perm)-1], perm[0]
 	}
 
+	thumbs := make([]*ClueAssetRef, rankleItemCount)
+	if bp.Clues != nil {
+		var wg sync.WaitGroup
+		for displayPos, trueRank := range perm {
+			thumbKey := cands[trueRank].ThumbnailKey
+			if thumbKey == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(pos int, key string) {
+				defer wg.Done()
+				if ref, err := bp.Clues.EnsureThumbAsset(ctx, key, false); err == nil && ref.StorageKey != "" {
+					r := ref
+					thumbs[pos] = &r
+				}
+			}(displayPos, thumbKey)
+		}
+		wg.Wait()
+	}
+
 	items := make([]rankleItem, rankleItemCount)
 	trueOrder := make([]string, rankleItemCount)
 	currentOrder := make([]string, rankleItemCount)
@@ -130,13 +151,6 @@ func (p ranklePlugin) BuildBoard(ctx context.Context, bp BuildParams) (*BuildRes
 	for displayPos, trueRank := range perm {
 		c := cands[trueRank]
 		key := fmt.Sprintf("opt_%d", displayPos)
-		var thumbAsset *ClueAssetRef
-		if bp.Clues != nil && c.ThumbnailKey != "" {
-			if ref, err := bp.Clues.EnsureThumbAsset(ctx, c.ThumbnailKey, false); err == nil && ref.StorageKey != "" {
-				r := ref
-				thumbAsset = &r
-			}
-		}
 		durMS := c.YTDurationMS
 		if durMS <= 0 {
 			durMS = c.WatchedMS
@@ -150,7 +164,7 @@ func (p ranklePlugin) BuildBoard(ctx context.Context, bp BuildParams) (*BuildRes
 			DurationText: FormatDurationShort(durMS),
 			ViewCount:    *c.YTViewCount,
 			TrueRank:     trueRank,
-			ThumbAsset:   thumbAsset,
+			ThumbAsset:   thumbs[displayPos],
 		}
 		currentOrder[displayPos] = key
 		trueOrder[trueRank] = key

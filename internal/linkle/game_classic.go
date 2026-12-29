@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -64,16 +65,29 @@ type classicBoardState struct {
 	TargetChannel   string              `json:"target_channel"`
 	TargetOutcome   string              `json:"target_outcome"`
 	TargetDuration  int64               `json:"target_duration_ms"`
+	TargetMeta      *classicTargetMeta  `json:"target_meta,omitempty"`
 	WonOptionKey    string              `json:"won_option_key,omitempty"`
 	History         []string            `json:"history,omitempty"` // "warm", "cold", "skip", "exact"
 	Clues           []classicClueItem   `json:"clues"`
 	Options         []classicOptionItem `json:"options"`
 }
 
+type classicTargetMeta struct {
+	StartMS        int64  `json:"start_ms"`
+	EndMS          int64  `json:"end_ms"`
+	WatchedMS      int64  `json:"watched_ms"`
+	YTDurationMS   int64  `json:"yt_duration_ms"`
+	HasSignals     bool   `json:"has_signals,omitempty"`
+	Peak5sOffsetMS int64  `json:"peak_5s_offset_ms,omitempty"`
+	IsMuted        bool   `json:"is_muted,omitempty"`
+	ThumbnailKey   string `json:"thumbnail_key,omitempty"`
+}
+
 type classicClueItem struct {
 	ID          string         `json:"id"`
 	Kind        string         `json:"kind"`
 	Label       string         `json:"label"`
+	Pending     bool           `json:"pending,omitempty"`
 	Asset       *ClueAssetRef  `json:"asset,omitempty"`
 	Audio       *ClueAssetRef  `json:"audio,omitempty"`
 	Title       string         `json:"title,omitempty"`
@@ -185,12 +199,47 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 		targetEmotes = target.TopEmotes
 	}
 
-	clues := classicResolveTargetClues(ctx, p.Clues, target, targetEmotes, spoilerHints)
-
-	// Deterministically shuffle all 8 cards and assign opaque keys opt_0..opt_7.
+	// Deterministically shuffle all 8 cards BEFORE launching concurrent I/O.
 	rng.Shuffle(len(boardLinks), func(i, j int) {
 		boardLinks[i], boardLinks[j] = boardLinks[j], boardLinks[i]
 	})
+
+	peakOffset := classicPeakOffset(target)
+
+	// Fetch all 8 card thumbnails and Clue 2's peak chat burst concurrently.
+	// Clues 3, 4, and 5 (audio slices + Vision PlayerFrame) are deferred to WarmTargets
+	// and resolved lazily only when unlocked in ApplyAction.
+	thumbs := make([]*ClueAssetRef, len(boardLinks))
+	var chatMsgs []ChatBurstMsg
+	if p.Clues != nil {
+		var wg sync.WaitGroup
+		for i, l := range boardLinks {
+			if l.ThumbnailKey == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, thumbKey string) {
+				defer wg.Done()
+				if ref, tErr := p.Clues.EnsureThumbAsset(ctx, thumbKey, false); tErr == nil && ref.StorageKey != "" {
+					rc := ref
+					thumbs[idx] = &rc
+				}
+			}(i, l.ThumbnailKey)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if msgs, cErr := p.Clues.LoadCleanChatBurst(ctx, target.ArchiveID, peakOffset, classicChatWindowMS, spoilerHints...); cErr == nil && len(msgs) > 0 {
+				if len(msgs) > classicMaxChatLines {
+					msgs = msgs[:classicMaxChatLines]
+				}
+				chatMsgs = msgs
+			}
+		}()
+		wg.Wait()
+	}
+
+	clues := classicBuildInitialClues(target, targetEmotes, chatMsgs)
 
 	options := make([]classicOptionItem, 0, len(boardLinks))
 	var targetOptKey string
@@ -199,14 +248,6 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 		label := string(rune('A' + i))
 		if l.ID == target.ID {
 			targetOptKey = key
-		}
-
-		var thumbRef *ClueAssetRef
-		if p.Clues != nil && l.ThumbnailKey != "" {
-			if ref, tErr := p.Clues.EnsureThumbAsset(ctx, l.ThumbnailKey, false); tErr == nil && ref.StorageKey != "" {
-				rc := ref
-				thumbRef = &rc
-			}
 		}
 
 		optEmotes := emotesByLink[l.ID]
@@ -231,7 +272,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 			Title:        l.Title,
 			Channel:      l.ChannelName,
 			DurationText: FormatDurationShort(durMS),
-			Thumb:        thumbRef,
+			Thumb:        thumbs[i],
 			TargetCosine: cos,
 		})
 	}
@@ -253,8 +294,18 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 		TargetChannel:   target.ChannelName,
 		TargetOutcome:   target.Outcome,
 		TargetDuration:  durMS,
-		Clues:           clues,
-		Options:         options,
+		TargetMeta: &classicTargetMeta{
+			StartMS:        target.StartMS,
+			EndMS:          target.EndMS,
+			WatchedMS:      target.WatchedMS,
+			YTDurationMS:   target.YTDurationMS,
+			HasSignals:     target.HasSignals,
+			Peak5sOffsetMS: target.Peak5sOffsetMS,
+			IsMuted:        target.IsMuted,
+			ThumbnailKey:   target.ThumbnailKey,
+		},
+		Clues:   clues,
+		Options: options,
 	}
 
 	raw, err := json.Marshal(state)
@@ -265,6 +316,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 		InitialBoard: raw,
 		RoundCount:   1,
 		MaxScore:     classicMaxScore,
+		WarmTargets:  classicBuildWarmTargets(target, peakOffset),
 	}, nil
 }
 
@@ -286,86 +338,64 @@ func classicSampleCandidates(deduped []db.LinkPoolItem, targetIdx, limit int, rn
 	return out
 }
 
-func classicResolveTargetClues(
-	ctx context.Context,
-	clues ClueProvider,
-	target db.LinkCandidate,
-	targetEmotes []db.EmoteStat,
-	spoilerHints []string,
-) []classicClueItem {
+func classicPeakOffset(target db.LinkCandidate) int64 {
 	offsets := LinkSafeOffsets(target)
 	primaryOffset := target.StartMS
 	if len(offsets) > 0 {
 		primaryOffset = offsets[0]
 	}
-	peakOffset := primaryOffset
 	if target.HasSignals && target.Peak5sOffsetMS >= target.StartMS && target.Peak5sOffsetMS <= target.EndMS {
-		peakOffset = target.Peak5sOffsetMS
+		return target.Peak5sOffsetMS
 	}
+	return primaryOffset
+}
 
+func classicMetaLines(target db.LinkCandidate) (metaLine, extendedMeta string) {
 	durMS := target.YTDurationMS
 	if durMS <= 0 {
 		durMS = target.WatchedMS
 	}
-	metaLine := fmt.Sprintf("Duration %s • %s", FormatDurationShort(durMS), OutcomeLabel(target.Outcome))
-	extendedMeta := fmt.Sprintf("Duration %s • Watched %s • %s",
+	metaLine = fmt.Sprintf("Duration %s • %s", FormatDurationShort(durMS), OutcomeLabel(target.Outcome))
+	extendedMeta = fmt.Sprintf("Duration %s • Watched %s • %s",
 		FormatDurationShort(durMS), FormatDurationShort(target.WatchedMS), OutcomeLabel(target.Outcome))
+	return metaLine, extendedMeta
+}
 
-	var chatMsgs []ChatBurstMsg
-	var shortAudio *ClueAssetRef
-	var longAudio *ClueAssetRef
-	var playerFrame *ClueAssetRef
-	var maskedCount int
-	var croppedThumb *ClueAssetRef
-
-	if clues != nil {
-		if msgs, err := clues.LoadCleanChatBurst(ctx, target.ArchiveID, peakOffset, classicChatWindowMS, spoilerHints...); err == nil && len(msgs) > 0 {
-			if len(msgs) > classicMaxChatLines {
-				msgs = msgs[:classicMaxChatLines]
-			}
-			chatMsgs = msgs
-		}
-
-		if !target.IsMuted {
-			startShort := classicClampAudioStart(target, peakOffset-classicShortAudioMS, classicShortAudioMS)
-			if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startShort, classicShortAudioMS); err == nil && ref.StorageKey != "" {
-				rc := ref
-				shortAudio = &rc
-			}
-
-			startLong := classicClampAudioStart(target, peakOffset-6000, classicLongAudioMS)
-			if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startLong, classicLongAudioMS); err == nil && ref.StorageKey != "" {
-				rc := ref
-				longAudio = &rc
-			}
-		}
-
-		if vis, err := clues.EnsureLinkVisualClues(ctx, target, LayoutRequirement{
+func classicBuildWarmTargets(target db.LinkCandidate, peakOffset int64) []WarmTarget {
+	linkID := target.ID
+	wtVisualAndShort := WarmTarget{
+		ArchiveID:  target.ArchiveID,
+		EntityKind: "link",
+		LinkID:     &linkID,
+		OffsetsMS:  LinkSafeOffsets(target),
+		Req: LayoutRequirement{
 			NeedLinkBox:    true,
 			HideCamInFrame: true,
-		}); err == nil && vis != nil && vis.PlayerAsset != nil && vis.PlayerAsset.StorageKey != "" {
-			pc := *vis.PlayerAsset
-			playerFrame = &pc
-			maskedCount = vis.MaskedCount
-		} else if ctx.Err() == nil {
-			if vis2, err2 := clues.EnsureLinkVisualClues(ctx, target, LayoutRequirement{
-				HideCamInFrame: true,
-			}); err2 == nil && vis2 != nil && vis2.PlayerAsset != nil && vis2.PlayerAsset.StorageKey != "" {
-				pc := *vis2.PlayerAsset
-				playerFrame = &pc
-				maskedCount = vis2.MaskedCount
-			}
-		}
-
-		// Prepare cropped thumbnail fallback only if needed for audio/visual substitution.
-		if (shortAudio == nil || playerFrame == nil || longAudio == nil) && target.ThumbnailKey != "" {
-			if ref, err := clues.EnsureThumbAsset(ctx, target.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
-				rc := ref
-				croppedThumb = &rc
-			}
-		}
+		},
 	}
+	if !target.IsMuted {
+		wtVisualAndShort.AudioStart = classicClampAudioStart(target, peakOffset-classicShortAudioMS, classicShortAudioMS)
+		wtVisualAndShort.AudioDurMS = classicShortAudioMS
+	}
+	targets := []WarmTarget{wtVisualAndShort}
+	if !target.IsMuted {
+		targets = append(targets, WarmTarget{
+			ArchiveID:  target.ArchiveID,
+			EntityKind: "link",
+			LinkID:     &linkID,
+			AudioStart: classicClampAudioStart(target, peakOffset-6000, classicLongAudioMS),
+			AudioDurMS: classicLongAudioMS,
+		})
+	}
+	return targets
+}
 
+func classicBuildInitialClues(
+	target db.LinkCandidate,
+	targetEmotes []db.EmoteStat,
+	chatMsgs []ChatBurstMsg,
+) []classicClueItem {
+	metaLine, extendedMeta := classicMetaLines(target)
 	deck := make([]classicClueItem, 0, 5)
 
 	// Clue 1: Top 4 distinctive emotes
@@ -393,21 +423,20 @@ func classicResolveTargetClues(
 		})
 	}
 
-	// Clue 3: 3.5s audio before peak chat (fallback to ThumbCrop or VideoMeta)
-	if shortAudio != nil {
+	// Clue 3 (locked placeholder): 3.5s audio before peak chat (fallback to ThumbCrop or VideoMeta on unlock)
+	if !target.IsMuted {
 		deck = append(deck, classicClueItem{
-			ID:    "clue_3",
-			Kind:  ClueKindAudioSlice,
-			Label: "Reaction Audio (3.5s)",
-			Audio: shortAudio,
+			ID:      "clue_3",
+			Kind:    ClueKindAudioSlice,
+			Label:   "Reaction Audio (3.5s)",
+			Pending: true,
 		})
-	} else if croppedThumb != nil {
-		tc := *croppedThumb
+	} else if target.ThumbnailKey != "" {
 		deck = append(deck, classicClueItem{
-			ID:    "clue_3",
-			Kind:  ClueKindThumbCrop,
-			Label: "Thumbnail Crop",
-			Asset: &tc,
+			ID:      "clue_3",
+			Kind:    ClueKindThumbCrop,
+			Label:   "Thumbnail Crop",
+			Pending: true,
 		})
 	} else {
 		deck = append(deck, classicClueItem{
@@ -418,41 +447,22 @@ func classicResolveTargetClues(
 		})
 	}
 
-	// Clue 4: Player frame (HideCamInFrame) + VideoMeta line (fallback to ThumbCrop or VideoMeta)
-	if playerFrame != nil {
-		deck = append(deck, classicClueItem{
-			ID:          "clue_4",
-			Kind:        ClueKindPlayerFrame,
-			Label:       "Video Frame & Info",
-			Asset:       playerFrame,
-			MetaLine:    metaLine,
-			MaskedCount: maskedCount,
-		})
-	} else if croppedThumb != nil && shortAudio != nil {
-		tc := *croppedThumb
-		deck = append(deck, classicClueItem{
-			ID:       "clue_4",
-			Kind:     ClueKindThumbCrop,
-			Label:    "Thumbnail Crop & Info",
-			Asset:    &tc,
-			MetaLine: metaLine,
-		})
-	} else {
-		deck = append(deck, classicClueItem{
-			ID:       "clue_4",
-			Kind:     ClueKindVideoMeta,
-			Label:    "Video Duration & Outcome",
-			MetaLine: metaLine,
-		})
-	}
+	// Clue 4 (locked placeholder): Player frame (HideCamInFrame) + VideoMeta (fallback to ThumbCrop/VideoMeta on unlock)
+	deck = append(deck, classicClueItem{
+		ID:       "clue_4",
+		Kind:     ClueKindPlayerFrame,
+		Label:    "Video Frame & Info",
+		MetaLine: metaLine,
+		Pending:  true,
+	})
 
-	// Clue 5: 8s extended audio (fallback to extended VideoMeta)
-	if longAudio != nil {
+	// Clue 5 (locked placeholder): 8s extended audio (fallback to extended VideoMeta on unlock)
+	if !target.IsMuted {
 		deck = append(deck, classicClueItem{
-			ID:    "clue_5",
-			Kind:  ClueKindAudioSlice,
-			Label: "Extended Audio (8s)",
-			Audio: longAudio,
+			ID:      "clue_5",
+			Kind:    ClueKindAudioSlice,
+			Label:   "Extended Audio (8s)",
+			Pending: true,
 		})
 	} else {
 		deck = append(deck, classicClueItem{
@@ -466,7 +476,139 @@ func classicResolveTargetClues(
 	return deck
 }
 
-func (g *classicPlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutcome, error) {
+func (s *classicBoardState) targetCandidate() db.LinkCandidate {
+	cand := db.LinkCandidate{
+		ID:           s.TargetLinkID,
+		ArchiveID:    s.TargetArchiveID,
+		YouTubeID:    s.TargetYouTubeID,
+		Title:        s.TargetTitle,
+		ChannelName:  s.TargetChannel,
+		Outcome:      s.TargetOutcome,
+		YTDurationMS: s.TargetDuration,
+	}
+	if s.TargetMeta != nil {
+		cand.StartMS = s.TargetMeta.StartMS
+		cand.EndMS = s.TargetMeta.EndMS
+		cand.WatchedMS = s.TargetMeta.WatchedMS
+		cand.YTDurationMS = s.TargetMeta.YTDurationMS
+		cand.HasSignals = s.TargetMeta.HasSignals
+		cand.Peak5sOffsetMS = s.TargetMeta.Peak5sOffsetMS
+		cand.IsMuted = s.TargetMeta.IsMuted
+		cand.ThumbnailKey = s.TargetMeta.ThumbnailKey
+	}
+	return cand
+}
+
+// classicResolveUnlockedClues lazily resolves only newly unlocked pending clues
+// (tier 3 = 3.5s audio, tier 4 = Vision PlayerFrame, tier 5 = 8s audio).
+func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, state *classicBoardState) {
+	limit := min(state.UnlockedClues, len(state.Clues))
+	hasPending := false
+	for i := 0; i < limit; i++ {
+		if state.Clues[i].Pending {
+			hasPending = true
+			break
+		}
+	}
+	if !hasPending {
+		return
+	}
+
+	target := state.targetCandidate()
+	peakOffset := classicPeakOffset(target)
+	metaLine, extendedMeta := classicMetaLines(target)
+
+	for i := 0; i < limit; i++ {
+		c := &state.Clues[i]
+		if !c.Pending {
+			continue
+		}
+		c.Pending = false
+
+		switch i {
+		case 2: // Clue 3: 3.5s audio -> ThumbCrop -> VideoMeta
+			if clues != nil && !target.IsMuted {
+				startShort := classicClampAudioStart(target, peakOffset-classicShortAudioMS, classicShortAudioMS)
+				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startShort, classicShortAudioMS); err == nil && ref.StorageKey != "" {
+					rc := ref
+					c.Kind = ClueKindAudioSlice
+					c.Label = "Reaction Audio (3.5s)"
+					c.Audio = &rc
+					continue
+				}
+			}
+			if clues != nil && target.ThumbnailKey != "" {
+				if ref, err := clues.EnsureThumbAsset(ctx, target.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
+					rc := ref
+					c.Kind = ClueKindThumbCrop
+					c.Label = "Thumbnail Crop"
+					c.Asset = &rc
+					continue
+				}
+			}
+			c.Kind = ClueKindVideoMeta
+			c.Label = "Video Duration & Outcome"
+			c.MetaLine = metaLine
+
+		case 3: // Clue 4: PlayerFrame -> ThumbCrop (if Clue 3 didn't already use it) -> VideoMeta
+			if clues != nil {
+				var vis *VisualClueSet
+				if v, err := clues.EnsureLinkVisualClues(ctx, target, LayoutRequirement{
+					NeedLinkBox:    true,
+					HideCamInFrame: true,
+				}); err == nil && v != nil && v.PlayerAsset != nil && v.PlayerAsset.StorageKey != "" {
+					vis = v
+				} else if ctx.Err() == nil {
+					if v2, err2 := clues.EnsureLinkVisualClues(ctx, target, LayoutRequirement{
+						HideCamInFrame: true,
+					}); err2 == nil && v2 != nil && v2.PlayerAsset != nil && v2.PlayerAsset.StorageKey != "" {
+						vis = v2
+					}
+				}
+				if vis != nil {
+					pc := *vis.PlayerAsset
+					c.Kind = ClueKindPlayerFrame
+					c.Label = "Video Frame & Info"
+					c.Asset = &pc
+					c.MetaLine = metaLine
+					c.MaskedCount = vis.MaskedCount
+					continue
+				}
+			}
+			usedThumbInClue3 := len(state.Clues) > 2 && state.Clues[2].Kind == ClueKindThumbCrop
+			if clues != nil && target.ThumbnailKey != "" && !usedThumbInClue3 {
+				if ref, err := clues.EnsureThumbAsset(ctx, target.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
+					rc := ref
+					c.Kind = ClueKindThumbCrop
+					c.Label = "Thumbnail Crop & Info"
+					c.Asset = &rc
+					c.MetaLine = metaLine
+					continue
+				}
+			}
+			c.Kind = ClueKindVideoMeta
+			c.Label = "Video Duration & Outcome"
+			c.MetaLine = metaLine
+
+		case 4: // Clue 5: 8s extended audio -> extended VideoMeta
+			if clues != nil && !target.IsMuted {
+				startLong := classicClampAudioStart(target, peakOffset-6000, classicLongAudioMS)
+				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startLong, classicLongAudioMS); err == nil && ref.StorageKey != "" {
+					rc := ref
+					c.Kind = ClueKindAudioSlice
+					c.Label = "Extended Audio (8s)"
+					c.Audio = &rc
+					continue
+				}
+			}
+			c.Kind = ClueKindVideoMeta
+			c.Label = "Extended Watch Details"
+			c.MetaLine = extendedMeta
+		}
+	}
+}
+
+func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
 	var state classicBoardState
 	if err := json.Unmarshal(p.Board, &state); err != nil {
 		return nil, fmt.Errorf("linkle/classic: unmarshal board: %w", err)
@@ -486,6 +628,7 @@ func (g *classicPlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionO
 		state.Attempt++
 		state.UnlockedClues++
 		state.History = append(state.History, "skip")
+		classicResolveUnlockedClues(ctx, p.Clues, &state)
 
 		raw, err := json.Marshal(state)
 		if err != nil {
@@ -565,6 +708,7 @@ func (g *classicPlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionO
 			notice = fmt.Sprintf("Out of tries! The answer was %s.", state.TargetTitle)
 		} else if state.UnlockedClues < len(state.Clues) {
 			state.UnlockedClues++
+			classicResolveUnlockedClues(ctx, p.Clues, &state)
 		}
 
 		raw, err := json.Marshal(state)
@@ -612,6 +756,9 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 				Label:  c.Label,
 				Locked: true,
 			})
+			continue
+		}
+		if c.Pending {
 			continue
 		}
 		pc := PublicClue{

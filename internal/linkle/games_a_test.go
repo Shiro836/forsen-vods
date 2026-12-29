@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +97,7 @@ func (f *gaFakePool) HasCachedFrameLayout(_ context.Context, archiveID uuid.UUID
 }
 
 type gaFakeClues struct {
+	mu                 sync.Mutex
 	omitYTLogo         bool
 	failVisual         bool
 	failAudio          bool
@@ -106,15 +108,21 @@ type gaFakeClues struct {
 	chatSpoilerHints   [][]string
 	visualCallCount    int
 	audioCallCount     int
+	audioDurs          []int64
 }
 
 func (c *gaFakeClues) EnsureLinkVisualClues(_ context.Context, link db.LinkCandidate, req LayoutRequirement) (*VisualClueSet, error) {
+	c.mu.Lock()
 	c.visualCallCount++
 	c.linkReqs = append(c.linkReqs, req)
-	if c.failVisual {
+	failVisual := c.failVisual
+	omitYTLogo := c.omitYTLogo
+	c.mu.Unlock()
+
+	if failVisual {
 		return nil, ErrVisionUnavailable
 	}
-	if c.omitYTLogo && req.NeedYTLogo {
+	if omitYTLogo && req.NeedYTLogo {
 		return nil, ErrLayoutUnsatisfied
 	}
 	vis := &VisualClueSet{
@@ -124,7 +132,7 @@ func (c *gaFakeClues) EnsureLinkVisualClues(_ context.Context, link db.LinkCandi
 			ArchiveID:       link.ArchiveID,
 			CamVisible:      true,
 			LinkBoxVisible:  true,
-			YTLogoVisible:   !c.omitYTLogo,
+			YTLogoVisible:   !omitYTLogo,
 			YTLogoIsPremium: true,
 		},
 		CamAsset: &ClueAssetRef{
@@ -141,7 +149,7 @@ func (c *gaFakeClues) EnsureLinkVisualClues(_ context.Context, link db.LinkCandi
 		},
 		MaskedCount: 1,
 	}
-	if !c.omitYTLogo {
+	if !omitYTLogo {
 		vis.YTLogoAsset = &ClueAssetRef{
 			StorageKey:  "linkle/clues/ytlogo/" + link.ID.String() + ".jpg",
 			ContentType: "image/jpeg",
@@ -153,9 +161,13 @@ func (c *gaFakeClues) EnsureLinkVisualClues(_ context.Context, link db.LinkCandi
 }
 
 func (c *gaFakeClues) EnsureChapterVisualClues(_ context.Context, ch db.ChapterCandidate, req LayoutRequirement) (*VisualClueSet, error) {
+	c.mu.Lock()
 	c.visualCallCount++
 	c.chapterReqs = append(c.chapterReqs, req)
-	if c.failVisual {
+	failVisual := c.failVisual
+	c.mu.Unlock()
+
+	if failVisual {
 		return nil, ErrVisionUnavailable
 	}
 	return &VisualClueSet{
@@ -178,8 +190,12 @@ func (c *gaFakeClues) EnsureChapterVisualClues(_ context.Context, ch db.ChapterC
 }
 
 func (c *gaFakeClues) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID, centerMS, _ int64, spoilerHints ...string) ([]ChatBurstMsg, error) {
+	c.mu.Lock()
 	c.chatSpoilerHints = append(c.chatSpoilerHints, append([]string(nil), spoilerHints...))
-	if c.failChat {
+	failChat := c.failChat
+	c.mu.Unlock()
+
+	if failChat {
 		return nil, errors.New("chat unavailable")
 	}
 	msgs := make([]ChatBurstMsg, 0, 14)
@@ -200,8 +216,13 @@ func (c *gaFakeClues) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID,
 }
 
 func (c *gaFakeClues) EnsureAudioClipAsset(_ context.Context, archiveID uuid.UUID, startMS, durationMS int64) (ClueAssetRef, error) {
+	c.mu.Lock()
 	c.audioCallCount++
-	if c.failAudio {
+	c.audioDurs = append(c.audioDurs, durationMS)
+	failAudio := c.failAudio
+	c.mu.Unlock()
+
+	if failAudio {
 		return ClueAssetRef{}, errors.New("audio muted")
 	}
 	return ClueAssetRef{
@@ -212,7 +233,10 @@ func (c *gaFakeClues) EnsureAudioClipAsset(_ context.Context, archiveID uuid.UUI
 }
 
 func (c *gaFakeClues) EnsureThumbAsset(_ context.Context, minioThumbKey string, crop bool) (ClueAssetRef, error) {
+	c.mu.Lock()
 	c.thumbCropCalls = append(c.thumbCropCalls, crop)
+	c.mu.Unlock()
+
 	prefix := "linkle/clues/thumb/"
 	if crop {
 		prefix = "linkle/clues/thumb_crop/"
@@ -450,14 +474,21 @@ func TestForsGuesserSpecAndDeterminism(t *testing.T) {
 	if res1.RoundCount != 5 || res1.MaxScore != 5000 {
 		t.Fatalf("expected 5 rounds / 5000 max score, got %d / %d", res1.RoundCount, res1.MaxScore)
 	}
-	if len(res1.WarmTargets) != 4 {
-		t.Fatalf("expected 4 background WarmTargets for rounds 1..4, got %d", len(res1.WarmTargets))
+	if len(res1.WarmTargets) != 5 {
+		t.Fatalf("expected 5 background WarmTargets (Round 0 first + Rounds 1..4), got %d", len(res1.WarmTargets))
+	}
+	if clues1.visualCallCount != 0 || clues1.audioCallCount != 0 {
+		t.Fatalf("expected ForsGuesser link BuildBoard to defer Vision & Audio, got visual=%d audio=%d",
+			clues1.visualCallCount, clues1.audioCallCount)
 	}
 
-	// Verify distinct archive_ids, eager round 0, lazy rounds 1..4, and non-cropped thumb.
+	// Verify distinct archive_ids, fast round 0, lazy rounds 1..4, Round 0 FIRST in WarmTargets, and non-cropped thumb.
 	var st fgBoardState
 	if err := json.Unmarshal(res1.InitialBoard, &st); err != nil {
 		t.Fatalf("unmarshal board: %v", err)
+	}
+	if res1.WarmTargets[0].ArchiveID != st.Rounds[0].ArchiveID || len(res1.WarmTargets[0].OffsetsMS) == 0 || res1.WarmTargets[0].AudioDurMS != fgAudioClipDurMS {
+		t.Fatalf("expected Round 0 first in WarmTargets with visual+audio, got %+v", res1.WarmTargets[0])
 	}
 	seenArch := map[uuid.UUID]bool{}
 	for i, r := range st.Rounds {
@@ -565,6 +596,12 @@ func TestForsGuesserEntityModesAndMaxTwoSameGame(t *testing.T) {
 	if len(clues.chapterReqs) == 0 || !clues.chapterReqs[0].HideCamInFrame {
 		t.Fatalf("expected HideCamInFrame=true on chapter visual clues, got %+v", clues.chapterReqs)
 	}
+	if clues.audioCallCount != 0 {
+		t.Fatalf("expected chapter BuildBoard to defer audio extraction, got audioCallCount=%d", clues.audioCallCount)
+	}
+	if len(chRes.WarmTargets) != 4 || len(chRes.WarmTargets[0].OffsetsMS) != 0 || chRes.WarmTargets[0].AudioDurMS != fgAudioClipDurMS {
+		t.Fatalf("expected chapter Round 0 audio-only WarmTarget first (total 4), got %+v", chRes.WarmTargets)
+	}
 
 	var chState fgBoardState
 	if err := json.Unmarshal(chRes.InitialBoard, &chState); err != nil {
@@ -589,8 +626,10 @@ func TestForsGuesserEntityModesAndMaxTwoSameGame(t *testing.T) {
 			chState.Rounds[0].InitialUnlocked, chState.Rounds[0].UnlockedCount)
 	}
 
-	// Mixed mode: verify both link and chapter rounds appear with distinct archive_ids.
+	// Mixed mode: verify both link and chapter rounds appear with distinct archive_ids,
+	// and with no cached frame_layouts yet, Round 0 prefers a Link round for fast start.
 	mixPool := gaBuildRichPool(10, 10)
+	mixClues := &gaFakeClues{}
 	mixRes, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:      db.LinkleModePractice,
 		SeedKey:   "mixed-seed",
@@ -598,7 +637,7 @@ func TestForsGuesserEntityModesAndMaxTwoSameGame(t *testing.T) {
 		Options:   map[string]string{"entity": "mixed"},
 		RNG:       SeededRNG("mixed-seed"),
 		Pool:      mixPool,
-		Clues:     &gaFakeClues{},
+		Clues:     mixClues,
 	})
 	if err != nil {
 		t.Fatalf("mixed BuildBoard failed: %v", err)
@@ -606,6 +645,13 @@ func TestForsGuesserEntityModesAndMaxTwoSameGame(t *testing.T) {
 	var mixState fgBoardState
 	if err := json.Unmarshal(mixRes.InitialBoard, &mixState); err != nil {
 		t.Fatalf("unmarshal mixed board: %v", err)
+	}
+	if mixState.Rounds[0].EntityKind != fgEntityLink {
+		t.Fatalf("expected mixed mode without cached layouts to put a Link round at index 0, got %q", mixState.Rounds[0].EntityKind)
+	}
+	if mixClues.visualCallCount != 0 || mixClues.audioCallCount != 0 {
+		t.Fatalf("expected mixed BuildBoard with Link Round 0 to defer Vision & Audio, got visual=%d audio=%d",
+			mixClues.visualCallCount, mixClues.audioCallCount)
 	}
 	var sawLink, sawChapter bool
 	seenArch := map[uuid.UUID]bool{}
@@ -690,13 +736,31 @@ func TestForsGuesserZeroLeakAndFullFiveRoundFlow(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAction for bad date_iso, got %v", err)
 	}
 
-	// Round 0: unlock 2 extra clues (-150 max cap => 850) and guess exact date => 850 pts.
+	// Round 0: unlock 2 extra clues (Clue 2 = Chat, Clue 3 = lazy CamCrop, -150 max cap => 850) and guess exact date => 850 pts.
 	for i := 0; i < 2; i++ {
-		out, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "unlock_clue"}})
+		out, err := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  board,
+			Action: TurnAction{Kind: "unlock_clue"},
+			Clues:  clues,
+		})
 		if err != nil {
 			t.Fatalf("unlock_clue %d failed: %v", i, err)
 		}
 		board = out.NextBoard
+	}
+	if clues.visualCallCount != 1 {
+		t.Fatalf("expected lazy EnsureLinkVisualClues called once when unlocking CamCrop, got %d", clues.visualCallCount)
+	}
+	if clues.audioCallCount != 0 {
+		t.Fatalf("expected AudioSlice still untouched before unlocking clue 5, got %d", clues.audioCallCount)
+	}
+	var unlockedSt fgBoardState
+	_ = json.Unmarshal(board, &unlockedSt)
+	if unlockedSt.Rounds[0].Clues[2].Asset == nil || unlockedSt.Rounds[0].Clues[2].Pending {
+		t.Fatalf("expected CamCrop resolved on unlock_clue, got %+v", unlockedSt.Rounds[0].Clues[2])
+	}
+	if unlockedSt.Rounds[0].Clues[3].Asset == nil || unlockedSt.Rounds[0].Clues[3].Pending {
+		t.Fatalf("expected YTLogoCrop resolved alongside CamCrop, got %+v", unlockedSt.Rounds[0].Clues[3])
 	}
 	out0, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
@@ -801,7 +865,8 @@ func TestForsGuesserGracefulOptionalCluesAndNarrowPool(t *testing.T) {
 		t.Fatalf("expected ErrPoolTooNarrow on empty pool, got %v", err)
 	}
 
-	// Muted audio + omitted YTLogo -> round builds with 3 clues (LinkCard, Chat, Cam) and never fails.
+	// Muted audio + omitted YTLogo -> BuildBoard stays fast (no sync Vision/Audio),
+	// and unlocking through clues cleanly drops unavailable YTLogo & Audio without getting stuck.
 	pool := gaBuildRichPool(3, 0)
 	clues := &gaFakeClues{omitYTLogo: true, failAudio: true}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
@@ -815,15 +880,36 @@ func TestForsGuesserGracefulOptionalCluesAndNarrowPool(t *testing.T) {
 	if res.RoundCount != 3 {
 		t.Fatalf("expected 3 rounds when pool has 3 links, got %d", res.RoundCount)
 	}
+	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
+		t.Fatalf("expected BuildBoard to defer Vision & Audio, got visual=%d audio=%d",
+			clues.visualCallCount, clues.audioCallCount)
+	}
+
+	board := res.InitialBoard
+	// Unlock 1 -> ChatBurst; Unlock 2 -> CamCrop (resolves visuals, drops missing YTLogo);
+	// Unlock 3 -> AudioSlice fails and drops cleanly with no penalty or error.
+	for i := 0; i < 3; i++ {
+		out, uErr := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  board,
+			Action: TurnAction{Kind: "unlock_clue"},
+			Clues:  clues,
+		})
+		if uErr != nil {
+			t.Fatalf("unlock_clue %d failed: %v", i, uErr)
+		}
+		board = out.NextBoard
+	}
+
 	var st fgBoardState
-	_ = json.Unmarshal(res.InitialBoard, &st)
+	_ = json.Unmarshal(board, &st)
 	for _, c := range st.Rounds[0].Clues {
 		if c.Kind == ClueKindYTLogoCrop || c.Kind == ClueKindAudioSlice {
 			t.Fatalf("unexpected optional clue %s when unavailable", c.Kind)
 		}
 	}
-	if len(st.Rounds[0].Clues) != 3 {
-		t.Fatalf("expected 3 clues (link_card, chat_burst, cam_crop), got %d", len(st.Rounds[0].Clues))
+	if len(st.Rounds[0].Clues) != 3 || st.Rounds[0].UnlockedCount != 3 {
+		t.Fatalf("expected 3 resolved clues (link_card, chat_burst, cam_crop), got len=%d unlocked=%d",
+			len(st.Rounds[0].Clues), st.Rounds[0].UnlockedCount)
 	}
 }
 
@@ -868,6 +954,22 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
 		t.Fatalf("expected deterministic board for Classic")
 	}
+	if c1.visualCallCount != 0 || c1.audioCallCount != 0 {
+		t.Fatalf("expected Classic BuildBoard to defer Vision & Audio, got visual=%d audio=%d",
+			c1.visualCallCount, c1.audioCallCount)
+	}
+	if len(c1.thumbCropCalls) != 8 {
+		t.Fatalf("expected 8 parallel thumb fetches in Classic BuildBoard, got %d", len(c1.thumbCropCalls))
+	}
+	if len(res1.WarmTargets) != 2 {
+		t.Fatalf("expected 2 WarmTargets (visual+3.5s audio, 8s audio), got %d", len(res1.WarmTargets))
+	}
+	if len(res1.WarmTargets[0].OffsetsMS) == 0 || !res1.WarmTargets[0].Req.NeedLinkBox || !res1.WarmTargets[0].Req.HideCamInFrame || res1.WarmTargets[0].AudioDurMS != classicShortAudioMS {
+		t.Fatalf("unexpected Classic WarmTarget[0]: %+v", res1.WarmTargets[0])
+	}
+	if len(res1.WarmTargets[1].OffsetsMS) != 0 || res1.WarmTargets[1].AudioDurMS != classicLongAudioMS {
+		t.Fatalf("unexpected Classic WarmTarget[1]: %+v", res1.WarmTargets[1])
+	}
 
 	var st classicBoardState
 	if err := json.Unmarshal(res1.InitialBoard, &st); err != nil {
@@ -897,15 +999,20 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
 	plugin := NewClassic()
 	pool := gaBuildRichPool(24, 0)
+	clues := &gaFakeClues{}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:    db.LinkleModeDaily,
 		SeedKey: "classic-win-flow",
 		RNG:     SeededRNG("classic-win-flow"),
 		Pool:    pool,
-		Clues:   &gaFakeClues{},
+		Clues:   clues,
 	})
 	if err != nil {
 		t.Fatalf("BuildBoard failed: %v", err)
+	}
+	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
+		t.Fatalf("expected zero sync visual/audio calls on Classic BuildBoard, got visual=%d audio=%d",
+			clues.visualCallCount, clues.audioCallCount)
 	}
 
 	board := res.InitialBoard
@@ -936,18 +1043,24 @@ func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
 		}
 	}
 
-	// Attempt 1: skip_clue -> unlocks Clue 2 without eliminating any card.
+	// Attempt 1: skip_clue -> unlocks Clue 2 (ChatBurst, already resolved) with zero visual/audio calls.
 	skipOut, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "skip_clue"},
+		Clues:  clues,
 	})
 	if err != nil {
 		t.Fatalf("skip_clue failed: %v", err)
 	}
 	board = skipOut.NextBoard
+	st = classicBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if st.Attempt != 1 || st.UnlockedClues != 2 {
 		t.Fatalf("expected attempt=1 unlocked=2 after skip_clue, got %d/%d", st.Attempt, st.UnlockedClues)
+	}
+	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
+		t.Fatalf("expected zero visual/audio calls when unlocking Clue 2, got visual=%d audio=%d",
+			clues.visualCallCount, clues.audioCallCount)
 	}
 
 	// Pick a warm decoy and a cold decoy (guaranteed by our rich pool, or find highest/lowest cosine).
@@ -967,18 +1080,29 @@ func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
 		t.Fatalf("expected both warm and cold decoys from 3-3-2 selection (warm=%q cold=%q)", warmKey, coldKey)
 	}
 
-	// Attempt 2: wrong warm guess -> Eliminated + Feedback="warm", unlocks Clue 3.
+	// Attempt 2: wrong warm guess -> Eliminated + Feedback="warm", unlocks Clue 3 (3.5s audio).
 	warmOut, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "guess", OptionKey: warmKey},
+		Clues:  clues,
 	})
 	if err != nil {
 		t.Fatalf("warm guess failed: %v", err)
 	}
 	board = warmOut.NextBoard
+	st = classicBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if st.UnlockedClues != 3 {
 		t.Fatalf("expected 3 unlocked clues after warm miss, got %d", st.UnlockedClues)
+	}
+	if clues.audioCallCount != 1 || clues.visualCallCount != 0 || st.Clues[2].Audio == nil || st.Clues[2].Pending {
+		t.Fatalf("expected Clue 3 (3.5s audio) resolved lazily, got audioCalls=%d visualCalls=%d clue=%+v",
+			clues.audioCallCount, clues.visualCallCount, st.Clues[2])
+	}
+	sess.BoardState = board
+	c3View, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil || c3View.Clues[2].Locked || c3View.Clues[2].AudioURL == "" {
+		t.Fatalf("expected unlocked Clue 3 AudioURL in view, err=%v clue=%+v", err, c3View.Clues[2])
 	}
 	for _, opt := range st.Options {
 		if opt.Key == warmKey && (!opt.Eliminated || opt.Feedback != "warm") {
@@ -990,20 +1114,32 @@ func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
 	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "guess", OptionKey: warmKey},
+		Clues:  clues,
 	}); !errors.Is(err, ErrInvalidAction) {
 		t.Fatalf("expected ErrInvalidAction for eliminated option, got %v", err)
 	}
 
-	// Attempt 3: wrong cold guess -> Eliminated + Feedback="cold", unlocks Clue 4.
+	// Attempt 3: wrong cold guess -> Eliminated + Feedback="cold", unlocks Clue 4 (Vision PlayerFrame).
 	coldOut, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "guess", OptionKey: coldKey},
+		Clues:  clues,
 	})
 	if err != nil {
 		t.Fatalf("cold guess failed: %v", err)
 	}
 	board = coldOut.NextBoard
+	st = classicBoardState{}
 	_ = json.Unmarshal(board, &st)
+	if clues.visualCallCount != 1 || clues.audioCallCount != 1 || st.Clues[3].Asset == nil || st.Clues[3].Pending {
+		t.Fatalf("expected Clue 4 (PlayerFrame) resolved lazily, got visualCalls=%d audioCalls=%d clue=%+v",
+			clues.visualCallCount, clues.audioCallCount, st.Clues[3])
+	}
+	sess.BoardState = board
+	c4View, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil || c4View.Clues[3].Locked || c4View.Clues[3].AssetURL == "" {
+		t.Fatalf("expected unlocked Clue 4 AssetURL in view, err=%v clue=%+v", err, c4View.Clues[3])
+	}
 	for _, opt := range st.Options {
 		if opt.Key == coldKey && (!opt.Eliminated || opt.Feedback != "cold") {
 			t.Fatalf("expected cold option eliminated+cold, got %+v", opt)
@@ -1014,6 +1150,7 @@ func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
 	winOut, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "guess", OptionKey: st.TargetOptionKey},
+		Clues:  clues,
 	})
 	if err != nil {
 		t.Fatalf("winning guess failed: %v", err)
@@ -1080,13 +1217,14 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 		t.Fatalf("expected ErrPoolTooNarrow for <8 links, got %v", err)
 	}
 
-	// Audio & Vision unavailable -> still produces a valid 5-clue board using ThumbCrop/VideoMeta.
+	// Audio & Vision unavailable -> still produces a valid 5-clue board and falls back cleanly on unlock.
 	pool := gaBuildRichPool(16, 0)
+	failClues := &gaFakeClues{failAudio: true, failVisual: true}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
 		SeedKey: "classic-fallback",
 		RNG:     SeededRNG("classic-fallback"),
 		Pool:    pool,
-		Clues:   &gaFakeClues{failAudio: true, failVisual: true},
+		Clues:   failClues,
 	})
 	if err != nil {
 		t.Fatalf("expected fallback BuildBoard to succeed, got %v", err)
@@ -1097,7 +1235,7 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 		t.Fatalf("expected 5 clues even with audio+vision failures, got %d", len(st.Clues))
 	}
 
-	// 5 wrong guesses -> Status=lost, Score=0.
+	// 5 wrong guesses -> Status=lost, Score=0; Clue 3 falls back to ThumbCrop, Clue 4 & 5 to VideoMeta.
 	board := res.InitialBoard
 	var wrongs []string
 	for _, opt := range st.Options {
@@ -1110,6 +1248,7 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 		lastOut, err = plugin.ApplyAction(context.Background(), ActionParams{
 			Board:  board,
 			Action: TurnAction{Kind: "guess", OptionKey: wrongs[i]},
+			Clues:  failClues,
 		})
 		if err != nil {
 			t.Fatalf("wrong guess %d failed: %v", i, err)
@@ -1118,6 +1257,57 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 	}
 	if lastOut.Status != db.LinkleStatusLost || lastOut.Score != 0 {
 		t.Fatalf("expected Status=lost and score=0 after 5 misses, got %s / %d", lastOut.Status, lastOut.Score)
+	}
+	st = classicBoardState{}
+	_ = json.Unmarshal(board, &st)
+	if st.Clues[2].Kind != ClueKindThumbCrop || st.Clues[2].Asset == nil || st.Clues[3].Kind != ClueKindVideoMeta || st.Clues[4].Kind != ClueKindVideoMeta {
+		t.Fatalf("expected graceful fallbacks (ThumbCrop/VideoMeta/VideoMeta), got %+v / %+v / %+v",
+			st.Clues[2], st.Clues[3], st.Clues[4])
+	}
+
+	// Also verify Clue 5 (8s audio) resolves cleanly when audio succeeds, and pure offline nil Clues works.
+	okClues := &gaFakeClues{}
+	okRes, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "classic-tier5",
+		RNG:     SeededRNG("classic-tier5"),
+		Pool:    pool,
+		Clues:   okClues,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard tier5 failed: %v", err)
+	}
+	t5Board := okRes.InitialBoard
+	for i := 0; i < 4; i++ {
+		out, sErr := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  t5Board,
+			Action: TurnAction{Kind: "skip_clue"},
+			Clues:  okClues,
+		})
+		if sErr != nil {
+			t.Fatalf("skip_clue %d failed: %v", i, sErr)
+		}
+		t5Board = out.NextBoard
+	}
+	var t5St classicBoardState
+	_ = json.Unmarshal(t5Board, &t5St)
+	if t5St.Clues[4].Kind != ClueKindAudioSlice || t5St.Clues[4].Audio == nil || t5St.Clues[4].Audio.DurationMS != classicLongAudioMS {
+		t.Fatalf("expected Clue 5 (8s audio) resolved on tier 5 unlock, got %+v", t5St.Clues[4])
+	}
+	if okClues.audioCallCount != 2 || okClues.visualCallCount != 1 {
+		t.Fatalf("expected exactly 2 audio calls (3.5s + 8s) and 1 visual call across full unlock, got audio=%d visual=%d",
+			okClues.audioCallCount, okClues.visualCallCount)
+	}
+	// Pure offline Clues == nil on ApplyAction must not panic.
+	nilBoard := okRes.InitialBoard
+	for i := 0; i < 4; i++ {
+		out, sErr := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  nilBoard,
+			Action: TurnAction{Kind: "skip_clue"},
+		})
+		if sErr != nil {
+			t.Fatalf("nil-Clues skip_clue %d failed: %v", i, sErr)
+		}
+		nilBoard = out.NextBoard
 	}
 	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
@@ -1140,13 +1330,14 @@ func TestLinkGridSpecAndDeterminism(t *testing.T) {
 	}
 
 	pool := gaBuildRichPool(20, 0)
+	lgClues1 := &gaFakeClues{}
 	res1, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:      db.LinkleModeDaily,
 		SeedKey:   "lg-seed-1",
 		FilterDSL: spec.DefaultFilter,
 		RNG:       SeededRNG("lg-seed-1"),
 		Pool:      pool,
-		Clues:     &gaFakeClues{},
+		Clues:     lgClues1,
 	})
 	if err != nil {
 		t.Fatalf("BuildBoard 1 failed: %v", err)
@@ -1164,6 +1355,20 @@ func TestLinkGridSpecAndDeterminism(t *testing.T) {
 	}
 	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
 		t.Fatalf("expected deterministic board for LinkGrid")
+	}
+	if lgClues1.audioCallCount != 0 {
+		t.Fatalf("expected LinkGrid BuildBoard to defer all 4 audio slices, got audioCallCount=%d", lgClues1.audioCallCount)
+	}
+	if len(lgClues1.thumbCropCalls) != 6 {
+		t.Fatalf("expected 6 parallel thumb fetches in LinkGrid BuildBoard, got %d", len(lgClues1.thumbCropCalls))
+	}
+	if len(res1.WarmTargets) != 4 {
+		t.Fatalf("expected 4 audio-only WarmTargets in LinkGrid, got %d", len(res1.WarmTargets))
+	}
+	for i, wt := range res1.WarmTargets {
+		if len(wt.OffsetsMS) != 0 || wt.AudioDurMS != lgAudioDurMS {
+			t.Fatalf("WarmTarget[%d]: expected audio-only (%dms), got %+v", i, lgAudioDurMS, wt)
+		}
 	}
 
 	var st lgBoardState
@@ -1185,15 +1390,19 @@ func TestLinkGridSpecAndDeterminism(t *testing.T) {
 func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
 	plugin := NewLinkGrid()
 	pool := gaBuildRichPool(20, 0)
+	clues := &gaFakeClues{}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:    db.LinkleModeDaily,
 		SeedKey: "lg-flow-seed",
 		RNG:     SeededRNG("lg-flow-seed"),
 		Pool:    pool,
-		Clues:   &gaFakeClues{},
+		Clues:   clues,
 	})
 	if err != nil {
 		t.Fatalf("BuildBoard failed: %v", err)
+	}
+	if clues.audioCallCount != 0 {
+		t.Fatalf("expected 0 audio calls on LinkGrid BuildBoard, got %d", clues.audioCallCount)
 	}
 
 	board := res.InitialBoard
@@ -1250,6 +1459,7 @@ func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
 	// Try 1: Wire d_0 and d_1 correctly, wire d_2 and d_3 to the 2 decoys.
 	out1, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board: board,
+		Clues: clues,
 		Action: TurnAction{
 			Kind: "guess",
 			Pairs: map[string]string{
@@ -1266,7 +1476,11 @@ func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
 	if out1.Status != db.LinkleStatusActive {
 		t.Fatalf("expected active after partial match, got %s", out1.Status)
 	}
+	if clues.audioCallCount != 0 {
+		t.Fatalf("expected 0 audio calls on Try 1 miss (unlocks Chat only), got %d", clues.audioCallCount)
+	}
 	board = out1.NextBoard
+	st = lgBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if !st.Dossiers[0].Locked || !st.Dossiers[1].Locked || st.Dossiers[2].Locked || st.Dossiers[3].Locked {
 		t.Fatalf("expected d_0 & d_1 locked, d_2 & d_3 unlocked")
@@ -1297,9 +1511,10 @@ func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
 	}
 
 	// Try 2: Submit ONLY the 2 unlocked dossiers (locked d_0 & d_1 stay pinned automatically).
-	// Wire d_2 correctly, d_3 wrong -> d_3 escalates to 3 clues (AudioSlice).
+	// Wire d_2 correctly, d_3 wrong -> d_3 escalates to 3 clues (AudioSlice resolved lazily ONLY for d_3).
 	out2, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board: board,
+		Clues: clues,
 		Action: TurnAction{
 			Kind: "guess",
 			Pairs: map[string]string{
@@ -1312,10 +1527,22 @@ func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
 		t.Fatalf("try 2 failed: %v", err)
 	}
 	board = out2.NextBoard
+	st = lgBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if !st.Dossiers[2].Locked || st.Dossiers[3].Locked || st.Dossiers[3].UnlockedClues != 3 {
 		t.Fatalf("expected d_2 locked and d_3 escalated to 3 clues, got d2=%v d3=%v clues=%d",
 			st.Dossiers[2].Locked, st.Dossiers[3].Locked, st.Dossiers[3].UnlockedClues)
+	}
+	if clues.audioCallCount != 1 {
+		t.Fatalf("expected audio resolved ONLY for still-unlocked dossier d_3 on Try 3, got audioCallCount=%d", clues.audioCallCount)
+	}
+	if st.Dossiers[3].Clues[2].Kind != ClueKindAudioSlice || st.Dossiers[3].Clues[2].Audio == nil || st.Dossiers[3].Clues[2].Pending {
+		t.Fatalf("expected d_3 Try 3 AudioSlice resolved, got %+v", st.Dossiers[3].Clues[2])
+	}
+	sess.BoardState = board
+	try3View, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil || try3View.Wire.Dossiers[3].Clues[2].Locked || try3View.Wire.Dossiers[3].Clues[2].AudioURL == "" {
+		t.Fatalf("expected d_3 Try 3 unlocked AudioURL in view, err=%v clue=%+v", err, try3View.Wire.Dossiers[3].Clues[2])
 	}
 
 	// Try 3: Wire d_3 correctly -> Won with 1000 - (3-1)*200 = 600 pts!

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -12,16 +14,17 @@ import (
 )
 
 const (
-	htcDossierCount  = 4
-	htcTargetCount   = 6
-	htcMaxAttempts   = 4
-	htcMaxScore      = 1000
-	htcMaxCosine     = 0.58
-	htcShortAudioMS  = 4500
-	htcLongAudioMS   = 7500
-	htcChatWindowMS  = 12000
-	htcMaxChatLines  = 3
-	htcTargetEmoteN  = 4
+	htcDossierCount     = 4
+	htcTargetCount      = 6
+	htcMaxAttempts      = 4
+	htcMaxScore         = 1000
+	htcMaxCosine        = 0.58
+	htcEmoteSampleLimit = 150
+	htcShortAudioMS     = 4500
+	htcLongAudioMS      = 7500
+	htcChatWindowMS     = 12000
+	htcMaxChatLines     = 3
+	htcTargetEmoteN     = 4
 )
 
 type hearTheChatPlugin struct{}
@@ -46,27 +49,31 @@ func (hearTheChatPlugin) Spec() GameSpec {
 }
 
 type htcDossierState struct {
-	Key        string        `json:"key"`        // "d_0".."d_3"
-	Badge      string        `json:"badge"`      // "A".."D"
-	TargetKey  string        `json:"target_key"` // true "t_0".."t_5"
-	Audio45    *ClueAssetRef `json:"audio_45,omitempty"`
-	Audio75    *ClueAssetRef `json:"audio_75,omitempty"`
-	Locked     bool          `json:"locked"`
-	LockedTo   string        `json:"locked_to,omitempty"`
-	LastResult string        `json:"last_result,omitempty"`
+	Key            string        `json:"key"`        // "d_0".."d_3"
+	Badge          string        `json:"badge"`      // "A".."D"
+	TargetKey      string        `json:"target_key"` // true "t_0".."t_5"
+	ArchiveID      uuid.UUID     `json:"archive_id,omitempty"`
+	Audio45        *ClueAssetRef `json:"audio_45,omitempty"`
+	Audio75        *ClueAssetRef `json:"audio_75,omitempty"`
+	Audio75StartMS int64         `json:"audio_75_start_ms,omitempty"`
+	Audio75DurMS   int64         `json:"audio_75_dur_ms,omitempty"`
+	Locked         bool          `json:"locked"`
+	LockedTo       string        `json:"locked_to,omitempty"`
+	LastResult     string        `json:"last_result,omitempty"`
 }
 
 type htcTargetState struct {
-	Key         string         `json:"key"`   // "t_0".."t_5"
-	Label       string         `json:"label"` // "1".."6"
-	LinkID      uuid.UUID      `json:"link_id"`
-	ArchiveID   uuid.UUID      `json:"archive_id"`
-	Title       string         `json:"title"`
-	ChannelName string         `json:"channel_name"`
-	Emotes      []EmoteBarItem `json:"emotes,omitempty"`
-	Chat        []ChatBurstMsg `json:"chat,omitempty"`
-	ThumbAsset  *ClueAssetRef  `json:"thumb_asset,omitempty"`
-	LockedBy    string         `json:"locked_by,omitempty"`
+	Key          string         `json:"key"`   // "t_0".."t_5"
+	Label        string         `json:"label"` // "1".."6"
+	LinkID       uuid.UUID      `json:"link_id"`
+	ArchiveID    uuid.UUID      `json:"archive_id"`
+	Title        string         `json:"title"`
+	ChannelName  string         `json:"channel_name"`
+	ThumbnailKey string         `json:"thumbnail_key,omitempty"`
+	Emotes       []EmoteBarItem `json:"emotes,omitempty"`
+	Chat         []ChatBurstMsg `json:"chat,omitempty"`
+	ThumbAsset   *ClueAssetRef  `json:"thumb_asset,omitempty"`
+	LockedBy     string         `json:"locked_by,omitempty"`
 }
 
 type htcBoardState struct {
@@ -100,16 +107,17 @@ func (p hearTheChatPlugin) BuildBoard(ctx context.Context, bp BuildParams) (*Bui
 		return nil, fmt.Errorf("%w: only %d unique links (need %d)", ErrPoolTooNarrow, len(deduped), htcTargetCount)
 	}
 
-	poolIDs := make([]uuid.UUID, len(deduped))
-	for i, it := range deduped {
-		poolIDs[i] = it.ID
+	candPool := htcSamplePool(deduped, htcEmoteSampleLimit, rng)
+	candIDs := make([]uuid.UUID, len(candPool))
+	for i, it := range candPool {
+		candIDs[i] = it.ID
 	}
-	emotesByLink, err := bp.Pool.ListLinkEmotes(ctx, poolIDs, 6)
+	emotesByLink, err := bp.Pool.ListLinkEmotes(ctx, candIDs, 6)
 	if err != nil {
 		return nil, fmt.Errorf("linkle/hear_the_chat: list link emotes: %w", err)
 	}
 
-	picked := SelectMutuallyDistinctive(deduped, emotesByLink, htcTargetCount, htcMaxCosine, rng)
+	picked := SelectMutuallyDistinctive(candPool, emotesByLink, htcTargetCount, htcMaxCosine, rng)
 	if len(picked) < htcTargetCount {
 		return nil, fmt.Errorf("%w: only %d distinctive links (need %d)", ErrPoolTooNarrow, len(picked), htcTargetCount)
 	}
@@ -140,6 +148,46 @@ func (p hearTheChatPlugin) BuildBoard(ctx context.Context, bp BuildParams) (*Bui
 	targetOrder := []int{0, 1, 2, 3, 4, 5}
 	rng.Shuffle(len(targetOrder), func(i, j int) { targetOrder[i], targetOrder[j] = targetOrder[j], targetOrder[i] })
 
+	// Concurrently load Turn-1 assets: 6 chat bursts + 4x 4.5s reaction audio clips.
+	// Try-3 assets (4x 7.5s extended audio + 6 cropped thumbnails) are deferred:
+	// 7.5s clips are pre-warmed via WarmTargets and resolved lazily on Try 3 in ApplyAction.
+	targetChats := make([][]ChatBurstMsg, htcTargetCount)
+	dossierAudio45 := make([]*ClueAssetRef, htcDossierCount)
+
+	if bp.Clues != nil {
+		var wg sync.WaitGroup
+		for tIdx, origIdx := range targetOrder {
+			c := ordered[origIdx]
+			wg.Add(1)
+			go func(idx int, cand db.LinkCandidate) {
+				defer wg.Done()
+				centerMS := htcPeakCenterMS(cand)
+				if msgs, err := bp.Clues.LoadCleanChatBurst(ctx, cand.ArchiveID, centerMS, htcChatWindowMS, cand.Title, cand.ChannelName); err == nil && len(msgs) > 0 {
+					if len(msgs) > htcMaxChatLines {
+						msgs = msgs[:htcMaxChatLines]
+					}
+					targetChats[idx] = msgs
+				}
+			}(tIdx, c)
+		}
+		for i := 0; i < htcDossierCount; i++ {
+			c := ordered[i]
+			s45, d45 := htcAudioWindow(c, 6500, htcShortAudioMS)
+			if d45 <= 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, archiveID uuid.UUID, startMS, durMS int64) {
+				defer wg.Done()
+				if ref, err := bp.Clues.EnsureAudioClipAsset(ctx, archiveID, startMS, durMS); err == nil && ref.StorageKey != "" {
+					r := ref
+					dossierAudio45[idx] = &r
+				}
+			}(i, c.ArchiveID, s45, d45)
+		}
+		wg.Wait()
+	}
+
 	targets := make([]htcTargetState, htcTargetCount)
 	targetKeyByLinkID := make(map[uuid.UUID]string, htcTargetCount)
 
@@ -154,66 +202,44 @@ func (p hearTheChatPlugin) BuildBoard(ctx context.Context, bp BuildParams) (*Bui
 		}
 		emotes := EmoteStatsToBars(emoteStats, htcTargetEmoteN)
 
-		var chatMsgs []ChatBurstMsg
-		var thumbAsset *ClueAssetRef
-		if bp.Clues != nil {
-			centerMS := htcPeakCenterMS(c)
-			if msgs, err := bp.Clues.LoadCleanChatBurst(ctx, c.ArchiveID, centerMS, htcChatWindowMS, c.Title, c.ChannelName); err == nil && len(msgs) > 0 {
-				if len(msgs) > htcMaxChatLines {
-					msgs = msgs[:htcMaxChatLines]
-				}
-				chatMsgs = msgs
-			}
-			if c.ThumbnailKey != "" {
-				if ref, err := bp.Clues.EnsureThumbAsset(ctx, c.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
-					r := ref
-					thumbAsset = &r
-				}
-			}
-		}
-
 		targets[tIdx] = htcTargetState{
-			Key:         tKey,
-			Label:       fmt.Sprintf("%d", tIdx+1),
-			LinkID:      c.ID,
-			ArchiveID:   c.ArchiveID,
-			Title:       c.Title,
-			ChannelName: c.ChannelName,
-			Emotes:      emotes,
-			Chat:        chatMsgs,
-			ThumbAsset:  thumbAsset,
+			Key:          tKey,
+			Label:        fmt.Sprintf("%d", tIdx+1),
+			LinkID:       c.ID,
+			ArchiveID:    c.ArchiveID,
+			Title:        c.Title,
+			ChannelName:  c.ChannelName,
+			ThumbnailKey: c.ThumbnailKey,
+			Emotes:       emotes,
+			Chat:         targetChats[tIdx],
 		}
 	}
 
 	// First 4 ordered links become the 4 audio dossiers d_0..d_3 (badges A..D).
 	badges := []string{"A", "B", "C", "D"}
 	dossiers := make([]htcDossierState, htcDossierCount)
+	warmTargets := make([]WarmTarget, 0, htcDossierCount)
 	for i := 0; i < htcDossierCount; i++ {
 		c := ordered[i]
-		var audio45 *ClueAssetRef
-		var audio75 *ClueAssetRef
-		if bp.Clues != nil {
-			s45, d45 := htcAudioWindow(c, 6500, htcShortAudioMS)
-			if d45 > 0 {
-				if ref, err := bp.Clues.EnsureAudioClipAsset(ctx, c.ArchiveID, s45, d45); err == nil && ref.StorageKey != "" {
-					r := ref
-					audio45 = &r
-				}
-			}
-			s75, d75 := htcAudioWindow(c, 7500, htcLongAudioMS)
-			if d75 > 0 {
-				if ref, err := bp.Clues.EnsureAudioClipAsset(ctx, c.ArchiveID, s75, d75); err == nil && ref.StorageKey != "" {
-					r := ref
-					audio75 = &r
-				}
-			}
+		s75, d75 := htcAudioWindow(c, 7500, htcLongAudioMS)
+		if d75 > 0 {
+			linkID := c.ID
+			warmTargets = append(warmTargets, WarmTarget{
+				ArchiveID:  c.ArchiveID,
+				EntityKind: "link",
+				LinkID:     &linkID,
+				AudioStart: s75,
+				AudioDurMS: d75,
+			})
 		}
 		dossiers[i] = htcDossierState{
-			Key:       fmt.Sprintf("d_%d", i),
-			Badge:     badges[i],
-			TargetKey: targetKeyByLinkID[c.ID],
-			Audio45:   audio45,
-			Audio75:   audio75,
+			Key:            fmt.Sprintf("d_%d", i),
+			Badge:          badges[i],
+			TargetKey:      targetKeyByLinkID[c.ID],
+			ArchiveID:      c.ArchiveID,
+			Audio45:        dossierAudio45[i],
+			Audio75StartMS: s75,
+			Audio75DurMS:   d75,
 		}
 	}
 
@@ -237,10 +263,11 @@ func (p hearTheChatPlugin) BuildBoard(ctx context.Context, bp BuildParams) (*Bui
 		InitialBoard: raw,
 		RoundCount:   1,
 		MaxScore:     htcMaxScore,
+		WarmTargets:  warmTargets,
 	}, nil
 }
 
-func (hearTheChatPlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutcome, error) {
+func (hearTheChatPlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
 	var state htcBoardState
 	if err := json.Unmarshal(p.Board, &state); err != nil {
 		return nil, fmt.Errorf("linkle/hear_the_chat: decode board state: %w", err)
@@ -350,6 +377,9 @@ func (hearTheChatPlugin) ApplyAction(_ context.Context, p ActionParams) (*Action
 		// Advance clue tier after each miss.
 		if state.ClueTier < state.Attempt+1 {
 			state.ClueTier = state.Attempt + 1
+		}
+		if state.ClueTier >= 3 && p.Clues != nil {
+			htcResolveTier3Assets(ctx, p.Clues, &state)
 		}
 		switch state.ClueTier {
 		case 2:
@@ -541,6 +571,60 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 	}
 
 	return view, nil
+}
+
+func htcSamplePool(deduped []db.LinkPoolItem, limit int, rng *rand.Rand) []db.LinkPoolItem {
+	if len(deduped) <= limit {
+		return append([]db.LinkPoolItem(nil), deduped...)
+	}
+	cp := append([]db.LinkPoolItem(nil), deduped...)
+	rng.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
+	return cp[:limit]
+}
+
+func htcResolveTier3Assets(ctx context.Context, clues ClueProvider, state *htcBoardState) {
+	audio75 := make([]*ClueAssetRef, len(state.Dossiers))
+	thumbs := make([]*ClueAssetRef, len(state.Targets))
+
+	var wg sync.WaitGroup
+	for i, d := range state.Dossiers {
+		if d.Audio75 != nil || d.Audio75DurMS <= 0 || d.ArchiveID == uuid.Nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, archiveID uuid.UUID, startMS, durMS int64) {
+			defer wg.Done()
+			if ref, err := clues.EnsureAudioClipAsset(ctx, archiveID, startMS, durMS); err == nil && ref.StorageKey != "" {
+				r := ref
+				audio75[idx] = &r
+			}
+		}(i, d.ArchiveID, d.Audio75StartMS, d.Audio75DurMS)
+	}
+	for i, t := range state.Targets {
+		if t.ThumbAsset != nil || t.ThumbnailKey == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, thumbKey string) {
+			defer wg.Done()
+			if ref, err := clues.EnsureThumbAsset(ctx, thumbKey, true); err == nil && ref.StorageKey != "" {
+				r := ref
+				thumbs[idx] = &r
+			}
+		}(i, t.ThumbnailKey)
+	}
+	wg.Wait()
+
+	for i, ref := range audio75 {
+		if ref != nil {
+			state.Dossiers[i].Audio75 = ref
+		}
+	}
+	for i, ref := range thumbs {
+		if ref != nil {
+			state.Targets[i].ThumbAsset = ref
+		}
+	}
 }
 
 func htcPeakCenterMS(c db.LinkCandidate) int64 {

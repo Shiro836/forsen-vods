@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -67,6 +68,9 @@ type lgDossierItem struct {
 	ArchiveID        uuid.UUID    `json:"archive_id"`
 	YouTubeID        string       `json:"youtube_id"`
 	CorrectTargetKey string       `json:"correct_target_key"`
+	AudioStartMS     int64        `json:"audio_start_ms,omitempty"`
+	IsMuted          bool         `json:"is_muted,omitempty"`
+	AudioLoaded      bool         `json:"audio_loaded,omitempty"`
 	Locked           bool         `json:"locked"`
 	LockedTo         string       `json:"locked_to,omitempty"`
 	UnlockedClues    int          `json:"unlocked_clues"`
@@ -78,6 +82,7 @@ type lgClueItem struct {
 	ID       string         `json:"id"`
 	Kind     string         `json:"kind"`
 	Label    string         `json:"label"`
+	Pending  bool           `json:"pending,omitempty"`
 	Audio    *ClueAssetRef  `json:"audio,omitempty"`
 	MetaLine string         `json:"meta_line,omitempty"`
 	Emotes   []EmoteBarItem `json:"emotes,omitempty"`
@@ -164,12 +169,53 @@ func (g *linkGridPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildR
 		}
 	}
 
-	// First 4 are dossiers; all 6 are shuffled as targets t_0..t_5.
+	// First 4 are dossiers; all 6 are shuffled deterministically as targets t_0..t_5.
 	dossierLinks := orderedLinks[:lgDossierCount]
 	targetLinks := append([]db.LinkCandidate(nil), orderedLinks...)
 	rng.Shuffle(len(targetLinks), func(i, j int) {
 		targetLinks[i], targetLinks[j] = targetLinks[j], targetLinks[i]
 	})
+
+	// Parallelize all 6 target thumbnails + all 4 dossier chat bursts.
+	// The 4 x 3.5s audio slices (Try 3) are deferred to WarmTargets and resolved
+	// lazily in ApplyAction only for dossiers that actually reach Try 3.
+	targetThumbs := make([]*ClueAssetRef, len(targetLinks))
+	dossierChats := make([][]ChatBurstMsg, len(dossierLinks))
+	dossierAudioStarts := make([]int64, len(dossierLinks))
+	for i, l := range dossierLinks {
+		dossierAudioStarts[i] = lgDossierAudioStart(l)
+	}
+
+	if p.Clues != nil {
+		var wg sync.WaitGroup
+		for i, l := range targetLinks {
+			if l.ThumbnailKey == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, thumbKey string) {
+				defer wg.Done()
+				if ref, tErr := p.Clues.EnsureThumbAsset(ctx, thumbKey, false); tErr == nil && ref.StorageKey != "" {
+					rc := ref
+					targetThumbs[idx] = &rc
+				}
+			}(i, l.ThumbnailKey)
+		}
+		for i, l := range dossierLinks {
+			peakOffset := lgDossierPeakOffset(l)
+			wg.Add(1)
+			go func(idx int, archID uuid.UUID, centerMS int64) {
+				defer wg.Done()
+				if msgs, cErr := p.Clues.LoadCleanChatBurst(ctx, archID, centerMS, lgChatWindowMS, spoilerHints...); cErr == nil && len(msgs) > 0 {
+					if len(msgs) > lgMaxChatLines {
+						msgs = msgs[:lgMaxChatLines]
+					}
+					dossierChats[idx] = msgs
+				}
+			}(i, l.ArchiveID, peakOffset)
+		}
+		wg.Wait()
+	}
 
 	targets := make([]lgTargetItem, 0, len(targetLinks))
 	targetKeyByLinkID := make(map[uuid.UUID]string, len(targetLinks))
@@ -177,14 +223,6 @@ func (g *linkGridPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildR
 		key := fmt.Sprintf("t_%d", i)
 		label := fmt.Sprintf("%d", i+1)
 		targetKeyByLinkID[l.ID] = key
-
-		var thumbRef *ClueAssetRef
-		if p.Clues != nil && l.ThumbnailKey != "" {
-			if ref, tErr := p.Clues.EnsureThumbAsset(ctx, l.ThumbnailKey, false); tErr == nil && ref.StorageKey != "" {
-				rc := ref
-				thumbRef = &rc
-			}
-		}
 
 		durMS := l.YTDurationMS
 		if durMS <= 0 {
@@ -199,17 +237,18 @@ func (g *linkGridPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildR
 			Title:        l.Title,
 			Channel:      l.ChannelName,
 			DurationText: FormatDurationShort(durMS),
-			Thumb:        thumbRef,
+			Thumb:        targetThumbs[i],
 		})
 	}
 
 	dossiers := make([]lgDossierItem, 0, lgDossierCount)
+	warmTargets := make([]WarmTarget, 0, lgDossierCount)
 	for i, l := range dossierLinks {
 		emotes := emotesByLink[l.ID]
 		if len(emotes) == 0 {
 			emotes = l.TopEmotes
 		}
-		clues := lgResolveDossierClues(ctx, p.Clues, i, l, emotes, spoilerHints)
+		clues := lgBuildDossierClues(i, l, emotes, dossierChats[i], p.Clues != nil)
 		dossiers = append(dossiers, lgDossierItem{
 			Key:              fmt.Sprintf("d_%d", i),
 			Badge:            string(rune('A' + i)),
@@ -217,10 +256,23 @@ func (g *linkGridPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildR
 			ArchiveID:        l.ArchiveID,
 			YouTubeID:        l.YouTubeID,
 			CorrectTargetKey: targetKeyByLinkID[l.ID],
+			AudioStartMS:     dossierAudioStarts[i],
+			IsMuted:          l.IsMuted,
+			AudioLoaded:      p.Clues == nil || l.IsMuted,
 			Locked:           false,
 			UnlockedClues:    1,
 			Clues:            clues,
 		})
+		if !l.IsMuted {
+			id := l.ID
+			warmTargets = append(warmTargets, WarmTarget{
+				ArchiveID:  l.ArchiveID,
+				EntityKind: "link",
+				LinkID:     &id,
+				AudioStart: dossierAudioStarts[i],
+				AudioDurMS: lgAudioDurMS,
+			})
+		}
 	}
 
 	state := lgBoardState{
@@ -239,6 +291,7 @@ func (g *linkGridPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildR
 		InitialBoard: raw,
 		RoundCount:   1,
 		MaxScore:     lgMaxScore,
+		WarmTargets:  warmTargets,
 	}, nil
 }
 
@@ -251,56 +304,45 @@ func lgSamplePool(deduped []db.LinkPoolItem, limit int, rng *rand.Rand) []db.Lin
 	return cp[:limit]
 }
 
-func lgResolveDossierClues(
-	ctx context.Context,
-	clues ClueProvider,
-	dossierIdx int,
-	link db.LinkCandidate,
-	emotes []db.EmoteStat,
-	spoilerHints []string,
-) []lgClueItem {
+func lgDossierPeakOffset(link db.LinkCandidate) int64 {
 	offsets := LinkSafeOffsets(link)
 	primaryOffset := link.StartMS
 	if len(offsets) > 0 {
 		primaryOffset = offsets[0]
 	}
-	peakOffset := primaryOffset
 	if link.HasSignals && link.Peak5sOffsetMS >= link.StartMS && link.Peak5sOffsetMS <= link.EndMS {
-		peakOffset = link.Peak5sOffsetMS
+		return link.Peak5sOffsetMS
 	}
+	return primaryOffset
+}
 
+func lgDossierAudioStart(link db.LinkCandidate) int64 {
+	peakOffset := lgDossierPeakOffset(link)
+	startMS := peakOffset - lgAudioDurMS
+	if startMS < link.StartMS {
+		startMS = link.StartMS
+	}
+	if link.EndMS > link.StartMS+lgAudioDurMS && startMS+lgAudioDurMS > link.EndMS {
+		startMS = link.EndMS - lgAudioDurMS
+	}
+	if startMS < 0 {
+		startMS = 0
+	}
+	return startMS
+}
+
+func lgBuildDossierClues(
+	dossierIdx int,
+	link db.LinkCandidate,
+	emotes []db.EmoteStat,
+	chatMsgs []ChatBurstMsg,
+	hasCluesProvider bool,
+) []lgClueItem {
 	durMS := link.YTDurationMS
 	if durMS <= 0 {
 		durMS = link.WatchedMS
 	}
 	metaLine := fmt.Sprintf("Duration %s • %s", FormatDurationShort(durMS), OutcomeLabel(link.Outcome))
-
-	var chatMsgs []ChatBurstMsg
-	var audioRef *ClueAssetRef
-	if clues != nil {
-		if msgs, err := clues.LoadCleanChatBurst(ctx, link.ArchiveID, peakOffset, lgChatWindowMS, spoilerHints...); err == nil && len(msgs) > 0 {
-			if len(msgs) > lgMaxChatLines {
-				msgs = msgs[:lgMaxChatLines]
-			}
-			chatMsgs = msgs
-		}
-		if !link.IsMuted {
-			startMS := peakOffset - lgAudioDurMS
-			if startMS < link.StartMS {
-				startMS = link.StartMS
-			}
-			if link.EndMS > link.StartMS+lgAudioDurMS && startMS+lgAudioDurMS > link.EndMS {
-				startMS = link.EndMS - lgAudioDurMS
-			}
-			if startMS < 0 {
-				startMS = 0
-			}
-			if ref, err := clues.EnsureAudioClipAsset(ctx, link.ArchiveID, startMS, lgAudioDurMS); err == nil && ref.StorageKey != "" {
-				rc := ref
-				audioRef = &rc
-			}
-		}
-	}
 
 	prefix := fmt.Sprintf("d%d", dossierIdx)
 	deck := make([]lgClueItem, 0, 4)
@@ -323,13 +365,13 @@ func lgResolveDossierClues(
 		})
 	}
 
-	// Try 3: 3.5s audio (if unmuted)
-	if audioRef != nil {
+	// Try 3: 3.5s audio (deferred via WarmTarget + lazy unlock on Try 3)
+	if hasCluesProvider && !link.IsMuted {
 		deck = append(deck, lgClueItem{
-			ID:    prefix + "_audio",
-			Kind:  ClueKindAudioSlice,
-			Label: "Reaction Audio (3.5s)",
-			Audio: audioRef,
+			ID:      prefix + "_audio",
+			Kind:    ClueKindAudioSlice,
+			Label:   "Reaction Audio (3.5s)",
+			Pending: true,
 		})
 	}
 
@@ -344,7 +386,59 @@ func lgResolveDossierClues(
 	return deck
 }
 
-func (g *linkGridPlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutcome, error) {
+func lgPendingAudioClueIndex(d lgDossierItem) int {
+	for i, c := range d.Clues {
+		if c.Pending && c.Kind == ClueKindAudioSlice {
+			return i
+		}
+	}
+	return -1
+}
+
+// lgResolveDossierAudios resolves pending 3.5s audio clips in parallel for unlocked
+// dossiers that have just reached their audio clue tier (Try 3).
+func lgResolveDossierAudios(ctx context.Context, clues ClueProvider, dossiers []lgDossierItem, indices []int) {
+	refs := make([]*ClueAssetRef, len(indices))
+	if clues != nil {
+		var wg sync.WaitGroup
+		for k, idx := range indices {
+			d := dossiers[idx]
+			if d.IsMuted || d.AudioLoaded {
+				continue
+			}
+			wg.Add(1)
+			go func(slot int, archID uuid.UUID, startMS int64) {
+				defer wg.Done()
+				if ref, err := clues.EnsureAudioClipAsset(ctx, archID, startMS, lgAudioDurMS); err == nil && ref.StorageKey != "" {
+					rc := ref
+					refs[slot] = &rc
+				}
+			}(k, d.ArchiveID, d.AudioStartMS)
+		}
+		wg.Wait()
+	}
+
+	for k, idx := range indices {
+		d := &dossiers[idx]
+		d.AudioLoaded = true
+		cIdx := lgPendingAudioClueIndex(*d)
+		if cIdx < 0 {
+			continue
+		}
+		if refs[k] != nil {
+			d.Clues[cIdx].Audio = refs[k]
+			d.Clues[cIdx].Pending = false
+		} else {
+			// Audio unavailable: drop pending audio slot so the next clue (Duration & Outcome) surfaces cleanly.
+			d.Clues = append(d.Clues[:cIdx], d.Clues[cIdx+1:]...)
+			if d.UnlockedClues > len(d.Clues) {
+				d.UnlockedClues = len(d.Clues)
+			}
+		}
+	}
+}
+
+func (g *linkGridPlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
 	var state lgBoardState
 	if err := json.Unmarshal(p.Board, &state); err != nil {
 		return nil, fmt.Errorf("linkle/linkgrid: unmarshal board: %w", err)
@@ -456,12 +550,20 @@ func (g *linkGridPlugin) ApplyAction(_ context.Context, p ActionParams) (*Action
 		notice = fmt.Sprintf("Out of tries — %d/%d pairs locked (%d pts).", lockedCount, len(state.Dossiers), score)
 
 	default:
-		// Escalate clues for all remaining unlocked dossiers.
+		// Escalate clues for all remaining unlocked dossiers, lazily resolving audio
+		// only for still-unlocked dossiers whose audio clue tier (Try 3) just unlocked.
+		var needAudio []int
 		for i := range state.Dossiers {
 			d := &state.Dossiers[i]
 			if !d.Locked && d.UnlockedClues < len(d.Clues) {
 				d.UnlockedClues++
+				if cIdx := lgPendingAudioClueIndex(*d); cIdx >= 0 && cIdx < d.UnlockedClues {
+					needAudio = append(needAudio, i)
+				}
 			}
+		}
+		if len(needAudio) > 0 {
+			lgResolveDossierAudios(ctx, p.Clues, state.Dossiers, needAudio)
 		}
 		if newlyLocked > 0 {
 			notice = fmt.Sprintf("Locked %d new pair(s) (%d/%d total) — deeper clues unlocked for remaining dossiers.", newlyLocked, lockedCount, len(state.Dossiers))
@@ -521,6 +623,9 @@ func (g *linkGridPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error
 					Label:  c.Label,
 					Locked: true,
 				})
+				continue
+			}
+			if c.Pending {
 				continue
 			}
 			pc := PublicClue{

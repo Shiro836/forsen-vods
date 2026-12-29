@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,6 +77,8 @@ type fgRoundState struct {
 	Link            *db.LinkCandidate    `json:"link,omitempty"`
 	Chapter         *db.ChapterCandidate `json:"chapter,omitempty"`
 	Materialized    bool                 `json:"materialized"`
+	VisualsLoaded   bool                 `json:"visuals_loaded,omitempty"`
+	AudioLoaded     bool                 `json:"audio_loaded,omitempty"`
 	Clues           []fgClueItem         `json:"clues,omitempty"`
 	InitialUnlocked int                  `json:"initial_unlocked"`
 	UnlockedCount   int                  `json:"unlocked_count"`
@@ -90,6 +93,7 @@ type fgClueItem struct {
 	Kind        string         `json:"kind"`
 	Label       string         `json:"label"`
 	Cost        int            `json:"cost,omitempty"`
+	Pending     bool           `json:"pending,omitempty"`
 	Asset       *ClueAssetRef  `json:"asset,omitempty"`
 	Audio       *ClueAssetRef  `json:"audio,omitempty"`
 	StaticURL   string         `json:"static_url,omitempty"`
@@ -147,15 +151,41 @@ func (g *forsGuesserPlugin) BuildBoard(ctx context.Context, p BuildParams) (*Bui
 		return nil, fmt.Errorf("%w: failed to hydrate forsguesser rounds", ErrPoolTooNarrow)
 	}
 
-	// Warm-first Round-0 permutation: if any selected round already has a cached
-	// frame layout at its primary offset, swap it into round_index = 0.
+	// Warm-first Round-0 permutation: check cached frame_layouts in parallel, then
+	// deterministically swap the first cached round into round_index = 0.
+	cachedFlags := make([]bool, len(rounds))
+	var cacheWG sync.WaitGroup
 	for i := range rounds {
-		cached, cErr := p.Pool.HasCachedFrameLayout(ctx, rounds[i].ArchiveID, rounds[i].PrimaryOffsetMS)
-		if cErr == nil && cached {
+		cacheWG.Add(1)
+		go func(idx int, archID uuid.UUID, offsetMS int64) {
+			defer cacheWG.Done()
+			cached, cErr := p.Pool.HasCachedFrameLayout(ctx, archID, offsetMS)
+			if cErr == nil && cached {
+				cachedFlags[idx] = true
+			}
+		}(i, rounds[i].ArchiveID, rounds[i].PrimaryOffsetMS)
+	}
+	cacheWG.Wait()
+
+	foundCached := false
+	for i, cached := range cachedFlags {
+		if cached {
 			if i > 0 {
 				rounds[0], rounds[i] = rounds[i], rounds[0]
 			}
+			foundCached = true
 			break
+		}
+	}
+
+	// In mixed mode with no cached frame_layouts yet, prefer a Link round at index 0
+	// so Round 0 starts fast (LinkCard + ChatBurst) while chapter rounds warm in background.
+	if !foundCached && entityMode == fgEntityMixed && rounds[0].EntityKind != fgEntityLink {
+		for i := 1; i < len(rounds); i++ {
+			if rounds[i].EntityKind == fgEntityLink {
+				rounds[0], rounds[i] = rounds[i], rounds[0]
+				break
+			}
 		}
 	}
 
@@ -178,13 +208,17 @@ func (g *forsGuesserPlugin) BuildBoard(ctx context.Context, p BuildParams) (*Bui
 		maxDay = minDay.AddDate(0, 0, 1)
 	}
 
-	// Materialize Round 0 eagerly so the game starts immediately.
+	// Materialize Round 0 fast path (Link: Clue 1+2 only; Chapter: eager visuals+chat, deferred audio).
 	if err := fgMaterializeRound(ctx, p.Clues, &rounds[0]); err != nil {
 		return nil, fmt.Errorf("linkle/forsguesser: materialize round 0: %w", err)
 	}
 
-	// Emit background WarmTargets for Rounds 1..N-1.
-	warmTargets := make([]WarmTarget, 0, max(0, len(rounds)-1))
+	// Emit Round 0's deferred clues FIRST in WarmTargets so they warm immediately
+	// while the player reads Clue 1 & Clue 2, followed by Rounds 1..N-1.
+	warmTargets := make([]WarmTarget, 0, len(rounds))
+	if wt0, ok := fgBuildRound0WarmTarget(rounds[0]); ok {
+		warmTargets = append(warmTargets, wt0)
+	}
 	for i := 1; i < len(rounds); i++ {
 		warmTargets = append(warmTargets, fgBuildWarmTarget(rounds[i]))
 	}
@@ -632,6 +666,24 @@ func fgBuildWarmTarget(r fgRoundState) WarmTarget {
 	}
 }
 
+func fgBuildRound0WarmTarget(r fgRoundState) (WarmTarget, bool) {
+	if r.EntityKind == fgEntityLink && r.Link != nil {
+		return fgBuildWarmTarget(r), true
+	}
+	// Chapter rounds materialize visuals eagerly for Clue 1; only 4s audio is deferred.
+	if r.EntityKind == fgEntityChapter && r.Chapter != nil && !r.Chapter.IsMuted {
+		id := r.Chapter.ID
+		return WarmTarget{
+			ArchiveID:  r.ArchiveID,
+			EntityKind: fgEntityChapter,
+			ChapterID:  &id,
+			AudioStart: fgChapterAudioStart(*r.Chapter, r.PrimaryOffsetMS),
+			AudioDurMS: fgAudioClipDurMS,
+		}, true
+	}
+	return WarmTarget{}, false
+}
+
 func fgMaterializeRound(ctx context.Context, clues ClueProvider, r *fgRoundState) error {
 	if r.Materialized {
 		return nil
@@ -641,7 +693,7 @@ func fgMaterializeRound(ctx context.Context, clues ClueProvider, r *fgRoundState
 	}
 
 	if r.EntityKind == fgEntityLink && r.Link != nil {
-		fgMaterializeLinkRound(ctx, clues, r)
+		fgMaterializeRoundBase(ctx, clues, r)
 	} else if r.Chapter != nil {
 		fgMaterializeChapterRound(ctx, clues, r)
 	}
@@ -649,55 +701,44 @@ func fgMaterializeRound(ctx context.Context, clues ClueProvider, r *fgRoundState
 	return nil
 }
 
-func fgMaterializeLinkRound(ctx context.Context, clues ClueProvider, r *fgRoundState) {
+// fgMaterializeRoundBase resolves only Clue 1 (LinkCard thumb) and Clue 2 (ChatBurst)
+// in parallel, leaving CamCrop, YTLogoCrop, and AudioSlice as locked pending slots
+// warmed via WarmTargets and resolved lazily on unlock_clue.
+func fgMaterializeRoundBase(ctx context.Context, clues ClueProvider, r *fgRoundState) {
 	link := *r.Link
 	var thumbRef *ClueAssetRef
-	var vis *VisualClueSet
 	var chat []ChatBurstMsg
-	var audioRef *ClueAssetRef
 
 	if clues != nil {
+		var wg sync.WaitGroup
 		if link.ThumbnailKey != "" {
-			if ref, err := clues.EnsureThumbAsset(ctx, link.ThumbnailKey, false); err == nil && ref.StorageKey != "" {
-				rc := ref
-				thumbRef = &rc
-			}
-		}
-
-		// Try with Cam + YTLogo first; fall back to Cam-only if YTLogo isn't visible (e.g. fullscreen).
-		if v, err := clues.EnsureLinkVisualClues(ctx, link, LayoutRequirement{
-			NeedCam:    true,
-			NeedYTLogo: true,
-		}); err == nil && v != nil {
-			vis = v
-		} else if ctx.Err() == nil {
-			if v2, err2 := clues.EnsureLinkVisualClues(ctx, link, LayoutRequirement{
-				NeedCam: true,
-			}); err2 == nil && v2 != nil {
-				vis = v2
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if ref, err := clues.EnsureThumbAsset(ctx, link.ThumbnailKey, false); err == nil && ref.StorageKey != "" {
+					rc := ref
+					thumbRef = &rc
+				}
+			}()
 		}
 
 		chatCenter := r.PrimaryOffsetMS
 		if link.HasSignals && link.Peak5sOffsetMS >= link.StartMS && link.Peak5sOffsetMS <= link.EndMS {
 			chatCenter = link.Peak5sOffsetMS
 		}
-		if msgs, err := clues.LoadCleanChatBurst(ctx, link.ArchiveID, chatCenter, fgChatWindowMS,
-			link.Title, link.ChannelName, link.ArchiveTitle,
-		); err == nil && len(msgs) > 0 {
-			if len(msgs) > fgMaxChatBurstLines {
-				msgs = msgs[:fgMaxChatBurstLines]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if msgs, err := clues.LoadCleanChatBurst(ctx, link.ArchiveID, chatCenter, fgChatWindowMS,
+				link.Title, link.ChannelName, link.ArchiveTitle,
+			); err == nil && len(msgs) > 0 {
+				if len(msgs) > fgMaxChatBurstLines {
+					msgs = msgs[:fgMaxChatBurstLines]
+				}
+				chat = msgs
 			}
-			chat = msgs
-		}
-
-		if !link.IsMuted {
-			startMS := fgLinkAudioStart(link, r.PrimaryOffsetMS)
-			if ref, err := clues.EnsureAudioClipAsset(ctx, link.ArchiveID, startMS, fgAudioClipDurMS); err == nil && ref.StorageKey != "" {
-				rc := ref
-				audioRef = &rc
-			}
-		}
+		}()
+		wg.Wait()
 	}
 
 	durMS := link.YTDurationMS
@@ -726,92 +767,83 @@ func fgMaterializeLinkRound(ctx context.Context, clues ClueProvider, r *fgRoundS
 			Chat:  chat,
 		})
 	}
-	// Clue 3: Forsen's Face (Cam Crop)
-	if vis != nil && vis.CamAsset != nil && vis.CamAsset.StorageKey != "" {
-		camCopy := *vis.CamAsset
+	// Clues 3-5: deferred locked slots resolved lazily on unlock_clue (pre-warmed via WarmTargets).
+	if clues != nil {
 		deck = append(deck, fgClueItem{
-			ID:    "clue_cam",
-			Kind:  ClueKindCamCrop,
-			Label: "Forsen's Face",
-			Cost:  fgClueUnlockCost,
-			Asset: &camCopy,
+			ID:      "clue_cam",
+			Kind:    ClueKindCamCrop,
+			Label:   "Forsen's Face",
+			Cost:    fgClueUnlockCost,
+			Pending: true,
 		})
-	}
-	// Clue 4: YouTube Logo Crop (included when YTLogoAsset != nil)
-	if vis != nil && vis.YTLogoAsset != nil && vis.YTLogoAsset.StorageKey != "" {
-		logoCopy := *vis.YTLogoAsset
-		var isPrem *bool
-		if vis.Layout != nil {
-			v := vis.Layout.YTLogoIsPremium
-			isPrem = &v
+		deck = append(deck, fgClueItem{
+			ID:      "clue_yt_logo",
+			Kind:    ClueKindYTLogoCrop,
+			Label:   "YouTube Logo",
+			Cost:    fgClueUnlockCost,
+			Pending: true,
+		})
+		if !link.IsMuted {
+			deck = append(deck, fgClueItem{
+				ID:      "clue_audio",
+				Kind:    ClueKindAudioSlice,
+				Label:   "VOD Audio (4s)",
+				Cost:    fgClueUnlockCost,
+				Pending: true,
+			})
 		}
-		deck = append(deck, fgClueItem{
-			ID:        "clue_yt_logo",
-			Kind:      ClueKindYTLogoCrop,
-			Label:     "YouTube Logo",
-			Cost:      fgClueUnlockCost,
-			Asset:     &logoCopy,
-			IsPremium: isPrem,
-		})
-	}
-	// Clue 5: 4s unmuted VOD audio
-	if audioRef != nil {
-		deck = append(deck, fgClueItem{
-			ID:    "clue_audio",
-			Kind:  ClueKindAudioSlice,
-			Label: "VOD Audio (4s)",
-			Cost:  fgClueUnlockCost,
-			Audio: audioRef,
-		})
 	}
 
 	r.Clues = deck
 	r.InitialUnlocked = 1
 	r.UnlockedCount = 1
+	r.VisualsLoaded = clues == nil
+	r.AudioLoaded = clues == nil || link.IsMuted
 }
 
 func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRoundState) {
 	ch := *r.Chapter
 	var vis *VisualClueSet
 	var chat []ChatBurstMsg
-	var audioRef *ClueAssetRef
 
 	if clues != nil {
-		if v, err := clues.EnsureChapterVisualClues(ctx, ch, LayoutRequirement{
-			NeedCam:        true,
-			HideCamInFrame: true,
-			GameName:       ch.GameName,
-		}); err == nil && v != nil {
-			vis = v
-		} else if ctx.Err() == nil {
-			if v2, err2 := clues.EnsureChapterVisualClues(ctx, ch, LayoutRequirement{
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, err := clues.EnsureChapterVisualClues(ctx, ch, LayoutRequirement{
+				NeedCam:        true,
 				HideCamInFrame: true,
 				GameName:       ch.GameName,
-			}); err2 == nil && v2 != nil {
-				vis = v2
+			}); err == nil && v != nil {
+				vis = v
+			} else if ctx.Err() == nil {
+				if v2, err2 := clues.EnsureChapterVisualClues(ctx, ch, LayoutRequirement{
+					HideCamInFrame: true,
+					GameName:       ch.GameName,
+				}); err2 == nil && v2 != nil {
+					vis = v2
+				}
 			}
-		}
+		}()
 
 		chatCenter := r.PrimaryOffsetMS
 		if ch.HasSignals && ch.Peak5sOffsetMS >= ch.OffsetMS && ch.Peak5sOffsetMS <= ch.OffsetMS+ch.DurationMS {
 			chatCenter = ch.Peak5sOffsetMS
 		}
-		if msgs, err := clues.LoadCleanChatBurst(ctx, ch.ArchiveID, chatCenter, fgChatWindowMS,
-			ch.GameName, ch.Title, ch.ArchiveTitle,
-		); err == nil && len(msgs) > 0 {
-			if len(msgs) > fgMaxChatBurstLines {
-				msgs = msgs[:fgMaxChatBurstLines]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if msgs, err := clues.LoadCleanChatBurst(ctx, ch.ArchiveID, chatCenter, fgChatWindowMS,
+				ch.GameName, ch.Title, ch.ArchiveTitle,
+			); err == nil && len(msgs) > 0 {
+				if len(msgs) > fgMaxChatBurstLines {
+					msgs = msgs[:fgMaxChatBurstLines]
+				}
+				chat = msgs
 			}
-			chat = msgs
-		}
-
-		if !ch.IsMuted {
-			startMS := fgChapterAudioStart(ch, r.PrimaryOffsetMS)
-			if ref, err := clues.EnsureAudioClipAsset(ctx, ch.ArchiveID, startMS, fgAudioClipDurMS); err == nil && ref.StorageKey != "" {
-				rc := ref
-				audioRef = &rc
-			}
-		}
+		}()
+		wg.Wait()
 	}
 
 	deck := make([]fgClueItem, 0, 5)
@@ -862,20 +894,111 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 			Asset: &camCopy,
 		})
 	}
-	// Clue 4: 4s unmuted VOD audio
-	if audioRef != nil {
+	// Clue 4: 4s unmuted VOD audio (deferred via WarmTarget + lazy unlock)
+	if clues != nil && !ch.IsMuted {
 		deck = append(deck, fgClueItem{
-			ID:    "clue_audio",
-			Kind:  ClueKindAudioSlice,
-			Label: "VOD Audio (4s)",
-			Cost:  fgClueUnlockCost,
-			Audio: audioRef,
+			ID:      "clue_audio",
+			Kind:    ClueKindAudioSlice,
+			Label:   "VOD Audio (4s)",
+			Cost:    fgClueUnlockCost,
+			Pending: true,
 		})
 	}
 
 	r.Clues = deck
 	r.InitialUnlocked = initialUnlocked
 	r.UnlockedCount = initialUnlocked
+	r.VisualsLoaded = true
+	r.AudioLoaded = clues == nil || ch.IsMuted
+}
+
+// fgResolveLinkVisualClues resolves pending CamCrop and YTLogoCrop slots for a
+// link round on demand, dropping any slot whose asset is unavailable.
+func fgResolveLinkVisualClues(ctx context.Context, clues ClueProvider, r *fgRoundState) {
+	var vis *VisualClueSet
+	if !r.VisualsLoaded && clues != nil && r.Link != nil {
+		link := *r.Link
+		if v, err := clues.EnsureLinkVisualClues(ctx, link, LayoutRequirement{
+			NeedCam:    true,
+			NeedYTLogo: true,
+		}); err == nil && v != nil {
+			vis = v
+		} else if ctx.Err() == nil {
+			if v2, err2 := clues.EnsureLinkVisualClues(ctx, link, LayoutRequirement{
+				NeedCam: true,
+			}); err2 == nil && v2 != nil {
+				vis = v2
+			}
+		}
+	}
+	r.VisualsLoaded = true
+
+	filtered := make([]fgClueItem, 0, len(r.Clues))
+	for _, c := range r.Clues {
+		if !c.Pending {
+			filtered = append(filtered, c)
+			continue
+		}
+		switch c.Kind {
+		case ClueKindCamCrop:
+			if vis != nil && vis.CamAsset != nil && vis.CamAsset.StorageKey != "" {
+				camCopy := *vis.CamAsset
+				c.Asset = &camCopy
+				c.Pending = false
+				filtered = append(filtered, c)
+			}
+		case ClueKindYTLogoCrop:
+			if vis != nil && vis.YTLogoAsset != nil && vis.YTLogoAsset.StorageKey != "" {
+				logoCopy := *vis.YTLogoAsset
+				c.Asset = &logoCopy
+				if vis.Layout != nil {
+					v := vis.Layout.YTLogoIsPremium
+					c.IsPremium = &v
+				}
+				c.Pending = false
+				filtered = append(filtered, c)
+			}
+		default:
+			filtered = append(filtered, c)
+		}
+	}
+	r.Clues = filtered
+}
+
+// fgResolveRoundAudioClue resolves a pending 4s AudioSlice slot for either a link
+// or chapter round on demand, dropping the slot if audio is unavailable.
+func fgResolveRoundAudioClue(ctx context.Context, clues ClueProvider, r *fgRoundState) {
+	var audioRef *ClueAssetRef
+	if !r.AudioLoaded && clues != nil {
+		if r.EntityKind == fgEntityLink && r.Link != nil && !r.Link.IsMuted {
+			startMS := fgLinkAudioStart(*r.Link, r.PrimaryOffsetMS)
+			if ref, err := clues.EnsureAudioClipAsset(ctx, r.Link.ArchiveID, startMS, fgAudioClipDurMS); err == nil && ref.StorageKey != "" {
+				rc := ref
+				audioRef = &rc
+			}
+		} else if r.EntityKind == fgEntityChapter && r.Chapter != nil && !r.Chapter.IsMuted {
+			startMS := fgChapterAudioStart(*r.Chapter, r.PrimaryOffsetMS)
+			if ref, err := clues.EnsureAudioClipAsset(ctx, r.Chapter.ArchiveID, startMS, fgAudioClipDurMS); err == nil && ref.StorageKey != "" {
+				rc := ref
+				audioRef = &rc
+			}
+		}
+	}
+	r.AudioLoaded = true
+
+	filtered := make([]fgClueItem, 0, len(r.Clues))
+	for _, c := range r.Clues {
+		if c.Pending && c.Kind == ClueKindAudioSlice {
+			if audioRef != nil {
+				c.Audio = audioRef
+				c.Pending = false
+				filtered = append(filtered, c)
+			}
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	r.Clues = filtered
 }
 
 func (g *forsGuesserPlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
@@ -899,8 +1022,29 @@ func (g *forsGuesserPlugin) ApplyAction(ctx context.Context, p ActionParams) (*A
 		if cur.UnlockedCount >= len(cur.Clues) {
 			return nil, fmt.Errorf("%w: all clues already unlocked for this round", ErrInvalidAction)
 		}
-		nextClue := cur.Clues[cur.UnlockedCount]
-		cur.UnlockedCount++
+
+		var unlockedClue *fgClueItem
+		for cur.UnlockedCount < len(cur.Clues) {
+			c := cur.Clues[cur.UnlockedCount]
+			if !c.Pending {
+				unlockedClue = &cur.Clues[cur.UnlockedCount]
+				cur.UnlockedCount++
+				break
+			}
+			switch c.Kind {
+			case ClueKindCamCrop, ClueKindYTLogoCrop:
+				fgResolveLinkVisualClues(ctx, p.Clues, cur)
+			case ClueKindAudioSlice:
+				fgResolveRoundAudioClue(ctx, p.Clues, cur)
+			default:
+				cur.Clues = append(cur.Clues[:cur.UnlockedCount], cur.Clues[cur.UnlockedCount+1:]...)
+			}
+		}
+
+		notice := "No additional clues available for this round"
+		if unlockedClue != nil {
+			notice = fmt.Sprintf("Unlocked %s (-%d max pts)", unlockedClue.Label, unlockedClue.Cost)
+		}
 
 		raw, err := json.Marshal(state)
 		if err != nil {
@@ -913,7 +1057,7 @@ func (g *forsGuesserPlugin) ApplyAction(ctx context.Context, p ActionParams) (*A
 			MaxScore:   state.MaxScore,
 			ScoreDelta: 0,
 			RoundIndex: state.CurrentRound,
-			Notice:     fmt.Sprintf("Unlocked %s (-%d max pts)", nextClue.Label, nextClue.Cost),
+			Notice:     notice,
 		}, nil
 
 	case "guess":
@@ -1032,6 +1176,9 @@ func (g *forsGuesserPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, er
 				Cost:   c.Cost,
 				Locked: true,
 			})
+			continue
+		}
+		if c.Pending {
 			continue
 		}
 		pc := PublicClue{

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,14 +23,20 @@ type gbAudioCall struct {
 	DurationMS int64
 }
 
+type gbThumbCall struct {
+	Key  string
+	Crop bool
+}
+
 type gbPoolFake struct {
-	links     []db.LinkPoolItem
-	hydrated  map[uuid.UUID]db.LinkCandidate
-	emotes    map[uuid.UUID][]db.EmoteStat
-	vocab     []db.EmoteVocabItem
-	listErr   error
-	vocabErr  error
-	emotesErr error
+	links          []db.LinkPoolItem
+	hydrated       map[uuid.UUID]db.LinkCandidate
+	emotes         map[uuid.UUID][]db.EmoteStat
+	vocab          []db.EmoteVocabItem
+	listErr        error
+	vocabErr       error
+	emotesErr      error
+	emoteCallSizes []int
 }
 
 func (f *gbPoolFake) ListLinks(_ context.Context, _, _ string) ([]db.LinkPoolItem, error) {
@@ -58,6 +65,7 @@ func (f *gbPoolFake) GetChapters(_ context.Context, _ []int64) ([]db.ChapterCand
 }
 
 func (f *gbPoolFake) ListLinkEmotes(_ context.Context, ids []uuid.UUID, maxRank int) (map[uuid.UUID][]db.EmoteStat, error) {
+	f.emoteCallSizes = append(f.emoteCallSizes, len(ids))
 	if f.emotesErr != nil {
 		return nil, f.emotesErr
 	}
@@ -92,10 +100,12 @@ func (f *gbPoolFake) HasCachedFrameLayout(_ context.Context, _ uuid.UUID, _ int6
 }
 
 type gbClueFake struct {
+	mu         sync.Mutex
 	audioErr   error
 	thumbErr   error
 	chatErr    error
 	audioCalls []gbAudioCall
+	thumbCalls []gbThumbCall
 	chatByArch map[uuid.UUID][]ChatBurstMsg
 }
 
@@ -111,7 +121,10 @@ func (f *gbClueFake) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID, 
 	if f.chatErr != nil {
 		return nil, f.chatErr
 	}
-	if msgs, ok := f.chatByArch[archiveID]; ok {
+	f.mu.Lock()
+	msgs, ok := f.chatByArch[archiveID]
+	f.mu.Unlock()
+	if ok {
 		return append([]ChatBurstMsg(nil), msgs...), nil
 	}
 	return []ChatBurstMsg{
@@ -123,13 +136,16 @@ func (f *gbClueFake) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID, 
 }
 
 func (f *gbClueFake) EnsureAudioClipAsset(_ context.Context, archiveID uuid.UUID, startMS, durationMS int64) (ClueAssetRef, error) {
+	f.mu.Lock()
 	f.audioCalls = append(f.audioCalls, gbAudioCall{
 		ArchiveID:  archiveID,
 		StartMS:    startMS,
 		DurationMS: durationMS,
 	})
-	if f.audioErr != nil {
-		return ClueAssetRef{}, f.audioErr
+	audioErr := f.audioErr
+	f.mu.Unlock()
+	if audioErr != nil {
+		return ClueAssetRef{}, audioErr
 	}
 	return ClueAssetRef{
 		StorageKey:  fmt.Sprintf("linkle/clues/audio/%s_%d_%d.m4a", archiveID.String()[:8], startMS, durationMS),
@@ -139,8 +155,15 @@ func (f *gbClueFake) EnsureAudioClipAsset(_ context.Context, archiveID uuid.UUID
 }
 
 func (f *gbClueFake) EnsureThumbAsset(_ context.Context, minioThumbKey string, crop bool) (ClueAssetRef, error) {
-	if f.thumbErr != nil {
-		return ClueAssetRef{}, f.thumbErr
+	f.mu.Lock()
+	f.thumbCalls = append(f.thumbCalls, gbThumbCall{
+		Key:  minioThumbKey,
+		Crop: crop,
+	})
+	thumbErr := f.thumbErr
+	f.mu.Unlock()
+	if thumbErr != nil {
+		return ClueAssetRef{}, thumbErr
 	}
 	suffix := "full"
 	if crop {
@@ -987,13 +1010,34 @@ func TestHearTheChatDeterministicAndZeroLeak(t *testing.T) {
 		t.Fatalf("Hear the Chat BuildBoard is not deterministic")
 	}
 
-	// Verify audio clip extraction windows were clamped to [start_ms, end_ms].
-	if len(clues.audioCalls) != 8 {
-		t.Fatalf("expected 8 audio calls (4x 4.5s + 4x 7.5s), got %d", len(clues.audioCalls))
+	// BuildBoard must ONLY extract the 4x 4.5s clips synchronously (deferring 7.5s clips & cropped thumbs to Try 3)
+	// and clamp all audio clip windows to [start_ms, end_ms].
+	if len(clues.audioCalls) != 4 {
+		t.Fatalf("expected 4 synchronous 4.5s audio calls in BuildBoard, got %d", len(clues.audioCalls))
 	}
 	for _, call := range clues.audioCalls {
+		if call.DurationMS != htcShortAudioMS {
+			t.Fatalf("expected BuildBoard audio call duration %dms, got %dms", htcShortAudioMS, call.DurationMS)
+		}
 		if call.StartMS < 10_000 || call.StartMS+call.DurationMS > 50_000 {
 			t.Fatalf("audio clip window [%d, +%d] escaped [10000, 50000]", call.StartMS, call.DurationMS)
+		}
+	}
+	if len(clues.thumbCalls) != 0 {
+		t.Fatalf("expected 0 cropped thumb calls during BuildBoard (deferred to Try 3), got %d", len(clues.thumbCalls))
+	}
+	if len(res1.WarmTargets) != 4 {
+		t.Fatalf("expected 4 WarmTargets for deferred 7.5s clips, got %d", len(res1.WarmTargets))
+	}
+	for i, wt := range res1.WarmTargets {
+		if wt.EntityKind != "link" || wt.LinkID == nil || len(wt.OffsetsMS) != 0 {
+			t.Fatalf("unexpected WarmTarget[%d]: %+v", i, wt)
+		}
+		if wt.AudioDurMS != htcLongAudioMS {
+			t.Fatalf("expected WarmTarget[%d] AudioDurMS=%d, got %d", i, htcLongAudioMS, wt.AudioDurMS)
+		}
+		if wt.AudioStart < 10_000 || wt.AudioStart+wt.AudioDurMS > 50_000 {
+			t.Fatalf("WarmTarget[%d] window [%d, +%d] escaped [10000, 50000]", i, wt.AudioStart, wt.AudioDurMS)
 		}
 	}
 
@@ -1074,9 +1118,15 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 		t.Fatalf("expected 2 decoy targets, got %d", len(decoys))
 	}
 
+	// BuildBoard must defer 7.5s clips and cropped thumbnails until Try 3.
+	if len(clues.audioCalls) != 4 || len(clues.thumbCalls) != 0 || len(res.WarmTargets) != 4 {
+		t.Fatalf("unexpected BuildBoard asset calls: audio=%d thumbs=%d warm=%d", len(clues.audioCalls), len(clues.thumbCalls), len(res.WarmTargets))
+	}
+
 	// Try 1: lock d_0 and d_1 correctly; send d_2 and d_3 to decoys (wrong).
 	out1, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board: res.InitialBoard,
+		Clues: clues,
 		Action: TurnAction{
 			Kind: "guess",
 			Pairs: map[string]string{
@@ -1092,6 +1142,9 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 	}
 	if out1.Status != db.LinkleStatusActive {
 		t.Fatalf("expected active after Try 1, got %s", out1.Status)
+	}
+	if len(clues.audioCalls) != 4 || len(clues.thumbCalls) != 0 {
+		t.Fatalf("Try 2 must not eagerly extract Try-3 assets: audio=%d thumbs=%d", len(clues.audioCalls), len(clues.thumbCalls))
 	}
 
 	// Inspect Try 2 view:
@@ -1132,6 +1185,7 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 	// Try 2: wire only unlocked dossiers d_2 and d_3 (omitting locked d_0/d_1) to wrong targets -> escalates to Try 3!
 	out2, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board: out1.NextBoard,
+		Clues: clues,
 		Action: TurnAction{
 			Kind: "guess",
 			Pairs: map[string]string{
@@ -1142,6 +1196,17 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Try 2 failed: %v", err)
+	}
+	if len(clues.audioCalls) != 8 {
+		t.Fatalf("expected Try 3 to lazily resolve 4x 7.5s clips (total 8 audio calls), got %d", len(clues.audioCalls))
+	}
+	if len(clues.thumbCalls) != 6 {
+		t.Fatalf("expected Try 3 to lazily resolve 6 cropped thumbs, got %d", len(clues.thumbCalls))
+	}
+	for i, tc := range clues.thumbCalls {
+		if !tc.Crop {
+			t.Fatalf("expected cropped thumb on Try 3 call %d, got crop=false", i)
+		}
 	}
 	view3, err := plugin.RenderPublicView(ViewParams{
 		Session: gbSessionFor(GameHearTheChat, out2.NextBoard, out2.Status, out2.Score),
@@ -1168,6 +1233,7 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 	// Try 3: wire d_2 and d_3 correctly -> won with score 600!
 	out3, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board: out2.NextBoard,
+		Clues: clues,
 		Action: TurnAction{
 			Kind: "guess",
 			Pairs: map[string]string{
@@ -1178,6 +1244,9 @@ func TestHearTheChatLockInClueEscalationAndWin(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Try 3 failed: %v", err)
+	}
+	if len(clues.audioCalls) != 8 || len(clues.thumbCalls) != 6 {
+		t.Fatalf("expected no duplicate Try-3 asset resolutions after Try 3, got audio=%d thumbs=%d", len(clues.audioCalls), len(clues.thumbCalls))
 	}
 	if out3.Status != db.LinkleStatusWon || out3.Score != 600 {
 		t.Fatalf("expected won/600 on Try 3, got %s/%d", out3.Status, out3.Score)
@@ -1331,5 +1400,109 @@ func TestHearTheChatLossInvalidAndGracefulMissingAudio(t *testing.T) {
 		Pool:    smallPool,
 	}); !errors.Is(err, ErrPoolTooNarrow) {
 		t.Fatalf("expected ErrPoolTooNarrow, got %v", err)
+	}
+}
+
+func TestHearTheChatEmoteSampleCapAndNilCluesOnTry3(t *testing.T) {
+	plugin := NewHearTheChat()
+	pool := &gbPoolFake{
+		hydrated: make(map[uuid.UUID]db.LinkCandidate, 220),
+		emotes:   make(map[uuid.UUID][]db.EmoteStat, 220),
+	}
+	clues := &gbClueFake{chatByArch: make(map[uuid.UUID][]ChatBurstMsg)}
+
+	for i := 0; i < 220; i++ {
+		id := uuid.MustParse(fmt.Sprintf("80000000-0000-0000-0000-%012d", i+1))
+		aid := uuid.MustParse(fmt.Sprintf("90000000-0000-0000-0000-%012d", i+1))
+		em := []db.EmoteStat{
+			{Code: fmt.Sprintf("EmoteA_%d", i%12), UniqueUsers: 80, Share: 0.30, Lift: 9.0, Rank: 1, Asset: "assets/emotes/a.webp"},
+			{Code: fmt.Sprintf("EmoteB_%d", i%17), UniqueUsers: 60, Share: 0.22, Lift: 7.0, Rank: 2, Asset: "assets/emotes/b.webp"},
+			{Code: fmt.Sprintf("EmoteC_%d", i%23), UniqueUsers: 45, Share: 0.16, Lift: 5.5, Rank: 3, Asset: "assets/emotes/c.webp"},
+			{Code: fmt.Sprintf("EmoteD_%d", i), UniqueUsers: 35, Share: 0.12, Lift: 4.5, Rank: 4, Asset: "assets/emotes/d.webp"},
+		}
+		yt := fmt.Sprintf("yt_large_%d", i+1)
+		ch := fmt.Sprintf("Channel %d", i+1)
+		pool.links = append(pool.links, db.LinkPoolItem{
+			ID:                    id,
+			ArchiveID:             aid,
+			YouTubeID:             yt,
+			ChannelName:           ch,
+			WatchedMS:             45_000,
+			HasSignals:            true,
+			UniqueChatters:        70,
+			PeakCleanMsgs:         12,
+			DistinctiveEmoteCount: 4,
+		})
+		pool.emotes[id] = em
+		pool.hydrated[id] = db.LinkCandidate{
+			ID:                    id,
+			ArchiveID:             aid,
+			YouTubeID:             yt,
+			Title:                 fmt.Sprintf("Large Pool Video %d", i+1),
+			ChannelName:           ch,
+			ThumbnailKey:          fmt.Sprintf("assets/yt/%s.jpg", yt),
+			StartMS:               10_000,
+			EndMS:                 55_000,
+			WatchedMS:             45_000,
+			HasSignals:            true,
+			UniqueChatters:        70,
+			Peak5sOffsetMS:        30_000,
+			PeakCleanMsgs:         12,
+			DistinctiveEmoteCount: 4,
+			TopEmotes:             em,
+		}
+	}
+
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModePractice,
+		SeedKey: "htc-sample-cap",
+		RNG:     SeededRNG("htc-sample-cap"),
+		Pool:    pool,
+		Clues:   clues,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard on 220-link pool failed: %v", err)
+	}
+	if len(pool.emoteCallSizes) != 1 || pool.emoteCallSizes[0] > htcEmoteSampleLimit {
+		t.Fatalf("expected single ListLinkEmotes call capped at <= %d, got %v", htcEmoteSampleLimit, pool.emoteCallSizes)
+	}
+	if pool.emoteCallSizes[0] != htcEmoteSampleLimit {
+		t.Fatalf("expected ListLinkEmotes sample size == %d for 220-link pool, got %d", htcEmoteSampleLimit, pool.emoteCallSizes[0])
+	}
+	if len(clues.audioCalls) != 4 || len(clues.thumbCalls) != 0 || len(res.WarmTargets) != 4 {
+		t.Fatalf("unexpected BuildBoard calls on large pool: audio=%d thumbs=%d warm=%d", len(clues.audioCalls), len(clues.thumbCalls), len(res.WarmTargets))
+	}
+
+	// Verify ApplyAction handles Clues == nil gracefully when escalating to Try 3.
+	var st htcBoardState
+	if err := json.Unmarshal(res.InitialBoard, &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	wrongPairs := map[string]string{
+		"d_0": st.Dossiers[1].TargetKey,
+		"d_1": st.Dossiers[2].TargetKey,
+		"d_2": st.Dossiers[3].TargetKey,
+		"d_3": st.Dossiers[0].TargetKey,
+	}
+	out1, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  res.InitialBoard,
+		Action: TurnAction{Kind: "guess", Pairs: wrongPairs},
+	})
+	if err != nil {
+		t.Fatalf("Try 1 with nil Clues failed: %v", err)
+	}
+	out2, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  out1.NextBoard,
+		Action: TurnAction{Kind: "guess", Pairs: wrongPairs},
+	})
+	if err != nil {
+		t.Fatalf("Try 2 -> Try 3 with nil Clues failed: %v", err)
+	}
+	var st3 htcBoardState
+	if err := json.Unmarshal(out2.NextBoard, &st3); err != nil {
+		t.Fatalf("unmarshal Try 3 state: %v", err)
+	}
+	if st3.ClueTier != 3 {
+		t.Fatalf("expected ClueTier=3 after 2 misses, got %d", st3.ClueTier)
 	}
 }

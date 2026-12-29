@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -201,21 +202,31 @@ func (p emotlePlugin) BuildBoard(ctx context.Context, bp BuildParams) (*BuildRes
 	var thumbAsset *ClueAssetRef
 	var audioAsset *ClueAssetRef
 	if bp.Clues != nil {
+		var wg sync.WaitGroup
 		if chosen.ThumbnailKey != "" {
-			if ref, err := bp.Clues.EnsureThumbAsset(ctx, chosen.ThumbnailKey, false); err == nil && ref.StorageKey != "" {
-				r := ref
-				thumbAsset = &r
-			}
+			wg.Add(1)
+			go func(thumbKey string) {
+				defer wg.Done()
+				if ref, err := bp.Clues.EnsureThumbAsset(ctx, thumbKey, false); err == nil && ref.StorageKey != "" {
+					r := ref
+					thumbAsset = &r
+				}
+			}(chosen.ThumbnailKey)
 		}
 		if !chosen.IsMuted {
 			startMS, durMS := emotleAudioWindow(*chosen, emotleAudioClipMS)
 			if durMS > 0 {
-				if ref, err := bp.Clues.EnsureAudioClipAsset(ctx, chosen.ArchiveID, startMS, durMS); err == nil && ref.StorageKey != "" {
-					r := ref
-					audioAsset = &r
-				}
+				wg.Add(1)
+				go func(archiveID uuid.UUID, start, dur int64) {
+					defer wg.Done()
+					if ref, err := bp.Clues.EnsureAudioClipAsset(ctx, archiveID, start, dur); err == nil && ref.StorageKey != "" {
+						r := ref
+						audioAsset = &r
+					}
+				}(chosen.ArchiveID, startMS, durMS)
 			}
 		}
+		wg.Wait()
 	}
 
 	var viewsText string
