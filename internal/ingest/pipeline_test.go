@@ -732,8 +732,8 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListJobsByBatch failed: %v", err)
 		}
-		if len(batchJobs) != 6 {
-			t.Fatalf("expected 6 jobs (download, chat, sprites, av1, unmute, links), got %d", len(batchJobs))
+		if len(batchJobs) != 7 {
+			t.Fatalf("expected 7 jobs (download, chat, sprites, av1, unmute, links, signals), got %d", len(batchJobs))
 		}
 
 		jDL := batchJobs[0]
@@ -742,6 +742,7 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		jAV1 := batchJobs[3]
 		jUnmute := batchJobs[4]
 		jLinks := batchJobs[5]
+		jSignals := batchJobs[6]
 
 		if jDL.JobType != jobs.TypeDownloadVOD || jDL.Status != jobs.StatusPending {
 			t.Fatalf("job[0] = (%s, %s), want (download_vod, pending)", jDL.JobType, jDL.Status)
@@ -772,6 +773,16 @@ func TestEnqueueBackfillBatch(t *testing.T) {
 		}
 		if jLinks.JobType != jobs.TypeExtractLinks || jLinks.Status != jobs.StatusBlocked || len(jLinks.DependsOn) != 1 || jLinks.DependsOn[0] != jDL.ID {
 			t.Fatalf("job[5] = (%s, %s, deps=%v), want extract_links after download_vod", jLinks.JobType, jLinks.Status, jLinks.DependsOn)
+		}
+		if jSignals.JobType != jobs.TypeComputeLinkSignals || jSignals.Status != jobs.StatusBlocked || len(jSignals.DependsOn) != 2 {
+			t.Fatalf("job[6] = (%s, %s, deps=%v), want compute_link_signals after import_chat+extract_links", jSignals.JobType, jSignals.Status, jSignals.DependsOn)
+		}
+		depSet := map[uuid.UUID]bool{}
+		for _, d := range jSignals.DependsOn {
+			depSet[d] = true
+		}
+		if !depSet[jChat.ID] || !depSet[jLinks.ID] {
+			t.Fatalf("compute_link_signals deps = %v, want [%s, %s]", jSignals.DependsOn, jChat.ID, jLinks.ID)
 		}
 	})
 
@@ -1222,6 +1233,81 @@ func TestEnqueuePostStreamBatch_LinksExtractEnabled(t *testing.T) {
 			t.Fatalf("import_chat depends_on = %v, want [%s]", jChat.DependsOn, jStitch.ID)
 		}
 	})
+
+	t.Run("with justlog and links enabled chains compute_link_signals after both", func(t *testing.T) {
+		mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{
+			TranscodeEnabled:    true,
+			JustLogBaseURL:      "https://logs.ivr.fi",
+			LinksExtractEnabled: true,
+		})
+		defer bus.Close()
+
+		archiveID := uuid.New()
+		batch, err := mgr.EnqueuePostStreamBatch(ctx, archiveID, "stream-888", "Full Live")
+		if err != nil {
+			t.Fatalf("EnqueuePostStreamBatch failed: %v", err)
+		}
+
+		batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+		if err != nil {
+			t.Fatalf("ListJobsByBatch failed: %v", err)
+		}
+		if len(batchJobs) != 7 {
+			t.Fatalf("expected 7 jobs, got %d", len(batchJobs))
+		}
+		jChat := batchJobs[2]
+		jLinks := batchJobs[5]
+		jSignals := batchJobs[6]
+		if jSignals.JobType != jobs.TypeComputeLinkSignals || jSignals.Status != jobs.StatusBlocked || len(jSignals.DependsOn) != 2 {
+			t.Fatalf("job[6] = (%s, %s, deps=%v), want compute_link_signals after import_chat+extract_links", jSignals.JobType, jSignals.Status, jSignals.DependsOn)
+		}
+		depSet := map[uuid.UUID]bool{}
+		for _, d := range jSignals.DependsOn {
+			depSet[d] = true
+		}
+		if !depSet[jChat.ID] || !depSet[jLinks.ID] {
+			t.Fatalf("compute_link_signals deps = %v, want [%s, %s]", jSignals.DependsOn, jChat.ID, jLinks.ID)
+		}
+	})
+}
+
+type fakeSignalsLister struct {
+	ids []uuid.UUID
+	err error
+}
+
+func (f fakeSignalsLister) ListArchiveIDsForLinkSignals(_ context.Context, _ bool) ([]uuid.UUID, error) {
+	return f.ids, f.err
+}
+
+func TestEnqueueComputeSignalsBatch(t *testing.T) {
+	ctx := context.Background()
+	mgr, repo, bus := newTestPipelineManagerWithConfig(config.Config{})
+	defer bus.Close()
+
+	mgr.signalsLister = fakeSignalsLister{}
+	if _, err := mgr.EnqueueComputeSignalsBatch(ctx, false, "admin"); !errors.Is(err, ErrNoSignalsCandidates) {
+		t.Fatalf("empty candidates err = %v, want ErrNoSignalsCandidates", err)
+	}
+
+	id1, id2 := uuid.New(), uuid.New()
+	mgr.signalsLister = fakeSignalsLister{ids: []uuid.UUID{id1, id2}}
+	batch, err := mgr.EnqueueComputeSignalsBatch(ctx, true, "admin")
+	if err != nil {
+		t.Fatalf("EnqueueComputeSignalsBatch failed: %v", err)
+	}
+	batchJobs, err := repo.ListJobsByBatch(ctx, batch.ID)
+	if err != nil {
+		t.Fatalf("ListJobsByBatch failed: %v", err)
+	}
+	if len(batchJobs) != 2 {
+		t.Fatalf("expected 2 jobs, got %d", len(batchJobs))
+	}
+	for i, j := range batchJobs {
+		if j.JobType != jobs.TypeComputeLinkSignals || j.Status != jobs.StatusPending {
+			t.Fatalf("job[%d] = (%s, %s), want (compute_link_signals, pending)", i, j.JobType, j.Status)
+		}
+	}
 }
 
 func TestEnqueueBackfillFollowUpBatch(t *testing.T) {

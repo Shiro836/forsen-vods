@@ -42,4 +42,7 @@ var (
 
 	// ErrArchiveNotReadyAV1 indicates the requested archive is not in ready AV1 state.
 	ErrArchiveNotReadyAV1 = errors.New("ingest: archive is not ready AV1")
+
+	// ErrNoSignalsCandidates indicates all archives with links/chapters and chat already have signals.
+	ErrNoSignalsCandidates = errors.New("ingest: no archives need link signal computation")
 )

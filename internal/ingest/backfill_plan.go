@@ -176,7 +176,7 @@ func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload Backfi
 			WithRetries(2).
 			WithTimeout(dlTimeoutSec)
 
-		b.Add(jobs.TypeImportChat, vodLabel, ArchiveJobPayload{ArchiveID: p.ArchiveID}).
+		jImportChat := b.Add(jobs.TypeImportChat, vodLabel, ArchiveJobPayload{ArchiveID: p.ArchiveID}).
 			WithArchiveID(p.ArchiveID).
 			After(jDL).
 			WithRetries(2).
@@ -203,9 +203,15 @@ func (m *Manager) EnqueueBackfillSourceBatch(ctx context.Context, payload Backfi
 		}
 
 		if m.cfg.LinksExtractEnabled {
-			b.Add(jobs.TypeExtractLinks, vodLabel, ExtractLinksPayload{ArchiveID: p.ArchiveID}).
+			jExtractLinks := b.Add(jobs.TypeExtractLinks, vodLabel, ExtractLinksPayload{ArchiveID: p.ArchiveID}).
 				WithArchiveID(p.ArchiveID).
 				After(jDL).
+				WithRetries(2).
+				WithTimeout(1800)
+
+			b.Add(jobs.TypeComputeLinkSignals, vodLabel, ComputeLinkSignalsPayload{ArchiveID: p.ArchiveID}).
+				WithArchiveID(p.ArchiveID).
+				After(jImportChat, jExtractLinks).
 				WithRetries(2).
 				WithTimeout(1800)
 		}

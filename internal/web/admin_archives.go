@@ -52,6 +52,8 @@ func pipelineUserError(err error, fallback string) string {
 		return "No ready AV1 archives currently have muted audio."
 	case errors.Is(err, ErrArchiveNotReadyAV1):
 		return "Only ready AV1 archives can be unmuted."
+	case errors.Is(err, ErrNoSignalsCandidates):
+		return "All archives with links and chat already have up-to-date signals."
 	case errors.Is(err, db.ErrNotFound):
 		return "Archive not found."
 	default:

@@ -28,17 +28,18 @@ const (
 
 // Canonical job types for forsen-vods pipelines.
 const (
-	TypeReconcileVOD    = "reconcile_vod"
-	TypeStitchGaps      = "stitch_gaps"
-	TypeDownloadVOD     = "download_vod"
-	TypeSyncVODCatalog  = "sync_vod_catalog"
-	TypeImportChat      = "import_chat"
-	TypeGenerateSprites = "generate_sprites"
-	TypeTranscodeAV1    = "transcode_av1"
-	TypeUnmuteAudio     = "unmute_audio"
-	TypeExtractLinks    = "extract_links"
-	TypeCutClipCopy     = "cut_clip_copy"
-	TypeCutClipH264     = "cut_clip_h264"
+	TypeReconcileVOD       = "reconcile_vod"
+	TypeStitchGaps         = "stitch_gaps"
+	TypeDownloadVOD        = "download_vod"
+	TypeSyncVODCatalog     = "sync_vod_catalog"
+	TypeImportChat         = "import_chat"
+	TypeGenerateSprites    = "generate_sprites"
+	TypeTranscodeAV1       = "transcode_av1"
+	TypeUnmuteAudio        = "unmute_audio"
+	TypeExtractLinks       = "extract_links"
+	TypeComputeLinkSignals = "compute_link_signals"
+	TypeCutClipCopy        = "cut_clip_copy"
+	TypeCutClipH264        = "cut_clip_h264"
 )
 
 // Default retry and timeout settings applied when callers omit them.

@@ -25,7 +25,7 @@ const (
 	defaultScratchMaxAge = 30 * time.Minute
 )
 
-var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench", "ingest"}
+var scratchSubdirs = []string{"cuts", "transcode", "thumbs", "stitch", "links", "bench", "ingest", "linkle"}
 
 // DB is the narrow database contract required by Reaper.
 type DB interface {
@@ -60,7 +60,7 @@ type ReapStats struct {
 
 // Reaper performs periodic and one-shot storage cleanup:
 //  1. Deletes expired clips and orphaned failed clip objects from MinIO and PostgreSQL.
-//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs,stitch,links,bench,ingest}/*.
+//  2. Sweeps orphaned scratch directories under <TmpDir>/{cuts,transcode,thumbs,stitch,links,bench,ingest,linkle}/*.
 //  3. Deletes raw H.264 source objects past retention once AV1 objects are verified via HEAD.
 type Reaper struct {
 	cfg           config.Config

@@ -16,6 +16,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/linkle"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
 	"github.com/Shiro836/forsen-vods/internal/storage"
@@ -94,6 +95,9 @@ var ErrNoUnmuteCandidates = errors.New("web: no ready AV1 archives with muted au
 // ErrArchiveNotReadyAV1 signals that the target archive is not in ready AV1 state.
 var ErrArchiveNotReadyAV1 = errors.New("web: archive is not ready AV1")
 
+// ErrNoSignalsCandidates signals that all archives with links/chapters and chat already have signals.
+var ErrNoSignalsCandidates = errors.New("web: no archives need link signal computation")
+
 // PipelineController decouples internal/web from the pipeline DAG orchestrator.
 type PipelineController interface {
 	TriggerBackfillBatch(ctx context.Context, req BackfillRequest) (*jobs.JobBatch, error)
@@ -103,6 +107,20 @@ type PipelineController interface {
 	TriggerExtractLinksBatch(ctx context.Context, archiveID uuid.UUID, fullVOD bool, createdBy string) (*jobs.JobBatch, error)
 	TriggerImportChatBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
 	TriggerUnmuteBatch(ctx context.Context, archiveID uuid.UUID, createdBy string) (*jobs.JobBatch, error)
+	TriggerComputeSignalsBatch(ctx context.Context, force bool, createdBy string) (*jobs.JobBatch, error)
+}
+
+// GameEngine decouples internal/web from internal/linkle.
+// Satisfied directly by *linkle.Engine.
+type GameEngine interface {
+	ListGames(ctx context.Context, callerRole string) ([]linkle.GameCatalogEntry, error)
+	GetGame(ctx context.Context, gameID, callerRole string) (*linkle.GameCatalogEntry, error)
+	UpdateGameConfig(ctx context.Context, cfg *db.LinkleGameConfig) error
+	PreviewAST(ctx context.Context, entity, dsl string, limit int) (*linkle.ASTPreviewResult, error)
+	StartSession(ctx context.Context, req linkle.StartSessionReq) (*linkle.PublicBoardView, error)
+	GetSessionView(ctx context.Context, sessionID uuid.UUID, callerRole, playerKey string) (*linkle.PublicBoardView, error)
+	SubmitTurn(ctx context.Context, sessionID uuid.UUID, callerRole, playerKey string, action linkle.TurnAction) (*linkle.PublicBoardView, error)
+	VerifyAssetToken(token string) (storageKey, contentType string, err error)
 }
 
 // LinkHelper decouples internal/web from internal/links for manual segment creation & editing.
@@ -175,6 +193,11 @@ type UserPermissionDB interface {
 	ListGrantedRoles(ctx context.Context, role string) ([]db.PermissionEntry, error)
 }
 
+// LinkleWebDB is the narrow database contract for Linkle signal coverage stats.
+type LinkleWebDB interface {
+	GetLinkSignalsStats(ctx context.Context) (*db.LinkSignalsStats, error)
+}
+
 // ArchiveDB composes all domain database contracts required by the web layer.
 // Satisfied directly by *db.Store.
 type ArchiveDB interface {
@@ -185,6 +208,7 @@ type ArchiveDB interface {
 	SegmentModDB
 	ClipWebDB
 	UserPermissionDB
+	LinkleWebDB
 }
 
 // ObjectStore is the narrow object storage contract required by the web layer.
@@ -222,27 +246,29 @@ var (
 	_ ScratchQuota       = (*storage.QuotaGuard)(nil)
 	_ ClipController     = (*cutter.Service)(nil)
 	_ JobController      = (*jobs.Service)(nil)
-	_ LinkHelper         = (*links.Extractor)(nil)
+	_ LinkHelper           = (*links.Extractor)(nil)
 	_ TwitchUserResolver   = (*twitch.HelixClient)(nil)
 	_ RemoteBundleImporter = (*transcode.BundleImporter)(nil)
+	_ GameEngine           = (*linkle.Engine)(nil)
 )
 
 // Deps holds all dependencies for constructing a web.Server cleanly in one call.
 type Deps struct {
-	Config      config.Config
-	DB          ArchiveDB
-	Store       ObjectStore
-	Quota       ScratchQuota
-	Cutter      ClipController
-	Ingest      IngestController
+	Config         config.Config
+	DB             ArchiveDB
+	Store          ObjectStore
+	Quota          ScratchQuota
+	Cutter         ClipController
+	Ingest         IngestController
 	Transcode      TranscodeController
 	BundleImporter RemoteBundleImporter
 	EventBus       *events.Bus
-	Jobs        JobController
-	Pipeline    PipelineController
-	LinkHelper  LinkHelper
-	TwitchUsers TwitchUserResolver
-	Logger      *slog.Logger
+	Jobs           JobController
+	Pipeline       PipelineController
+	LinkHelper     LinkHelper
+	TwitchUsers    TwitchUserResolver
+	Games          GameEngine
+	Logger         *slog.Logger
 }
 
 type noopIngestController struct{}

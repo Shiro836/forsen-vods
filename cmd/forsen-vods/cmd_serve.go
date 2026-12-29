@@ -24,6 +24,7 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/ingest"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/linkle"
 	"github.com/Shiro836/forsen-vods/internal/links"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/reaper"
@@ -174,6 +175,17 @@ func (a *ingestWebAdapter) TriggerUnmuteBatch(ctx context.Context, archiveID uui
 	return batch, err
 }
 
+func (a *ingestWebAdapter) TriggerComputeSignalsBatch(ctx context.Context, force bool, createdBy string) (*jobs.JobBatch, error) {
+	if a.isClosed() {
+		return nil, errors.New("daemon is shutting down")
+	}
+	batch, err := a.mgr.EnqueueComputeSignalsBatch(ctx, force, createdBy)
+	if errors.Is(err, ingest.ErrNoSignalsCandidates) {
+		return nil, web.ErrNoSignalsCandidates
+	}
+	return batch, err
+}
+
 type liveLinkObserverAdapter struct {
 	ext *links.Extractor
 }
@@ -258,7 +270,7 @@ func runServe(args []string) error {
 		WakeupListener: store,
 	})
 	jobPool.AddLane("vod_download", 3, jobs.TypeDownloadVOD)
-	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeUnmuteAudio, jobs.TypeExtractLinks)
+	jobPool.AddLane("io_ingest", 2, jobs.TypeReconcileVOD, jobs.TypeStitchGaps, jobs.TypeSyncVODCatalog, jobs.TypeImportChat, jobs.TypeUnmuteAudio, jobs.TypeExtractLinks, jobs.TypeComputeLinkSignals)
 	jobPool.AddLane("cpu_sprites", 1, jobs.TypeGenerateSprites)
 	jobPool.AddLane("gpu_transcode", 1, jobs.TypeTranscodeAV1)
 	jobPool.AddLane("clip_copy", cfg.CutMaxConcurrentCopy, jobs.TypeCutClipCopy)
@@ -314,6 +326,43 @@ func runServe(args []string) error {
 	ingestMgr.RegisterJobHandlers(jobPool)
 	jobSvc.SetCancelHook(ingestMgr.CleanupCancelledDownloadJobs)
 
+	signalComputer := linkle.NewSignalComputer(store, minioClient, logger.With("component", "linkle_signals"))
+	linkle.RegisterDAGHandlers(jobPool, signalComputer)
+
+	var frameAnalyzer linkle.FrameAnalyzer
+	if strings.TrimSpace(cfg.VisionLLMURL) != "" {
+		frameAnalyzer = linkle.NewVisionFrameAnalyzer(linkle.VisionFrameConfig{
+			BaseURL:         cfg.VisionLLMURL,
+			Model:           cfg.VisionLLMModel,
+			APIKey:          cfg.VisionLLMAPIKey,
+			DisableThinking: cfg.VisionDisableThinking,
+			IsLiveRecording: func() bool {
+				snap := ingestMgr.LiveSnapshot()
+				return snap.State == ingest.StateRecording || snap.State == ingest.StateGracePeriod
+			},
+			Logger: logger.With("component", "linkle_vision"),
+		})
+	}
+	linkleAssetSecret := []byte(cfg.SessionSecret)
+	clueSvc := linkle.NewMediaClueService(linkle.MediaClueServiceConfig{
+		Store:         store,
+		Storage:       minioClient,
+		Vision:        frameAnalyzer,
+		Quota:         quota,
+		TmpDir:        cfg.TmpDir,
+		TmpMinFreeGiB: cfg.TmpMinFreeGiB,
+		FFmpegBin:     cfg.FFmpegBin,
+		AssetSecret:   linkleAssetSecret,
+		Logger:        logger.With("component", "linkle_clues"),
+	})
+	linkleEngine := linkle.NewEngine(linkle.EngineConfig{
+		Store:       store,
+		Clues:       clueSvc,
+		AssetSecret: linkleAssetSecret,
+		Logger:      logger.With("component", "linkle"),
+	})
+	linkleEngine.Register(linkle.DefaultPlugins()...)
+
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	defer cancelDaemon()
 
@@ -334,6 +383,7 @@ func runServe(args []string) error {
 		Pipeline:       ingestAdapter,
 		LinkHelper:     linkExtractor,
 		TwitchUsers:    helixClient,
+		Games:          linkleEngine,
 		Logger:         logger,
 	})
 	if err != nil {

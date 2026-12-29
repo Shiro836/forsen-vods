@@ -1,0 +1,94 @@
+{{define "game_board_keypad"}}
+{{if .View.Keypad}}
+<div class="linkle-keypad-board"
+     data-keypad-board
+     data-target-size="{{if gt .View.Keypad.TargetSize 0}}{{.View.Keypad.TargetSize}}{{else}}3{{end}}">
+
+  <article class="panel linkle-keypad-prompt">
+    {{if .View.Keypad.PromptCard.ThumbURL}}
+    <div class="linkle-keypad-thumb-wrap">
+      <img class="linkle-keypad-thumb" src="{{.View.Keypad.PromptCard.ThumbURL}}" alt="" loading="lazy">
+      {{if .View.Keypad.PromptCard.DurationText}}
+      <span class="badge badge-duration linkle-option-dur tabular-nums">{{.View.Keypad.PromptCard.DurationText}}</span>
+      {{end}}
+    </div>
+    {{end}}
+    <div class="linkle-keypad-prompt-info">
+      <h3 class="linkle-keypad-prompt-title">{{.View.Keypad.PromptCard.Title}}</h3>
+      <div class="linkle-badge-row">
+        {{if .View.Keypad.PromptCard.Channel}}<span class="text-muted">{{.View.Keypad.PromptCard.Channel}}</span>{{end}}
+        {{if .View.Keypad.PromptCard.ViewsText}}<span class="badge badge-neutral tabular-nums">{{.View.Keypad.PromptCard.ViewsText}} views</span>{{end}}
+        {{if .View.Keypad.PromptCard.OutcomeText}}<span class="badge badge-info">{{.View.Keypad.PromptCard.OutcomeText}}</span>{{end}}
+      </div>
+      {{if .View.Keypad.AudioURL}}
+      <audio class="linkle-audio" controls preload="metadata" src="{{.View.Keypad.AudioURL}}"></audio>
+      {{end}}
+      {{if .View.Keypad.PromptCard.WatchURL}}
+      <a class="linkle-option-watch" href="{{.View.Keypad.PromptCard.WatchURL}}" target="_blank" rel="noopener noreferrer">
+        <span>Watch link in VOD</span>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </a>
+      {{end}}
+    </div>
+  </article>
+
+  <div class="linkle-keypad-history" aria-label="Guess history">
+    {{range $rowIdx, $row := .View.Keypad.Rows}}
+    <div class="linkle-keypad-row">
+      <span class="linkle-keypad-row-num tabular-nums">#{{add $rowIdx 1}}</span>
+      {{range $row}}
+      <div class="linkle-keypad-cell is-{{.State}}">
+        {{if .AssetURL}}<img class="linkle-emote" src="{{.AssetURL}}" alt="{{.Code}}" loading="lazy">{{end}}
+        <span class="linkle-keypad-cell-code">{{.Code}}</span>
+        <span class="linkle-keypad-cell-state">{{if eq .State "exact"}}Top 3{{else if eq .State "near"}}Close{{else}}Miss{{end}}</span>
+      </div>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+
+  {{if eq .View.Status "active"}}
+  <form class="panel linkle-keypad-draft-bar"
+        method="post"
+        action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-target="#game-stage"
+        hx-swap="outerHTML"
+        data-keypad-form>
+    <input type="hidden" name="kind" value="guess">
+    <input type="hidden" name="emote_codes_json" class="linkle-emote-codes-json" value="[]">
+
+    <div class="linkle-keypad-slots" data-keypad-slots aria-label="Selected emotes">
+      <button type="button" class="linkle-keypad-slot" data-keypad-slot="0" disabled>Pick #1</button>
+      <button type="button" class="linkle-keypad-slot" data-keypad-slot="1" disabled>Pick #2</button>
+      <button type="button" class="linkle-keypad-slot" data-keypad-slot="2" disabled>Pick #3</button>
+    </div>
+
+    <div class="linkle-keypad-draft-actions">
+      <button type="button" class="btn btn-sm" data-keypad-clear>Clear</button>
+      <button type="submit" class="btn btn-sm linkle-submit-btn" data-keypad-submit disabled>Submit 3 Emotes</button>
+    </div>
+  </form>
+  {{end}}
+
+  <div class="linkle-keypad-grid" role="group" aria-label="Emote keypad">
+    {{range .View.Keypad.Keys}}
+    <button type="button"
+            class="linkle-keypad-key{{if .State}} is-{{.State}}{{end}}"
+            data-emote-key="{{.Code}}"
+            data-emote-url="{{.AssetURL}}"
+            {{if ne $.View.Status "active"}}disabled{{end}}>
+      {{if .AssetURL}}<img class="linkle-keypad-emote-img" src="{{.AssetURL}}" alt="" loading="lazy">{{end}}
+      <span class="linkle-keypad-code">{{.Code}}</span>
+    </button>
+    {{end}}
+  </div>
+
+  {{if .View.Clues}}
+    {{template "game_clues" .}}
+  {{end}}
+</div>
+{{end}}
+{{end}}

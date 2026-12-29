@@ -1,0 +1,284 @@
+{{define "title"}}Games Admin Lab &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-admin page-admin-games{{end}}
+
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Games Admin Lab</h1>
+    <p class="page-subtitle">Configure visibility, test Filter DSL queries, and launch any game with custom pools.</p>
+  </div>
+  <div class="page-head-actions">
+    <form method="post"
+          action="/admin/games/signals/backfill"
+          hx-post="/admin/games/signals/backfill"
+          hx-target="#admin-games-notice"
+          hx-swap="innerHTML"
+          class="linkle-inline-form">
+      <button type="submit" class="btn btn-sm">Backfill Signals</button>
+    </form>
+    <a class="btn btn-sm" href="/games">Open Games Hub</a>
+  </div>
+</div>
+
+<div id="admin-games-notice" class="linkle-notice-slot">
+  {{if .Notice}}
+  <div class="admin-notice is-success" role="status" aria-live="polite">{{.Notice}}</div>
+  {{end}}
+</div>
+
+{{if .SignalStats}}
+<section class="linkle-stats-bar" aria-label="Signal coverage summary">
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Links Coverage</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedLinks}} / {{formatCount .SignalStats.TotalLinks}}</span>
+  </div>
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Chapters Coverage</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedChapters}} / {{formatCount .SignalStats.TotalChapters}}</span>
+  </div>
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Archives with Signals</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedArchives}} / {{formatCount .SignalStats.TotalArchivesWithLinks}}</span>
+  </div>
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Cached Vision Layouts</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.CachedFrameLayouts}}</span>
+  </div>
+</section>
+{{end}}
+
+<section class="linkle-admin-section" aria-labelledby="admin-games-grid-heading">
+  <div class="panel-head">
+    <h2 id="admin-games-grid-heading" class="panel-title">Registered Games</h2>
+    <span class="text-muted">{{len .Games}} plugins</span>
+  </div>
+
+  <div class="linkle-admin-games-grid">
+    {{range .Games}}
+    <article class="panel linkle-admin-game-card">
+      <div class="linkle-admin-game-head">
+        <div>
+          <h3 class="linkle-admin-game-title">{{.Spec.Name}}</h3>
+          <p class="linkle-admin-game-tagline">{{.Spec.Tagline}}</p>
+        </div>
+        <div class="linkle-badge-row">
+          <span class="badge badge-neutral">{{.Spec.Entity}}</span>
+          <span class="badge badge-info">{{.Spec.BoardType}}</span>
+          <span class="badge {{if eq .Config.Visibility "public"}}badge-success{{else if eq .Config.Visibility "mod"}}badge-accent{{else}}badge-warn{{end}}">{{upper .Config.Visibility}}</span>
+        </div>
+      </div>
+
+      <div class="linkle-admin-launch-row">
+        <a class="btn btn-sm" href="/games/{{.Spec.ID}}?new=1">Play Practice</a>
+        {{if .Spec.SupportsDaily}}
+        <a class="btn btn-sm" href="/games/{{.Spec.ID}}?mode=daily">Play Daily</a>
+        {{end}}
+        {{if eq .Spec.ID "forsguesser"}}
+        <span class="linkle-entity-pills">
+          <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=link">Links</a>
+          <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=chapter">Chapters</a>
+          <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=mixed">Mixed</a>
+        </span>
+        {{end}}
+      </div>
+
+      <form class="linkle-config-form"
+            method="post"
+            action="/admin/games/{{.Spec.ID}}/config"
+            hx-post="/admin/games/{{.Spec.ID}}/config"
+            hx-target="#admin-games-notice"
+            hx-swap="innerHTML">
+        <div class="linkle-config-row">
+          <div class="linkle-config-field linkle-config-vis">
+            <label class="label" for="vis-{{.Spec.ID}}">Visibility</label>
+            <select id="vis-{{.Spec.ID}}" class="select" name="visibility">
+              <option value="admin"{{if eq .Config.Visibility "admin"}} selected{{end}}>Admin only</option>
+              <option value="mod"{{if eq .Config.Visibility "mod"}} selected{{end}}>Mods &amp; Admins</option>
+              <option value="public"{{if eq .Config.Visibility "public"}} selected{{end}}>Public</option>
+            </select>
+          </div>
+
+          <label class="linkle-checkbox-label" for="daily-{{.Spec.ID}}">
+            <input id="daily-{{.Spec.ID}}" type="checkbox" name="daily_enabled" value="1"{{if .Config.DailyEnabled}} checked{{end}}>
+            <span>Daily enabled</span>
+          </label>
+        </div>
+
+        <div class="linkle-config-field">
+          <label class="label" for="dsl-{{.Spec.ID}}">Default Filter DSL</label>
+          <input id="dsl-{{.Spec.ID}}"
+                 class="input linkle-mono-input"
+                 type="text"
+                 name="default_filter_dsl"
+                 value="{{.Config.DefaultFilterDSL}}"
+                 placeholder="{{.Spec.DefaultFilter}}">
+        </div>
+
+        <div class="linkle-config-actions">
+          <button type="submit" class="btn btn-sm">Save</button>
+          {{if .Config.UpdatedBy}}
+          <span class="linkle-config-meta">Updated by {{.Config.UpdatedBy}}</span>
+          {{end}}
+        </div>
+      </form>
+    </article>
+    {{end}}
+  </div>
+</section>
+
+<section class="panel linkle-ast-panel" aria-labelledby="ast-playground-heading">
+  <div class="panel-head-row">
+    <div>
+      <h2 id="ast-playground-heading" class="panel-title">AST Query Playground</h2>
+      <p class="panel-copy">Validate Filter DSL expressions against PostgreSQL and launch custom game rounds directly from the matching pool.</p>
+    </div>
+  </div>
+
+  <form class="linkle-ast-form"
+        method="post"
+        action="/admin/games/ast-preview"
+        hx-post="/admin/games/ast-preview"
+        hx-target="#ast-preview-result"
+        hx-swap="innerHTML">
+    <div class="linkle-ast-controls">
+      <div class="linkle-ast-entity-group">
+        <label class="label" for="ast-entity-select">Entity</label>
+        <select id="ast-entity-select" class="select" name="entity">
+          <option value="link"{{if ne .SelectedEntity "chapter"}} selected{{end}}>Links (link)</option>
+          <option value="chapter"{{if eq .SelectedEntity "chapter"}} selected{{end}}>Chapters (chapter)</option>
+        </select>
+      </div>
+      <div class="linkle-ast-submit-wrap">
+        <button type="submit" class="btn btn-sm">Run Filter</button>
+      </div>
+    </div>
+
+    <div class="linkle-ast-input-wrap">
+      <label class="label" for="ast-dsl-input">Filter DSL Expression</label>
+      <textarea id="ast-dsl-input"
+                class="input linkle-dsl-textarea"
+                name="dsl"
+                rows="3"
+                spellcheck="false"
+                placeholder='unique_chatters >= 30 && has_emote("MegaLUL") && views >= 100k'>{{.DefaultDSL}}</textarea>
+    </div>
+  </form>
+
+  {{if .Schemas}}
+  <details class="linkle-schema-details">
+    <summary class="linkle-schema-summary">
+      <svg class="linkle-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Schema Reference &amp; Example Queries</span>
+    </summary>
+
+    <div class="linkle-schema-body">
+      {{range $schema := .Schemas}}
+      <div class="linkle-schema-entity">
+        <div class="linkle-schema-entity-head">
+          <h3 class="linkle-schema-entity-title">{{upper $schema.Entity}} Schema</h3>
+          <span class="text-muted">{{$schema.Summary}}</span>
+        </div>
+
+        {{if $schema.Examples}}
+        <div class="linkle-schema-examples">
+          <span class="label">Clickable Examples</span>
+          <div class="linkle-example-list">
+            {{range $schema.Examples}}
+            <button type="button"
+                    class="btn btn-xs linkle-example-chip"
+                    data-ast-example="{{.}}"
+                    data-ast-entity="{{$schema.Entity}}">{{.}}</button>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+
+        <div class="linkle-schema-cols">
+          <div>
+            <h4 class="label">Fields</h4>
+            <div class="table-wrap">
+              <table class="data-table linkle-schema-table">
+                <thead>
+                  <tr>
+                    <th>Field</th>
+                    <th>Type</th>
+                    <th>Description</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{range $schema.Fields}}
+                  <tr>
+                    <td class="cell-mono">{{.Name}}</td>
+                    <td><span class="badge badge-neutral">{{.Type}}</span></td>
+                    <td>{{.Description}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h4 class="label">Functions &amp; Literals</h4>
+            <div class="table-wrap">
+              <table class="data-table linkle-schema-table">
+                <thead>
+                  <tr>
+                    <th>Signature</th>
+                    <th>Description</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{range $schema.Functions}}
+                  <tr>
+                    <td class="cell-mono">{{.Signature}}</td>
+                    <td>{{.Description}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+
+            {{if $schema.Literals}}
+            <div class="linkle-literals-list">
+              {{range $schema.Literals}}
+              <div class="linkle-literal-row">
+                <strong>{{.Category}}:</strong>
+                <code>{{.Syntax}}</code>
+                <span class="text-muted">{{.Note}}</span>
+              </div>
+              {{end}}
+            </div>
+            {{end}}
+          </div>
+        </div>
+      </div>
+      {{end}}
+    </div>
+  </details>
+  {{end}}
+
+  <div id="ast-preview-result" class="linkle-ast-result">
+    {{if .Preview}}
+      {{template "admin_ast_preview_result" .Preview}}
+      {{if .Games}}
+      <div class="linkle-ast-launch-bar">
+        <span class="label">Launch with this Filter</span>
+        <div class="linkle-ast-launch-btns">
+          {{range .Games}}
+            {{if or (eq .Spec.Entity $.Preview.Entity) (eq .Spec.Entity "both")}}
+            <a class="btn btn-sm"
+               href="/games/{{.Spec.ID}}?new=1&filter={{$.Preview.Input}}{{if eq .Spec.Entity "both"}}&entity={{$.Preview.Entity}}{{end}}">{{.Spec.Name}}</a>
+            {{end}}
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+    {{else}}
+    <p class="linkle-ast-placeholder">Run a filter above to inspect its parsed AST, parameterized SQL, total match count, and sample rows.</p>
+    {{end}}
+  </div>
+</section>
+{{end}}

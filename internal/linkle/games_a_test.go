@@ -1,0 +1,1470 @@
+package linkle
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Shiro836/forsen-vods/internal/db"
+)
+
+type gaFakePool struct {
+	links         []db.LinkPoolItem
+	chapters      []db.ChapterPoolItem
+	linkDetails   map[uuid.UUID]db.LinkCandidate
+	chapDetails   map[int64]db.ChapterCandidate
+	emotes        map[uuid.UUID][]db.EmoteStat
+	minDate       time.Time
+	maxDate       time.Time
+	cachedLayouts map[string]bool
+
+	lastLinkBaseDSL    string
+	lastLinkUserDSL    string
+	lastChapterBaseDSL string
+	lastChapterUserDSL string
+}
+
+func gaLayoutKey(archiveID uuid.UUID, offsetMS int64) string {
+	return fmt.Sprintf("%s:%d", archiveID.String(), offsetMS)
+}
+
+func (f *gaFakePool) ListLinks(_ context.Context, baseDSL, userDSL string) ([]db.LinkPoolItem, error) {
+	f.lastLinkBaseDSL = baseDSL
+	f.lastLinkUserDSL = userDSL
+	return append([]db.LinkPoolItem(nil), f.links...), nil
+}
+
+func (f *gaFakePool) ListChapters(_ context.Context, baseDSL, userDSL string) ([]db.ChapterPoolItem, error) {
+	f.lastChapterBaseDSL = baseDSL
+	f.lastChapterUserDSL = userDSL
+	return append([]db.ChapterPoolItem(nil), f.chapters...), nil
+}
+
+func (f *gaFakePool) GetLinks(_ context.Context, ids []uuid.UUID) ([]db.LinkCandidate, error) {
+	out := make([]db.LinkCandidate, 0, len(ids))
+	for _, id := range ids {
+		if l, ok := f.linkDetails[id]; ok {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (f *gaFakePool) GetChapters(_ context.Context, ids []int64) ([]db.ChapterCandidate, error) {
+	out := make([]db.ChapterCandidate, 0, len(ids))
+	for _, id := range ids {
+		if ch, ok := f.chapDetails[id]; ok {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+func (f *gaFakePool) ListLinkEmotes(_ context.Context, ids []uuid.UUID, maxRank int) (map[uuid.UUID][]db.EmoteStat, error) {
+	out := make(map[uuid.UUID][]db.EmoteStat, len(ids))
+	for _, id := range ids {
+		stats := f.emotes[id]
+		if maxRank > 0 && len(stats) > maxRank {
+			stats = stats[:maxRank]
+		}
+		out[id] = append([]db.EmoteStat(nil), stats...)
+	}
+	return out, nil
+}
+
+func (f *gaFakePool) TopEmoteVocab(_ context.Context, _ int) ([]db.EmoteVocabItem, error) {
+	return nil, nil
+}
+
+func (f *gaFakePool) ArchiveDateBounds(_ context.Context) (time.Time, time.Time, error) {
+	return f.minDate, f.maxDate, nil
+}
+
+func (f *gaFakePool) HasCachedFrameLayout(_ context.Context, archiveID uuid.UUID, offsetMS int64) (bool, error) {
+	if f.cachedLayouts == nil {
+		return false, nil
+	}
+	return f.cachedLayouts[gaLayoutKey(archiveID, offsetMS)], nil
+}
+
+type gaFakeClues struct {
+	omitYTLogo         bool
+	failVisual         bool
+	failAudio          bool
+	failChat           bool
+	thumbCropCalls     []bool
+	chapterReqs        []LayoutRequirement
+	linkReqs           []LayoutRequirement
+	chatSpoilerHints   [][]string
+	visualCallCount    int
+	audioCallCount     int
+}
+
+func (c *gaFakeClues) EnsureLinkVisualClues(_ context.Context, link db.LinkCandidate, req LayoutRequirement) (*VisualClueSet, error) {
+	c.visualCallCount++
+	c.linkReqs = append(c.linkReqs, req)
+	if c.failVisual {
+		return nil, ErrVisionUnavailable
+	}
+	if c.omitYTLogo && req.NeedYTLogo {
+		return nil, ErrLayoutUnsatisfied
+	}
+	vis := &VisualClueSet{
+		ArchiveID: link.ArchiveID,
+		OffsetMS:  link.StartMS + 5000,
+		Layout: &db.FrameLayout{
+			ArchiveID:       link.ArchiveID,
+			CamVisible:      true,
+			LinkBoxVisible:  true,
+			YTLogoVisible:   !c.omitYTLogo,
+			YTLogoIsPremium: true,
+		},
+		CamAsset: &ClueAssetRef{
+			StorageKey:  "linkle/clues/cam/" + link.ID.String() + ".jpg",
+			ContentType: "image/jpeg",
+			Width:       320,
+			Height:      240,
+		},
+		PlayerAsset: &ClueAssetRef{
+			StorageKey:  "linkle/clues/player/" + link.ID.String() + ".jpg",
+			ContentType: "image/jpeg",
+			Width:       1280,
+			Height:      720,
+		},
+		MaskedCount: 1,
+	}
+	if !c.omitYTLogo {
+		vis.YTLogoAsset = &ClueAssetRef{
+			StorageKey:  "linkle/clues/ytlogo/" + link.ID.String() + ".jpg",
+			ContentType: "image/jpeg",
+			Width:       160,
+			Height:      48,
+		}
+	}
+	return vis, nil
+}
+
+func (c *gaFakeClues) EnsureChapterVisualClues(_ context.Context, ch db.ChapterCandidate, req LayoutRequirement) (*VisualClueSet, error) {
+	c.visualCallCount++
+	c.chapterReqs = append(c.chapterReqs, req)
+	if c.failVisual {
+		return nil, ErrVisionUnavailable
+	}
+	return &VisualClueSet{
+		ArchiveID: ch.ArchiveID,
+		OffsetMS:  ch.OffsetMS + 95000,
+		Layout: &db.FrameLayout{
+			ArchiveID:  ch.ArchiveID,
+			CamVisible: true,
+		},
+		CamAsset: &ClueAssetRef{
+			StorageKey:  fmt.Sprintf("linkle/clues/cam/ch_%d.jpg", ch.ID),
+			ContentType: "image/jpeg",
+		},
+		PlayerAsset: &ClueAssetRef{
+			StorageKey:  fmt.Sprintf("linkle/clues/player/ch_%d.jpg", ch.ID),
+			ContentType: "image/jpeg",
+		},
+		MaskedCount: 2,
+	}, nil
+}
+
+func (c *gaFakeClues) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID, centerMS, _ int64, spoilerHints ...string) ([]ChatBurstMsg, error) {
+	c.chatSpoilerHints = append(c.chatSpoilerHints, append([]string(nil), spoilerHints...))
+	if c.failChat {
+		return nil, errors.New("chat unavailable")
+	}
+	msgs := make([]ChatBurstMsg, 0, 14)
+	for i := 0; i < 14; i++ {
+		msgs = append(msgs, ChatBurstMsg{
+			DtMS:   int64(i * 400),
+			BajNum: i + 1,
+			Color:  "#22c55e",
+			Tokens: []ChatToken{
+				{Text: fmt.Sprintf("reaction %d ", i)},
+				{Emote: "LULE", EmoteURL: "/media/assets/emotes/lule.webp"},
+			},
+		})
+	}
+	_ = archiveID
+	_ = centerMS
+	return msgs, nil
+}
+
+func (c *gaFakeClues) EnsureAudioClipAsset(_ context.Context, archiveID uuid.UUID, startMS, durationMS int64) (ClueAssetRef, error) {
+	c.audioCallCount++
+	if c.failAudio {
+		return ClueAssetRef{}, errors.New("audio muted")
+	}
+	return ClueAssetRef{
+		StorageKey:  fmt.Sprintf("linkle/clues/audio/%s_%d_%d.mp4", archiveID.String(), startMS, durationMS),
+		ContentType: "audio/mp4",
+		DurationMS:  durationMS,
+	}, nil
+}
+
+func (c *gaFakeClues) EnsureThumbAsset(_ context.Context, minioThumbKey string, crop bool) (ClueAssetRef, error) {
+	c.thumbCropCalls = append(c.thumbCropCalls, crop)
+	prefix := "linkle/clues/thumb/"
+	if crop {
+		prefix = "linkle/clues/thumb_crop/"
+	}
+	return ClueAssetRef{
+		StorageKey:  prefix + minioThumbKey,
+		ContentType: "image/jpeg",
+	}, nil
+}
+
+func gaTestSigner(storageKey, contentType string) string {
+	return "/games/asset/sig_" + storageKey + "?ct=" + contentType
+}
+
+func gaMakeDeterministicUUID(ns string, n int) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("%s-%d", ns, n)))
+}
+
+func gaBuildRichPool(linkCount, chapterCount int) *gaFakePool {
+	baseDate := time.Date(2024, 1, 1, 18, 0, 0, 0, time.UTC)
+	fp := &gaFakePool{
+		linkDetails:   make(map[uuid.UUID]db.LinkCandidate, linkCount),
+		chapDetails:   make(map[int64]db.ChapterCandidate, chapterCount),
+		emotes:        make(map[uuid.UUID][]db.EmoteStat, linkCount),
+		minDate:       baseDate,
+		maxDate:       baseDate.AddDate(0, 0, max(linkCount, chapterCount)*20),
+		cachedLayouts: make(map[string]bool),
+	}
+
+	emoteGroups := [][]string{
+		{"LULE", "OMEGALUL", "KEKW", "PagMan", "forsenE"},
+		{"LULE", "OMEGALUL", "Aware", "Sadeg", "pepeLaugh"},
+		{"Aware", "TrollDespair", "monkaS", "WutFace", "FeelsBadMan"},
+		{"PagMan", "PogChamp", "GIGACHAD", "Clap", "EZ"},
+		{"BatChest", "Copesen", "forsenBussin", "Nerdge", "Hmm"},
+		{"AYAYA", "WeebsOut", "DansGame", "NaM", "FeelsWeirdMan"},
+		{"forsenCD", "Pepega", "WayTooDank", "Okayeg", "forsenScoots"},
+		{"gachiHYPER", "HandsUp", "BillyApprove", "FeelsGoodMan", "TriHard"},
+	}
+	outcomes := []string{
+		db.LinkOutcomeFinished,
+		db.LinkOutcomeMidSkip,
+		db.LinkOutcomeEarlySkip,
+		db.LinkOutcomeDonoCap,
+		db.LinkOutcomeOvertime,
+	}
+
+	for i := 0; i < linkCount; i++ {
+		lid := gaMakeDeterministicUUID("link", i)
+		aid := gaMakeDeterministicUUID("link-arch", i)
+		started := baseDate.AddDate(0, 0, i*15)
+		views := int64(50_000 * (i + 1))
+		ytID := fmt.Sprintf("ytVID%06d", i)
+		chName := fmt.Sprintf("Channel %02d", i)
+		title := fmt.Sprintf("Distinct Link Video #%02d", i)
+		outcome := outcomes[i%len(outcomes)]
+
+		item := db.LinkPoolItem{
+			ID:                    lid,
+			ArchiveID:             aid,
+			ArchiveStartedAt:      started,
+			StartMS:               60_000,
+			YouTubeID:             ytID,
+			ChannelName:           chName,
+			YTViewCount:           &views,
+			YTDurationMS:          int64(180_000 + i*10_000),
+			WatchedMS:             int64(90_000 + i*5_000),
+			HasSignals:            true,
+			UniqueChatters:        80 + i,
+			PeakCleanMsgs:         12,
+			DistinctiveEmoteCount: 5,
+			Outcome:               outcome,
+			IsMuted:               false,
+		}
+		fp.links = append(fp.links, item)
+
+		// Assign distinct emote vectors so Classic gets warm/mid/wild decoys and LinkGrid gets mutually distinctive picks.
+		grp := emoteGroups[i%len(emoteGroups)]
+		stats := make([]db.EmoteStat, 0, len(grp)+1)
+		// Add a unique per-link emote on higher indices so cosine varies smoothly.
+		for r, code := range grp {
+			lift := float64(10-r*2) + float64(i%3)*0.4
+			if i >= len(emoteGroups) && r == 0 {
+				code = fmt.Sprintf("Emote_%d_%d", i%len(emoteGroups), r)
+			}
+			stats = append(stats, db.EmoteStat{
+				Code:        code,
+				UniqueUsers: 50 - r*7,
+				Share:       0.4 - float64(r)*0.06,
+				Lift:        lift,
+				Rank:        r + 1,
+				Asset:       "assets/emotes/" + strings.ToLower(code) + ".webp",
+			})
+		}
+		fp.emotes[lid] = stats
+
+		fp.linkDetails[lid] = db.LinkCandidate{
+			ID:                    lid,
+			ArchiveID:             aid,
+			ArchiveTitle:          fmt.Sprintf("Forsen Stream Title #%02d", i),
+			ArchiveStartedAt:      started,
+			ArchiveHasAV1:         true,
+			ArchiveChatChunks:     10,
+			Kind:                  "youtube",
+			Source:                "vision",
+			YouTubeID:             ytID,
+			URL:                   "https://youtu.be/" + ytID,
+			Title:                 title,
+			ChannelName:           chName,
+			ChannelURL:            "https://youtube.com/@ch" + fmt.Sprintf("%02d", i),
+			ThumbnailKey:          fmt.Sprintf("thumbs/%s.jpg", ytID),
+			StartMS:               60_000,
+			EndMS:                 180_000,
+			WatchedMS:             120_000,
+			YTDurationMS:          int64(180_000 + i*10_000),
+			YTViewCount:           &views,
+			HasSignals:            true,
+			UniqueChatters:        80 + i,
+			Peak5sOffsetMS:        110_000,
+			Peak10sMsgs:           40,
+			PeakCleanMsgs:         12,
+			DistinctiveEmoteCount: 5,
+			Outcome:               outcome,
+			IsMuted:               false,
+			TopEmotes:             stats,
+		}
+	}
+
+	games := []string{"Minecraft", "Counter-Strike 2", "Elden Ring", "League of Legends", "PUBG: BATTLEGROUNDS"}
+	for i := 0; i < chapterCount; i++ {
+		cid := int64(1000 + i)
+		aid := gaMakeDeterministicUUID("chap-arch", i)
+		started := baseDate.AddDate(0, 0, i*18+5)
+		game := games[i%len(games)]
+		fp.chapters = append(fp.chapters, db.ChapterPoolItem{
+			ID:                    cid,
+			ArchiveID:             aid,
+			ArchiveStartedAt:      started,
+			OffsetMS:              300_000,
+			DurationMS:            3_600_000,
+			GameID:                fmt.Sprintf("g_%d", i%len(games)),
+			GameName:              game,
+			HasSignals:            true,
+			UniqueChatters:        120,
+			PeakCleanMsgs:         15,
+			DistinctiveEmoteCount: 5,
+			IsMuted:               false,
+		})
+		fp.chapDetails[cid] = db.ChapterCandidate{
+			ID:                    cid,
+			ArchiveID:             aid,
+			ArchiveTitle:          fmt.Sprintf("Gaming Stream #%02d", i),
+			ArchiveStartedAt:      started,
+			ArchiveDurationMS:     14_400_000,
+			ArchiveHasAV1:         true,
+			ArchiveChatChunks:     20,
+			OffsetMS:              300_000,
+			DurationMS:            3_600_000,
+			GameID:                fmt.Sprintf("g_%d", i%len(games)),
+			GameName:              game,
+			Title:                 fmt.Sprintf("Playing %s #%02d", game, i),
+			BoxArtURL:             fmt.Sprintf("https://static-cdn.jtvnw.net/ttv-boxart/%s.jpg", strings.ReplaceAll(game, " ", "_")),
+			HasSignals:            true,
+			UniqueChatters:        120,
+			Peak5sOffsetMS:        900_000,
+			Peak10sMsgs:           60,
+			PeakCleanMsgs:         15,
+			DistinctiveEmoteCount: 5,
+			IsMuted:               false,
+		}
+	}
+	return fp
+}
+
+func gaNewSession(gameID, mode string, board json.RawMessage, roundIdx, roundCount, score, maxScore int, status string) *db.LinkleSession {
+	return &db.LinkleSession{
+		ID:         gaMakeDeterministicUUID("sess", 1),
+		GameID:     gameID,
+		Mode:       mode,
+		Status:     status,
+		Score:      score,
+		MaxScore:   maxScore,
+		RoundIndex: roundIdx,
+		RoundCount: roundCount,
+		Version:    1,
+		BoardState: board,
+	}
+}
+
+// --- ForsGuesser Tests ---
+
+func TestForsGuesserSpecAndDeterminism(t *testing.T) {
+	plugin := NewForsGuesser()
+	spec := plugin.Spec()
+	if spec.ID != GameForsGuesser || spec.BoardType != BoardTypeTimeline || spec.Entity != "both" {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+	if !spec.SupportsAudio || !spec.SupportsDaily {
+		t.Fatalf("expected SupportsAudio & SupportsDaily true")
+	}
+	if spec.BaseFilterDSL != fgLinkBaseDSL || spec.DefaultFilter != fgDefaultDSL {
+		t.Fatalf("unexpected DSLs: base=%q default=%q", spec.BaseFilterDSL, spec.DefaultFilter)
+	}
+
+	pool := gaBuildRichPool(15, 10)
+	clues1 := &gaFakeClues{}
+	clues2 := &gaFakeClues{}
+
+	res1, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "fg-seed-2026-04-12",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("fg-seed-2026-04-12"),
+		Pool:      pool,
+		Clues:     clues1,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 1 failed: %v", err)
+	}
+	res2, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "fg-seed-2026-04-12",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("fg-seed-2026-04-12"),
+		Pool:      pool,
+		Clues:     clues2,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 2 failed: %v", err)
+	}
+
+	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
+		t.Fatalf("expected deterministic InitialBoard for same seed")
+	}
+	if res1.RoundCount != 5 || res1.MaxScore != 5000 {
+		t.Fatalf("expected 5 rounds / 5000 max score, got %d / %d", res1.RoundCount, res1.MaxScore)
+	}
+	if len(res1.WarmTargets) != 4 {
+		t.Fatalf("expected 4 background WarmTargets for rounds 1..4, got %d", len(res1.WarmTargets))
+	}
+
+	// Verify distinct archive_ids, eager round 0, lazy rounds 1..4, and non-cropped thumb.
+	var st fgBoardState
+	if err := json.Unmarshal(res1.InitialBoard, &st); err != nil {
+		t.Fatalf("unmarshal board: %v", err)
+	}
+	seenArch := map[uuid.UUID]bool{}
+	for i, r := range st.Rounds {
+		if seenArch[r.ArchiveID] {
+			t.Fatalf("duplicate archive_id in round %d: %s", i, r.ArchiveID)
+		}
+		seenArch[r.ArchiveID] = true
+		if i == 0 && !r.Materialized {
+			t.Fatalf("expected round 0 to be materialized eagerly")
+		}
+		if i > 0 && r.Materialized {
+			t.Fatalf("expected round %d to remain lazy until advanced", i)
+		}
+	}
+	if len(clues1.thumbCropCalls) != 1 || clues1.thumbCropCalls[0] != false {
+		t.Fatalf("expected EnsureThumbAsset(key, false) for round 0, got %v", clues1.thumbCropCalls)
+	}
+}
+
+func TestForsGuesserWarmFirstRoundZeroPermutation(t *testing.T) {
+	plugin := NewForsGuesser()
+	pool := gaBuildRichPool(15, 0)
+	clues := &gaFakeClues{}
+
+	// First build with no cached layouts to see which archive lands at index 3.
+	baseRes, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModePractice,
+		SeedKey: "warm-perm-seed",
+		RNG:     SeededRNG("warm-perm-seed"),
+		Pool:    pool,
+		Clues:   clues,
+	})
+	if err != nil {
+		t.Fatalf("baseline build failed: %v", err)
+	}
+	var baseState fgBoardState
+	if err := json.Unmarshal(baseRes.InitialBoard, &baseState); err != nil {
+		t.Fatalf("unmarshal baseline: %v", err)
+	}
+	targetRound := baseState.Rounds[3]
+
+	// Mark round 3's primary offset as cached in frame_layouts.
+	pool.cachedLayouts[gaLayoutKey(targetRound.ArchiveID, targetRound.PrimaryOffsetMS)] = true
+
+	warmRes, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModePractice,
+		SeedKey: "warm-perm-seed",
+		RNG:     SeededRNG("warm-perm-seed"),
+		Pool:    pool,
+		Clues:   &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("warm build failed: %v", err)
+	}
+	var warmState fgBoardState
+	if err := json.Unmarshal(warmRes.InitialBoard, &warmState); err != nil {
+		t.Fatalf("unmarshal warm state: %v", err)
+	}
+	if warmState.Rounds[0].ArchiveID != targetRound.ArchiveID {
+		t.Fatalf("expected cached round %s swapped into round 0, got %s", targetRound.ArchiveID, warmState.Rounds[0].ArchiveID)
+	}
+	if warmState.Rounds[3].ArchiveID != baseState.Rounds[0].ArchiveID {
+		t.Fatalf("expected former round 0 swapped into slot 3")
+	}
+}
+
+func TestForsGuesserEntityModesAndMaxTwoSameGame(t *testing.T) {
+	plugin := NewForsGuesser()
+	pool := gaBuildRichPool(10, 12)
+
+	// Force all chapters to only 2 games to verify the max-2-per-game cap (2 + 2 = 4 rounds max).
+	for i := range pool.chapters {
+		if i%2 == 0 {
+			pool.chapters[i].GameName = "Minecraft"
+			ch := pool.chapDetails[pool.chapters[i].ID]
+			ch.GameName = "Minecraft"
+			pool.chapDetails[pool.chapters[i].ID] = ch
+		} else {
+			pool.chapters[i].GameName = "Counter-Strike 2"
+			ch := pool.chapDetails[pool.chapters[i].ID]
+			ch.GameName = "Counter-Strike 2"
+			pool.chapDetails[pool.chapters[i].ID] = ch
+		}
+	}
+
+	clues := &gaFakeClues{}
+	chRes, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModePractice,
+		SeedKey:   "chapter-cap-seed",
+		FilterDSL: fgDefaultDSL,
+		Options:   map[string]string{"entity": "chapter"},
+		RNG:       SeededRNG("chapter-cap-seed"),
+		Pool:      pool,
+		Clues:     clues,
+	})
+	if err != nil {
+		t.Fatalf("chapter BuildBoard failed: %v", err)
+	}
+	if pool.lastChapterBaseDSL != fgChapterBaseDSL {
+		t.Fatalf("expected chapter base DSL %q, got %q", fgChapterBaseDSL, pool.lastChapterBaseDSL)
+	}
+	if pool.lastChapterUserDSL != fgChapterDefaultDSL {
+		t.Fatalf("expected default link filter adapted for chapter to %q, got %q", fgChapterDefaultDSL, pool.lastChapterUserDSL)
+	}
+	if len(clues.chapterReqs) == 0 || !clues.chapterReqs[0].HideCamInFrame {
+		t.Fatalf("expected HideCamInFrame=true on chapter visual clues, got %+v", clues.chapterReqs)
+	}
+
+	var chState fgBoardState
+	if err := json.Unmarshal(chRes.InitialBoard, &chState); err != nil {
+		t.Fatalf("unmarshal chapter board: %v", err)
+	}
+	if len(chState.Rounds) != 4 {
+		t.Fatalf("expected max 4 rounds (2 games * max 2 each), got %d", len(chState.Rounds))
+	}
+	counts := map[string]int{}
+	for _, r := range chState.Rounds {
+		if r.EntityKind != fgEntityChapter || r.Chapter == nil {
+			t.Fatalf("expected chapter round, got %+v", r)
+		}
+		counts[r.Chapter.GameName]++
+		if counts[r.Chapter.GameName] > 2 {
+			t.Fatalf("game %q exceeded max 2 rounds", r.Chapter.GameName)
+		}
+	}
+	// Round 0 chapter should have BOTH Gameplay Frame + Chapter Card unlocked at cost 0.
+	if chState.Rounds[0].InitialUnlocked != 2 || chState.Rounds[0].UnlockedCount != 2 {
+		t.Fatalf("expected chapter round 0 to unlock 2 free starter clues, got initial=%d unlocked=%d",
+			chState.Rounds[0].InitialUnlocked, chState.Rounds[0].UnlockedCount)
+	}
+
+	// Mixed mode: verify both link and chapter rounds appear with distinct archive_ids.
+	mixPool := gaBuildRichPool(10, 10)
+	mixRes, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModePractice,
+		SeedKey:   "mixed-seed",
+		FilterDSL: fgDefaultDSL,
+		Options:   map[string]string{"entity": "mixed"},
+		RNG:       SeededRNG("mixed-seed"),
+		Pool:      mixPool,
+		Clues:     &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("mixed BuildBoard failed: %v", err)
+	}
+	var mixState fgBoardState
+	if err := json.Unmarshal(mixRes.InitialBoard, &mixState); err != nil {
+		t.Fatalf("unmarshal mixed board: %v", err)
+	}
+	var sawLink, sawChapter bool
+	seenArch := map[uuid.UUID]bool{}
+	for _, r := range mixState.Rounds {
+		if seenArch[r.ArchiveID] {
+			t.Fatalf("duplicate archive_id in mixed mode")
+		}
+		seenArch[r.ArchiveID] = true
+		if r.EntityKind == fgEntityLink {
+			sawLink = true
+		}
+		if r.EntityKind == fgEntityChapter {
+			sawChapter = true
+		}
+	}
+	if !sawLink || !sawChapter {
+		t.Fatalf("expected mixed mode to include both link and chapter rounds (link=%v, chapter=%v)", sawLink, sawChapter)
+	}
+}
+
+func TestForsGuesserZeroLeakAndFullFiveRoundFlow(t *testing.T) {
+	plugin := NewForsGuesser()
+	pool := gaBuildRichPool(15, 0)
+	clues := &gaFakeClues{}
+
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModeDaily,
+		SeedKey: "fg-flow-seed",
+		RNG:     SeededRNG("fg-flow-seed"),
+		Pool:    pool,
+		Clues:   clues,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard failed: %v", err)
+	}
+
+	board := res.InitialBoard
+	var st fgBoardState
+	if err := json.Unmarshal(board, &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	// Zero-leak verification BEFORE guess on Round 0.
+	sess := gaNewSession(GameForsGuesser, db.LinkleModeDaily, board, 0, res.RoundCount, 0, res.MaxScore, db.LinkleStatusActive)
+	view, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("RenderPublicView failed: %v", err)
+	}
+	viewJSON, _ := json.Marshal(view)
+	viewStr := string(viewJSON)
+	r0 := st.Rounds[0]
+	if strings.Contains(viewStr, r0.ActualDate) {
+		t.Fatalf("LEAK: ActualDate %s found in pre-guess view", r0.ActualDate)
+	}
+	if strings.Contains(viewStr, r0.ArchiveTitle) {
+		t.Fatalf("LEAK: ArchiveTitle %q found in pre-guess view", r0.ArchiveTitle)
+	}
+	if strings.Contains(viewStr, WatchLinkURL(r0.ArchiveID, r0.Link.ID)) {
+		t.Fatalf("LEAK: WatchURL found in pre-guess view")
+	}
+	if view.Reveal != nil || view.RoundRevealed {
+		t.Fatalf("LEAK: Reveal must be nil before guess")
+	}
+	if len(view.Clues) != 5 {
+		t.Fatalf("expected 5 clues on rich link round, got %d", len(view.Clues))
+	}
+	if view.Clues[0].Locked || view.Clues[0].AssetURL == "" {
+		t.Fatalf("expected Clue 1 unlocked with signed AssetURL, got %+v", view.Clues[0])
+	}
+	for i := 1; i < len(view.Clues); i++ {
+		c := view.Clues[i]
+		if !c.Locked || c.AssetURL != "" || c.AudioURL != "" || len(c.Chat) > 0 || c.IsPremium != nil || c.Title != "" {
+			t.Fatalf("LEAK: locked clue %d exposed fields: %+v", i, c)
+		}
+	}
+
+	// Invalid actions before guess.
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "next_round"}}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for next_round before guess, got %v", err)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "guess", DateISO: "not-a-date"}}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for bad date_iso, got %v", err)
+	}
+
+	// Round 0: unlock 2 extra clues (-150 max cap => 850) and guess exact date => 850 pts.
+	for i := 0; i < 2; i++ {
+		out, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "unlock_clue"}})
+		if err != nil {
+			t.Fatalf("unlock_clue %d failed: %v", i, err)
+		}
+		board = out.NextBoard
+	}
+	out0, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", DateISO: r0.ActualDate},
+	})
+	if err != nil {
+		t.Fatalf("round 0 guess failed: %v", err)
+	}
+	if out0.ScoreDelta != 850 || out0.Score != 850 || out0.Status != db.LinkleStatusActive {
+		t.Fatalf("expected 850 pts capped by 2 extra clues, got delta=%d total=%d status=%s", out0.ScoreDelta, out0.Score, out0.Status)
+	}
+	board = out0.NextBoard
+
+	// Guessing twice on same round must fail.
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "guess", DateISO: r0.ActualDate}}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for duplicate guess, got %v", err)
+	}
+
+	// Post-round-0 reveal must contain ActualDate and WatchURL, and HasNextRound=true.
+	sess.BoardState = board
+	revView, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("RenderPublicView after round 0 failed: %v", err)
+	}
+	if !revView.RoundRevealed || !revView.HasNextRound || revView.Reveal == nil {
+		t.Fatalf("expected round 0 reveal with HasNextRound=true")
+	}
+	if revView.Reveal.ActualDate != r0.ActualDate || revView.Reveal.WatchURL != WatchLinkURL(r0.ArchiveID, r0.Link.ID) {
+		t.Fatalf("unexpected reveal: %+v", revView.Reveal)
+	}
+
+	// Play rounds 1..4 to completion:
+	// Round 1: 2 days off, 0 extra clues => 1000 pts
+	// Round 2: 37 days off => round(1000 * exp(-35/35)) = 368 pts
+	// Round 3: 0 days off => 1000 pts
+	// Round 4: 0 days off => 1000 pts -> status won!
+	offsetsDays := []int{0, 2, 37, 0, 0}
+	expectedDeltas := []int{850, 1000, int(math.Round(1000 * math.Exp(-1.0))), 1000, 1000}
+
+	for roundIdx := 1; roundIdx < 5; roundIdx++ {
+		adv, err := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  board,
+			Action: TurnAction{Kind: "next_round"},
+			Clues:  clues,
+		})
+		if err != nil {
+			t.Fatalf("next_round to %d failed: %v", roundIdx, err)
+		}
+		if adv.RoundIndex != roundIdx {
+			t.Fatalf("expected RoundIndex %d, got %d", roundIdx, adv.RoundIndex)
+		}
+		board = adv.NextBoard
+
+		var curSt fgBoardState
+		_ = json.Unmarshal(board, &curSt)
+		if !curSt.Rounds[roundIdx].Materialized {
+			t.Fatalf("expected round %d materialized on next_round", roundIdx)
+		}
+		actualT, _ := time.Parse("2006-01-02", curSt.Rounds[roundIdx].ActualDate)
+		guessISO := actualT.AddDate(0, 0, offsetsDays[roundIdx]).Format("2006-01-02")
+
+		gOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  board,
+			Action: TurnAction{Kind: "guess", DateISO: guessISO},
+		})
+		if err != nil {
+			t.Fatalf("round %d guess failed: %v", roundIdx, err)
+		}
+		if gOut.ScoreDelta != expectedDeltas[roundIdx] {
+			t.Fatalf("round %d: expected delta %d, got %d", roundIdx, expectedDeltas[roundIdx], gOut.ScoreDelta)
+		}
+		board = gOut.NextBoard
+		if roundIdx == 4 && gOut.Status != db.LinkleStatusWon {
+			t.Fatalf("expected Status=won after final round, got %s", gOut.Status)
+		}
+	}
+
+	// Verify final view has 5-round history and share text, and further actions return ErrSessionNotActive.
+	sess.BoardState = board
+	sess.Status = db.LinkleStatusWon
+	finalView, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("final RenderPublicView failed: %v", err)
+	}
+	if len(finalView.RoundHistory) != 5 || finalView.Reveal == nil || finalView.Reveal.ShareText == "" || finalView.Reveal.ShareOneLine == "" {
+		t.Fatalf("expected 5-round history and share text on completion, got history=%d reveal=%+v", len(finalView.RoundHistory), finalView.Reveal)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{Board: board, Action: TurnAction{Kind: "next_round"}}); !errors.Is(err, ErrSessionNotActive) {
+		t.Fatalf("expected ErrSessionNotActive after completion, got %v", err)
+	}
+}
+
+func TestForsGuesserGracefulOptionalCluesAndNarrowPool(t *testing.T) {
+	plugin := NewForsGuesser()
+	// Empty pool -> ErrPoolTooNarrow
+	emptyPool := gaBuildRichPool(0, 0)
+	if _, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "empty",
+		Pool:    emptyPool,
+		Clues:   &gaFakeClues{},
+	}); !errors.Is(err, ErrPoolTooNarrow) {
+		t.Fatalf("expected ErrPoolTooNarrow on empty pool, got %v", err)
+	}
+
+	// Muted audio + omitted YTLogo -> round builds with 3 clues (LinkCard, Chat, Cam) and never fails.
+	pool := gaBuildRichPool(3, 0)
+	clues := &gaFakeClues{omitYTLogo: true, failAudio: true}
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "optional-clues",
+		Pool:    pool,
+		Clues:   clues,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard should not fail on muted audio / absent YTLogo: %v", err)
+	}
+	if res.RoundCount != 3 {
+		t.Fatalf("expected 3 rounds when pool has 3 links, got %d", res.RoundCount)
+	}
+	var st fgBoardState
+	_ = json.Unmarshal(res.InitialBoard, &st)
+	for _, c := range st.Rounds[0].Clues {
+		if c.Kind == ClueKindYTLogoCrop || c.Kind == ClueKindAudioSlice {
+			t.Fatalf("unexpected optional clue %s when unavailable", c.Kind)
+		}
+	}
+	if len(st.Rounds[0].Clues) != 3 {
+		t.Fatalf("expected 3 clues (link_card, chat_burst, cam_crop), got %d", len(st.Rounds[0].Clues))
+	}
+}
+
+// --- Linkle Classic Tests ---
+
+func TestClassicSpecAndDeterminism(t *testing.T) {
+	plugin := NewClassic()
+	spec := plugin.Spec()
+	if spec.ID != GameClassic || spec.BoardType != BoardTypeCards || spec.Entity != "link" {
+		t.Fatalf("unexpected classic spec: %+v", spec)
+	}
+	if spec.BaseFilterDSL != classicBaseDSL || spec.DefaultFilter != classicDefaultDSL {
+		t.Fatalf("unexpected classic DSLs: base=%q default=%q", spec.BaseFilterDSL, spec.DefaultFilter)
+	}
+
+	pool := gaBuildRichPool(24, 0)
+	c1 := &gaFakeClues{}
+	c2 := &gaFakeClues{}
+
+	res1, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "classic-seed-1",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("classic-seed-1"),
+		Pool:      pool,
+		Clues:     c1,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 1 failed: %v", err)
+	}
+	res2, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "classic-seed-1",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("classic-seed-1"),
+		Pool:      pool,
+		Clues:     c2,
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 2 failed: %v", err)
+	}
+	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
+		t.Fatalf("expected deterministic board for Classic")
+	}
+
+	var st classicBoardState
+	if err := json.Unmarshal(res1.InitialBoard, &st); err != nil {
+		t.Fatalf("unmarshal classic board: %v", err)
+	}
+	if len(st.Options) != 8 || len(st.Clues) != 5 {
+		t.Fatalf("expected 8 options and 5 clues, got %d options / %d clues", len(st.Options), len(st.Clues))
+	}
+	// Verify opaque keys opt_0..opt_7 and spoiler hints cover all 8 cards.
+	for i, opt := range st.Options {
+		if opt.Key != fmt.Sprintf("opt_%d", i) {
+			t.Fatalf("expected opaque key opt_%d, got %q", i, opt.Key)
+		}
+	}
+	if len(c1.chatSpoilerHints) != 1 || len(c1.chatSpoilerHints[0]) < 16 {
+		t.Fatalf("expected spoiler hints covering target + all 7 decoys, got %v", c1.chatSpoilerHints)
+	}
+	// Verify 5 clue progression: EmoteProfile, ChatBurst, AudioSlice(3.5s), PlayerFrame, AudioSlice(8s).
+	wantKinds := []string{ClueKindEmoteProfile, ClueKindChatBurst, ClueKindAudioSlice, ClueKindPlayerFrame, ClueKindAudioSlice}
+	for i, wk := range wantKinds {
+		if st.Clues[i].Kind != wk {
+			t.Fatalf("clue %d: expected kind %q, got %q", i, wk, st.Clues[i].Kind)
+		}
+	}
+}
+
+func TestClassicZeroLeakSkipWarmColdAndWinFlow(t *testing.T) {
+	plugin := NewClassic()
+	pool := gaBuildRichPool(24, 0)
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModeDaily,
+		SeedKey: "classic-win-flow",
+		RNG:     SeededRNG("classic-win-flow"),
+		Pool:    pool,
+		Clues:   &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard failed: %v", err)
+	}
+
+	board := res.InitialBoard
+	var st classicBoardState
+	_ = json.Unmarshal(board, &st)
+
+	// Zero-leak verification before any action.
+	sess := gaNewSession(GameClassic, db.LinkleModeDaily, board, 0, 1, 0, 1000, db.LinkleStatusActive)
+	view, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("RenderPublicView failed: %v", err)
+	}
+	rawView, _ := json.Marshal(view)
+	viewStr := string(rawView)
+	if strings.Contains(viewStr, WatchLinkURL(st.TargetArchiveID, st.TargetLinkID)) {
+		t.Fatalf("LEAK: WatchURL appeared before solve")
+	}
+	if view.Reveal != nil {
+		t.Fatalf("LEAK: Reveal must be nil while active")
+	}
+	if view.Clues[0].Locked || len(view.Clues[0].Emotes) == 0 {
+		t.Fatalf("expected Clue 1 (EmoteProfile) unlocked at start")
+	}
+	for i := 1; i < len(view.Clues); i++ {
+		c := view.Clues[i]
+		if !c.Locked || c.AssetURL != "" || c.AudioURL != "" || len(c.Chat) > 0 || c.MetaLine != "" {
+			t.Fatalf("LEAK: locked clue %d exposed content: %+v", i, c)
+		}
+	}
+
+	// Attempt 1: skip_clue -> unlocks Clue 2 without eliminating any card.
+	skipOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "skip_clue"},
+	})
+	if err != nil {
+		t.Fatalf("skip_clue failed: %v", err)
+	}
+	board = skipOut.NextBoard
+	_ = json.Unmarshal(board, &st)
+	if st.Attempt != 1 || st.UnlockedClues != 2 {
+		t.Fatalf("expected attempt=1 unlocked=2 after skip_clue, got %d/%d", st.Attempt, st.UnlockedClues)
+	}
+
+	// Pick a warm decoy and a cold decoy (guaranteed by our rich pool, or find highest/lowest cosine).
+	var warmKey, coldKey string
+	for _, opt := range st.Options {
+		if opt.Key == st.TargetOptionKey {
+			continue
+		}
+		if opt.TargetCosine >= classicWarmCosineMin && warmKey == "" {
+			warmKey = opt.Key
+		}
+		if opt.TargetCosine < classicWarmCosineMin && coldKey == "" {
+			coldKey = opt.Key
+		}
+	}
+	if warmKey == "" || coldKey == "" {
+		t.Fatalf("expected both warm and cold decoys from 3-3-2 selection (warm=%q cold=%q)", warmKey, coldKey)
+	}
+
+	// Attempt 2: wrong warm guess -> Eliminated + Feedback="warm", unlocks Clue 3.
+	warmOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: warmKey},
+	})
+	if err != nil {
+		t.Fatalf("warm guess failed: %v", err)
+	}
+	board = warmOut.NextBoard
+	_ = json.Unmarshal(board, &st)
+	if st.UnlockedClues != 3 {
+		t.Fatalf("expected 3 unlocked clues after warm miss, got %d", st.UnlockedClues)
+	}
+	for _, opt := range st.Options {
+		if opt.Key == warmKey && (!opt.Eliminated || opt.Feedback != "warm") {
+			t.Fatalf("expected warm option eliminated+warm, got %+v", opt)
+		}
+	}
+
+	// Guessing already-eliminated option must fail.
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: warmKey},
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for eliminated option, got %v", err)
+	}
+
+	// Attempt 3: wrong cold guess -> Eliminated + Feedback="cold", unlocks Clue 4.
+	coldOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: coldKey},
+	})
+	if err != nil {
+		t.Fatalf("cold guess failed: %v", err)
+	}
+	board = coldOut.NextBoard
+	_ = json.Unmarshal(board, &st)
+	for _, opt := range st.Options {
+		if opt.Key == coldKey && (!opt.Eliminated || opt.Feedback != "cold") {
+			t.Fatalf("expected cold option eliminated+cold, got %+v", opt)
+		}
+	}
+
+	// Attempt 4: correct guess -> Won, score = 1000 - 3*180 = 460.
+	winOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: st.TargetOptionKey},
+	})
+	if err != nil {
+		t.Fatalf("winning guess failed: %v", err)
+	}
+	if winOut.Status != db.LinkleStatusWon || winOut.Score != 460 || winOut.ScoreDelta != 460 {
+		t.Fatalf("expected won / 460 pts on attempt 4, got status=%s score=%d delta=%d", winOut.Status, winOut.Score, winOut.ScoreDelta)
+	}
+	sess.BoardState = winOut.NextBoard
+	sess.Status = db.LinkleStatusWon
+	revView, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("RenderPublicView after win failed: %v", err)
+	}
+	if revView.Reveal == nil || revView.Reveal.WatchURL == "" || revView.Reveal.ShareText == "" {
+		t.Fatalf("expected full reveal with WatchURL and ShareText, got %+v", revView.Reveal)
+	}
+}
+
+func TestClassicYouTubeIDRewatchMatch(t *testing.T) {
+	plugin := NewClassic()
+	targetID := gaMakeDeterministicUUID("rewatch", 1)
+	altID := gaMakeDeterministicUUID("rewatch", 2)
+	archID := gaMakeDeterministicUUID("rewatch-arch", 1)
+
+	st := classicBoardState{
+		Status:          db.LinkleStatusActive,
+		Attempt:         0,
+		UnlockedClues:   1,
+		TargetLinkID:    targetID,
+		TargetArchiveID: archID,
+		TargetYouTubeID: "dQw4w9WgXcQ",
+		TargetOptionKey: "opt_0",
+		TargetTitle:     "Rewatched Classic",
+		Clues:           []classicClueItem{{ID: "clue_1", Kind: ClueKindEmoteProfile, Label: "Emotes"}},
+		Options: []classicOptionItem{
+			{Key: "opt_0", Label: "A", LinkID: targetID, ArchiveID: archID, YouTubeID: "dQw4w9WgXcQ"},
+			{Key: "opt_1", Label: "B", LinkID: altID, ArchiveID: archID, YouTubeID: "dQw4w9WgXcQ"},
+		},
+	}
+	raw, _ := json.Marshal(st)
+
+	// Picking opt_1 (different LinkID, same YouTubeID) must count as a win!
+	out, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  raw,
+		Action: TurnAction{Kind: "guess", OptionKey: "opt_1"},
+	})
+	if err != nil {
+		t.Fatalf("rewatch match failed: %v", err)
+	}
+	if out.Status != db.LinkleStatusWon || out.Score != 1000 {
+		t.Fatalf("expected rewatch youtube_id match to win with 1000 pts, got status=%s score=%d", out.Status, out.Score)
+	}
+}
+
+func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
+	plugin := NewClassic()
+
+	// Narrow pool (< 8 links) -> ErrPoolTooNarrow
+	if _, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "narrow",
+		Pool:    gaBuildRichPool(5, 0),
+		Clues:   &gaFakeClues{},
+	}); !errors.Is(err, ErrPoolTooNarrow) {
+		t.Fatalf("expected ErrPoolTooNarrow for <8 links, got %v", err)
+	}
+
+	// Audio & Vision unavailable -> still produces a valid 5-clue board using ThumbCrop/VideoMeta.
+	pool := gaBuildRichPool(16, 0)
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "classic-fallback",
+		RNG:     SeededRNG("classic-fallback"),
+		Pool:    pool,
+		Clues:   &gaFakeClues{failAudio: true, failVisual: true},
+	})
+	if err != nil {
+		t.Fatalf("expected fallback BuildBoard to succeed, got %v", err)
+	}
+	var st classicBoardState
+	_ = json.Unmarshal(res.InitialBoard, &st)
+	if len(st.Clues) != 5 {
+		t.Fatalf("expected 5 clues even with audio+vision failures, got %d", len(st.Clues))
+	}
+
+	// 5 wrong guesses -> Status=lost, Score=0.
+	board := res.InitialBoard
+	var wrongs []string
+	for _, opt := range st.Options {
+		if opt.Key != st.TargetOptionKey {
+			wrongs = append(wrongs, opt.Key)
+		}
+	}
+	var lastOut *ActionOutcome
+	for i := 0; i < 5; i++ {
+		lastOut, err = plugin.ApplyAction(context.Background(), ActionParams{
+			Board:  board,
+			Action: TurnAction{Kind: "guess", OptionKey: wrongs[i]},
+		})
+		if err != nil {
+			t.Fatalf("wrong guess %d failed: %v", i, err)
+		}
+		board = lastOut.NextBoard
+	}
+	if lastOut.Status != db.LinkleStatusLost || lastOut.Score != 0 {
+		t.Fatalf("expected Status=lost and score=0 after 5 misses, got %s / %d", lastOut.Status, lastOut.Score)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: st.TargetOptionKey},
+	}); !errors.Is(err, ErrSessionNotActive) {
+		t.Fatalf("expected ErrSessionNotActive after loss, got %v", err)
+	}
+}
+
+// --- Link Grid Tests ---
+
+func TestLinkGridSpecAndDeterminism(t *testing.T) {
+	plugin := NewLinkGrid()
+	spec := plugin.Spec()
+	if spec.ID != GameLinkGrid || spec.BoardType != BoardTypeWire || spec.Entity != "link" {
+		t.Fatalf("unexpected linkgrid spec: %+v", spec)
+	}
+	if spec.BaseFilterDSL != lgBaseDSL || spec.DefaultFilter != lgDefaultDSL {
+		t.Fatalf("unexpected linkgrid DSLs")
+	}
+
+	pool := gaBuildRichPool(20, 0)
+	res1, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "lg-seed-1",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("lg-seed-1"),
+		Pool:      pool,
+		Clues:     &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 1 failed: %v", err)
+	}
+	res2, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:      db.LinkleModeDaily,
+		SeedKey:   "lg-seed-1",
+		FilterDSL: spec.DefaultFilter,
+		RNG:       SeededRNG("lg-seed-1"),
+		Pool:      pool,
+		Clues:     &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard 2 failed: %v", err)
+	}
+	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
+		t.Fatalf("expected deterministic board for LinkGrid")
+	}
+
+	var st lgBoardState
+	_ = json.Unmarshal(res1.InitialBoard, &st)
+	if len(st.Dossiers) != 4 || len(st.Targets) != 6 {
+		t.Fatalf("expected 4 dossiers and 6 targets, got %d / %d", len(st.Dossiers), len(st.Targets))
+	}
+	seenCh := map[string]bool{}
+	seenYT := map[string]bool{}
+	for _, tgt := range st.Targets {
+		if seenCh[tgt.Channel] || seenYT[tgt.YouTubeID] {
+			t.Fatalf("expected distinct channels and youtube_ids across all 6 targets")
+		}
+		seenCh[tgt.Channel] = true
+		seenYT[tgt.YouTubeID] = true
+	}
+}
+
+func TestLinkGridZeroLeakLockInAndClueEscalation(t *testing.T) {
+	plugin := NewLinkGrid()
+	pool := gaBuildRichPool(20, 0)
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		Mode:    db.LinkleModeDaily,
+		SeedKey: "lg-flow-seed",
+		RNG:     SeededRNG("lg-flow-seed"),
+		Pool:    pool,
+		Clues:   &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard failed: %v", err)
+	}
+
+	board := res.InitialBoard
+	var st lgBoardState
+	_ = json.Unmarshal(board, &st)
+
+	// Zero-leak verification before any attempt.
+	sess := gaNewSession(GameLinkGrid, db.LinkleModeDaily, board, 0, 1, 0, 1000, db.LinkleStatusActive)
+	view, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("RenderPublicView failed: %v", err)
+	}
+	if view.Wire == nil || view.Wire.IsAudioMode {
+		t.Fatalf("expected WireView with IsAudioMode=false")
+	}
+	if view.Reveal != nil {
+		t.Fatalf("LEAK: Reveal must be nil while active")
+	}
+	for _, tgt := range view.Wire.Targets {
+		if tgt.WatchURL != "" || tgt.AssignedTo != "" || tgt.Feedback != "" {
+			t.Fatalf("LEAK: unlocked target exposed secret info: %+v", tgt)
+		}
+	}
+	for _, d := range view.Wire.Dossiers {
+		if d.Locked || d.LockedTo != "" {
+			t.Fatalf("LEAK: dossier %s exposed lock before guess", d.Key)
+		}
+		if len(d.Clues) != 4 || d.Clues[0].Locked {
+			t.Fatalf("expected 4 clues with Clue 1 unlocked on dossier %s", d.Key)
+		}
+		for i := 1; i < len(d.Clues); i++ {
+			c := d.Clues[i]
+			if !c.Locked || c.AudioURL != "" || len(c.Chat) > 0 || c.MetaLine != "" {
+				t.Fatalf("LEAK: locked dossier clue %d exposed content: %+v", i, c)
+			}
+		}
+	}
+
+	// Find the 2 decoy target keys (targets that do not belong to any dossier).
+	trueSet := map[string]bool{}
+	for _, d := range st.Dossiers {
+		trueSet[d.CorrectTargetKey] = true
+	}
+	var decoyKeys []string
+	for _, tgt := range st.Targets {
+		if !trueSet[tgt.Key] {
+			decoyKeys = append(decoyKeys, tgt.Key)
+		}
+	}
+	if len(decoyKeys) != 2 {
+		t.Fatalf("expected exactly 2 decoy targets, got %d", len(decoyKeys))
+	}
+
+	// Try 1: Wire d_0 and d_1 correctly, wire d_2 and d_3 to the 2 decoys.
+	out1, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind: "guess",
+			Pairs: map[string]string{
+				"d_0": st.Dossiers[0].CorrectTargetKey,
+				"d_1": st.Dossiers[1].CorrectTargetKey,
+				"d_2": decoyKeys[0],
+				"d_3": decoyKeys[1],
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("try 1 failed: %v", err)
+	}
+	if out1.Status != db.LinkleStatusActive {
+		t.Fatalf("expected active after partial match, got %s", out1.Status)
+	}
+	board = out1.NextBoard
+	_ = json.Unmarshal(board, &st)
+	if !st.Dossiers[0].Locked || !st.Dossiers[1].Locked || st.Dossiers[2].Locked || st.Dossiers[3].Locked {
+		t.Fatalf("expected d_0 & d_1 locked, d_2 & d_3 unlocked")
+	}
+	if st.Dossiers[2].UnlockedClues != 2 || st.Dossiers[3].UnlockedClues != 2 {
+		t.Fatalf("expected unlocked dossiers to escalate to 2 clues, got %d / %d", st.Dossiers[2].UnlockedClues, st.Dossiers[3].UnlockedClues)
+	}
+
+	// Verify mid-game view reveals WatchURL ONLY for locked targets, never unlocked targets.
+	sess.BoardState = board
+	midView, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("mid-game RenderPublicView failed: %v", err)
+	}
+	lockedWatchCount := 0
+	for _, tgt := range midView.Wire.Targets {
+		if tgt.Feedback == "locked" {
+			if tgt.WatchURL == "" || tgt.AssignedTo == "" {
+				t.Fatalf("expected WatchURL & AssignedTo on locked target %s", tgt.Key)
+			}
+			lockedWatchCount++
+		} else if tgt.WatchURL != "" || tgt.AssignedTo != "" {
+			t.Fatalf("LEAK: unlocked target %s exposed WatchURL/AssignedTo mid-game", tgt.Key)
+		}
+	}
+	if lockedWatchCount != 2 {
+		t.Fatalf("expected 2 locked targets in mid-game view, got %d", lockedWatchCount)
+	}
+
+	// Try 2: Submit ONLY the 2 unlocked dossiers (locked d_0 & d_1 stay pinned automatically).
+	// Wire d_2 correctly, d_3 wrong -> d_3 escalates to 3 clues (AudioSlice).
+	out2, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind: "guess",
+			Pairs: map[string]string{
+				"d_2": st.Dossiers[2].CorrectTargetKey,
+				"d_3": decoyKeys[0],
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("try 2 failed: %v", err)
+	}
+	board = out2.NextBoard
+	_ = json.Unmarshal(board, &st)
+	if !st.Dossiers[2].Locked || st.Dossiers[3].Locked || st.Dossiers[3].UnlockedClues != 3 {
+		t.Fatalf("expected d_2 locked and d_3 escalated to 3 clues, got d2=%v d3=%v clues=%d",
+			st.Dossiers[2].Locked, st.Dossiers[3].Locked, st.Dossiers[3].UnlockedClues)
+	}
+
+	// Try 3: Wire d_3 correctly -> Won with 1000 - (3-1)*200 = 600 pts!
+	out3, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind: "guess",
+			Pairs: map[string]string{
+				"d_3": st.Dossiers[3].CorrectTargetKey,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("try 3 failed: %v", err)
+	}
+	if out3.Status != db.LinkleStatusWon || out3.Score != 600 || out3.ScoreDelta != 600 {
+		t.Fatalf("expected won / 600 pts on try 3, got status=%s score=%d delta=%d", out3.Status, out3.Score, out3.ScoreDelta)
+	}
+	sess.BoardState = out3.NextBoard
+	sess.Status = db.LinkleStatusWon
+	winView, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
+	if err != nil {
+		t.Fatalf("win RenderPublicView failed: %v", err)
+	}
+	if winView.Reveal == nil || winView.Reveal.ShareText == "" || len(winView.Reveal.Facts) != 4 {
+		t.Fatalf("expected full reveal with 4 pair facts and share text, got %+v", winView.Reveal)
+	}
+}
+
+func TestLinkGridLossInvalidActionsAndNarrowPool(t *testing.T) {
+	plugin := NewLinkGrid()
+
+	// Narrow pool (< 6 links) -> ErrPoolTooNarrow
+	if _, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "lg-narrow",
+		Pool:    gaBuildRichPool(4, 0),
+		Clues:   &gaFakeClues{},
+	}); !errors.Is(err, ErrPoolTooNarrow) {
+		t.Fatalf("expected ErrPoolTooNarrow for <6 links, got %v", err)
+	}
+
+	pool := gaBuildRichPool(20, 0)
+	res, err := plugin.BuildBoard(context.Background(), BuildParams{
+		SeedKey: "lg-loss-seed",
+		RNG:     SeededRNG("lg-loss-seed"),
+		Pool:    pool,
+		Clues:   &gaFakeClues{},
+	})
+	if err != nil {
+		t.Fatalf("BuildBoard failed: %v", err)
+	}
+	board := res.InitialBoard
+	var st lgBoardState
+	_ = json.Unmarshal(board, &st)
+
+	// Invalid actions: duplicate targets, missing dossier, unknown key, unsupported action.
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "skip_clue"},
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for skip_clue, got %v", err)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind:  "guess",
+			Pairs: map[string]string{"d_0": "t_0", "d_1": "t_0", "d_2": "t_1", "d_3": "t_2"},
+		},
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for duplicate target, got %v", err)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind:  "guess",
+			Pairs: map[string]string{"d_0": "t_0", "d_1": "t_1", "d_2": "t_2"},
+		},
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for missing unlocked dossier, got %v", err)
+	}
+
+	// Find the 2 decoy target keys.
+	trueSet := map[string]bool{}
+	for _, d := range st.Dossiers {
+		trueSet[d.CorrectTargetKey] = true
+	}
+	var decoyKeys []string
+	for _, tgt := range st.Targets {
+		if !trueSet[tgt.Key] {
+			decoyKeys = append(decoyKeys, tgt.Key)
+		}
+	}
+
+	// Try 1: lock 2 pairs, miss 2 pairs.
+	out, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind: "guess",
+			Pairs: map[string]string{
+				"d_0": st.Dossiers[0].CorrectTargetKey,
+				"d_1": st.Dossiers[1].CorrectTargetKey,
+				"d_2": decoyKeys[0],
+				"d_3": decoyKeys[1],
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("try 1 failed: %v", err)
+	}
+	board = out.NextBoard
+
+	// Attempting to reassign a locked target or remap a locked dossier must fail.
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board: board,
+		Action: TurnAction{
+			Kind: "guess",
+			Pairs: map[string]string{
+				"d_2": st.Dossiers[0].CorrectTargetKey,
+				"d_3": decoyKeys[1],
+			},
+		},
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction when assigning already-locked target, got %v", err)
+	}
+
+	// Tries 2, 3, 4: miss remaining 2 dossiers -> Loss with 2 * 150 = 300 pts.
+	for try := 2; try <= 4; try++ {
+		out, err = plugin.ApplyAction(context.Background(), ActionParams{
+			Board: board,
+			Action: TurnAction{
+				Kind: "guess",
+				Pairs: map[string]string{
+					"d_2": decoyKeys[0],
+					"d_3": decoyKeys[1],
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("try %d failed: %v", try, err)
+		}
+		board = out.NextBoard
+	}
+	if out.Status != db.LinkleStatusLost || out.Score != 300 || out.ScoreDelta != 300 {
+		t.Fatalf("expected lost / 300 pts (2 locked * 150), got status=%s score=%d delta=%d", out.Status, out.Score, out.ScoreDelta)
+	}
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", Pairs: map[string]string{"d_2": decoyKeys[0], "d_3": decoyKeys[1]}},
+	}); !errors.Is(err, ErrSessionNotActive) {
+		t.Fatalf("expected ErrSessionNotActive after loss, got %v", err)
+	}
+}

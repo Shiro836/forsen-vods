@@ -143,6 +143,30 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 			"templates/partials/jobs_batch_list.html",
 			"templates/jobs_batch.html",
 		},
+		"games": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/games.html",
+		},
+		"game_play": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/game_clues.html",
+			"templates/partials/game_board_timeline.html",
+			"templates/partials/game_board_cards.html",
+			"templates/partials/game_board_wire.html",
+			"templates/partials/game_board_keypad.html",
+			"templates/partials/game_board_order.html",
+			"templates/partials/game_stage.html",
+			"templates/game_play.html",
+		},
+		"admin_games": {
+			"templates/base.html",
+			"templates/partials/live_banner.html",
+			"templates/partials/admin_notice.html",
+			"templates/partials/admin_ast_preview.html",
+			"templates/admin_games.html",
+		},
 	}
 
 	pages = make(map[string]*template.Template, len(pageSpecs))
@@ -179,6 +203,8 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 		"admin_manage_archive_controls": "templates/partials/admin_manage_archive_controls.html",
 		"admin_archive_options":         "templates/partials/admin_archive_options.html",
 		"mod_link_warnings":             "templates/partials/mod_link_warnings.html",
+		"game_stage":                    "templates/partials/game_stage.html",
+		"admin_ast_preview":             "templates/partials/admin_ast_preview.html",
 	}
 
 	partials = make(map[string]*template.Template, len(partialSpecs))
@@ -201,6 +227,15 @@ func parseTemplates(fsys fs.FS) (pages map[string]*template.Template, partials m
 				"templates/partials/filter_bar.html",
 				"templates/partials/pagination.html",
 				"templates/partials/links_grid.html",
+			)
+		} else if name == "game_stage" {
+			files = append(files,
+				"templates/partials/game_clues.html",
+				"templates/partials/game_board_timeline.html",
+				"templates/partials/game_board_cards.html",
+				"templates/partials/game_board_wire.html",
+				"templates/partials/game_board_keypad.html",
+				"templates/partials/game_board_order.html",
 			)
 		}
 		t, parseErr := template.New(name).Funcs(funcs).ParseFS(fsys, files...)
@@ -267,8 +302,13 @@ func templateFuncs() template.FuncMap {
 			}
 			return *p
 		},
-		"pctFloat":           calcPctFloat,
-		"shortID":            shortID,
+		"pctFloat":            calcPctFloat,
+		"mulFloat":            func(a, b float64) float64 { return a * b },
+		"formatPct":           formatPct,
+		"formatDurationShort": formatDurationShort,
+		"formatViewsShort":    formatViewsShort,
+		"linkleOutcomeLabel":  linkleOutcomeLabel,
+		"shortID":             shortID,
 		"statusLabel":        statusLabel,
 		"formatJobType":      formatJobType,
 		"isIndeterminateJob": isIndeterminateJob,

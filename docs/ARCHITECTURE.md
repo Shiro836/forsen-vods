@@ -102,12 +102,13 @@ flowchart LR
 
 ```text
 .
-├── cmd/forsen-vods/         # CLI entrypoint & wiring (20 subcommands)
+├── cmd/forsen-vods/         # CLI entrypoint & wiring (21 subcommands)
 ├── internal/
 │   ├── config/              # Env + .env loader, embedded domain sub-configs, mode-scoped validation
 │   ├── dbtx/                # Context-propagated PostgreSQL transaction helper
 │   ├── sqlutil/             # Shared Squirrel Psql builder, recursive/unnest CTEs, row scanners
-│   ├── db/                  # pgxpool store, embedded migrations (001..013), pure typed domain repositories
+│   ├── db/                  # pgxpool store, embedded migrations (001..014), pure typed domain repositories
+│   ├── querydsl/            # Typed analytics filter AST DSL (lexer, parser, type-checker, Squirrel SQL compiler, eval)
 │   ├── events/              # In-process pub/sub bus powering /sse live updates
 │   ├── metrics/             # Prometheus collectors, HTTP/SSE middleware, /metrics server
 │   ├── mediautil/           # Shared FFmpeg/FFprobe runners, concat helpers, GPU worker pool, segment index
@@ -118,14 +119,15 @@ flowchart LR
 │   ├── chat/                # Live IRC WS + SSE, 7TV/BTTV/FFZ/Twitch mirror, JustLog import/merge, uid user index
 │   ├── transcode/           # Pure-Go MPEG-TS PSI/PTS run splitter, sprites, NVENC/SVT AV1 CMAF, audio patch, remote bundles
 │   ├── links/               # Raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 live/offline link tracker
+│   ├── linkle/              # Modular game engine, chat/emote signal computer, Vision frame layout/clue-hider, media clue cache & 6 game plugins
 │   ├── ingest/              # Helix poller, checkpointed live HLS DVR, multi-source backfill, catalog sync, gap stitch, unmute
 │   ├── cutter/              # Loopback HLS clip cutter (Mode A copy, Mode B GPU-parallel h264_nvenc)
 │   ├── reaper/              # Startup/periodic cleanup of scratch dirs, expired clips, aged H.264 sources
 │   └── web/                 # Go ServeMux SSR + HTMX partials, SSE, pre-compressed static assets, OAuth2/RBAC, media signer
 ├── web/
 │   ├── embed.go             # //go:embed for templates and static assets
-│   ├── templates/           # Base layout, pages (home, index, links, vod, metrics, mod, jobs, admin, login, error) & partials
-│   └── static/              # Page-scoped CSS (shell, catalog, watch, admin), ES module JS + Node tests, vendored hls.js/htmx
+│   ├── templates/           # Base layout, pages (home, index, links, vod, metrics, mod, jobs, admin, games, game_play, admin_games, login, error) & partials
+│   └── static/              # Page-scoped CSS (shell, catalog, watch, admin, linkle), ES module JS + Node tests, vendored hls.js/htmx
 ├── deploy/                  # docker-compose.postgres.yml, systemd unit, Nginx conf, Prometheus scrape, Grafana dashboard
 ├── docs/                    # ARCHITECTURE.md, COMPRESSION_ANALYSIS.md
 └── scripts/                 # backup_db.sh, vast_backfill.py, fetch_links_golden.py
@@ -135,7 +137,7 @@ flowchart LR
 
 ```text
 Leaf packages (zero internal deps):
-  config, dbtx, mediautil, metrics, sqlutil
+  config, dbtx, mediautil, metrics, querydsl, sqlutil
 
 Core infrastructure:
   events    -> metrics
@@ -149,11 +151,12 @@ Domain pipelines:
   chat      -> config, db, events, metrics, storage, twitch
   transcode -> config, db, events, jobs, mediautil, metrics, storage
   links     -> config, db, events, jobs, mediautil, metrics, storage
+  linkle    -> chat, config, db, jobs, mediautil, metrics, querydsl, storage
   cutter    -> config, db, dbtx, events, jobs, mediautil, metrics, storage
   ingest    -> chat, config, db, dbtx, events, jobs, mediautil, metrics, storage, transcode, twitch, twitchtracker
 
 Delivery & composition:
-  web       -> chat, config, cutter, db, events, jobs, links, mediautil, metrics, storage, transcode, twitch
+  web       -> chat, config, cutter, db, events, jobs, linkle, links, mediautil, metrics, querydsl, storage, transcode, twitch
   cmd/forsen-vods -> wires all internal packages
 ```
 
@@ -172,6 +175,7 @@ Delivery & composition:
 | `stitch` | Detect and losslessly splice missing prefix/middle/tail Twitch VOD gaps (`>= 15s`), shift chapters/viewers, and merge JustLog chat. |
 | `unmute-from-archive` | Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS/TS streams. |
 | `extract-links` | Scan Just Chatting (or `--full-vod`) for reacted YouTube links via Vision LLM + YouTube Data API v3. |
+| `compute-link-signals` | Compute normalized chat/emote signals (`link_signals`, `link_emote_stats`, `chapter_signals`, `chapter_emote_stats`) for archives with chat (`--archive-id`, `--force`). |
 | `backfill-link-views` | Fetch and store YouTube view counts for existing `archive_links` (`--all` to refresh). |
 | `backfill-channel-avatars` | Fetch and mirror YouTube channel avatars to MinIO (`assets/yt/ch/<id>.jpg`). |
 | `import-chat` | Import JustLog chat replay + mirror 7TV/BTTV/FFZ/Twitch emotes for an archive. |
@@ -183,7 +187,7 @@ Delivery & composition:
 
 ---
 
-## 4. PostgreSQL 17 Schema (`internal/db/migrations/001..013`)
+## 4. PostgreSQL 17 Schema (`internal/db/migrations/001..014`)
 
 PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5440`, `pgcrypto` + `pg_trgm`). Timestamps are `TIMESTAMPTZ` (UTC); media offsets and durations are `BIGINT` milliseconds (`offset_ms`, `duration_ms`).
 
@@ -204,6 +208,10 @@ PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5
 | `job_batches` | Logical DAG batch grouping (`name`, optional `archive_id`, `created_by`). |
 | `jobs` | Unified DAG job queue (`job_type`, `payload` JSONB, `status IN ('pending','blocked','running','completed','failed','cancelled')`, `error_class IN ('transient','permanent','cascaded')`, `progress` JSONB, `worker_id`, `attempts`, `max_retries`, `timeout_seconds`, `scheduled_at`, `claimed_at`, `lease_expires_at`, `completed_at`). Trigger `notify_jobs_wakeup` issues `pg_notify('jobs_wakeup', job_type)` when rows become claimable. |
 | `job_dependencies` | Directed acyclic edges `(job_id, depends_on)` enforced cycle-free on batch creation. |
+| `link_signals` / `link_emote_stats` | Pure scalar per-link chat/behavioral signals (`unique_chatters`, `peak_5s_offset_ms`, `peak_clean_msgs`, `outcome`, `is_muted`) and normalized per-emote stats (`unique_users`, `share`, `lift`, `rank`) with B-tree indexes powering AST queries and game pools. |
+| `chapter_signals` / `chapter_emote_stats` | Pure scalar per-chapter chat signals and normalized per-emote stats computed in the same single-pass archive chat scan as `link_signals`. |
+| `frame_layouts` | Cached Vision LLM detections (`cam_pos`, `link_box`, `yt_logo` / Premium, and `giveaways` mask boxes) keyed by `(archive_id, offset_ms)` for `clue_hider` and `ForsGuesser`. |
+| `linkle_games` / `linkle_daily_puzzles` / `linkle_sessions` / `linkle_turns` | Per-game visibility (`admin` / `mod` / `public`) and default AST filters, frozen UTC daily boards, optimistic-versioned game sessions, and append-only turn logs. |
 
 ---
 
@@ -213,7 +221,7 @@ PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5
 
 - **Worker Lanes** (configured in [cmd/forsen-vods/cmd_serve.go](file:///home/forsen/repos/forsen-vods/cmd/forsen-vods/cmd_serve.go)):
   - `vod_download` (1 worker): `download_vod` (serialized so downloads never starve ingest/links/chat)
-  - `io_ingest` (2 workers): `reconcile_vod`, `stitch_gaps`, `sync_vod_catalog`, `import_chat`, `unmute_audio`, `extract_links`
+  - `io_ingest` (2 workers): `reconcile_vod`, `stitch_gaps`, `sync_vod_catalog`, `import_chat`, `unmute_audio`, `extract_links`, `compute_link_signals`
   - `cpu_sprites` (1 worker): `generate_sprites`
   - `gpu_transcode` (1 worker): `transcode_av1`
   - `clip_copy` (`CUT_MAX_CONCURRENT_COPY`, default 4): `cut_clip_copy`
@@ -259,6 +267,8 @@ forsen-vods/
     └── yt/
         ├── {youtube_id}.jpg                            # Mirrored YouTube video thumbnails
         └── ch/{channel_id}.jpg                         # Mirrored YouTube channel avatars
+└── linkle/
+    └── clues/{2hex}/{hmac64}.(jpg|m4a)                 # Private HMAC-gated derivative clue assets (404 on /media/*)
 ```
 
 - **`segments.json`**: Shared schema (`internal/mediautil/segments.go`) used across H.264 MPEG-TS and AV1 CMAF fMP4 (`init_key`, `codec`, `container`, `width`, `height`, `fps`, `total_duration_ms`, and per-segment `seq`, `key`, `start_ms`, `duration_ms`, `bytes`, `discontinuity`, `muted`, `pdt`).
@@ -352,7 +362,8 @@ Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segme
 | **Public Viewing** | `GET /` (Home: Latest Links, Recent Games, Recent Streams), `GET /vods` + `/vods/partials/games`, `GET /links` + `/links/partials/channels`, `GET /vod/{id}` + header/chapters/links/clips partials, `GET /vod/{id}/download`, `GET /vod/{id}/chat/{chunk}`, `GET /clips/{id}` + `/clips/{id}/download`, `GET /media/{key...}`, `GET /metrics`, `GET /api/health`, `GET /partials/live-banner`, `GET /static/{path...}`, public `/sse` topics (`live`, `archives`, `links`, `clips`, `chat`, `metrics`). |
 | **Twitch Login** | `GET /login`, `GET /auth/twitch/login`, `GET /auth/twitch/callback`, `POST /auth/logout`, `POST /clips`, `GET /vod/{id}/chat/mine` (served via cached `users.idx.gz` + byte-range `users.dat` fetch, or live recorder memory while recording). |
 | **Mod (`mod` or `admin`)** | `GET /mod` + partials, `POST /mod/links/{id}/dismiss\|rescan`, `POST /mod/segments` + `/{id}/edit\|delete`, read-only `GET /jobs`, `GET /jobs/batch/{id}`, `GET /api/batches*`. |
-| **Admin Only** | `GET /admin` + partials, `POST /admin/permissions/grant\|revoke`, `POST /admin/backfill` + `/sync`, `POST /admin/stitch*`, `POST /admin/unmute`, `POST /admin/transcode/{id}/retry`, `POST /admin/archives/{id}/title\|delete\|import-chat\|extract-links\|unmute`, `POST /jobs/batch/{id}/retry\|cancel`, `POST /jobs/{id}/retry\|cancel`, admin `/sse` topics (`jobs`, `permissions`). |
+| **Admin Only** | `GET /admin` + partials, `GET /admin/games`, `POST /admin/games/ast-preview`, `POST /admin/games/{slug}/config`, `POST /admin/games/signals/backfill`, `POST /admin/permissions/grant\|revoke`, `POST /admin/backfill` + `/sync`, `POST /admin/stitch*`, `POST /admin/unmute`, `POST /admin/transcode/{id}/retry`, `POST /admin/archives/{id}/title\|delete\|import-chat\|extract-links\|unmute`, `POST /jobs/batch/{id}/retry\|cancel`, `POST /jobs/{id}/retry\|cancel`, admin `/sse` topics (`jobs`, `permissions`). |
+| **Visibility-Gated Games** | `GET /games`, `GET /games/{slug}`, `POST /games/{slug}/sessions`, `POST /games/{slug}/sessions/{id}/turn`, `GET /games/asset/{token}` — access controlled per game via `linkle_games.visibility` (`admin` by default, promotable to `mod` or `public` from `/admin/games`). |
 | **Internal Signed** | `POST /api/internal/archives/{id}/av1-bundle` (per-archive HMAC bearer token, streaming upload). |
 
 ### 12.2 Middleware, Static Assets & Nginx `X-Accel-Redirect`
@@ -368,6 +379,7 @@ Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segme
 - **Watch Page ES Modules**:
   - `player_core.js` / `chat_core.js` / `player_storage.js` / `vod_shared.js`: Pure, DOM-free deterministic FSMs (autoplay lifecycle, keyboard/focus routing, single authoritative `vod:seeked`, Option C zoomed link segment focus mode, controls visibility FSM, live SSE chat release & scroll-anchor preservation, localStorage resume LRU) tested via `node --test`.
   - Thin browser adapters (`player.js`, `player_hls.js`, `player_controls.js`, `player_segments.js`, `player_timeline.js`, `player_vtt.js`, `player_sse.js`, `player_stats.js`, `chat.js`, `chat_render.js`, `chat_ui.js`, `chat_mychat.js`, `cutter.js`, `app.js`).
+- **Games Engine ES Modules**: `linkle_core.js` (pure DOM-free date-slider, WireGrid, EmoteKeypad, and OrderList state helpers tested via `node --test`) + thin delegated HTMX adapter `linkle.js` and `@layer`-scoped `web/static/css/linkle.css`.
 
 ---
 

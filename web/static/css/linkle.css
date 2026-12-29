@@ -1,0 +1,1820 @@
+@layer components {
+  /* ==========================================================================
+     BAJ Games (Linkle) — Flat BAJ VODS Hairline Aesthetic
+     Rules:
+     - 1px hairline card borders (--border-ui), transparent 2px --accent hover/active
+     - Zero drop shadows, zero grey hover fills, zero solid purple submit buttons
+     ========================================================================== */
+
+  .linkle-inline-form {
+    display: inline-flex;
+    margin: 0;
+  }
+
+  .linkle-badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .linkle-notice-slot {
+    margin-block-end: 1rem;
+  }
+
+  .linkle-notice-slot:empty {
+    display: none;
+  }
+
+  /* Coverage Stats Bar */
+  .linkle-stats-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 0.75rem;
+    margin-block-end: 1.25rem;
+  }
+
+  .linkle-stat-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    padding: 0.75rem 1rem;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-ui);
+    border-radius: 6px;
+  }
+
+  .linkle-stat-label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .linkle-stat-value {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  /* Games Hub Grid */
+  .linkle-hub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+    gap: 1rem;
+  }
+
+  .linkle-hub-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .linkle-hub-card-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .linkle-hub-card-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-hub-card-tagline {
+    font-size: 0.88rem;
+    color: var(--text-muted);
+    flex: 1 1 auto;
+  }
+
+  .linkle-entity-pills {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .linkle-hub-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding-block-start: 0.5rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  /* Admin Games Lab */
+  .linkle-admin-section {
+    margin-block-end: 1.5rem;
+  }
+
+  .linkle-admin-games-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(22rem, 1fr));
+    gap: 1rem;
+  }
+
+  .linkle-admin-game-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .linkle-admin-game-head {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .linkle-admin-game-title {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-admin-game-tagline {
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    margin-block-start: 0.2rem;
+  }
+
+  .linkle-admin-launch-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .linkle-config-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .linkle-config-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem 1rem;
+  }
+
+  .linkle-config-vis {
+    flex: 1 1 10rem;
+  }
+
+  .linkle-checkbox-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-block-size: 2.5rem;
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .linkle-mono-input,
+  .linkle-dsl-textarea {
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+  }
+
+  .linkle-dsl-textarea {
+    min-block-size: 4.5rem;
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  .linkle-config-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .linkle-config-meta {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  /* AST Playground */
+  .linkle-ast-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-ast-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .linkle-ast-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem;
+  }
+
+  .linkle-ast-entity-group {
+    flex: 0 1 14rem;
+  }
+
+  .linkle-ast-submit-wrap {
+    flex: 0 0 auto;
+  }
+
+  .linkle-schema-details,
+  .linkle-sql-details {
+    border: 1px solid var(--border-ui);
+    border-radius: 6px;
+    padding: 0.65rem 0.9rem;
+    background: var(--bg-panel);
+  }
+
+  .linkle-schema-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .linkle-schema-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .linkle-chevron {
+    transition: transform 140ms ease;
+    flex-shrink: 0;
+  }
+
+  details[open] > .linkle-schema-summary .linkle-chevron {
+    transform: rotate(90deg);
+  }
+
+  .linkle-schema-body {
+    margin-block-start: 0.9rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  .linkle-schema-entity {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .linkle-schema-entity-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .linkle-schema-entity-title {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-example-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .linkle-example-chip {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-size: 0.76rem;
+    white-space: normal;
+    text-align: start;
+  }
+
+  .linkle-schema-cols {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+    gap: 1rem;
+  }
+
+  .linkle-schema-table {
+    font-size: 0.8rem;
+  }
+
+  .linkle-literals-list {
+    margin-block-start: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.8rem;
+  }
+
+  .linkle-literal-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .linkle-literal-row code {
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+  }
+
+  .linkle-ast-result {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .linkle-ast-preview-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .linkle-ast-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.84rem;
+  }
+
+  .linkle-pre {
+    padding: 0.7rem 0.85rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .linkle-sql-body {
+    margin-block-start: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .linkle-sql-args {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .linkle-ast-launch-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .linkle-ast-launch-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .linkle-ast-placeholder {
+    color: var(--text-muted);
+    font-size: 0.86rem;
+  }
+
+  /* ==========================================================================
+     Play Shell & Stage HUD
+     ========================================================================== */
+
+  .linkle-play-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding-block-end: 0.85rem;
+    border-block-end: 1px solid var(--border-ui);
+  }
+
+  .linkle-topbar-left,
+  .linkle-topbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .linkle-topbar-title-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .linkle-topbar-title {
+    font-size: clamp(1.15rem, 2vw, 1.4rem);
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-filter-badge {
+    font-family: var(--font-mono);
+    font-weight: 500;
+  }
+
+  .linkle-entity-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .linkle-entity-toggle .btn.is-active {
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+
+  .linkle-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-hud {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding: 0.85rem 1rem;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-ui);
+    border-radius: 6px;
+  }
+
+  .linkle-hud-prompt {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-inline-size: 0;
+    flex: 1 1 16rem;
+  }
+
+  .linkle-hud-title {
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-hud-sub {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-hud-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+  }
+
+  .linkle-hud-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.35rem;
+    padding: 0.25rem 0.6rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+  }
+
+  .linkle-hud-chip-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .linkle-hud-chip-val {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-alert {
+    padding: 0.6rem 0.9rem;
+    border-radius: var(--radius-btn);
+    font-size: 0.86rem;
+    font-weight: 500;
+  }
+
+  .linkle-alert.is-error {
+    background: var(--color-danger-soft);
+    border: 1px solid var(--color-danger);
+    color: var(--color-danger-text);
+  }
+
+  .linkle-alert.is-info {
+    background: transparent;
+    border: 1px solid var(--accent);
+    color: var(--text-primary);
+  }
+
+  /* ==========================================================================
+     Shared Clue Deck (game_clues.html)
+     ========================================================================== */
+
+  .linkle-clues-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .linkle-clues-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
+    gap: 0.85rem;
+    align-items: start;
+  }
+
+  .linkle-clue-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-ui);
+    border-radius: 6px;
+    padding: 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .linkle-clue-card.is-locked {
+    border-style: dashed;
+    color: var(--text-muted);
+  }
+
+  .linkle-clue-locked-inner {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-block-size: 2.25rem;
+  }
+
+  .linkle-clue-locked-label {
+    font-size: 0.86rem;
+    font-weight: 600;
+    flex: 1 1 auto;
+  }
+
+  .linkle-clue-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .linkle-clue-label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .linkle-clue-entity-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+
+  .linkle-clue-thumb {
+    inline-size: 6.5rem;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: var(--radius-btn);
+    border: 1px solid var(--border-ui);
+    flex-shrink: 0;
+  }
+
+  .linkle-clue-entity-card.is-chapter .linkle-clue-thumb {
+    inline-size: 4rem;
+    aspect-ratio: 3 / 4;
+  }
+
+  .linkle-clue-entity-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-inline-size: 0;
+  }
+
+  .linkle-clue-entity-title {
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.3;
+  }
+
+  .linkle-clue-entity-sub,
+  .linkle-clue-entity-info {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+  }
+
+  /* Emote Bars */
+  .linkle-emote-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .linkle-emote-bars.is-compact {
+    gap: 0.32rem;
+  }
+
+  .linkle-emote-bar-row {
+    display: grid;
+    grid-template-columns: minmax(6.5rem, 8.5rem) 1fr auto;
+    align-items: center;
+    gap: 0.55rem;
+    font-size: 0.82rem;
+  }
+
+  .linkle-emote-bar-id {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-inline-size: 0;
+  }
+
+  .linkle-emote {
+    block-size: 1.45rem;
+    inline-size: auto;
+    max-inline-size: 2.5rem;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+
+  .linkle-emote-code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .linkle-emote-track {
+    block-size: 0.45rem;
+    border-radius: var(--radius-pill);
+    background: var(--bg-track);
+    overflow: hidden;
+  }
+
+  .linkle-emote-fill {
+    block-size: 100%;
+    inline-size: clamp(4%, calc(var(--share, 0) * 100%), 100%);
+    background: var(--accent);
+    border-radius: var(--radius-pill);
+  }
+
+  .linkle-emote-pct {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    min-inline-size: 2.5rem;
+    text-align: end;
+  }
+
+  /* Sanitized Twitch Chat Feed */
+  .linkle-chat-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 0.32rem;
+    padding: 0.55rem 0.65rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-canvas);
+    font-size: 0.83rem;
+    line-height: 1.45;
+  }
+
+  .linkle-chat-feed.is-compact {
+    font-size: 0.78rem;
+    padding: 0.45rem 0.55rem;
+  }
+
+  .linkle-chat-line {
+    word-break: break-word;
+  }
+
+  .linkle-chat-user {
+    font-weight: 700;
+  }
+
+  .linkle-chat-sep {
+    color: var(--text-muted);
+    margin-inline-end: 0.35rem;
+  }
+
+  .linkle-chat-tokens {
+    display: inline;
+  }
+
+  .linkle-chat-emote {
+    display: inline-block;
+    vertical-align: middle;
+    block-size: 1.35rem;
+    inline-size: auto;
+    margin-inline: 0.1rem;
+  }
+
+  .linkle-chat-emote-text {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .linkle-redacted {
+    display: inline-block;
+    inline-size: 3.2rem;
+    block-size: 0.85em;
+    vertical-align: -0.1em;
+    border-radius: 2px;
+    background: var(--text-muted);
+    opacity: 0.55;
+    margin-inline: 0.15rem;
+  }
+
+  /* Visual Crops & Audio */
+  .linkle-media-frame {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    align-items: center;
+    padding: 0.45rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    background: var(--bg-canvas);
+  }
+
+  .linkle-clue-img {
+    border-radius: 2px;
+    max-block-size: 16rem;
+    object-fit: contain;
+  }
+
+  .linkle-media-frame.is-yt_logo_crop .linkle-clue-img {
+    max-block-size: 4.5rem;
+  }
+
+  .linkle-media-caption,
+  .linkle-meta-line {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-audio-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .linkle-audio {
+    inline-size: 100%;
+    max-inline-size: 24rem;
+    block-size: 2.35rem;
+  }
+
+  .linkle-meta-pill {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .linkle-unlock-bar,
+  .linkle-skip-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  /* ==========================================================================
+     Board 1: Timeline / ForsGuesser (MWG Native Range Slider)
+     ========================================================================== */
+
+  .linkle-timeline-board {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-timeline-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .linkle-slider-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .linkle-slider-label {
+    font-size: 0.84rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .linkle-date-output {
+    font-family: var(--font-mono);
+    font-size: 1.3rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-slider-wrap {
+    padding-block: 0.5rem;
+  }
+
+  /* Modern Web Guidance native range slider */
+  .linkle-date-slider {
+    --slider-track-h: 0.45rem;
+    --slider-thumb-size: 1.35rem;
+    --slider-progress: calc(progress(var(--slider-val, 0), var(--slider-min, 0), var(--slider-max, 1)) * 100%);
+    appearance: none;
+    -webkit-appearance: none;
+    inline-size: 100%;
+    block-size: var(--slider-thumb-size);
+    margin: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  @supports not (opacity: progress(1, 0, 100)) {
+    .linkle-date-slider {
+      --slider-progress: calc((var(--slider-val, 0) - var(--slider-min, 0)) / max(1, var(--slider-max, 1) - var(--slider-min, 0)) * 100%);
+    }
+  }
+
+  .linkle-date-slider:focus {
+    outline: none;
+  }
+
+  .linkle-date-slider:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    border-radius: var(--radius-btn);
+  }
+
+  .linkle-date-slider::-webkit-slider-runnable-track {
+    block-size: var(--slider-track-h);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(
+      to right,
+      var(--accent) 0%,
+      var(--accent) var(--slider-progress),
+      var(--bg-track) var(--slider-progress),
+      var(--bg-track) 100%
+    );
+    border: 1px solid var(--border-ui);
+  }
+
+  .linkle-date-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    inline-size: var(--slider-thumb-size);
+    block-size: var(--slider-thumb-size);
+    margin-block-start: calc((var(--slider-track-h) - var(--slider-thumb-size)) / 2 - 1px);
+    border-radius: 50%;
+    background: var(--bg-panel);
+    border: 2px solid var(--accent);
+    cursor: grab;
+    transition: transform 120ms ease, border-color 120ms ease;
+  }
+
+  .linkle-date-slider:active::-webkit-slider-thumb {
+    cursor: grabbing;
+    transform: scale(1.08);
+  }
+
+  .linkle-date-slider::-moz-range-track {
+    block-size: var(--slider-track-h);
+    border-radius: var(--radius-pill);
+    background: var(--bg-track);
+    border: 1px solid var(--border-ui);
+  }
+
+  .linkle-date-slider::-moz-range-progress {
+    block-size: var(--slider-track-h);
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+  }
+
+  .linkle-date-slider::-moz-range-thumb {
+    inline-size: var(--slider-thumb-size);
+    block-size: var(--slider-thumb-size);
+    border-radius: 50%;
+    background: var(--bg-panel);
+    border: 2px solid var(--accent);
+    cursor: grab;
+    transition: transform 120ms ease, border-color 120ms ease;
+  }
+
+  .linkle-date-slider:active::-moz-range-thumb {
+    cursor: grabbing;
+    transform: scale(1.08);
+  }
+
+  .linkle-slider-bounds {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-slider-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .linkle-nudge-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  /* ==========================================================================
+     Board 2: Cards / Linkle Classic (8-Card Grid)
+     ========================================================================== */
+
+  .linkle-cards-board {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(14.5rem, 1fr));
+    gap: 0.85rem;
+  }
+
+  .linkle-card-form {
+    block-size: 100%;
+    margin: 0;
+  }
+
+  .linkle-option-card {
+    inline-size: 100%;
+    block-size: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    text-align: start;
+    background: var(--bg-panel);
+    border: 2px solid var(--border-ui);
+    border-radius: 6px;
+    overflow: hidden;
+    color: var(--text-primary);
+  }
+
+  .linkle-option-card.is-interactive {
+    cursor: pointer;
+    border-color: var(--border-btn);
+  }
+
+  .linkle-option-card.is-interactive:hover,
+  .linkle-option-card.is-interactive:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .linkle-option-card.is-eliminated {
+    opacity: 0.56;
+  }
+
+  .linkle-option-card.is-exact {
+    opacity: 1;
+    border-color: var(--color-success);
+  }
+
+  .linkle-option-card.is-warm {
+    border-color: var(--color-warning);
+  }
+
+  .linkle-option-thumb-wrap {
+    position: relative;
+    inline-size: 100%;
+    aspect-ratio: 16 / 9;
+    background: var(--bg-canvas);
+    border-block-end: 1px solid var(--border-ui);
+    overflow: hidden;
+  }
+
+  .linkle-option-thumb {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .linkle-option-dur {
+    position: absolute;
+    inset-block-end: 0.35rem;
+    inset-inline-end: 0.35rem;
+  }
+
+  .linkle-option-label {
+    position: absolute;
+    inset-block-start: 0.35rem;
+    inset-inline-start: 0.35rem;
+  }
+
+  .linkle-option-feedback {
+    position: absolute;
+    inset-block-start: 0.35rem;
+    inset-inline-end: 0.35rem;
+  }
+
+  .linkle-option-body {
+    padding: 0.65rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    flex: 1 1 auto;
+  }
+
+  .linkle-option-title {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .linkle-option-channel {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .linkle-option-watch {
+    margin-block-start: auto;
+    padding-block-start: 0.35rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .linkle-option-watch:hover {
+    text-decoration: underline;
+  }
+
+  /* ==========================================================================
+     Board 3: WireGrid (Link Grid & Hear the Chat)
+     ========================================================================== */
+
+  .linkle-wire-board {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-wire-hint {
+    padding: 0.55rem 0.85rem;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-btn);
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-wire-columns {
+    display: grid;
+    grid-template-columns: minmax(17rem, 1fr) minmax(20rem, 1.35fr);
+    gap: 1rem;
+    align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .linkle-wire-columns {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .linkle-wire-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .linkle-wire-col-title {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .linkle-wire-dossier-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .linkle-wire-dossier {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding: 0.85rem;
+    border: 2px solid var(--border-ui);
+  }
+
+  .linkle-wire-dossier.is-selected {
+    border-color: var(--accent);
+  }
+
+  .linkle-wire-dossier.is-locked {
+    border-color: var(--color-success);
+  }
+
+  .linkle-wire-dossier.is-wrong {
+    border-color: var(--color-danger);
+  }
+
+  .linkle-wire-dossier-head,
+  .linkle-wire-target-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .linkle-wire-letter {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 1.3rem;
+    block-size: 1.3rem;
+    border-radius: 3px;
+    border: 1px solid currentColor;
+    font-size: 0.76rem;
+    font-weight: 700;
+  }
+
+  .linkle-wire-assigned {
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .linkle-wire-dossier-clues {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .linkle-wire-target-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+    gap: 0.75rem;
+  }
+
+  .linkle-wire-target {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 0.75rem;
+    border: 2px solid var(--border-ui);
+  }
+
+  .linkle-wire-target.is-wired {
+    border-color: var(--accent);
+  }
+
+  .linkle-wire-target.is-locked {
+    border-color: var(--color-success);
+  }
+
+  .linkle-wire-stamp {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 1.65rem;
+    block-size: 1.65rem;
+    padding-inline: 0.35rem;
+    border-radius: var(--radius-btn);
+    font-size: 0.82rem;
+    font-weight: 700;
+    border: 1px solid var(--border-ui);
+    color: var(--text-primary);
+  }
+
+  .linkle-wire-stamp:empty {
+    display: none;
+  }
+
+  .linkle-wire-stamp.is-wired {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .linkle-wire-stamp.is-locked {
+    border-color: var(--color-success);
+    color: var(--color-success);
+  }
+
+  .linkle-wire-chat-thumb-wrap {
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: var(--radius-btn);
+    border: 1px solid var(--border-ui);
+  }
+
+  .linkle-wire-chat-thumb {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .linkle-wire-revealed-meta {
+    padding-block-start: 0.45rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .linkle-wire-submit-bar,
+  .linkle-order-submit-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.6rem;
+  }
+
+  /* ==========================================================================
+     Board 4: Emote-le Keypad
+     ========================================================================== */
+
+  .linkle-keypad-board {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .linkle-keypad-prompt {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    align-items: flex-start;
+  }
+
+  .linkle-keypad-thumb-wrap {
+    position: relative;
+    inline-size: 13rem;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--radius-btn);
+    overflow: hidden;
+    border: 1px solid var(--border-ui);
+    flex-shrink: 0;
+  }
+
+  .linkle-keypad-thumb {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .linkle-keypad-prompt-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    flex: 1 1 16rem;
+    min-inline-size: 0;
+  }
+
+  .linkle-keypad-prompt-title {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-keypad-history {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .linkle-keypad-history:empty {
+    display: none;
+  }
+
+  .linkle-keypad-row {
+    display: grid;
+    grid-template-columns: 2.25rem repeat(3, minmax(0, 1fr));
+    gap: 0.5rem;
+    align-items: center;
+  }
+
+  .linkle-keypad-row-num {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-keypad-cell {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.45rem 0.6rem;
+    border-radius: var(--radius-btn);
+    border: 2px solid var(--border-ui);
+    background: var(--bg-panel);
+    min-inline-size: 0;
+  }
+
+  .linkle-keypad-cell.is-exact {
+    border-color: var(--color-success);
+  }
+
+  .linkle-keypad-cell.is-near {
+    border-color: var(--color-warning);
+  }
+
+  .linkle-keypad-cell.is-miss {
+    opacity: 0.6;
+  }
+
+  .linkle-keypad-cell-code {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 auto;
+  }
+
+  .linkle-keypad-cell-state {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .linkle-keypad-draft-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .linkle-keypad-slots {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(6.5rem, 1fr));
+    gap: 0.5rem;
+    flex: 1 1 18rem;
+  }
+
+  .linkle-keypad-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-block-size: 2.6rem;
+    padding: 0.35rem 0.55rem;
+    border-radius: var(--radius-btn);
+    border: 2px dashed var(--border-btn);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .linkle-keypad-slot.is-filled {
+    border-style: solid;
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+
+  .linkle-keypad-slot:disabled {
+    cursor: default;
+  }
+
+  .linkle-keypad-draft-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .linkle-keypad-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.45rem;
+  }
+
+  @media (max-width: 768px) {
+    .linkle-keypad-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 480px) {
+    .linkle-keypad-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .linkle-keypad-key {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    padding: 0.5rem 0.35rem;
+    border-radius: var(--radius-btn);
+    border: 2px solid var(--border-btn);
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    min-inline-size: 0;
+  }
+
+  .linkle-keypad-key:hover:not(:disabled),
+  .linkle-keypad-key:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .linkle-keypad-key.is-selected {
+    border-color: var(--accent);
+  }
+
+  .linkle-keypad-key.is-exact {
+    border-color: var(--color-success);
+  }
+
+  .linkle-keypad-key.is-near {
+    border-color: var(--color-warning);
+  }
+
+  .linkle-keypad-key.is-miss {
+    opacity: 0.45;
+  }
+
+  .linkle-keypad-emote-img {
+    block-size: 1.75rem;
+    inline-size: auto;
+    max-inline-size: 3rem;
+    object-fit: contain;
+  }
+
+  .linkle-keypad-code {
+    font-size: 0.72rem;
+    font-weight: 600;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ==========================================================================
+     Board 5: Views Rankle (Order List)
+     ========================================================================== */
+
+  .linkle-order-board {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .linkle-order-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    font-size: 0.84rem;
+  }
+
+  .linkle-order-history {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .linkle-order-history-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .linkle-order-history-label {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    min-inline-size: 3.2rem;
+  }
+
+  .linkle-order-history-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .linkle-order-chip {
+    padding: 0.16rem 0.45rem;
+    border-radius: var(--radius-btn);
+    border: 1px solid var(--border-ui);
+    font-size: 0.74rem;
+    font-weight: 600;
+  }
+
+  .linkle-order-chip.is-exact {
+    border-color: var(--color-success);
+    color: var(--color-success);
+  }
+
+  .linkle-order-chip.is-near {
+    border-color: var(--color-warning);
+    color: var(--color-warning);
+  }
+
+  .linkle-order-chip.is-far {
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+  }
+
+  .linkle-order-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .linkle-order-item {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    padding: 0.7rem 0.85rem;
+    border: 2px solid var(--border-ui);
+  }
+
+  .linkle-order-item.is-selected {
+    border-color: var(--accent);
+  }
+
+  .linkle-order-item.is-locked {
+    border-color: var(--color-success);
+  }
+
+  .linkle-order-item.is-near {
+    border-color: var(--color-warning);
+  }
+
+  .linkle-order-rank {
+    font-family: var(--font-mono);
+    font-size: 1rem;
+    font-weight: 700;
+    min-inline-size: 2rem;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .linkle-order-thumb-wrap {
+    inline-size: 5.5rem;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--radius-btn);
+    overflow: hidden;
+    border: 1px solid var(--border-ui);
+    flex-shrink: 0;
+  }
+
+  .linkle-order-thumb {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .linkle-order-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .linkle-order-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-order-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    flex-shrink: 0;
+  }
+
+  .linkle-order-swap-btn.is-active {
+    border-color: var(--accent);
+  }
+
+  @media (max-width: 640px) {
+    .linkle-order-item {
+      flex-wrap: wrap;
+    }
+
+    .linkle-order-controls {
+      inline-size: 100%;
+      justify-content: flex-end;
+    }
+  }
+
+  /* ==========================================================================
+     Reveal Panel & Timeline Comparison Bar
+     ========================================================================== */
+
+  .linkle-reveal {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    border: 2px solid var(--border-ui);
+  }
+
+  .linkle-reveal.is-won {
+    border-color: var(--color-success);
+  }
+
+  .linkle-reveal.is-lost {
+    border-color: var(--color-danger);
+  }
+
+  .linkle-reveal.is-round {
+    border-color: var(--accent);
+  }
+
+  .linkle-reveal-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .linkle-reveal-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-reveal-sub {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    margin-block-start: 0.15rem;
+  }
+
+  .linkle-reveal-score {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.25rem;
+  }
+
+  .linkle-reveal-score-num {
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .linkle-reveal-score-max {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-reveal-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .linkle-reveal-dates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .linkle-compare-track {
+    position: relative;
+    block-size: 0.55rem;
+    border-radius: var(--radius-pill);
+    background: var(--bg-track);
+    border: 1px solid var(--border-ui);
+    margin-block: 0.5rem;
+  }
+
+  .linkle-compare-span {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: min(var(--actual-pct, 0%), var(--guessed-pct, 0%));
+    inline-size: calc(max(var(--actual-pct, 0%), var(--guessed-pct, 0%)) - min(var(--actual-pct, 0%), var(--guessed-pct, 0%)));
+    background: var(--accent);
+    opacity: 0.65;
+  }
+
+  .linkle-compare-marker {
+    position: absolute;
+    inset-block-start: 50%;
+    inline-size: 0.95rem;
+    block-size: 0.95rem;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--bg-panel);
+    border: 2px solid var(--accent);
+  }
+
+  .linkle-compare-marker.is-guessed {
+    inset-inline-start: var(--guessed-pct, 0%);
+    border-color: var(--color-info);
+  }
+
+  .linkle-compare-marker.is-actual {
+    inset-inline-start: var(--actual-pct, 0%);
+    border-color: var(--color-success);
+  }
+
+  .linkle-compare-bounds {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+
+  .linkle-reveal-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 0.86rem;
+    color: var(--text-body);
+  }
+
+  .linkle-reveal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+    padding-block-start: 0.5rem;
+    border-block-start: 1px solid var(--border-ui);
+  }
+
+  .linkle-error-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .linkle-chevron,
+    .linkle-date-slider::-webkit-slider-thumb,
+    .linkle-date-slider::-moz-range-thumb {
+      transition: none;
+    }
+  }
+}

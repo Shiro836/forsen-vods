@@ -1,0 +1,201 @@
+{{define "game_board_wire"}}
+{{if .View.Wire}}
+<div class="linkle-wire-board"
+     data-wire-board
+     data-wire-active="{{if eq .View.Status "active"}}1{{else}}0{{end}}">
+  {{if eq .View.Status "active"}}
+  <div class="linkle-wire-hint" data-wire-status aria-live="polite">
+    Select a dossier badge on the left, then click its matching card on the right.
+  </div>
+  {{end}}
+
+  <div class="linkle-wire-columns">
+    <div class="linkle-wire-col">
+      <h3 class="linkle-wire-col-title">{{if .View.Wire.IsAudioMode}}4 Audio Clips{{else}}4 Reaction Dossiers{{end}}</h3>
+      <div class="linkle-wire-dossier-list">
+        {{range .View.Wire.Dossiers}}
+        <article class="panel linkle-wire-dossier{{if .Locked}} is-locked{{else if eq .LastResult "wrong"}} is-wrong{{end}}"
+                 data-wire-dossier="{{.Key}}"
+                 data-wire-badge="{{.Badge}}"
+                 data-wire-locked="{{if .Locked}}1{{else}}0{{end}}"
+                 data-wire-locked-to="{{.LockedTo}}">
+          <div class="linkle-wire-dossier-head">
+            {{if and (eq $.View.Status "active") (not .Locked)}}
+            <button type="button"
+                    class="btn btn-xs linkle-wire-badge-btn"
+                    data-wire-select-dossier="{{.Key}}">
+              <span class="linkle-wire-letter">{{.Badge}}</span>
+              <span>Select</span>
+            </button>
+            {{else}}
+            <span class="badge {{if .Locked}}badge-success{{else}}badge-neutral{{end}} linkle-wire-letter-pill">
+              {{.Badge}}{{if .Locked}} Locked{{end}}
+            </span>
+            {{end}}
+
+            <span class="linkle-wire-assigned" data-wire-assigned-for="{{.Key}}">
+              {{if .LockedTo}}
+                {{$lockedTo := .LockedTo}}
+                {{if $.View.Wire.IsAudioMode}}
+                  {{range $.View.Wire.ChatTargets}}{{if eq .Key $lockedTo}}#{{.Label}}{{end}}{{end}}
+                {{else}}
+                  {{range $.View.Wire.Targets}}{{if eq .Key $lockedTo}}#{{.Label}}{{end}}{{end}}
+                {{end}}
+              {{end}}
+            </span>
+          </div>
+
+          <div class="linkle-wire-dossier-clues">
+            {{range .Clues}}
+              {{template "game_clue_card" .}}
+            {{end}}
+          </div>
+        </article>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="linkle-wire-col">
+      <h3 class="linkle-wire-col-title">{{if .View.Wire.IsAudioMode}}6 Candidate Chat Dossiers{{else}}6 Candidate Links{{end}}</h3>
+      <div class="linkle-wire-target-grid">
+        {{if .View.Wire.IsAudioMode}}
+          {{range .View.Wire.ChatTargets}}
+          {{$lockedBy := .LockedBy}}
+          <article class="panel linkle-wire-target is-chat-target{{if $lockedBy}} is-locked{{end}}"
+                   data-wire-target="{{.Key}}"
+                   data-wire-target-label="#{{.Label}}"
+                   data-wire-target-locked-by="{{$lockedBy}}">
+            <div class="linkle-wire-target-head">
+              <span class="badge badge-neutral tabular-nums">#{{.Label}}</span>
+              <span class="linkle-wire-stamp{{if $lockedBy}} is-locked{{end}}" data-wire-stamp-for="{{.Key}}">
+                {{- if $lockedBy -}}
+                  {{- range $.View.Wire.Dossiers}}{{if eq .Key $lockedBy}}{{.Badge}}{{end}}{{end -}}
+                {{- end -}}
+              </span>
+              {{if and (eq $.View.Status "active") (not $lockedBy)}}
+              <button type="button" class="btn btn-xs linkle-wire-stamp-btn" data-wire-pick-target="{{.Key}}">Wire here</button>
+              {{end}}
+            </div>
+
+            {{if .ThumbURL}}
+            <div class="linkle-wire-chat-thumb-wrap">
+              <img class="linkle-wire-chat-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
+            </div>
+            {{end}}
+
+            {{if .Emotes}}
+            <ul class="linkle-emote-bars is-compact">
+              {{range .Emotes}}
+              <li class="linkle-emote-bar-row">
+                <div class="linkle-emote-bar-id">
+                  {{if .AssetURL}}<img class="linkle-emote" src="{{.AssetURL}}" alt="{{.Code}}" loading="lazy">{{end}}
+                  <span class="linkle-emote-code">{{.Code}}</span>
+                </div>
+                <div class="linkle-emote-track" aria-hidden="true">
+                  <div class="linkle-emote-fill" style="--share: {{printf "%.4f" .Share}};"></div>
+                </div>
+                <span class="linkle-emote-pct tabular-nums" data-share="{{printf "%.4f" .Share}}">{{if gt .UniqueUsers 0}}{{.UniqueUsers}}{{end}}</span>
+              </li>
+              {{end}}
+            </ul>
+            {{end}}
+
+            {{if .Chat}}
+            <div class="linkle-chat-feed is-compact">
+              {{range .Chat}}
+              <div class="linkle-chat-line">
+                <span class="linkle-chat-user" style="color: {{if .Color}}{{.Color}}{{else}}var(--color-accent){{end}};">Baj #{{.BajNum}}</span><span class="linkle-chat-sep">:</span>
+                <span class="linkle-chat-tokens">
+                  {{- range .Tokens -}}
+                    {{- if .Masked -}}<span class="linkle-redacted" aria-label="redacted"></span>
+                    {{- else if .EmoteURL -}}<img class="linkle-chat-emote" src="{{.EmoteURL}}" alt="{{.Emote}}" title="{{.Emote}}" loading="lazy">
+                    {{- else if .Emote -}}<span class="linkle-chat-emote-text">{{.Emote}}</span>
+                    {{- else -}}<span>{{.Text}}</span>
+                    {{- end -}}
+                  {{- end -}}
+                </span>
+              </div>
+              {{end}}
+            </div>
+            {{end}}
+
+            {{if .Title}}
+            <div class="linkle-wire-revealed-meta">
+              <div class="linkle-option-title">{{.Title}}</div>
+              {{if .WatchURL}}
+              <a class="linkle-option-watch" href="{{.WatchURL}}" target="_blank" rel="noopener noreferrer">
+                <span>Watch</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </a>
+              {{end}}
+            </div>
+            {{end}}
+          </article>
+          {{end}}
+        {{else}}
+          {{range .View.Wire.Targets}}
+          {{$isLocked := eq .Feedback "locked"}}
+          {{$assigned := .AssignedTo}}
+          <article class="panel linkle-wire-target{{if $isLocked}} is-locked{{end}}"
+                   data-wire-target="{{.Key}}"
+                   data-wire-target-label="#{{.Label}}"
+                   data-wire-target-locked-by="{{if $isLocked}}{{$assigned}}{{end}}">
+            <div class="linkle-wire-target-head">
+              <span class="badge badge-neutral tabular-nums">#{{.Label}}</span>
+              <span class="linkle-wire-stamp{{if $isLocked}} is-locked{{end}}" data-wire-stamp-for="{{.Key}}">
+                {{- if $assigned -}}
+                  {{- range $.View.Wire.Dossiers}}{{if eq .Key $assigned}}{{.Badge}}{{end}}{{end -}}
+                {{- end -}}
+              </span>
+              {{if and (eq $.View.Status "active") (not $isLocked)}}
+              <button type="button" class="btn btn-xs linkle-wire-stamp-btn" data-wire-pick-target="{{.Key}}">Wire here</button>
+              {{end}}
+            </div>
+
+            <div class="linkle-option-thumb-wrap">
+              {{if .ThumbURL}}
+              <img class="linkle-option-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
+              {{end}}
+              {{if .DurationText}}
+              <span class="badge badge-duration linkle-option-dur tabular-nums">{{.DurationText}}</span>
+              {{end}}
+            </div>
+
+            <div class="linkle-option-body">
+              <div class="linkle-option-title">{{.Title}}</div>
+              {{if .Channel}}<div class="linkle-option-channel">{{.Channel}}</div>{{end}}
+              {{if .WatchURL}}
+              <a class="linkle-option-watch" href="{{.WatchURL}}" target="_blank" rel="noopener noreferrer">
+                <span>Watch</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </a>
+              {{end}}
+            </div>
+          </article>
+          {{end}}
+        {{end}}
+      </div>
+    </div>
+  </div>
+
+  {{if eq .View.Status "active"}}
+  <form class="linkle-wire-submit-bar"
+        method="post"
+        action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-target="#game-stage"
+        hx-swap="outerHTML"
+        data-wire-form>
+    <input type="hidden" name="kind" value="guess">
+    <input type="hidden" name="pairs_json" class="linkle-pairs-json" value="{}">
+    <button type="button" class="btn btn-sm" data-wire-clear>Clear Unlocked</button>
+    <button type="submit" class="btn btn-sm linkle-submit-btn" data-wire-submit disabled>Check Wiring</button>
+  </form>
+  {{end}}
+</div>
+{{end}}
+{{end}}

@@ -1,0 +1,78 @@
+{{define "title"}}{{.Game.Name}} &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-game-play{{end}}
+
+{{define "content"}}
+<div class="linkle-play-shell">
+  <header class="linkle-topbar">
+    <div class="linkle-topbar-left">
+      <a class="btn btn-sm linkle-back-btn" href="/games" aria-label="Back to Games">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Games</span>
+      </a>
+      <div class="linkle-topbar-title-wrap">
+        <h1 class="linkle-topbar-title">{{.Game.Name}}</h1>
+        <div class="linkle-badge-row">
+          {{if .View}}
+          <span class="badge {{if eq .View.Mode "daily"}}badge-success{{else if eq .View.Mode "custom"}}badge-accent{{else}}badge-neutral{{end}}">{{upper .View.Mode}}</span>
+          {{end}}
+          {{if .CustomFilter}}
+          <span class="badge badge-info linkle-filter-badge" title="{{.CustomFilter}}">Filter: {{truncate .CustomFilter 42}}</span>
+          {{end}}
+        </div>
+      </div>
+    </div>
+
+    <div class="linkle-topbar-right">
+      {{if eq .Game.ID "forsguesser"}}
+      <nav class="linkle-entity-toggle" aria-label="Round source">
+        <a class="btn btn-xs{{if eq .EntityMode "link"}} is-active{{end}}"
+           href="/games/forsguesser?new=1&entity=link{{if .CustomFilter}}&filter={{.CustomFilter}}{{end}}"
+           {{if eq .EntityMode "link"}}aria-current="true"{{end}}>Links</a>
+        <a class="btn btn-xs{{if eq .EntityMode "chapter"}} is-active{{end}}"
+           href="/games/forsguesser?new=1&entity=chapter{{if .CustomFilter}}&filter={{.CustomFilter}}{{end}}"
+           {{if eq .EntityMode "chapter"}}aria-current="true"{{end}}>Chapters</a>
+        <a class="btn btn-xs{{if or (eq .EntityMode "mixed") (eq .EntityMode "")}} is-active{{end}}"
+           href="/games/forsguesser?new=1&entity=mixed{{if .CustomFilter}}&filter={{.CustomFilter}}{{end}}"
+           {{if or (eq .EntityMode "mixed") (eq .EntityMode "")}}aria-current="true"{{end}}>Mixed</a>
+      </nav>
+      {{end}}
+
+      {{if and .Game.SupportsDaily (or .Config.DailyEnabled (and .User .User.IsAdmin))}}
+      {{if or (not .View) (ne .View.Mode "daily")}}
+      <a class="btn btn-sm" href="/games/{{.Game.ID}}?mode=daily">Daily</a>
+      {{end}}
+      {{end}}
+
+      <form method="post" action="/games/{{.Game.ID}}/sessions" class="linkle-inline-form">
+        <input type="hidden" name="mode" value="{{if .CustomFilter}}custom{{else}}practice{{end}}">
+        {{if .EntityMode}}<input type="hidden" name="entity" value="{{.EntityMode}}">{{end}}
+        {{if .CustomFilter}}<input type="hidden" name="filter" value="{{.CustomFilter}}">{{end}}
+        <button type="submit" class="btn btn-sm">New Round</button>
+      </form>
+
+      {{if and .User .User.IsAdmin}}
+      <a class="btn btn-sm" href="/admin/games">Admin Lab</a>
+      {{end}}
+    </div>
+  </header>
+
+  {{if .View}}
+    {{template "game_stage" .}}
+  {{else}}
+    <section id="game-stage" class="linkle-stage">
+      <div class="panel linkle-error-panel">
+        <h2 class="panel-title">Could not start session</h2>
+        <p class="panel-copy">{{if .ErrorMsg}}{{.ErrorMsg}}{{else}}No eligible puzzle items matched this filter.{{end}}</p>
+        <div class="linkle-reveal-actions">
+          <a class="btn btn-sm" href="/games">Back to Games</a>
+          {{if and .User .User.IsAdmin}}
+          <a class="btn btn-sm" href="/admin/games">Open Admin Lab</a>
+          {{end}}
+        </div>
+      </div>
+    </section>
+  {{end}}
+</div>
+{{end}}

@@ -1,0 +1,83 @@
+{{define "admin_ast_preview"}}
+<div class="linkle-ast-preview-wrap">
+  {{if .ErrorMsg}}
+  <div class="form-error" role="alert">
+    <strong>Filter Error:</strong> {{.ErrorMsg}}
+  </div>
+  {{else if .Result}}
+    {{template "admin_ast_preview_result" .Result}}
+    {{if .Games}}
+    <div class="linkle-ast-launch-bar">
+      <span class="label">Launch with this Filter</span>
+      <div class="linkle-ast-launch-btns">
+        {{range .Games}}
+          {{if or (eq .Spec.Entity $.Entity) (eq .Spec.Entity "both")}}
+          <a class="btn btn-sm"
+             href="/games/{{.Spec.ID}}?new=1&filter={{$.DSL}}{{if eq .Spec.Entity "both"}}&entity={{$.Entity}}{{end}}">{{.Spec.Name}}</a>
+          {{end}}
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+  {{end}}
+</div>
+{{end}}
+
+{{define "admin_ast_preview_result"}}
+<div class="linkle-ast-summary">
+  <span class="badge {{if gt .TotalCount 0}}badge-success{{else}}badge-warn{{end}} tabular-nums">{{formatCount .TotalCount}} matches</span>
+  <span class="badge badge-neutral">{{upper .Entity}}</span>
+  <span class="text-muted">Showing {{len .Samples}} sample{{if ne (len .Samples) 1}}s{{end}}</span>
+</div>
+
+<div class="linkle-ast-code-block">
+  <span class="label">Formatted AST</span>
+  <pre class="linkle-pre">{{.ASTString}}</pre>
+</div>
+
+<details class="linkle-sql-details">
+  <summary class="linkle-schema-summary">
+    <svg class="linkle-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>Compiled SQL ({{len .Args}} args)</span>
+  </summary>
+  <div class="linkle-sql-body">
+    <pre class="linkle-pre">{{.SQL}}</pre>
+    {{if .Args}}
+    <div class="linkle-sql-args">
+      {{range $i, $arg := .Args}}
+      <span class="badge badge-neutral cell-mono">${{add $i 1}} = {{$arg}}</span>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+</details>
+
+{{if .Samples}}
+<div class="table-wrap linkle-ast-samples-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Date</th>
+        <th>{{if eq .Entity "chapter"}}Game{{else}}Title{{end}}</th>
+        <th>{{if eq .Entity "chapter"}}Stream Title{{else}}Channel{{end}}</th>
+        <th>Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Samples}}
+      <tr>
+        <td class="cell-mono tabular-nums">{{.Date}}</td>
+        <td class="cell-title">{{.Title}}</td>
+        <td class="text-muted">{{.Subtitle}}</td>
+        <td class="text-muted tabular-nums">{{.Meta}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<p class="linkle-ast-placeholder">No matching rows found for this expression.</p>
+{{end}}
+{{end}}

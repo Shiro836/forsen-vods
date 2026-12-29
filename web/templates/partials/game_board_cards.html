@@ -1,0 +1,83 @@
+{{define "game_board_cards"}}
+<div class="linkle-cards-board">
+  {{template "game_clues" .}}
+
+  {{if and (eq .View.Status "active") .View.CanUnlockClue}}
+  <div class="linkle-skip-bar">
+    <form class="linkle-inline-form"
+          method="post"
+          action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+          hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+          hx-target="#game-stage"
+          hx-swap="outerHTML">
+      <input type="hidden" name="kind" value="skip_clue">
+      <button type="submit" class="btn btn-sm">
+        <span>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
+      </button>
+    </form>
+  </div>
+  {{end}}
+
+  <div class="linkle-cards-grid" role="list" aria-label="Candidate links">
+    {{range .View.Options}}
+    <div class="linkle-card-slot" role="listitem">
+      {{if and (eq $.View.Status "active") (not .Eliminated)}}
+      <form class="linkle-card-form"
+            method="post"
+            action="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
+            hx-post="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"
+            hx-target="#game-stage"
+            hx-swap="outerHTML">
+        <input type="hidden" name="kind" value="guess">
+        <input type="hidden" name="option_key" value="{{.Key}}">
+        <button type="submit" class="linkle-option-card is-interactive">
+          <div class="linkle-option-thumb-wrap">
+            {{if .ThumbURL}}
+            <img class="linkle-option-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
+            {{end}}
+            {{if .DurationText}}
+            <span class="badge badge-duration linkle-option-dur tabular-nums">{{.DurationText}}</span>
+            {{end}}
+            <span class="badge badge-neutral linkle-option-label">{{.Label}}</span>
+          </div>
+          <div class="linkle-option-body">
+            <div class="linkle-option-title">{{.Title}}</div>
+            {{if .Channel}}<div class="linkle-option-channel">{{.Channel}}</div>{{end}}
+          </div>
+        </button>
+      </form>
+      {{else}}
+      <div class="linkle-option-card{{if .Eliminated}} is-eliminated{{end}}{{if .Feedback}} is-{{.Feedback}}{{end}}">
+        <div class="linkle-option-thumb-wrap">
+          {{if .ThumbURL}}
+          <img class="linkle-option-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
+          {{end}}
+          {{if .DurationText}}
+          <span class="badge badge-duration linkle-option-dur tabular-nums">{{.DurationText}}</span>
+          {{end}}
+          <span class="badge badge-neutral linkle-option-label">{{.Label}}</span>
+          {{if .Feedback}}
+          <span class="badge linkle-option-feedback {{if eq .Feedback "exact"}}badge-success{{else if eq .Feedback "warm"}}badge-warn{{else}}badge-neutral{{end}}">
+            {{if eq .Feedback "exact"}}Match{{else if eq .Feedback "warm"}}Warm{{else}}Cold{{end}}
+          </span>
+          {{end}}
+        </div>
+        <div class="linkle-option-body">
+          <div class="linkle-option-title">{{.Title}}</div>
+          {{if .Channel}}<div class="linkle-option-channel">{{.Channel}}</div>{{end}}
+          {{if .WatchURL}}
+          <a class="linkle-option-watch" href="{{.WatchURL}}" target="_blank" rel="noopener noreferrer">
+            <span>Watch</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+</div>
+{{end}}

@@ -176,7 +176,11 @@ func NormalizeRoute(path string) string {
 		"/clips",
 		"/sse",
 		"/mod",
+		"/games",
 		"/admin",
+		"/admin/games",
+		"/admin/games/ast-preview",
+		"/admin/games/signals/backfill",
 		"/admin/backfill",
 		"/admin/stitch",
 		"/admin/partials/permissions",
@@ -209,6 +213,19 @@ func NormalizeRoute(path string) string {
 		return "/clips/{id}"
 	case strings.HasPrefix(path, "/mod/"):
 		return "/mod/*"
+	case strings.HasPrefix(path, "/games/asset/"):
+		return "/games/asset/{token}"
+	case strings.HasPrefix(path, "/games/"):
+		switch {
+		case strings.HasSuffix(path, "/turn"):
+			return "/games/{slug}/sessions/{id}/turn"
+		case strings.HasSuffix(path, "/sessions"):
+			return "/games/{slug}/sessions"
+		default:
+			return "/games/{slug}"
+		}
+	case strings.HasPrefix(path, "/admin/games/") && strings.HasSuffix(path, "/config"):
+		return "/admin/games/{slug}/config"
 	case path == "/jobs":
 		return "/jobs"
 	case path == "/jobs/partials/batches":
@@ -261,6 +278,14 @@ func normalizePattern(pattern string) string {
 		return "/media/*"
 	case "/vod/{id}/chat/{chunk}":
 		return "/vod/{id}/chat"
+	case "/games/{slug}":
+		return "/games/{slug}"
+	case "/games/asset/{token}":
+		return "/games/asset/{token}"
+	case "/games/{slug}/sessions/{id}/turn":
+		return "/games/{slug}/sessions/{id}/turn"
+	case "/admin/games/{slug}/config":
+		return "/admin/games/{slug}/config"
 	}
 
 	if strings.HasSuffix(pat, "/{$}") {

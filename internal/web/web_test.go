@@ -55,6 +55,7 @@ type fakeDB struct {
 	permissions       map[string]map[string]*db.PermissionEntry
 	vodCatalogRes     *db.VODCatalogListResult
 	lastCatalogFilter db.VODCatalogFilter
+	linkSignalsStats  *db.LinkSignalsStats
 }
 
 func (f *fakeDB) Ping(_ context.Context) error {
@@ -671,6 +672,16 @@ func (f *fakeDB) ListGrantedRoles(_ context.Context, role string) ([]db.Permissi
 		return strings.ToLower(out[i].TwitchLogin) < strings.ToLower(out[j].TwitchLogin)
 	})
 	return out, nil
+}
+
+func (f *fakeDB) GetLinkSignalsStats(_ context.Context) (*db.LinkSignalsStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.linkSignalsStats != nil {
+		cp := *f.linkSignalsStats
+		return &cp, nil
+	}
+	return &db.LinkSignalsStats{}, nil
 }
 
 type fakeTwitchUserResolver struct {
@@ -2080,16 +2091,18 @@ type fakePipelineController struct {
 	stitchBatch      *jobs.JobBatch
 	transcodeBatch   *jobs.JobBatch
 	extractLinkBatch *jobs.JobBatch
-	importChatBatch  *jobs.JobBatch
-	unmuteBatch      *jobs.JobBatch
-	triggerErr       error
-	lastBackfillReq  BackfillRequest
-	lastSyncReq      SyncVODCatalogRequest
-	lastVODID        string
-	lastLimit        int
-	lastArchive      uuid.UUID
-	lastFullVOD      bool
-	lastBy           string
+	importChatBatch     *jobs.JobBatch
+	unmuteBatch         *jobs.JobBatch
+	computeSignalsBatch *jobs.JobBatch
+	triggerErr          error
+	lastBackfillReq     BackfillRequest
+	lastSyncReq         SyncVODCatalogRequest
+	lastVODID           string
+	lastLimit           int
+	lastArchive         uuid.UUID
+	lastFullVOD         bool
+	lastForceSignals    bool
+	lastBy              string
 }
 
 func (f *fakePipelineController) TriggerBackfillBatch(_ context.Context, req BackfillRequest) (*jobs.JobBatch, error) {
@@ -2170,6 +2183,17 @@ func (f *fakePipelineController) TriggerUnmuteBatch(_ context.Context, archiveID
 		return nil, f.triggerErr
 	}
 	return f.unmuteBatch, nil
+}
+
+func (f *fakePipelineController) TriggerComputeSignalsBatch(_ context.Context, force bool, createdBy string) (*jobs.JobBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastForceSignals = force
+	f.lastBy = createdBy
+	if f.triggerErr != nil {
+		return nil, f.triggerErr
+	}
+	return f.computeSignalsBatch, nil
 }
 
 type fakeLinkHelper struct {

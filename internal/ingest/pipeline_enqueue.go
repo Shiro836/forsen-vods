@@ -25,6 +25,12 @@ type ArchiveJobPayload struct {
 	ArchiveID uuid.UUID `json:"archive_id"`
 }
 
+// ComputeLinkSignalsPayload is the JSON payload for compute_link_signals jobs.
+type ComputeLinkSignalsPayload struct {
+	ArchiveID uuid.UUID `json:"archive_id"`
+	Force     bool      `json:"force,omitempty"`
+}
+
 // UnmuteAudioPayload is the JSON payload for unmute_audio jobs.
 // When OnlyIfMuted is true (used by automatic pipeline nodes), archives with
 // no recorded muted_segments complete immediately without querying Archive.org.
@@ -101,15 +107,20 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 		StitchGapsPayload{ArchiveID: archiveID},
 	).After(jReconcile).WithRetries(3).WithTimeout(1800)
 
+	var (
+		jImportChat, jExtractLinks     jobs.JobHandle
+		hasImportChat, hasExtractLinks bool
+	)
 	if strings.TrimSpace(m.cfg.JustLogBaseURL) != "" {
 		// Re-sync chat from JustLog against the finalized segment ID3/PDT timeline after
 		// stitching so live-recording HLS clock jitter and post-stream offline chat pileups
 		// are replaced with exact VOD-locked timestamps.
-		b.Add(
+		jImportChat = b.Add(
 			jobs.TypeImportChat,
 			"Sync chat from JustLog",
 			ArchiveJobPayload{ArchiveID: archiveID},
 		).After(jStitch).WithRetries(3).WithTimeout(1800)
+		hasImportChat = true
 	}
 
 	if m.cfg.TranscodeEnabled {
@@ -127,11 +138,20 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 	}
 
 	if m.cfg.LinksExtractEnabled {
-		b.Add(
+		jExtractLinks = b.Add(
 			jobs.TypeExtractLinks,
 			"Extract reacted YouTube links",
 			ExtractLinksPayload{ArchiveID: archiveID},
 		).After(jStitch).WithRetries(2).WithTimeout(1800)
+		hasExtractLinks = true
+	}
+
+	if hasImportChat && hasExtractLinks {
+		b.Add(
+			jobs.TypeComputeLinkSignals,
+			"Compute link & chapter chat signals",
+			ComputeLinkSignalsPayload{ArchiveID: archiveID},
+		).After(jImportChat, jExtractLinks).WithRetries(2).WithTimeout(1800)
 	}
 
 	batch, _, err := m.jobSvc.EnqueueBatchDedup(
@@ -143,6 +163,7 @@ func (m *Manager) EnqueuePostStreamBatch(ctx context.Context, archiveID uuid.UUI
 		jobs.TypeGenerateSprites,
 		jobs.TypeTranscodeAV1,
 		jobs.TypeExtractLinks,
+		jobs.TypeComputeLinkSignals,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ingest: enqueue post-stream batch for archive %s: %w", archiveID, err)
@@ -571,6 +592,69 @@ func (m *Manager) EnqueueUnmuteBatch(ctx context.Context, archiveID uuid.UUID, c
 	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
 	if err != nil {
 		return nil, fmt.Errorf("ingest: enqueue bulk unmute batch: %w", err)
+	}
+	return batch, nil
+}
+
+// EnqueueComputeSignalsBatch enqueues a compute_link_signals DAG batch for all archives
+// that have links or chapters plus archived chat and need signal computation (or all
+// such archives when force is true).
+func (m *Manager) EnqueueComputeSignalsBatch(ctx context.Context, force bool, createdBy string) (*jobs.JobBatch, error) {
+	if m.jobSvc == nil {
+		return nil, errors.New("ingest: job service is not configured")
+	}
+	if m.signalsLister == nil {
+		return nil, errors.New("ingest: database store is required to discover archives for signals")
+	}
+
+	createdBy = strings.TrimSpace(createdBy)
+	if createdBy == "" {
+		createdBy = "system"
+	}
+
+	candidates, err := m.signalsLister.ListArchiveIDsForLinkSignals(ctx, force)
+	if err != nil {
+		return nil, fmt.Errorf("ingest: list archives for link signals: %w", err)
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNoSignalsCandidates
+	}
+
+	eligible := make([]uuid.UUID, 0, len(candidates))
+	for _, id := range candidates {
+		active, aErr := m.jobSvc.HasActiveArchiveJobs(ctx, id, jobs.TypeComputeLinkSignals)
+		if aErr != nil {
+			return nil, fmt.Errorf("ingest: check active signal jobs for archive %s: %w", id, aErr)
+		}
+		if active {
+			continue
+		}
+		eligible = append(eligible, id)
+	}
+	if len(eligible) == 0 {
+		return nil, fmt.Errorf("ingest: enqueue compute signals batch: %w", jobs.ErrBatchAlreadyActive)
+	}
+
+	batchName := fmt.Sprintf("Compute signals for %d VODs", len(eligible))
+	if len(eligible) == 1 {
+		batchName = "Compute signals: " + m.archiveDisplayLabel(ctx, eligible[0])
+	}
+	b := jobs.NewBatch(batchName).WithCreatedBy(createdBy)
+	if len(eligible) == 1 {
+		b.WithArchiveID(eligible[0])
+	}
+	for _, id := range eligible {
+		lbl := m.archiveDisplayLabel(ctx, id)
+		b.Add(
+			jobs.TypeComputeLinkSignals,
+			lbl,
+			ComputeLinkSignalsPayload{ArchiveID: id, Force: force},
+		).WithArchiveID(id).WithRetries(2).WithTimeout(1800)
+	}
+
+	batch, _, err := m.jobSvc.EnqueueBatch(ctx, b.Params())
+	if err != nil {
+		return nil, fmt.Errorf("ingest: enqueue compute signals batch: %w", err)
 	}
 	return batch, nil
 }

@@ -43,6 +43,8 @@ func run(args []string) int {
 		return exitOnErr(runUnmuteFromArchive(args[1:]))
 	case "extract-links":
 		return exitOnErr(runExtractLinks(args[1:]))
+	case "compute-link-signals":
+		return exitOnErr(runComputeLinkSignals(args[1:]))
 	case "import-chat":
 		return exitOnErr(runImportChat(args[1:]))
 	case "index-chat-users":
@@ -98,6 +100,7 @@ Commands:
   stitch           Detect and losslessly splice missing prefix/mid/tail gaps from Twitch VOD + JustLog chat
   unmute-from-archive Losslessly replace muted AV1 CMAF audio segments from matching Archive.org HLS streams
   extract-links    Scan Just Chatting (or full VOD) for reacted YouTube links via Vision LLM + YouTube API
+  compute-link-signals Compute per-link & per-chapter chat reaction signals for Linkle games
   import-chat      Import JustLog chat replay + 7TV/BTTV/FFZ emotes for an existing archive
   index-chat-users Build packed per-user chat indexes (users.idx.gz + users.dat) for existing archives
   transcode        Manually run sprite generation and AV1 transcode for one archive

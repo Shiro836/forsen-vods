@@ -1,0 +1,79 @@
+{{define "title"}}Games &middot; BAJ VODS{{end}}
+{{define "body_class"}}page-games{{end}}
+
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">BAJ Games</h1>
+    <p class="page-subtitle">Daily and practice puzzles built from archived streams, links, and chat reactions.</p>
+  </div>
+  <div class="page-head-actions">
+    {{if and .User .User.IsAdmin}}
+    <a class="btn btn-sm" href="/admin/games">Admin Lab</a>
+    {{end}}
+  </div>
+</div>
+
+{{if .SignalStats}}
+<div class="linkle-stats-bar" aria-label="Archive puzzle coverage">
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Indexed Links</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedLinks}} / {{formatCount .SignalStats.TotalLinks}}</span>
+  </div>
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Indexed Chapters</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.ComputedChapters}} / {{formatCount .SignalStats.TotalChapters}}</span>
+  </div>
+  <div class="linkle-stat-item">
+    <span class="linkle-stat-label">Cached Layouts</span>
+    <span class="linkle-stat-value tabular-nums">{{formatCount .SignalStats.CachedFrameLayouts}}</span>
+  </div>
+</div>
+{{end}}
+
+{{if .Games}}
+<div class="linkle-hub-grid">
+  {{range .Games}}
+  <article class="panel linkle-hub-card">
+    <div class="linkle-hub-card-head">
+      <div class="linkle-hub-card-titles">
+        <h2 class="linkle-hub-card-title">{{.Spec.Name}}</h2>
+        <div class="linkle-badge-row">
+          <span class="badge badge-neutral">{{if eq .Spec.Entity "both"}}Links &amp; Chapters{{else if eq .Spec.Entity "chapter"}}Chapters{{else}}Links{{end}}</span>
+          <span class="badge badge-info">{{.Spec.BoardType}}</span>
+          {{if and .Spec.SupportsDaily .Config.DailyEnabled}}
+          <span class="badge badge-success">Daily</span>
+          {{end}}
+          {{if ne .Config.Visibility "public"}}
+          <span class="badge badge-warn">{{upper .Config.Visibility}}</span>
+          {{end}}
+        </div>
+      </div>
+    </div>
+
+    <p class="linkle-hub-card-tagline">{{.Spec.Tagline}}</p>
+
+    {{if eq .Spec.ID "forsguesser"}}
+    <div class="linkle-entity-pills" aria-label="ForsGuesser mode shortcuts">
+      <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=link">Links</a>
+      <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=chapter">Chapters</a>
+      <a class="btn btn-xs" href="/games/forsguesser?new=1&entity=mixed">Mixed</a>
+    </div>
+    {{end}}
+
+    <div class="linkle-hub-card-actions">
+      <a class="btn btn-sm" href="/games/{{.Spec.ID}}?new=1">Play</a>
+      {{if and .Spec.SupportsDaily (or .Config.DailyEnabled (and $.User $.User.IsAdmin))}}
+      <a class="btn btn-sm" href="/games/{{.Spec.ID}}?mode=daily">Daily</a>
+      {{end}}
+    </div>
+  </article>
+  {{end}}
+</div>
+{{else}}
+<div class="empty-state">
+  <h2 class="empty-title">No games available yet</h2>
+  <p class="empty-copy">Check back soon for daily stream puzzles.</p>
+</div>
+{{end}}
+{{end}}

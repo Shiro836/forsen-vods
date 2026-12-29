@@ -39,6 +39,7 @@ type Server struct {
 	pipeline    PipelineController
 	linkHelper  LinkHelper
 	twitchUsers TwitchUserResolver
+	games       GameEngine
 	logger      *slog.Logger
 
 	pages     map[string]*template.Template
@@ -108,6 +109,9 @@ func NewServer(deps Deps) (*Server, error) {
 	if isTypedNil(deps.TwitchUsers) {
 		deps.TwitchUsers = nil
 	}
+	if isTypedNil(deps.Games) {
+		deps.Games = nil
+	}
 
 	pages, partials, err := parseTemplates(webassets.TemplatesFS)
 	if err != nil {
@@ -128,6 +132,7 @@ func NewServer(deps Deps) (*Server, error) {
 		pipeline:       deps.Pipeline,
 		linkHelper:     deps.LinkHelper,
 		twitchUsers:    deps.TwitchUsers,
+		games:          deps.Games,
 		logger:         logger.With("component", "web"),
 		pages:          pages,
 		partials:       partials,
@@ -175,6 +180,13 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /vod/{id}", s.optionalUser(http.HandlerFunc(s.handleVODWatch)))
 	mux.Handle("GET /metrics", s.optionalUser(http.HandlerFunc(s.handleMetrics)))
 	mux.Handle("GET /vod/{id}/partials/links", s.optionalUser(http.HandlerFunc(s.handleVODLinksPartial)))
+
+	// Linkle games (visibility-gated per game in DB; admin-only while all games have visibility='admin')
+	mux.Handle("GET /games", s.optionalUser(http.HandlerFunc(s.handleGamesHub)))
+	mux.Handle("GET /games/asset/{token}", s.optionalUser(http.HandlerFunc(s.handleGameAsset)))
+	mux.Handle("GET /games/{slug}", s.optionalUser(http.HandlerFunc(s.handleGamePlay)))
+	mux.Handle("POST /games/{slug}/sessions", s.optionalUser(http.HandlerFunc(s.handleGameCreateSession)))
+	mux.Handle("POST /games/{slug}/sessions/{id}/turn", s.optionalUser(http.HandlerFunc(s.handleGameSubmitTurn)))
 
 	// Hot-path public partials, media, chat chunks, and clip/VOD downloads (zero cookie/DB auth overhead)
 	mux.HandleFunc("GET /partials/home/links", s.handleHomeLinksPartial)
@@ -228,6 +240,12 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /admin/archives/{id}/extract-links", s.requireAdminAuth(http.HandlerFunc(s.handleAdminExtractLinks)))
 	mux.Handle("POST /admin/archives/{id}/unmute", s.requireAdminAuth(http.HandlerFunc(s.handleAdminUnmute)))
 	mux.Handle("POST /admin/unmute", s.requireAdminAuth(http.HandlerFunc(s.handleAdminUnmute)))
+
+	// Admin Games Lab & AST Query Playground (strictly DB-backed admin role)
+	mux.Handle("GET /admin/games", s.requireAdminAuth(http.HandlerFunc(s.handleAdminGames)))
+	mux.Handle("POST /admin/games/ast-preview", s.requireAdminAuth(http.HandlerFunc(s.handleAdminASTPreview)))
+	mux.Handle("POST /admin/games/{slug}/config", s.requireAdminAuth(http.HandlerFunc(s.handleAdminUpdateGameConfig)))
+	mux.Handle("POST /admin/games/signals/backfill", s.requireAdminAuth(http.HandlerFunc(s.handleAdminSignalsBackfill)))
 
 	// Admin Jobs UI & controls
 	// Jobs pages & API: read-only visibility for mods & admins; mutating actions strictly admin-only.

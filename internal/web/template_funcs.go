@@ -14,6 +14,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/jobs"
+	"github.com/Shiro836/forsen-vods/internal/linkle"
 )
 
 // linkExternalURL builds the external URL for a link, appending &t=<YTStartSec>s
@@ -121,6 +122,7 @@ func navItems(user *SessionUser) navLinksGroup {
 		g.Staff = append(g.Staff, navLinkItem{Key: "jobs", Href: "/jobs", Label: "Jobs", ShortLabel: "Jobs"})
 		if user.IsAdmin {
 			g.Staff = append(g.Staff, navLinkItem{Key: "admin", Href: "/admin", Label: "Admin Page", ShortLabel: "Admin"})
+			g.Staff = append(g.Staff, navLinkItem{Key: "admin_games", Href: "/admin/games", Label: "Games Lab", ShortLabel: "Games"})
 		}
 	}
 	return g
@@ -215,6 +217,8 @@ func formatJobType(jobType string) string {
 		return "Unmute Audio"
 	case jobs.TypeExtractLinks:
 		return "Extract Links"
+	case jobs.TypeComputeLinkSignals:
+		return "Compute Signals"
 	case jobs.TypeCutClipCopy:
 		return "Clip (Copy)"
 	case jobs.TypeCutClipH264:
@@ -447,4 +451,30 @@ func truncateRunes(s string, maxLen int) string {
 		return s
 	}
 	return string(runes[:maxLen]) + "…"
+}
+
+func formatPct(v float64) string {
+	if v <= 0 {
+		return "0%"
+	}
+	pct := v * 100.0
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 10 {
+		return fmt.Sprintf("%.1f%%", pct)
+	}
+	return fmt.Sprintf("%.0f%%", pct)
+}
+
+func formatDurationShort(ms int64) string {
+	return linkle.FormatDurationShort(ms)
+}
+
+func formatViewsShort(v int64) string {
+	return linkle.FormatViewsShort(v)
+}
+
+func linkleOutcomeLabel(outcome string) string {
+	return linkle.OutcomeLabel(outcome)
 }

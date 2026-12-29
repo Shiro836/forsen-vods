@@ -1,0 +1,53 @@
+{{define "game_board_timeline"}}
+<div class="linkle-timeline-board">
+  {{template "game_clues" .}}
+
+  {{if and (eq .View.Status "active") (not .View.RoundRevealed) .View.Timeline}}
+  <form class="panel linkle-timeline-panel"
+        method="post"
+        action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+        hx-target="#game-stage"
+        hx-swap="outerHTML"
+        data-timeline-form>
+    <input type="hidden" name="kind" value="guess">
+    <input type="hidden" name="date_iso" class="linkle-date-iso" value="{{.View.Timeline.DefaultDate}}">
+
+    <div class="linkle-slider-head">
+      <label class="linkle-slider-label" for="linkle-date-slider-{{.View.SessionID}}">Select Stream Date</label>
+      <output class="linkle-date-output tabular-nums"
+              for="linkle-date-slider-{{.View.SessionID}}"
+              data-date-output>{{.View.Timeline.DefaultDate}}</output>
+    </div>
+
+    <div class="linkle-slider-wrap">
+      <input id="linkle-date-slider-{{.View.SessionID}}"
+             class="linkle-date-slider"
+             type="range"
+             min="{{.View.Timeline.MinDay}}"
+             max="{{.View.Timeline.MaxDay}}"
+             step="1"
+             value="{{.View.Timeline.DefaultDay}}"
+             data-min-date="{{.View.Timeline.MinDate}}"
+             aria-valuetext="{{.View.Timeline.DefaultDate}}"
+             style="--slider-min: {{.View.Timeline.MinDay}}; --slider-max: {{.View.Timeline.MaxDay}}; --slider-val: {{.View.Timeline.DefaultDay}};">
+    </div>
+
+    <div class="linkle-slider-bounds tabular-nums">
+      <span>{{.View.Timeline.MinDate}}</span>
+      <span>{{.View.Timeline.MaxDate}}</span>
+    </div>
+
+    <div class="linkle-slider-actions">
+      <div class="linkle-nudge-group" role="group" aria-label="Nudge date">
+        <button type="button" class="btn btn-xs" data-date-nudge="-7">-7d</button>
+        <button type="button" class="btn btn-xs" data-date-nudge="-1">-1d</button>
+        <button type="button" class="btn btn-xs" data-date-nudge="1">+1d</button>
+        <button type="button" class="btn btn-xs" data-date-nudge="7">+7d</button>
+      </div>
+      <button type="submit" class="btn btn-sm linkle-submit-btn">Lock In Date</button>
+    </div>
+  </form>
+  {{end}}
+</div>
+{{end}}

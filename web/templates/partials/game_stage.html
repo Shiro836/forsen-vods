@@ -1,0 +1,189 @@
+{{define "game_stage"}}
+<section id="game-stage"
+         class="linkle-stage"
+         data-game-id="{{.Game.ID}}"
+         data-board-type="{{if .View}}{{.View.BoardType}}{{end}}"
+         data-session-id="{{if .View}}{{.View.SessionID}}{{end}}"
+         data-status="{{if .View}}{{.View.Status}}{{end}}">
+  {{if .View}}
+  <div class="linkle-hud">
+    <div class="linkle-hud-prompt">
+      {{if .View.PromptTitle}}<h2 class="linkle-hud-title">{{.View.PromptTitle}}</h2>{{end}}
+      {{if .View.PromptSub}}<p class="linkle-hud-sub">{{.View.PromptSub}}</p>{{end}}
+    </div>
+
+    <div class="linkle-hud-metrics" aria-label="Session status">
+      {{if gt .View.RoundCount 1}}
+      <div class="linkle-hud-chip">
+        <span class="linkle-hud-chip-label">Round</span>
+        <span class="linkle-hud-chip-val tabular-nums">{{add .View.RoundIndex 1}} / {{.View.RoundCount}}</span>
+      </div>
+      {{else if gt .View.MaxAttempts 0}}
+      <div class="linkle-hud-chip">
+        <span class="linkle-hud-chip-label">Tries</span>
+        <span class="linkle-hud-chip-val tabular-nums">{{.View.Attempt}} / {{.View.MaxAttempts}}</span>
+      </div>
+      {{end}}
+
+      <div class="linkle-hud-chip">
+        <span class="linkle-hud-chip-label">Score</span>
+        <span class="linkle-hud-chip-val tabular-nums">{{.View.Score}}{{if gt .View.MaxScore 0}} / {{.View.MaxScore}}{{end}}</span>
+      </div>
+
+      <span class="badge {{if eq .View.Status "won"}}badge-success{{else if eq .View.Status "lost"}}badge-danger{{else}}badge-accent{{end}}">
+        {{if eq .View.Status "won"}}Solved{{else if eq .View.Status "lost"}}Finished{{else}}Active{{end}}
+      </span>
+    </div>
+  </div>
+
+  {{if .ErrorMsg}}
+  <div class="linkle-alert is-error" role="alert">{{.ErrorMsg}}</div>
+  {{end}}
+
+  {{if .View.Notice}}
+  <div class="linkle-alert is-info" role="status" aria-live="polite">{{.View.Notice}}</div>
+  {{end}}
+
+  {{if eq .View.BoardType "timeline"}}
+    {{template "game_board_timeline" .}}
+  {{else if eq .View.BoardType "cards"}}
+    {{template "game_board_cards" .}}
+  {{else if eq .View.BoardType "wire"}}
+    {{template "game_board_wire" .}}
+  {{else if eq .View.BoardType "keypad"}}
+    {{template "game_board_keypad" .}}
+  {{else if eq .View.BoardType "order"}}
+    {{template "game_board_order" .}}
+  {{end}}
+
+  {{if and .View.Reveal (or .View.RoundRevealed (ne .View.Status "active"))}}
+  <section class="panel linkle-reveal {{if eq .View.Status "won"}}is-won{{else if eq .View.Status "lost"}}is-lost{{else}}is-round{{end}}" aria-labelledby="linkle-reveal-heading">
+    <div class="linkle-reveal-head">
+      <div>
+        <h3 id="linkle-reveal-heading" class="linkle-reveal-title">{{.View.Reveal.Headline}}</h3>
+        {{if .View.Reveal.Subline}}<p class="linkle-reveal-sub">{{.View.Reveal.Subline}}</p>{{end}}
+      </div>
+      <div class="linkle-reveal-score tabular-nums">
+        <span class="linkle-reveal-score-num">{{.View.Reveal.Score}}</span>
+        {{if gt .View.Reveal.MaxScore 0}}<span class="linkle-reveal-score-max">/ {{.View.Reveal.MaxScore}} pts</span>{{end}}
+      </div>
+    </div>
+
+    {{if and (eq .View.BoardType "timeline") .View.Reveal.ActualDate .View.Timeline}}
+    <div class="linkle-reveal-timeline">
+      <div class="linkle-reveal-dates">
+        <span class="badge badge-info tabular-nums">Your guess: {{.View.Reveal.GuessedDate}}</span>
+        <span class="badge badge-success tabular-nums">Actual stream: {{.View.Reveal.ActualDate}}</span>
+        <span class="badge {{if le .View.Reveal.DaysOff 2}}badge-success{{else if le .View.Reveal.DaysOff 30}}badge-warn{{else}}badge-danger{{end}} tabular-nums">
+          {{if eq .View.Reveal.DaysOff 0}}Exact day{{else if eq .View.Reveal.DaysOff 1}}1 day off{{else}}{{.View.Reveal.DaysOff}} days off{{end}}
+        </span>
+      </div>
+      <div class="linkle-compare-track"
+           style="--actual-pct: {{printf "%.2f" .View.Reveal.ActualPct}}%; --guessed-pct: {{printf "%.2f" .View.Reveal.GuessedPct}}%;">
+        <div class="linkle-compare-span"></div>
+        <div class="linkle-compare-marker is-guessed" title="Guessed {{.View.Reveal.GuessedDate}}"></div>
+        <div class="linkle-compare-marker is-actual" title="Actual {{.View.Reveal.ActualDate}}"></div>
+      </div>
+      <div class="linkle-compare-bounds tabular-nums">
+        <span>{{.View.Timeline.MinDate}}</span>
+        <span>{{.View.Timeline.MaxDate}}</span>
+      </div>
+    </div>
+    {{end}}
+
+    {{if .View.Reveal.Facts}}
+    <ul class="linkle-reveal-facts">
+      {{range .View.Reveal.Facts}}
+      <li>{{.}}</li>
+      {{end}}
+    </ul>
+    {{end}}
+
+    {{if and (ne .View.Status "active") (gt (len .View.RoundHistory) 1)}}
+    <div class="linkle-round-history">
+      <h4 class="label">Round Breakdown</h4>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Round</th>
+              <th>Actual Date</th>
+              <th>Distance</th>
+              <th>Score</th>
+              <th>VOD</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .View.RoundHistory}}
+            <tr>
+              <td class="cell-title">{{.Headline}}</td>
+              <td class="cell-mono tabular-nums">{{.ActualDate}}</td>
+              <td class="tabular-nums">{{.DaysOff}}d</td>
+              <td class="tabular-nums">{{.Score}} / {{.MaxScore}}</td>
+              <td>
+                {{if .WatchURL}}
+                <a class="btn btn-xs" href="{{.WatchURL}}" target="_blank" rel="noopener noreferrer">Watch</a>
+                {{end}}
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {{end}}
+
+    <div class="linkle-reveal-actions">
+      {{if .View.Reveal.WatchURL}}
+      <a class="btn btn-sm linkle-watch-btn" href="{{.View.Reveal.WatchURL}}" target="_blank" rel="noopener noreferrer">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M5 3.5L12.5 8L5 12.5V3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>{{if .View.Reveal.WatchLabel}}{{.View.Reveal.WatchLabel}}{{else}}Watch exact moment{{end}}</span>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </a>
+      {{end}}
+
+      {{if .View.HasNextRound}}
+      <form class="linkle-inline-form"
+            method="post"
+            action="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+            hx-post="/games/{{.Game.ID}}/sessions/{{.View.SessionID}}/turn"
+            hx-target="#game-stage"
+            hx-swap="outerHTML">
+        <input type="hidden" name="kind" value="next_round">
+        <button type="submit" class="btn btn-sm linkle-next-round-btn">
+          <span>Next Round</span>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </form>
+      {{end}}
+
+      {{if ne .View.Status "active"}}
+        {{if .View.Reveal.ShareText}}
+        <button type="button"
+                class="btn btn-sm"
+                data-copy-text="{{.View.Reveal.ShareText}}"
+                data-copy-label="Copy Discord Share">Copy Discord Share</button>
+        {{end}}
+        {{if .View.Reveal.ShareOneLine}}
+        <button type="button"
+                class="btn btn-sm"
+                data-copy-text="{{.View.Reveal.ShareOneLine}}"
+                data-copy-label="Copy Twitch 1-Line">Copy Twitch 1-Line</button>
+        {{end}}
+        <a class="btn btn-sm" href="/games/{{.Game.ID}}?new=1">Play Again</a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  {{else if .ErrorMsg}}
+  <div class="linkle-alert is-error" role="alert">{{.ErrorMsg}}</div>
+  {{end}}
+</section>
+{{end}}

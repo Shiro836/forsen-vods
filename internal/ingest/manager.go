@@ -90,6 +90,11 @@ type unmuteCandidateLister interface {
 	ListReadyAV1MutedArchives(ctx context.Context) ([]db.Archive, error)
 }
 
+// signalsCandidateLister discovers archives needing Linkle chat/link signal computation.
+type signalsCandidateLister interface {
+	ListArchiveIDsForLinkSignals(ctx context.Context, force bool) ([]uuid.UUID, error)
+}
+
 // ManagerDeps bundles all dependencies for constructing an ingest Manager.
 type ManagerDeps struct {
 	Config           config.Config
@@ -120,6 +125,7 @@ type Manager struct {
 	archiveReader  archiveReader
 	archiveFailer  archiveFailureMarker
 	unmuteLister   unmuteCandidateLister
+	signalsLister  signalsCandidateLister
 	store          *storage.Client
 	quota          *storage.QuotaGuard
 	helix          *twitch.HelixClient
@@ -210,6 +216,7 @@ func NewManager(deps ManagerDeps) *Manager {
 		m.archiveReader = deps.DB
 		m.archiveFailer = deps.DB
 		m.unmuteLister = deps.DB
+		m.signalsLister = deps.DB
 	}
 	if m.sources == nil {
 		m.sources = m.defaultSourceRegistry()
