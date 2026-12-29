@@ -2,7 +2,7 @@
 <div class="linkle-cards-board">
   {{template "game_clues" .}}
 
-  {{if and (eq .View.Status "active") .View.CanUnlockClue}}
+  {{if and (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue}}
   <div class="linkle-skip-bar">
     <form class="linkle-inline-form"
           method="post"
@@ -21,7 +21,7 @@
   <div class="linkle-cards-grid" role="list" aria-label="Candidate links">
     {{range .View.Options}}
     <div class="linkle-card-slot" role="listitem">
-      {{if and (eq $.View.Status "active") (not .Eliminated)}}
+      {{if and (eq $.View.Status "active") (not $.View.RoundRevealed) (not .Eliminated)}}
       <form class="linkle-card-form"
             method="post"
             action="/games/{{$.Game.ID}}/sessions/{{$.View.SessionID}}/turn"

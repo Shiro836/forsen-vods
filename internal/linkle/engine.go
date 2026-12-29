@@ -325,7 +325,7 @@ func (e *Engine) PreviewAST(ctx context.Context, entity, dsl string, limit int) 
 			if c, ok := byID[it.ID]; ok {
 				metaParts := []string{
 					fmt.Sprintf("%d chatters", c.UniqueChatters),
-					OutcomeLabel(c.Outcome),
+					fmt.Sprintf("watched %s", FormatDurationShort(c.WatchedMS)),
 				}
 				if c.YTViewCount != nil && *c.YTViewCount > 0 {
 					metaParts = append(metaParts, FormatViewsShort(*c.YTViewCount)+" views")

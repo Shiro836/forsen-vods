@@ -337,6 +337,9 @@ func TestEmotleDeterministicAndZeroLeak(t *testing.T) {
 	if view.Keypad.AudioURL == "" || view.Keypad.PromptCard.ThumbURL == "" {
 		t.Fatalf("expected signed audio & thumb URLs on unmuted link")
 	}
+	if view.Keypad.PromptCard.OutcomeText != "" {
+		t.Fatalf("expected empty OutcomeText on Emote-le prompt card, got %q", view.Keypad.PromptCard.OutcomeText)
+	}
 
 	// Zero-leak assertions while active.
 	if view.Reveal != nil {

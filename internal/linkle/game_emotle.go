@@ -246,7 +246,6 @@ func (p emotlePlugin) BuildBoard(ctx context.Context, bp BuildParams) (*BuildRes
 		ChannelName:    chosen.ChannelName,
 		DurationText:   FormatDurationShort(durMS),
 		ViewsText:      viewsText,
-		OutcomeText:    OutcomeLabel(chosen.Outcome),
 		UniqueChatters: chosen.UniqueChatters,
 		ThumbAsset:     thumbAsset,
 		AudioAsset:     audioAsset,
@@ -410,7 +409,6 @@ func (p emotlePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 		ThumbURL:     thumbURL,
 		DurationText: state.DurationText,
 		ViewsText:    state.ViewsText,
-		OutcomeText:  state.OutcomeText,
 	}
 	if isFinished {
 		promptCard.WatchURL = WatchLinkURL(state.ArchiveID, state.LinkID)

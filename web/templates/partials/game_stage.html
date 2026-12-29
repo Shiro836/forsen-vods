@@ -18,7 +18,8 @@
         <span class="linkle-hud-chip-label">Round</span>
         <span class="linkle-hud-chip-val tabular-nums">{{add .View.RoundIndex 1}} / {{.View.RoundCount}}</span>
       </div>
-      {{else if gt .View.MaxAttempts 0}}
+      {{end}}
+      {{if gt .View.MaxAttempts 0}}
       <div class="linkle-hud-chip">
         <span class="linkle-hud-chip-label">Tries</span>
         <span class="linkle-hud-chip-val tabular-nums">{{.View.Attempt}} / {{.View.MaxAttempts}}</span>
@@ -104,6 +105,7 @@
       <h4 class="label">Round Breakdown</h4>
       <div class="table-wrap">
         <table class="data-table">
+          {{if eq .View.BoardType "timeline"}}
           <thead>
             <tr>
               <th>Round</th>
@@ -128,6 +130,30 @@
             </tr>
             {{end}}
           </tbody>
+          {{else}}
+          <thead>
+            <tr>
+              <th>Round</th>
+              <th>Result</th>
+              <th>Score</th>
+              <th>VOD</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .View.RoundHistory}}
+            <tr>
+              <td class="cell-title">{{.Headline}}</td>
+              <td>{{.Subline}}</td>
+              <td class="tabular-nums">{{.Score}} / {{.MaxScore}}</td>
+              <td>
+                {{if .WatchURL}}
+                <a class="btn btn-xs" href="{{.WatchURL}}" target="_blank" rel="noopener noreferrer">Watch</a>
+                {{end}}
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+          {{end}}
         </table>
       </div>
     </div>

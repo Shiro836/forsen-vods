@@ -254,107 +254,147 @@ func EmoteCosine(a, b []db.EmoteStat) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-// SelectEmoteDecoys picks warm (close emote neighbors), mid (adjacent), and wild (contrasting)
-// decoys for Linkle Classic's 8-card deduction board, enforcing distinct youtube_id and channel.
-func SelectEmoteDecoys(
-	target db.LinkPoolItem,
+// SelectSymmetricPairedBoard builds `pairs` symmetric emote-neighbor pairs (2*pairs cards)
+// using exact youtube_id and lower(channel_name) deduplication plus EmoteCosine similarity.
+// Because every pair is constructed symmetrically before any secret target is chosen uniformly
+// at random, spotting similar pairs on the board leaks zero information about the answer.
+func SelectSymmetricPairedBoard(
 	pool []db.LinkPoolItem,
 	emotesByLink map[uuid.UUID][]db.EmoteStat,
-	warm, mid, wild int,
+	pairs int,
 	rng *rand.Rand,
 ) []db.LinkPoolItem {
-	targetEmotes := emotesByLink[target.ID]
-	usedCh := map[string]struct{}{}
-	usedYT := map[string]struct{}{}
-	if ch := strings.ToLower(strings.TrimSpace(target.ChannelName)); ch != "" {
-		usedCh[ch] = struct{}{}
+	if pairs <= 0 || len(pool) == 0 {
+		return nil
 	}
-	if target.YouTubeID != "" {
-		usedYT[target.YouTubeID] = struct{}{}
+	deduped := DedupeLinksByYT(pool, rng)
+	if len(deduped) < 2 {
+		return nil
+	}
+	if rng != nil && len(deduped) > 1 {
+		rng.Shuffle(len(deduped), func(i, j int) { deduped[i], deduped[j] = deduped[j], deduped[i] })
 	}
 
-	type scored struct {
-		item db.LinkPoolItem
-		sim  float64
+	need := pairs * 2
+	board := make([]db.LinkPoolItem, 0, need)
+	pairSeeds := make([]db.LinkPoolItem, 0, pairs)
+	usedID := make(map[uuid.UUID]struct{}, need)
+	usedYT := make(map[string]struct{}, need)
+	usedCh := make(map[string]struct{}, need)
+
+	normCh := func(ch string) string {
+		return strings.ToLower(strings.TrimSpace(ch))
 	}
-	var warmC, midC, wildC, allC []scored
-	for _, it := range pool {
-		if it.ID == target.ID {
-			continue
+	isAvail := func(it db.LinkPoolItem, checkCh bool) bool {
+		if _, dup := usedID[it.ID]; dup {
+			return false
 		}
 		if it.YouTubeID != "" {
 			if _, dup := usedYT[it.YouTubeID]; dup {
+				return false
+			}
+		}
+		if checkCh {
+			if ch := normCh(it.ChannelName); ch != "" {
+				if _, dup := usedCh[ch]; dup {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	isDistinctVibe := func(it db.LinkPoolItem) bool {
+		em := emotesByLink[it.ID]
+		for _, prev := range pairSeeds {
+			if EmoteCosine(em, emotesByLink[prev.ID]) >= 0.35 {
+				return false
+			}
+		}
+		return true
+	}
+	findPartner := func(seed db.LinkPoolItem, minCos, maxCos float64, checkCos, checkCh bool) (db.LinkPoolItem, bool) {
+		seedCh := normCh(seed.ChannelName)
+		seedEm := emotesByLink[seed.ID]
+		for _, it := range deduped {
+			if it.ID == seed.ID {
 				continue
 			}
-		}
-		sim := EmoteCosine(targetEmotes, emotesByLink[it.ID])
-		sc := scored{item: it, sim: sim}
-		allC = append(allC, sc)
-		switch {
-		case sim >= 0.38 && sim <= 0.88:
-			warmC = append(warmC, sc)
-		case sim >= 0.14 && sim < 0.38:
-			midC = append(midC, sc)
-		case sim < 0.14:
-			wildC = append(wildC, sc)
-		}
-	}
-
-	shuffleScored := func(s []scored) {
-		if rng != nil && len(s) > 1 {
-			rng.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] })
-		}
-	}
-	shuffleScored(warmC)
-	shuffleScored(midC)
-	shuffleScored(wildC)
-	shuffleScored(allC)
-
-	need := warm + mid + wild
-	out := make([]db.LinkPoolItem, 0, need)
-	usedID := map[uuid.UUID]struct{}{target.ID: {}}
-
-	take := func(src []scored, count int, allowDupCh bool) {
-		for _, sc := range src {
-			if count <= 0 || len(out) >= need {
-				return
-			}
-			if _, ok := usedID[sc.item.ID]; ok {
+			if seed.YouTubeID != "" && it.YouTubeID == seed.YouTubeID {
 				continue
 			}
-			if sc.item.YouTubeID != "" {
-				if _, ok := usedYT[sc.item.YouTubeID]; ok {
+			if !isAvail(it, checkCh) {
+				continue
+			}
+			if checkCh && seedCh != "" && normCh(it.ChannelName) == seedCh {
+				continue
+			}
+			if checkCos {
+				sim := EmoteCosine(seedEm, emotesByLink[it.ID])
+				if sim < minCos || sim > maxCos {
 					continue
 				}
 			}
-			ch := strings.ToLower(strings.TrimSpace(sc.item.ChannelName))
-			if !allowDupCh && ch != "" {
-				if _, ok := usedCh[ch]; ok {
+			return it, true
+		}
+		return db.LinkPoolItem{}, false
+	}
+
+	type searchTier struct {
+		distinctVibe bool
+		checkCos     bool
+		minCos       float64
+		maxCos       float64
+		checkCh      bool
+	}
+	tiers := []searchTier{
+		{distinctVibe: true, checkCos: true, minCos: 0.30, maxCos: 0.88, checkCh: true},
+		{distinctVibe: true, checkCos: true, minCos: 0.15, maxCos: 0.92, checkCh: true},
+		{distinctVibe: false, checkCos: true, minCos: 0.30, maxCos: 0.88, checkCh: true},
+		{distinctVibe: false, checkCos: true, minCos: 0.15, maxCos: 0.92, checkCh: true},
+		{distinctVibe: true, checkCos: false, checkCh: true},
+		{distinctVibe: false, checkCos: false, checkCh: true},
+		{distinctVibe: false, checkCos: true, minCos: 0.15, maxCos: 0.92, checkCh: false},
+		{distinctVibe: false, checkCos: false, checkCh: false},
+	}
+
+	for p := 0; p < pairs; p++ {
+		var seed, partner db.LinkPoolItem
+		var found bool
+		for _, tier := range tiers {
+			for _, cand := range deduped {
+				if !isAvail(cand, tier.checkCh) {
 					continue
 				}
+				if tier.distinctVibe && !isDistinctVibe(cand) {
+					continue
+				}
+				if pItem, ok := findPartner(cand, tier.minCos, tier.maxCos, tier.checkCos, tier.checkCh); ok {
+					seed = cand
+					partner = pItem
+					found = true
+					break
+				}
 			}
-			out = append(out, sc.item)
-			usedID[sc.item.ID] = struct{}{}
-			if sc.item.YouTubeID != "" {
-				usedYT[sc.item.YouTubeID] = struct{}{}
+			if found {
+				break
 			}
-			if ch != "" {
+		}
+		if !found {
+			break
+		}
+		pairSeeds = append(pairSeeds, seed)
+		for _, it := range []db.LinkPoolItem{seed, partner} {
+			board = append(board, it)
+			usedID[it.ID] = struct{}{}
+			if it.YouTubeID != "" {
+				usedYT[it.YouTubeID] = struct{}{}
+			}
+			if ch := normCh(it.ChannelName); ch != "" {
 				usedCh[ch] = struct{}{}
 			}
-			count--
 		}
 	}
-
-	take(warmC, warm, false)
-	take(midC, mid, false)
-	take(wildC, wild, false)
-	if len(out) < need {
-		take(allC, need-len(out), false)
-	}
-	if len(out) < need {
-		take(allC, need-len(out), true)
-	}
-	return out
+	return board
 }
 
 // SelectMutuallyDistinctive greedily picks n links whose emote vectors stay below maxCosine

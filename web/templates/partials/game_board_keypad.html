@@ -18,7 +18,6 @@
       <div class="linkle-badge-row">
         {{if .View.Keypad.PromptCard.Channel}}<span class="text-muted">{{.View.Keypad.PromptCard.Channel}}</span>{{end}}
         {{if .View.Keypad.PromptCard.ViewsText}}<span class="badge badge-neutral tabular-nums">{{.View.Keypad.PromptCard.ViewsText}} views</span>{{end}}
-        {{if .View.Keypad.PromptCard.OutcomeText}}<span class="badge badge-info">{{.View.Keypad.PromptCard.OutcomeText}}</span>{{end}}
       </div>
       {{if .View.Keypad.AudioURL}}
       <audio class="linkle-audio" controls preload="metadata" src="{{.View.Keypad.AudioURL}}"></audio>

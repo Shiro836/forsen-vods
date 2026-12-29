@@ -1305,7 +1305,7 @@ func TestCoreDBPoolCompilesSQLAndPreviewAST(t *testing.T) {
 	}
 	store.linkCandidates[lid] = db.LinkCandidate{
 		ID: lid, ArchiveID: aid, ArchiveStartedAt: time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC),
-		Title: "Cool Video", ChannelName: "TestCh", YTViewCount: &views, UniqueChatters: 42, Outcome: db.LinkOutcomeFinished,
+		Title: "Cool Video", ChannelName: "TestCh", YTViewCount: &views, WatchedMS: 95_000, UniqueChatters: 42, Outcome: db.LinkOutcomeFinished,
 	}
 
 	pool := NewDBPool(store)
@@ -1324,6 +1324,9 @@ func TestCoreDBPoolCompilesSQLAndPreviewAST(t *testing.T) {
 	}
 	if prev.TotalCount != 1 || len(prev.Samples) != 1 || prev.Samples[0].Title != "Cool Video" {
 		t.Fatalf("unexpected PreviewAST samples: %+v", prev)
+	}
+	if !strings.Contains(prev.Samples[0].Meta, "watched 1:35") || strings.Contains(prev.Samples[0].Meta, "Watched to end") {
+		t.Fatalf("unexpected PreviewAST sample Meta: %q", prev.Samples[0].Meta)
 	}
 	if !strings.Contains(prev.SQL, "$1") || !strings.Contains(prev.ASTString, "AND") {
 		t.Fatalf("expected $N SQL and AST tree, got sql=%q ast=%q", prev.SQL, prev.ASTString)

@@ -342,7 +342,10 @@ func lgBuildDossierClues(
 	if durMS <= 0 {
 		durMS = link.WatchedMS
 	}
-	metaLine := fmt.Sprintf("Duration %s • %s", FormatDurationShort(durMS), OutcomeLabel(link.Outcome))
+	metaLine := fmt.Sprintf("Video %s", FormatDurationShort(durMS))
+	if link.WatchedMS > 0 {
+		metaLine = fmt.Sprintf("Video %s • Watched %s", FormatDurationShort(durMS), FormatDurationShort(link.WatchedMS))
+	}
 
 	prefix := fmt.Sprintf("d%d", dossierIdx)
 	deck := make([]lgClueItem, 0, 4)
@@ -375,11 +378,11 @@ func lgBuildDossierClues(
 		})
 	}
 
-	// Try 4: Duration + Watch Outcome
+	// Try 4: Video Duration & Watched Time
 	deck = append(deck, lgClueItem{
 		ID:       prefix + "_meta",
 		Kind:     ClueKindVideoMeta,
-		Label:    "Duration & Outcome",
+		Label:    "Video Info",
 		MetaLine: metaLine,
 	})
 
