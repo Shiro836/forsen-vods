@@ -4,6 +4,33 @@
 export const AV1_UNSUPPORTED_MSG =
   'This browser or device cannot decode AV1 video. Use Chrome, Firefox, Edge, or Safari on Apple M3+ / iPhone 15 Pro+.';
 
+// All archives (live H.264 MPEG-TS, backfilled H.264 MPEG-TS, and AV1 CMAF) carry 48 kHz
+// stereo AAC-LC audio. Because playlists are single-rendition media playlists without a
+// multivariant CODECS attribute, declaring mp4a.40.2 prevents HLS.js mp4-remuxer from
+// falling back to mp4a.40.5 and injecting HE-AAC/SBR silent frames across MPEG-TS audio
+// PTS gaps (such as Twitch commercial-break slates), which otherwise permanently locks
+// Chromium's FFmpegAudioDecoder into SBR mode for the rest of playback.
+export const DEFAULT_AUDIO_CODEC = 'mp4a.40.2';
+
+export function buildHlsConfig({ startPosition = -1, isLive = false } = {}) {
+  const hlsConfig = {
+    startPosition,
+    defaultAudioCodec: DEFAULT_AUDIO_CODEC,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
+    backBufferLength: 30,
+    lowLatencyMode: false,
+  };
+  if (isLive) {
+    hlsConfig.xhrSetup = (xhr, url) => {
+      if (typeof url === 'string' && url.includes('.m3u8')) {
+        xhr.setRequestHeader('Cache-Control', 'no-cache');
+      }
+    };
+  }
+  return hlsConfig;
+}
+
 function isAV1DecodeError(activeCodec, data) {
   if (activeCodec !== 'av1') return false;
   if (!data) return false;
@@ -80,20 +107,7 @@ export function createHlsController({
     dispatchAction({ type: 'LOAD_START' });
 
     if (window.Hls && window.Hls.isSupported()) {
-      const hlsConfig = {
-        startPosition,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 30,
-        lowLatencyMode: false,
-      };
-      if (cfg.isLive) {
-        hlsConfig.xhrSetup = (xhr, url) => {
-          if (typeof url === 'string' && url.includes('.m3u8')) {
-            xhr.setRequestHeader('Cache-Control', 'no-cache');
-          }
-        };
-      }
+      const hlsConfig = buildHlsConfig({ startPosition, isLive: Boolean(cfg.isLive) });
       hls = new window.Hls(hlsConfig);
       engineName = 'HLS.js';
       lastFragSn = null;
