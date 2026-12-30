@@ -32,14 +32,17 @@ Production runs on `ssh serv2` at `https://vods.forsen.fun` (`~/repos/forsen-vod
   - `transcode --archive-id <uuid>` — run WebP hover sprites + 1080p60 AV1 CMAF transcode
   - `bench --samples <dir> [--nvenc]` — sweep encoder presets/CQ with `libvmaf`
   - `reap` — one-shot cleanup of expired clips, orphaned scratch dirs, and aged H.264 sources
-- Deploy on `serv2`:
-  - Preferred single-command local script (gitignored): `./deploy.sh` (pushes `main` to `origin`, pulls & builds on `serv2`, checks for active transcode/clip jobs before restarting `forsen-vods.service`, and verifies `/api/health`). **CAUTION:** `./deploy.sh` pushes commits to the **public** GitHub repository (`github.com/Shiro836/forsen-vods`) before deploying — always review `git log origin/main..HEAD` / diffs for secrets, local paths, or unreviewed changes before running it, and never pass `--force` while a transcode or clip job is running unless explicitly approved.
-  - Manual equivalent on `serv2`:
-    ```bash
-    cd ~/repos/forsen-vods && git pull --ff-only && make build
-    sudo systemctl restart forsen-vods.service
-    ```
-  Always rebuild (`make build`) before restarting — templates and static assets are embedded via `go:embed`.
+- Deploy on `serv2` — **always keep the git working tree clean and deploy strictly via `./deploy.sh` (never bypass it with manual SSH pull/build/restart or `git stash` workarounds)**:
+  - `./deploy.sh` (local, gitignored) checks for a clean `main` working tree, checks `serv2` `/api/health` for active transcode/clip jobs, pushes `main` to the **public** GitHub repo (`github.com/Shiro836/forsen-vods`), pulls and runs `make build` on `serv2` (templates/static are `go:embed`-ded), restarts `forsen-vods.service`, and polls `/api/health`.
+  - **Before running:** review `git log origin/main..HEAD` and diffs for secrets, local paths, or unintended files.
+  - **When `./deploy.sh` blocks or fails — handle the blocker, never route around the script:**
+    - *Dirty tree (uncommitted code):* commit cleanly after tests, then run `./deploy.sh`.
+    - *Dirty tree (leftover scratch/temp junk like `.tmp_*`, QA screenshots, dumps):* delete it — scratch doesn't belong in the repo root — then run `./deploy.sh`.
+    - *Dirty tree (unfamiliar/potentially important modified or untracked files):* stop and ask the user before deleting or committing.
+    - *Wrong branch:* switch/merge to `main` first (or ask the user if the branch is intentional).
+    - *Active transcode/clip jobs (`transcode_running > 0` or `clips_running > 0`):* wait for them to finish, or use `./deploy.sh --build-only` to stage without restarting; never pass `--force` without explicit user approval.
+    - *Health check fails after restart:* inspect `journalctl -u forsen-vods.service` on `serv2`, fix the root cause, commit, and re-run `./deploy.sh`.
+    - *Missing `~/.config/forsen-vods/ops.env` or SSH error:* stop and report to the user.
 
 ## Architecture invariants
 - **No legacy / no fallback logic & strict repo/service boundaries:** Everything runs strictly through the unified PostgreSQL DAG queue (`job_batches`, `jobs`, `job_dependencies` via `FOR UPDATE SKIP LOCKED`, including `clips` + `cut_clip_copy`/`cut_clip_h264` clip lanes — zero `clip_jobs` legacy queue) with worker+attempt fencing, leases/heartbeats (`lease_expires_at`), cascading dependency failure/cancel, and Postgres `LISTEN/NOTIFY` (`jobs_wakeup`) wakeups. Roles live strictly in PostgreSQL (`users` + `permissions`, zero `ADMIN_TWITCH_LOGINS` env fallback). Keep `internal/db` a pure persistence layer (PK/FK joins, indexed time-window fetches, batch updates — never `±90m` SQL lateral joins or dedup heuristics); broadcast identity, split grouping, and `vod_catalog` reconciliation live strictly in `internal/ingest/dedup.go` (`BroadcastMatcher`) backed by `vod_catalog.archive_id`. Do not introduce parallel legacy queues, env-var bootstraps, or silent degraded fallbacks (e.g. zero keyless YouTube `oEmbed` fallback); require explicit config/data and return clear `jobs.NewPermanentError` vs transient errors.
