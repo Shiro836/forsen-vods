@@ -112,6 +112,7 @@ func navItems(user *SessionUser) navLinksGroup {
 			{Key: "home", Href: "/", Label: "Home", ShortLabel: "Home"},
 			{Key: "vods", Href: "/vods", Label: "VODs", ShortLabel: "VODs"},
 			{Key: "links", Href: "/links", Label: "Links", ShortLabel: "Links"},
+			{Key: "games", Href: "/games", Label: "Games", ShortLabel: "Games"},
 		},
 	}
 	if user != nil && (user.IsMod || user.IsAdmin) {
@@ -122,7 +123,7 @@ func navItems(user *SessionUser) navLinksGroup {
 		g.Staff = append(g.Staff, navLinkItem{Key: "jobs", Href: "/jobs", Label: "Jobs", ShortLabel: "Jobs"})
 		if user.IsAdmin {
 			g.Staff = append(g.Staff, navLinkItem{Key: "admin", Href: "/admin", Label: "Admin Page", ShortLabel: "Admin"})
-			g.Staff = append(g.Staff, navLinkItem{Key: "admin_games", Href: "/admin/games", Label: "Games Lab", ShortLabel: "Games"})
+			g.Staff = append(g.Staff, navLinkItem{Key: "admin_games", Href: "/admin/games", Label: "Games Lab", ShortLabel: "Games Lab"})
 		}
 	}
 	return g

@@ -15,11 +15,9 @@
   <link rel="stylesheet" href="{{asset "/static/css/shell.css"}}">
   {{block "page_styles" .}}
   <link rel="stylesheet" href="{{asset "/static/css/catalog.css"}}">
+  <link rel="stylesheet" href="{{asset "/static/css/linkle.css"}}">
   {{if or (and .User (or .User.IsMod .User.IsAdmin)) (eq .ActiveNav "metrics") (eq .ActiveNav "mod") (eq .ActiveNav "jobs") (eq .ActiveNav "admin") (eq .ActiveNav "admin_games")}}
   <link rel="stylesheet" href="{{asset "/static/css/admin.css"}}">
-  {{end}}
-  {{if or (and .User .User.IsAdmin) (eq .ActiveNav "games") (eq .ActiveNav "admin_games")}}
-  <link rel="stylesheet" href="{{asset "/static/css/linkle.css"}}">
   {{end}}
   {{end}}
   <script defer fetchpriority="high" src="{{asset "/static/vendor/htmx.min.js"}}"></script>

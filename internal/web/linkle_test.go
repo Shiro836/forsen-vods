@@ -623,6 +623,14 @@ func TestLinkleAdminEndToEndAndPublicToggle(t *testing.T) {
 }
 
 func TestLinkleNavJobTypeAndMetricsNormalization(t *testing.T) {
+	hasPublicGames := func(u *SessionUser) bool {
+		for _, item := range navItems(u).Primary {
+			if item.Key == "games" && item.Href == "/games" {
+				return true
+			}
+		}
+		return false
+	}
 	hasGamesLab := func(u *SessionUser) bool {
 		for _, item := range navItems(u).Staff {
 			if item.Key == "admin_games" && item.Href == "/admin/games" {
@@ -630,6 +638,20 @@ func TestLinkleNavJobTypeAndMetricsNormalization(t *testing.T) {
 			}
 		}
 		return false
+	}
+
+	for _, tc := range []struct {
+		name string
+		user *SessionUser
+	}{
+		{"anonymous", nil},
+		{"viewer", &SessionUser{TwitchID: "1", Login: "viewer"}},
+		{"mod", &SessionUser{TwitchID: "2", Login: "mod", IsMod: true}},
+		{"admin", &SessionUser{TwitchID: "3", Login: "admin", IsMod: true, IsAdmin: true}},
+	} {
+		if !hasPublicGames(tc.user) {
+			t.Fatalf("%s nav must include public /games primary link", tc.name)
+		}
 	}
 
 	if hasGamesLab(nil) {
