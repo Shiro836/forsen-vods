@@ -132,9 +132,9 @@ func TestDiffTurnEffectTimelineUnlockRevealAndNextRound(t *testing.T) {
 	}
 }
 
-func TestDiffTurnEffectClassicExactAndEliminated(t *testing.T) {
+func TestDiffTurnEffectLinkleExactAndEliminated(t *testing.T) {
 	prev := &PublicBoardView{
-		GameID:    GameClassic,
+		GameID:    GameLinkle,
 		BoardType: BoardTypeCards,
 		Status:    db.LinkleStatusActive,
 		Score:     0,
@@ -150,7 +150,7 @@ func TestDiffTurnEffectClassicExactAndEliminated(t *testing.T) {
 
 	// Wrong guess eliminates opt_0 (warm) and unlocks clue_2.
 	afterMiss := &PublicBoardView{
-		GameID:    GameClassic,
+		GameID:    GameLinkle,
 		BoardType: BoardTypeCards,
 		Status:    db.LinkleStatusActive,
 		Score:     0,
@@ -173,7 +173,7 @@ func TestDiffTurnEffectClassicExactAndEliminated(t *testing.T) {
 
 	// Exact guess wins round.
 	afterHit := &PublicBoardView{
-		GameID:        GameClassic,
+		GameID:        GameLinkle,
 		BoardType:     BoardTypeCards,
 		Status:        db.LinkleStatusWon,
 		Score:         800,

@@ -14,55 +14,55 @@ import (
 )
 
 const (
-	classicBaseDSL           = `ready && kind == "youtube" && available`
-	classicDefaultDSL        = `has_signals && unique_chatters >= 30 && distinctive_emotes >= 3 && peak_clean_msgs >= 5`
-	classicTargetRounds      = 5
-	classicBoardSize         = 8
-	classicPairCount         = 4
-	classicMaxAttempts       = 5
-	classicRoundMaxScore     = 1000
-	classicMinWinScore       = 200
-	classicAttemptPenalty    = 180
-	classicWarmCosineMin     = 0.25
-	classicEmoteSampleLimit  = 180
-	classicEmoteFetchMaxRank = 12
-	classicTopEmoteCount     = 4
-	classicChatWindowMS      = 12000
-	classicMaxChatLines      = 8
-	classicShortAudioMS      = 3500
-	classicLongAudioMS       = 8000
+	linkleBaseDSL           = `ready && kind == "youtube" && available`
+	linkleDefaultDSL        = `has_signals && unique_chatters >= 30 && distinctive_emotes >= 3 && peak_clean_msgs >= 5`
+	linkleTargetRounds      = 5
+	linkleBoardSize         = 8
+	linklePairCount         = 4
+	linkleMaxAttempts       = 5
+	linkleRoundMaxScore     = 1000
+	linkleMinWinScore       = 200
+	linkleAttemptPenalty    = 180
+	linkleWarmCosineMin     = 0.25
+	linkleEmoteSampleLimit  = 180
+	linkleEmoteFetchMaxRank = 12
+	linkleTopEmoteCount     = 4
+	linkleChatWindowMS      = 12000
+	linkleMaxChatLines      = 8
+	linkleShortAudioMS      = 3500
+	linkleLongAudioMS       = 8000
 )
 
-type classicPlugin struct{}
+type linklePlugin struct{}
 
-// NewClassic constructs the Linkle Classic 5-round, 8-card progressive deduction game plugin.
-func NewClassic() GamePlugin {
-	return &classicPlugin{}
+// NewLinkle constructs the Linkle 5-round, 8-card progressive deduction game plugin.
+func NewLinkle() GamePlugin {
+	return &linklePlugin{}
 }
 
-func (g *classicPlugin) Spec() GameSpec {
+func (g *linklePlugin) Spec() GameSpec {
 	return GameSpec{
-		ID:            GameClassic,
-		Name:          "Linkle Classic",
+		ID:            GameLinkle,
+		Name:          "Linkle",
 		Tagline:       "5 rounds of 8 links with escalating clues from chat emotes to reaction audio. Eliminate decoys and nail each link.",
 		Entity:        "link",
 		BoardType:     BoardTypeCards,
-		BaseFilterDSL: classicBaseDSL,
-		DefaultFilter: classicDefaultDSL,
+		BaseFilterDSL: linkleBaseDSL,
+		DefaultFilter: linkleDefaultDSL,
 		SupportsAudio: true,
 		SupportsDaily: true,
 	}
 }
 
-type classicBoardState struct {
+type linkleBoardState struct {
 	Status       string              `json:"status"`
 	CurrentRound int                 `json:"current_round"`
 	TotalScore   int                 `json:"total_score"`
 	MaxScore     int                 `json:"max_score"`
-	Rounds       []classicRoundState `json:"rounds"`
+	Rounds       []linkleRoundState `json:"rounds"`
 }
 
-type classicRoundState struct {
+type linkleRoundState struct {
 	Status          string              `json:"status"`
 	Attempt         int                 `json:"attempt"`
 	UnlockedClues   int                 `json:"unlocked_clues"`
@@ -79,15 +79,15 @@ type classicRoundState struct {
 	TargetDuration  int64               `json:"target_duration_ms"`
 	TargetWatchedMS int64               `json:"target_watched_ms"`
 	TargetViewCount *int64              `json:"target_view_count,omitempty"`
-	TargetMeta      *classicTargetMeta  `json:"target_meta,omitempty"`
+	TargetMeta      *linkleTargetMeta  `json:"target_meta,omitempty"`
 	TargetEmotes    []db.EmoteStat      `json:"target_emotes,omitempty"`
 	WonOptionKey    string              `json:"won_option_key,omitempty"`
 	History         []string            `json:"history,omitempty"` // "warm", "cold", "skip", "exact"
-	Clues           []classicClueItem   `json:"clues,omitempty"`
-	Options         []classicOptionItem `json:"options"`
+	Clues           []linkleClueItem   `json:"clues,omitempty"`
+	Options         []linkleOptionItem `json:"options"`
 }
 
-type classicTargetMeta struct {
+type linkleTargetMeta struct {
 	StartMS        int64  `json:"start_ms"`
 	EndMS          int64  `json:"end_ms"`
 	WatchedMS      int64  `json:"watched_ms"`
@@ -99,7 +99,7 @@ type classicTargetMeta struct {
 	ThumbnailKey   string `json:"thumbnail_key,omitempty"`
 }
 
-type classicClueItem struct {
+type linkleClueItem struct {
 	ID          string         `json:"id"`
 	Kind        string         `json:"kind"`
 	Label       string         `json:"label"`
@@ -114,7 +114,7 @@ type classicClueItem struct {
 	MaskedCount int            `json:"masked_count,omitempty"`
 }
 
-type classicOptionItem struct {
+type linkleOptionItem struct {
 	Key          string        `json:"key"`
 	Label        string        `json:"label"`
 	LinkID       uuid.UUID     `json:"link_id"`
@@ -130,48 +130,48 @@ type classicOptionItem struct {
 	Feedback     string        `json:"feedback,omitempty"`
 }
 
-type classicPlannedRound struct {
+type linklePlannedRound struct {
 	boardItems []db.LinkPoolItem
 	targetID   uuid.UUID
 }
 
-func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildResult, error) {
+func (g *linklePlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildResult, error) {
 	if p.Pool == nil {
-		return nil, fmt.Errorf("linkle/classic: pool provider is required")
+		return nil, fmt.Errorf("linkle/linkle: pool provider is required")
 	}
 	rng := p.RNG
 	if rng == nil {
 		rng = SeededRNG(p.SeedKey)
 	}
 
-	pool, err := p.Pool.ListLinks(ctx, classicBaseDSL, strings.TrimSpace(p.FilterDSL))
+	pool, err := p.Pool.ListLinks(ctx, linkleBaseDSL, strings.TrimSpace(p.FilterDSL))
 	if err != nil {
-		return nil, fmt.Errorf("linkle/classic: list links: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: list links: %w", err)
 	}
 	deduped := DedupeLinksByYT(pool, rng)
-	if len(deduped) < classicBoardSize {
-		return nil, fmt.Errorf("%w: need at least %d distinct links for Linkle Classic (got %d)", ErrPoolTooNarrow, classicBoardSize, len(deduped))
+	if len(deduped) < linkleBoardSize {
+		return nil, fmt.Errorf("%w: need at least %d distinct links for Linkle (got %d)", ErrPoolTooNarrow, linkleBoardSize, len(deduped))
 	}
 
-	candPool := classicSampleCandidates(deduped, classicEmoteSampleLimit, rng)
+	candPool := linkleSampleCandidates(deduped, linkleEmoteSampleLimit, rng)
 	candIDs := make([]uuid.UUID, len(candPool))
 	for i, it := range candPool {
 		candIDs[i] = it.ID
 	}
 
-	emotesByLink, err := p.Pool.ListLinkEmotes(ctx, candIDs, classicEmoteFetchMaxRank)
+	emotesByLink, err := p.Pool.ListLinkEmotes(ctx, candIDs, linkleEmoteFetchMaxRank)
 	if err != nil {
-		return nil, fmt.Errorf("linkle/classic: list link emotes: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: list link emotes: %w", err)
 	}
 
-	planned := classicPlanRounds(candPool, emotesByLink, classicTargetRounds, rng)
+	planned := linklePlanRounds(candPool, emotesByLink, linkleTargetRounds, rng)
 	if len(planned) == 0 {
-		return nil, fmt.Errorf("%w: could not assemble a symmetric %d-card board", ErrPoolTooNarrow, classicBoardSize)
+		return nil, fmt.Errorf("%w: could not assemble a symmetric %d-card board", ErrPoolTooNarrow, linkleBoardSize)
 	}
 
 	// Hydrate all unique link IDs across planned rounds in one batch query.
-	uniqueIDs := make([]uuid.UUID, 0, len(planned)*classicBoardSize)
-	seenID := make(map[uuid.UUID]struct{}, len(planned)*classicBoardSize)
+	uniqueIDs := make([]uuid.UUID, 0, len(planned)*linkleBoardSize)
+	seenID := make(map[uuid.UUID]struct{}, len(planned)*linkleBoardSize)
 	for _, pr := range planned {
 		for _, it := range pr.boardItems {
 			if _, ok := seenID[it.ID]; !ok {
@@ -183,27 +183,27 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 
 	hydrated, err := p.Pool.GetLinks(ctx, uniqueIDs)
 	if err != nil {
-		return nil, fmt.Errorf("linkle/classic: hydrate links: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: hydrate links: %w", err)
 	}
 	byID := make(map[uuid.UUID]db.LinkCandidate, len(hydrated))
 	for _, l := range hydrated {
 		byID[l.ID] = l
 	}
 
-	rounds := make([]classicRoundState, 0, len(planned))
+	rounds := make([]linkleRoundState, 0, len(planned))
 	roundTargets := make([]db.LinkCandidate, 0, len(planned))
 	for _, pr := range planned {
 		target, ok := byID[pr.targetID]
 		if !ok {
 			continue
 		}
-		boardLinks := make([]db.LinkCandidate, 0, classicBoardSize)
+		boardLinks := make([]db.LinkCandidate, 0, linkleBoardSize)
 		for _, it := range pr.boardItems {
 			if l, exists := byID[it.ID]; exists {
 				boardLinks = append(boardLinks, l)
 			}
 		}
-		if len(boardLinks) < classicBoardSize {
+		if len(boardLinks) < linkleBoardSize {
 			continue
 		}
 
@@ -218,7 +218,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 		}
 		targetEmotesCopy := append([]db.EmoteStat(nil), targetEmotes...)
 
-		options := make([]classicOptionItem, 0, len(boardLinks))
+		options := make([]linkleOptionItem, 0, len(boardLinks))
 		var targetOptKey string
 		for i, l := range boardLinks {
 			key := fmt.Sprintf("opt_%d", i)
@@ -240,7 +240,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 			if durMS <= 0 {
 				durMS = l.WatchedMS
 			}
-			options = append(options, classicOptionItem{
+			options = append(options, linkleOptionItem{
 				Key:          key,
 				Label:        label,
 				LinkID:       l.ID,
@@ -269,7 +269,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 			metaViewCopy = &v
 		}
 
-		rounds = append(rounds, classicRoundState{
+		rounds = append(rounds, linkleRoundState{
 			Status:          db.LinkleStatusActive,
 			Attempt:         0,
 			UnlockedClues:   1,
@@ -286,7 +286,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 			TargetDuration:  durMS,
 			TargetWatchedMS: target.WatchedMS,
 			TargetViewCount: viewCountCopy,
-			TargetMeta: &classicTargetMeta{
+			TargetMeta: &linkleTargetMeta{
 				StartMS:        target.StartMS,
 				EndMS:          target.EndMS,
 				WatchedMS:      target.WatchedMS,
@@ -309,18 +309,18 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 
 	// Materialize Round 0's Turn-1 base synchronously (Clue 1 Emotes + Clue 2 Chat + 8 parallel thumbs).
 	// Rounds 1..4 stay deferred until next_round so first load stays <100ms.
-	classicMaterializeRoundBase(ctx, p.Clues, &rounds[0])
+	linkleMaterializeRoundBase(ctx, p.Clues, &rounds[0])
 
 	// Emit Round 0's locked PlayerFrame + 3.5s/8s Audio FIRST, followed by Rounds 1..N targets'
 	// PlayerFrame + 3.5s Audio so background warming prioritizes the active round.
 	warmTargets := make([]WarmTarget, 0, len(roundTargets)+1)
 	for i, target := range roundTargets {
-		peakOffset := classicPeakOffset(target)
-		warmTargets = append(warmTargets, classicBuildRoundWarmTargets(target, peakOffset, i == 0)...)
+		peakOffset := linklePeakOffset(target)
+		warmTargets = append(warmTargets, linkleBuildRoundWarmTargets(target, peakOffset, i == 0)...)
 	}
 
-	maxScore := len(rounds) * classicRoundMaxScore
-	state := classicBoardState{
+	maxScore := len(rounds) * linkleRoundMaxScore
+	state := linkleBoardState{
 		Status:       db.LinkleStatusActive,
 		CurrentRound: 0,
 		TotalScore:   0,
@@ -330,7 +330,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 
 	raw, err := json.Marshal(state)
 	if err != nil {
-		return nil, fmt.Errorf("linkle/classic: marshal board: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
 	}
 	return &BuildResult{
 		InitialBoard: raw,
@@ -340,7 +340,7 @@ func (g *classicPlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRe
 	}, nil
 }
 
-func classicSampleCandidates(deduped []db.LinkPoolItem, limit int, rng *rand.Rand) []db.LinkPoolItem {
+func linkleSampleCandidates(deduped []db.LinkPoolItem, limit int, rng *rand.Rand) []db.LinkPoolItem {
 	cp := append([]db.LinkPoolItem(nil), deduped...)
 	if len(cp) > 1 && rng != nil {
 		rng.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
@@ -351,59 +351,59 @@ func classicSampleCandidates(deduped []db.LinkPoolItem, limit int, rng *rand.Ran
 	return cp[:limit]
 }
 
-func classicTargetKey(it db.LinkPoolItem) string {
+func linkleTargetKey(it db.LinkPoolItem) string {
 	if yt := strings.TrimSpace(it.YouTubeID); yt != "" {
 		return "yt:" + yt
 	}
 	return "id:" + it.ID.String()
 }
 
-func classicPlanRounds(
+func linklePlanRounds(
 	candPool []db.LinkPoolItem,
 	emotesByLink map[uuid.UUID][]db.EmoteStat,
 	maxRounds int,
 	rng *rand.Rand,
-) []classicPlannedRound {
-	usedBoardKey := make(map[string]struct{}, maxRounds*classicBoardSize)
+) []linklePlannedRound {
+	usedBoardKey := make(map[string]struct{}, maxRounds*linkleBoardSize)
 	usedTargetKey := make(map[string]struct{}, maxRounds)
-	planned := make([]classicPlannedRound, 0, maxRounds)
+	planned := make([]linklePlannedRound, 0, maxRounds)
 
 	for r := 0; r < maxRounds; r++ {
 		// Prefer completely disjoint boards across rounds when pool size permits.
 		freshBoard := make([]db.LinkPoolItem, 0, len(candPool))
 		for _, it := range candPool {
-			if _, used := usedBoardKey[classicTargetKey(it)]; !used {
+			if _, used := usedBoardKey[linkleTargetKey(it)]; !used {
 				freshBoard = append(freshBoard, it)
 			}
 		}
 
 		var boardItems []db.LinkPoolItem
-		if len(freshBoard) >= classicBoardSize {
-			boardItems = SelectSymmetricPairedBoard(freshBoard, emotesByLink, classicPairCount, rng)
+		if len(freshBoard) >= linkleBoardSize {
+			boardItems = SelectSymmetricPairedBoard(freshBoard, emotesByLink, linklePairCount, rng)
 		}
-		if len(boardItems) < classicBoardSize {
+		if len(boardItems) < linkleBoardSize {
 			// Fall back to cards not yet used as a previous round's secret target.
 			unusedTargets := make([]db.LinkPoolItem, 0, len(candPool))
 			for _, it := range candPool {
-				if _, used := usedTargetKey[classicTargetKey(it)]; !used {
+				if _, used := usedTargetKey[linkleTargetKey(it)]; !used {
 					unusedTargets = append(unusedTargets, it)
 				}
 			}
-			if len(unusedTargets) >= classicBoardSize {
-				boardItems = SelectSymmetricPairedBoard(unusedTargets, emotesByLink, classicPairCount, rng)
+			if len(unusedTargets) >= linkleBoardSize {
+				boardItems = SelectSymmetricPairedBoard(unusedTargets, emotesByLink, linklePairCount, rng)
 			}
 		}
-		if len(boardItems) < classicBoardSize {
-			boardItems = SelectSymmetricPairedBoard(candPool, emotesByLink, classicPairCount, rng)
+		if len(boardItems) < linkleBoardSize {
+			boardItems = SelectSymmetricPairedBoard(candPool, emotesByLink, linklePairCount, rng)
 		}
-		if len(boardItems) < classicBoardSize {
+		if len(boardItems) < linkleBoardSize {
 			break
 		}
 
 		// Pick the secret target uniformly at random among unused target youtube_ids on this board.
 		eligibleIdxs := make([]int, 0, len(boardItems))
 		for i, it := range boardItems {
-			if _, used := usedTargetKey[classicTargetKey(it)]; !used {
+			if _, used := usedTargetKey[linkleTargetKey(it)]; !used {
 				eligibleIdxs = append(eligibleIdxs, i)
 			}
 		}
@@ -416,11 +416,11 @@ func classicPlanRounds(
 		}
 		targetItem := boardItems[pickIdx]
 
-		usedTargetKey[classicTargetKey(targetItem)] = struct{}{}
+		usedTargetKey[linkleTargetKey(targetItem)] = struct{}{}
 		for _, it := range boardItems {
-			usedBoardKey[classicTargetKey(it)] = struct{}{}
+			usedBoardKey[linkleTargetKey(it)] = struct{}{}
 		}
-		planned = append(planned, classicPlannedRound{
+		planned = append(planned, linklePlannedRound{
 			boardItems: boardItems,
 			targetID:   targetItem.ID,
 		})
@@ -428,14 +428,14 @@ func classicPlanRounds(
 	return planned
 }
 
-// classicMaterializeRoundBase fetches the 8 card thumbnails and Clue 2's scrubbed chat burst
+// linkleMaterializeRoundBase fetches the 8 card thumbnails and Clue 2's scrubbed chat burst
 // concurrently using only ClueProvider (zero DB queries), leaving Clues 3-5 as locked pending slots.
-func classicMaterializeRoundBase(ctx context.Context, clues ClueProvider, round *classicRoundState) {
+func linkleMaterializeRoundBase(ctx context.Context, clues ClueProvider, round *linkleRoundState) {
 	if round.BaseLoaded {
 		return
 	}
 	target := round.targetCandidate()
-	peakOffset := classicPeakOffset(target)
+	peakOffset := linklePeakOffset(target)
 
 	// Build spoiler hints across target archive title AND all 8 candidate cards so chat stays clean.
 	spoilerHints := make([]string, 0, len(round.Options)*2+1)
@@ -471,9 +471,9 @@ func classicMaterializeRoundBase(ctx context.Context, clues ClueProvider, round 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if msgs, err := clues.LoadCleanChatBurst(ctx, target.ArchiveID, peakOffset, classicChatWindowMS, spoilerHints...); err == nil && len(msgs) > 0 {
-				if len(msgs) > classicMaxChatLines {
-					msgs = msgs[:classicMaxChatLines]
+			if msgs, err := clues.LoadCleanChatBurst(ctx, target.ArchiveID, peakOffset, linkleChatWindowMS, spoilerHints...); err == nil && len(msgs) > 0 {
+				if len(msgs) > linkleMaxChatLines {
+					msgs = msgs[:linkleMaxChatLines]
 				}
 				chatMsgs = msgs
 			}
@@ -486,14 +486,14 @@ func classicMaterializeRoundBase(ctx context.Context, clues ClueProvider, round 
 			round.Options[i].Thumb = thumbs[i]
 		}
 	}
-	round.Clues = classicBuildInitialClues(target, round.TargetEmotes, chatMsgs)
+	round.Clues = linkleBuildInitialClues(target, round.TargetEmotes, chatMsgs)
 	if round.UnlockedClues <= 0 {
 		round.UnlockedClues = 1
 	}
 	round.BaseLoaded = true
 }
 
-func classicPeakOffset(target db.LinkCandidate) int64 {
+func linklePeakOffset(target db.LinkCandidate) int64 {
 	offsets := LinkSafeOffsets(target)
 	primaryOffset := target.StartMS
 	if len(offsets) > 0 {
@@ -505,7 +505,7 @@ func classicPeakOffset(target db.LinkCandidate) int64 {
 	return primaryOffset
 }
 
-func classicMetaLines(target db.LinkCandidate) (metaLine, extendedMeta string) {
+func linkleMetaLines(target db.LinkCandidate) (metaLine, extendedMeta string) {
 	durMS := target.YTDurationMS
 	if durMS <= 0 {
 		durMS = target.WatchedMS
@@ -522,7 +522,7 @@ func classicMetaLines(target db.LinkCandidate) (metaLine, extendedMeta string) {
 	return metaLine, extendedMeta
 }
 
-func classicBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, includeLongAudio bool) []WarmTarget {
+func linkleBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, includeLongAudio bool) []WarmTarget {
 	linkID := target.ID
 	wtVisualAndShort := WarmTarget{
 		ArchiveID:  target.ArchiveID,
@@ -535,8 +535,8 @@ func classicBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, inc
 		},
 	}
 	if !target.IsMuted {
-		wtVisualAndShort.AudioStart = classicClampAudioStart(target, peakOffset-classicShortAudioMS, classicShortAudioMS)
-		wtVisualAndShort.AudioDurMS = classicShortAudioMS
+		wtVisualAndShort.AudioStart = linkleClampAudioStart(target, peakOffset-linkleShortAudioMS, linkleShortAudioMS)
+		wtVisualAndShort.AudioDurMS = linkleShortAudioMS
 	}
 	targets := []WarmTarget{wtVisualAndShort}
 	if includeLongAudio && !target.IsMuted {
@@ -544,39 +544,39 @@ func classicBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, inc
 			ArchiveID:  target.ArchiveID,
 			EntityKind: "link",
 			LinkID:     &linkID,
-			AudioStart: classicClampAudioStart(target, peakOffset-6000, classicLongAudioMS),
-			AudioDurMS: classicLongAudioMS,
+			AudioStart: linkleClampAudioStart(target, peakOffset-6000, linkleLongAudioMS),
+			AudioDurMS: linkleLongAudioMS,
 		})
 	}
 	return targets
 }
 
-func classicBuildInitialClues(
+func linkleBuildInitialClues(
 	target db.LinkCandidate,
 	targetEmotes []db.EmoteStat,
 	chatMsgs []ChatBurstMsg,
-) []classicClueItem {
-	metaLine, extendedMeta := classicMetaLines(target)
-	deck := make([]classicClueItem, 0, 5)
+) []linkleClueItem {
+	metaLine, extendedMeta := linkleMetaLines(target)
+	deck := make([]linkleClueItem, 0, 5)
 
 	// Clue 1: Top 4 distinctive emotes
-	deck = append(deck, classicClueItem{
+	deck = append(deck, linkleClueItem{
 		ID:     "clue_1",
 		Kind:   ClueKindEmoteProfile,
 		Label:  "Chat Emote Profile",
-		Emotes: EmoteStatsToBars(targetEmotes, classicTopEmoteCount),
+		Emotes: EmoteStatsToBars(targetEmotes, linkleTopEmoteCount),
 	})
 
 	// Clue 2: 6-8 scrubbed peak chat lines (fallback to VideoMeta if chat empty)
 	if len(chatMsgs) > 0 {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:    "clue_2",
 			Kind:  ClueKindChatBurst,
 			Label: "Peak Chat Burst",
 			Chat:  chatMsgs,
 		})
 	} else {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:       "clue_2",
 			Kind:     ClueKindVideoMeta,
 			Label:    "Watch Details",
@@ -586,21 +586,21 @@ func classicBuildInitialClues(
 
 	// Clue 3 (locked placeholder): 3.5s audio before peak chat (fallback to ThumbCrop or VideoMeta on unlock)
 	if !target.IsMuted {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:      "clue_3",
 			Kind:    ClueKindAudioSlice,
 			Label:   "Reaction Audio (3.5s)",
 			Pending: true,
 		})
 	} else if target.ThumbnailKey != "" {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:      "clue_3",
 			Kind:    ClueKindThumbCrop,
 			Label:   "Thumbnail Crop",
 			Pending: true,
 		})
 	} else {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:       "clue_3",
 			Kind:     ClueKindVideoMeta,
 			Label:    "Video Info",
@@ -609,7 +609,7 @@ func classicBuildInitialClues(
 	}
 
 	// Clue 4 (locked placeholder): Player frame (HideCamInFrame) + VideoMeta (fallback to ThumbCrop/VideoMeta on unlock)
-	deck = append(deck, classicClueItem{
+	deck = append(deck, linkleClueItem{
 		ID:       "clue_4",
 		Kind:     ClueKindPlayerFrame,
 		Label:    "Video Frame & Info",
@@ -619,14 +619,14 @@ func classicBuildInitialClues(
 
 	// Clue 5 (locked placeholder): 8s extended audio (fallback to extended VideoMeta on unlock)
 	if !target.IsMuted {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:      "clue_5",
 			Kind:    ClueKindAudioSlice,
 			Label:   "Extended Audio (8s)",
 			Pending: true,
 		})
 	} else {
-		deck = append(deck, classicClueItem{
+		deck = append(deck, linkleClueItem{
 			ID:       "clue_5",
 			Kind:     ClueKindVideoMeta,
 			Label:    "Extended Video Info",
@@ -637,7 +637,7 @@ func classicBuildInitialClues(
 	return deck
 }
 
-func (r *classicRoundState) targetCandidate() db.LinkCandidate {
+func (r *linkleRoundState) targetCandidate() db.LinkCandidate {
 	cand := db.LinkCandidate{
 		ID:           r.TargetLinkID,
 		ArchiveID:    r.TargetArchiveID,
@@ -665,9 +665,9 @@ func (r *classicRoundState) targetCandidate() db.LinkCandidate {
 	return cand
 }
 
-// classicResolveUnlockedClues lazily resolves only newly unlocked pending clues
+// linkleResolveUnlockedClues lazily resolves only newly unlocked pending clues
 // (tier 3 = 3.5s audio, tier 4 = Vision PlayerFrame, tier 5 = 8s audio).
-func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *classicRoundState) {
+func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *linkleRoundState) {
 	limit := min(round.UnlockedClues, len(round.Clues))
 	hasPending := false
 	for i := 0; i < limit; i++ {
@@ -681,8 +681,8 @@ func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, round 
 	}
 
 	target := round.targetCandidate()
-	peakOffset := classicPeakOffset(target)
-	metaLine, extendedMeta := classicMetaLines(target)
+	peakOffset := linklePeakOffset(target)
+	metaLine, extendedMeta := linkleMetaLines(target)
 
 	for i := 0; i < limit; i++ {
 		c := &round.Clues[i]
@@ -694,8 +694,8 @@ func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, round 
 		switch i {
 		case 2: // Clue 3: 3.5s audio -> ThumbCrop -> VideoMeta
 			if clues != nil && !target.IsMuted {
-				startShort := classicClampAudioStart(target, peakOffset-classicShortAudioMS, classicShortAudioMS)
-				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startShort, classicShortAudioMS); err == nil && ref.StorageKey != "" {
+				startShort := linkleClampAudioStart(target, peakOffset-linkleShortAudioMS, linkleShortAudioMS)
+				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startShort, linkleShortAudioMS); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindAudioSlice
 					c.Label = "Reaction Audio (3.5s)"
@@ -758,8 +758,8 @@ func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, round 
 
 		case 4: // Clue 5: 8s extended audio -> extended VideoMeta
 			if clues != nil && !target.IsMuted {
-				startLong := classicClampAudioStart(target, peakOffset-6000, classicLongAudioMS)
-				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startLong, classicLongAudioMS); err == nil && ref.StorageKey != "" {
+				startLong := linkleClampAudioStart(target, peakOffset-6000, linkleLongAudioMS)
+				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startLong, linkleLongAudioMS); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindAudioSlice
 					c.Label = "Extended Audio (8s)"
@@ -774,7 +774,7 @@ func classicResolveUnlockedClues(ctx context.Context, clues ClueProvider, round 
 	}
 }
 
-func classicFinalizeSessionStatus(state *classicBoardState) {
+func linkleFinalizeSessionStatus(state *linkleBoardState) {
 	wonRounds := 0
 	for _, r := range state.Rounds {
 		if r.Status == db.LinkleStatusWon {
@@ -788,19 +788,19 @@ func classicFinalizeSessionStatus(state *classicBoardState) {
 	}
 }
 
-func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
-	var state classicBoardState
+func (g *linklePlugin) ApplyAction(ctx context.Context, p ActionParams) (*ActionOutcome, error) {
+	var state linkleBoardState
 	if err := json.Unmarshal(p.Board, &state); err != nil {
-		return nil, fmt.Errorf("linkle/classic: unmarshal board: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: unmarshal board: %w", err)
 	}
 	if state.Status != db.LinkleStatusActive {
 		return nil, ErrSessionNotActive
 	}
 	if len(state.Rounds) == 0 || state.CurrentRound < 0 || state.CurrentRound >= len(state.Rounds) {
-		return nil, fmt.Errorf("linkle/classic: invalid board round state")
+		return nil, fmt.Errorf("linkle/linkle: invalid board round state")
 	}
 	if state.MaxScore <= 0 {
-		state.MaxScore = len(state.Rounds) * classicRoundMaxScore
+		state.MaxScore = len(state.Rounds) * linkleRoundMaxScore
 	}
 
 	cur := &state.Rounds[state.CurrentRound]
@@ -813,17 +813,17 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 		if cur.UnlockedClues >= len(cur.Clues) {
 			return nil, fmt.Errorf("%w: all clues are already unlocked; pick a link", ErrInvalidAction)
 		}
-		if cur.Attempt >= classicMaxAttempts-1 {
+		if cur.Attempt >= linkleMaxAttempts-1 {
 			return nil, fmt.Errorf("%w: final attempt must be a link guess", ErrInvalidAction)
 		}
 		cur.Attempt++
 		cur.UnlockedClues++
 		cur.History = append(cur.History, "skip")
-		classicResolveUnlockedClues(ctx, p.Clues, cur)
+		linkleResolveUnlockedClues(ctx, p.Clues, cur)
 
 		raw, err := json.Marshal(state)
 		if err != nil {
-			return nil, fmt.Errorf("linkle/classic: marshal board: %w", err)
+			return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
 		}
 		return &ActionOutcome{
 			NextBoard:  raw,
@@ -860,7 +860,7 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 			(cur.TargetYouTubeID != "" && opt.YouTubeID == cur.TargetYouTubeID)
 
 		if isMatch {
-			roundScore := max(classicMinWinScore, classicRoundMaxScore-(cur.Attempt-1)*classicAttemptPenalty)
+			roundScore := max(linkleMinWinScore, linkleRoundMaxScore-(cur.Attempt-1)*linkleAttemptPenalty)
 			cur.Status = db.LinkleStatusWon
 			cur.Revealed = true
 			cur.Score = roundScore
@@ -870,12 +870,12 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 			state.TotalScore += roundScore
 
 			if state.CurrentRound >= len(state.Rounds)-1 {
-				classicFinalizeSessionStatus(&state)
+				linkleFinalizeSessionStatus(&state)
 			}
 
 			raw, err := json.Marshal(state)
 			if err != nil {
-				return nil, fmt.Errorf("linkle/classic: marshal board: %w", err)
+				return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
 			}
 			return &ActionOutcome{
 				NextBoard:  raw,
@@ -884,12 +884,12 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 				MaxScore:   state.MaxScore,
 				ScoreDelta: roundScore,
 				RoundIndex: state.CurrentRound,
-				Notice:     fmt.Sprintf("Nailed it on try %d/%d! +%d pts", cur.Attempt, classicMaxAttempts, roundScore),
+				Notice:     fmt.Sprintf("Nailed it on try %d/%d! +%d pts", cur.Attempt, linkleMaxAttempts, roundScore),
 			}, nil
 		}
 
 		opt.Eliminated = true
-		if opt.TargetCosine >= classicWarmCosineMin {
+		if opt.TargetCosine >= linkleWarmCosineMin {
 			opt.Feedback = "warm"
 			cur.History = append(cur.History, "warm")
 		} else {
@@ -902,22 +902,22 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 			notice = "Warm miss (similar chat reaction!) — next clue unlocked."
 		}
 
-		if cur.Attempt >= classicMaxAttempts {
+		if cur.Attempt >= linkleMaxAttempts {
 			cur.Status = db.LinkleStatusLost
 			cur.Revealed = true
 			cur.Score = 0
 			notice = fmt.Sprintf("Out of tries! The answer was %s.", cur.TargetTitle)
 			if state.CurrentRound >= len(state.Rounds)-1 {
-				classicFinalizeSessionStatus(&state)
+				linkleFinalizeSessionStatus(&state)
 			}
 		} else if cur.UnlockedClues < len(cur.Clues) {
 			cur.UnlockedClues++
-			classicResolveUnlockedClues(ctx, p.Clues, cur)
+			linkleResolveUnlockedClues(ctx, p.Clues, cur)
 		}
 
 		raw, err := json.Marshal(state)
 		if err != nil {
-			return nil, fmt.Errorf("linkle/classic: marshal board: %w", err)
+			return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
 		}
 		return &ActionOutcome{
 			NextBoard:  raw,
@@ -939,12 +939,12 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 		state.CurrentRound++
 		next := &state.Rounds[state.CurrentRound]
 		if !next.BaseLoaded {
-			classicMaterializeRoundBase(ctx, p.Clues, next)
+			linkleMaterializeRoundBase(ctx, p.Clues, next)
 		}
 
 		raw, err := json.Marshal(state)
 		if err != nil {
-			return nil, fmt.Errorf("linkle/classic: marshal board: %w", err)
+			return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
 		}
 		return &ActionOutcome{
 			NextBoard:  raw,
@@ -957,20 +957,20 @@ func (g *classicPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Actio
 		}, nil
 
 	default:
-		return nil, fmt.Errorf("%w: unsupported classic action %q", ErrInvalidAction, p.Action.Kind)
+		return nil, fmt.Errorf("%w: unsupported linkle action %q", ErrInvalidAction, p.Action.Kind)
 	}
 }
 
-func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error) {
+func (g *linklePlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error) {
 	if p.Session == nil {
-		return nil, fmt.Errorf("linkle/classic: session is required")
+		return nil, fmt.Errorf("linkle/linkle: session is required")
 	}
-	var state classicBoardState
+	var state linkleBoardState
 	if err := json.Unmarshal(p.Session.BoardState, &state); err != nil {
-		return nil, fmt.Errorf("linkle/classic: unmarshal board: %w", err)
+		return nil, fmt.Errorf("linkle/linkle: unmarshal board: %w", err)
 	}
 	if len(state.Rounds) == 0 || state.CurrentRound < 0 || state.CurrentRound >= len(state.Rounds) {
-		return nil, fmt.Errorf("linkle/classic: invalid board round state")
+		return nil, fmt.Errorf("linkle/linkle: invalid board round state")
 	}
 
 	spec := g.Spec()
@@ -980,7 +980,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 	}
 	maxScore := state.MaxScore
 	if maxScore <= 0 {
-		maxScore = len(state.Rounds) * classicRoundMaxScore
+		maxScore = len(state.Rounds) * linkleRoundMaxScore
 	}
 
 	cur := state.Rounds[state.CurrentRound]
@@ -1015,10 +1015,10 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 			MaskedCount: c.MaskedCount,
 		}
 		if c.Asset != nil && c.Asset.StorageKey != "" {
-			pc.AssetURL = classicSignAsset(p.Signer, c.Asset)
+			pc.AssetURL = linkleSignAsset(p.Signer, c.Asset)
 		}
 		if c.Audio != nil && c.Audio.StorageKey != "" {
-			pc.AudioURL = classicSignAsset(p.Signer, c.Audio)
+			pc.AudioURL = linkleSignAsset(p.Signer, c.Audio)
 		}
 		clues = append(clues, pc)
 	}
@@ -1030,7 +1030,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 			Label:        opt.Label,
 			Title:        opt.Title,
 			Channel:      opt.Channel,
-			ThumbURL:     classicSignAsset(p.Signer, opt.Thumb),
+			ThumbURL:     linkleSignAsset(p.Signer, opt.Thumb),
 			DurationText: opt.DurationText,
 			Eliminated:   opt.Eliminated,
 			Feedback:     opt.Feedback,
@@ -1044,7 +1044,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 		options = append(options, card)
 	}
 
-	canSkip := !roundRevealed && status == db.LinkleStatusActive && cur.UnlockedClues < len(cur.Clues) && cur.Attempt < classicMaxAttempts-1
+	canSkip := !roundRevealed && status == db.LinkleStatusActive && cur.UnlockedClues < len(cur.Clues) && cur.Attempt < linkleMaxAttempts-1
 	var nextLabel string
 	if canSkip {
 		nextLabel = cur.Clues[cur.UnlockedClues].Label
@@ -1057,13 +1057,13 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 		}
 		subline := "Missed"
 		if r.Status == db.LinkleStatusWon {
-			subline = fmt.Sprintf("Solved in %d/%d", r.Attempt, classicMaxAttempts)
+			subline = fmt.Sprintf("Solved in %d/%d", r.Attempt, linkleMaxAttempts)
 		}
 		history = append(history, RevealSummary{
 			Headline:   fmt.Sprintf("Round %d: %s", i+1, r.TargetTitle),
 			Subline:    subline,
 			Score:      r.Score,
-			MaxScore:   classicRoundMaxScore,
+			MaxScore:   linkleRoundMaxScore,
 			WatchURL:   WatchLinkURL(r.TargetArchiveID, r.TargetLinkID),
 			WatchLabel: "Watch link in VOD",
 		})
@@ -1076,18 +1076,18 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 			headline = fmt.Sprintf("Answer: %s", cur.TargetTitle)
 		}
 
-		facts := classicBuildRevealFacts(cur)
+		facts := linkleBuildRevealFacts(cur)
 		rev := &RevealSummary{
 			Headline:   headline,
 			Subline:    cur.TargetChannel,
 			Score:      cur.Score,
-			MaxScore:   classicRoundMaxScore,
+			MaxScore:   linkleRoundMaxScore,
 			WatchURL:   WatchLinkURL(cur.TargetArchiveID, cur.TargetLinkID),
 			WatchLabel: "Watch link in VOD",
 			Facts:      facts,
 		}
 		if status != db.LinkleStatusActive {
-			rev.ShareText, rev.ShareOneLine = classicBuildRunShareText(p.Session.Mode, state.TotalScore, maxScore, state.Rounds)
+			rev.ShareText, rev.ShareOneLine = linkleBuildRunShareText(p.Session.Mode, state.TotalScore, maxScore, state.Rounds)
 		}
 		reveal = rev
 	}
@@ -1108,7 +1108,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 		RoundIndex:    state.CurrentRound,
 		RoundCount:    len(state.Rounds),
 		Attempt:       cur.Attempt,
-		MaxAttempts:   classicMaxAttempts,
+		MaxAttempts:   linkleMaxAttempts,
 		Score:         state.TotalScore,
 		MaxScore:      maxScore,
 		Version:       p.Session.Version,
@@ -1117,7 +1117,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 		Clues:         clues,
 		CanUnlockClue: canSkip,
 		NextClueLabel: nextLabel,
-		NextClueCost:  classicAttemptPenalty,
+		NextClueCost:  linkleAttemptPenalty,
 		Options:       options,
 		RoundRevealed: roundRevealed,
 		HasNextRound:  hasNextRound,
@@ -1126,7 +1126,7 @@ func (g *classicPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error)
 	}, nil
 }
 
-func classicBuildRevealFacts(r classicRoundState) []string {
+func linkleBuildRevealFacts(r linkleRoundState) []string {
 	facts := make([]string, 0, 4)
 	if r.TargetChannel != "" {
 		facts = append(facts, fmt.Sprintf("Channel: %s", r.TargetChannel))
@@ -1151,11 +1151,11 @@ func classicBuildRevealFacts(r classicRoundState) []string {
 	if views != nil && *views > 0 {
 		facts = append(facts, fmt.Sprintf("Views: %s", FormatViewsShort(*views)))
 	}
-	facts = append(facts, fmt.Sprintf("Tries: %d/%d", r.Attempt, classicMaxAttempts))
+	facts = append(facts, fmt.Sprintf("Tries: %d/%d", r.Attempt, linkleMaxAttempts))
 	return facts
 }
 
-func classicBuildRunShareText(mode string, totalScore, maxScore int, rounds []classicRoundState) (string, string) {
+func linkleBuildRunShareText(mode string, totalScore, maxScore int, rounds []linkleRoundState) (string, string) {
 	modeLabel := "Practice"
 	if mode == db.LinkleModeDaily {
 		modeLabel = "Daily"
@@ -1164,7 +1164,7 @@ func classicBuildRunShareText(mode string, totalScore, maxScore int, rounds []cl
 	}
 
 	lines := make([]string, 0, len(rounds)+1)
-	lines = append(lines, fmt.Sprintf("Linkle Classic (%s) — %d/%d", modeLabel, totalScore, maxScore))
+	lines = append(lines, fmt.Sprintf("Linkle (%s) — %d/%d", modeLabel, totalScore, maxScore))
 	badges := make([]string, 0, len(rounds))
 
 	for i, r := range rounds {
@@ -1181,10 +1181,10 @@ func classicBuildRunShareText(mode string, totalScore, maxScore int, rounds []cl
 				cells = append(cells, "⬛")
 			}
 		}
-		tryStr := fmt.Sprintf("X/%d", classicMaxAttempts)
+		tryStr := fmt.Sprintf("X/%d", linkleMaxAttempts)
 		badge := "🟥"
 		if r.Status == db.LinkleStatusWon {
-			tryStr = fmt.Sprintf("%d/%d", r.Attempt, classicMaxAttempts)
+			tryStr = fmt.Sprintf("%d/%d", r.Attempt, linkleMaxAttempts)
 			switch {
 			case r.Attempt <= 2:
 				badge = "🟩"
@@ -1199,11 +1199,11 @@ func classicBuildRunShareText(mode string, totalScore, maxScore int, rounds []cl
 	}
 
 	shareText := strings.Join(lines, "\n")
-	oneLine := fmt.Sprintf("Linkle Classic %s %d/%d %s", modeLabel, totalScore, maxScore, strings.Join(badges, ""))
+	oneLine := fmt.Sprintf("Linkle %s %d/%d %s", modeLabel, totalScore, maxScore, strings.Join(badges, ""))
 	return shareText, oneLine
 }
 
-func classicClampAudioStart(l db.LinkCandidate, desiredStart, durMS int64) int64 {
+func linkleClampAudioStart(l db.LinkCandidate, desiredStart, durMS int64) int64 {
 	start := desiredStart
 	if start < l.StartMS {
 		start = l.StartMS
@@ -1217,7 +1217,7 @@ func classicClampAudioStart(l db.LinkCandidate, desiredStart, durMS int64) int64
 	return start
 }
 
-func classicSignAsset(signer AssetSigner, ref *ClueAssetRef) string {
+func linkleSignAsset(signer AssetSigner, ref *ClueAssetRef) string {
 	if signer == nil || ref == nil || ref.StorageKey == "" {
 		return ""
 	}

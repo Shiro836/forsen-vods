@@ -47,9 +47,9 @@ func newFakeGameEngine(secret string) *fakeGameEngine {
 		DefaultFilter: "ready && !muted && has_signals",
 		SupportsDaily: true,
 	}
-	classicSpec := linkle.GameSpec{
-		ID:            linkle.GameClassic,
-		Name:          "Linkle Classic",
+	linkleSpec := linkle.GameSpec{
+		ID:            linkle.GameLinkle,
+		Name:          "Linkle",
 		Tagline:       "Deduce the hidden reacted video from 8 candidates.",
 		Entity:        querydsl.EntityLink,
 		BoardType:     linkle.BoardTypeCards,
@@ -66,16 +66,16 @@ func newFakeGameEngine(secret string) *fakeGameEngine {
 					SortOrder:  1,
 				},
 			},
-			classicSpec.ID: {
-				Spec: classicSpec,
+			linkleSpec.ID: {
+				Spec: linkleSpec,
 				Config: db.LinkleGameConfig{
-					GameID:     classicSpec.ID,
+					GameID:     linkleSpec.ID,
 					Visibility: db.LinkleVisibilityAdmin,
 					SortOrder:  2,
 				},
 			},
 		},
-		order:        []string{fgSpec.ID, classicSpec.ID},
+		order:        []string{fgSpec.ID, linkleSpec.ID},
 		sessions:     make(map[uuid.UUID]*linkle.PublicBoardView),
 		sessionOwner: make(map[uuid.UUID]string),
 		assetSecret:  []byte(secret),
@@ -559,7 +559,7 @@ func TestLinkleAdminEndToEndAndPublicToggle(t *testing.T) {
 		"visibility":         {"public"},
 		"default_filter_dsl": {"nonexistent_field > 10"},
 	}
-	req = httptest.NewRequest(http.MethodPost, "/admin/games/classic/config", strings.NewReader(badCfgForm.Encode()))
+	req = httptest.NewRequest(http.MethodPost, "/admin/games/linkle/config", strings.NewReader(badCfgForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Origin", "https://vods.forsen.fun")
 	req.Header.Set("HX-Request", "true")
@@ -604,7 +604,7 @@ func TestLinkleAdminEndToEndAndPublicToggle(t *testing.T) {
 		t.Fatalf("expected %s cookie to be set for anonymous guest", guestCookieName)
 	}
 
-	// Viewer can play forsguesser, but still gets 403 on admin-only classic!
+	// Viewer can play forsguesser, but still gets 403 on admin-only linkle!
 	req = httptest.NewRequest(http.MethodGet, "/games/forsguesser", nil)
 	req.AddCookie(viewerCookie)
 	rec = httptest.NewRecorder()
@@ -613,12 +613,12 @@ func TestLinkleAdminEndToEndAndPublicToggle(t *testing.T) {
 		t.Fatalf("viewer GET /games/forsguesser after public toggle = %d, want 200", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/games/classic", nil)
+	req = httptest.NewRequest(http.MethodGet, "/games/linkle", nil)
 	req.AddCookie(viewerCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("viewer GET /games/classic (still admin) = %d, want 403", rec.Code)
+		t.Fatalf("viewer GET /games/linkle (still admin) = %d, want 403", rec.Code)
 	}
 }
 

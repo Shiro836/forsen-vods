@@ -1038,7 +1038,7 @@
     gap: 0.25rem;
   }
 
-  /* Dual-Pane Evidence Deck (Linkle Classic Top Band: 2.5 + 12.25 = 14.75rem) */
+  /* Dual-Pane Evidence Deck (Linkle Top Band: 2.5 + 12.25 = 14.75rem) */
   .linkle-clue-stepper {
     display: flex;
     align-items: center;
@@ -1669,7 +1669,7 @@
   }
 
   /* ==========================================================================
-     Mode 2: Linkle Classic — Fixed Dual Deck + 4x2 Candidate Grid
+     Mode 2: Linkle — Fixed Dual Deck + 4x2 Candidate Grid
      ========================================================================== */
 
   .linkle-cards-layout {

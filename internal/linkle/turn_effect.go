@@ -50,7 +50,7 @@ func DiffTurnEffect(prev, next *PublicBoardView, action TurnAction) *TurnEffect 
 		eff.UnlockedClueIDs = diffUnlockedClues(prev, next)
 	}
 
-	// Linkle Classic (BoardTypeCards): top-level Options list.
+	// Linkle (BoardTypeCards): top-level Options list.
 	if len(next.Options) > 0 && eff.ActionKind == "guess" {
 		if optKey := strings.TrimSpace(action.OptionKey); optKey != "" {
 			for _, opt := range next.Options {

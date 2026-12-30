@@ -70,26 +70,26 @@ func TestLinkleStoreValidationOffline(t *testing.T) {
 	if _, err := s.GetDailyPuzzle(ctx, "", time.Now()); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("GetDailyPuzzle(blank game) = %v, want ErrNotFound", err)
 	}
-	if _, err := s.GetDailyPuzzle(ctx, "classic", time.Time{}); !errors.Is(err, db.ErrNotFound) {
+	if _, err := s.GetDailyPuzzle(ctx, "linkle", time.Time{}); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("GetDailyPuzzle(zero date) = %v, want ErrNotFound", err)
 	}
 	if err := s.CreateDailyPuzzle(ctx, nil); err == nil {
 		t.Error("CreateDailyPuzzle(nil) expected error")
 	}
-	if err := s.CreateDailyPuzzle(ctx, &db.LinkleDailyPuzzle{GameID: "classic", PuzzleDate: time.Now()}); err == nil {
+	if err := s.CreateDailyPuzzle(ctx, &db.LinkleDailyPuzzle{GameID: "linkle", PuzzleDate: time.Now()}); err == nil {
 		t.Error("CreateDailyPuzzle(blank seed_key) expected error")
 	}
 
 	if err := s.CreateLinkleSession(ctx, nil); err == nil {
 		t.Error("CreateLinkleSession(nil) expected error")
 	}
-	if err := s.CreateLinkleSession(ctx, &db.LinkleSession{GameID: "classic"}); err == nil {
+	if err := s.CreateLinkleSession(ctx, &db.LinkleSession{GameID: "linkle"}); err == nil {
 		t.Error("CreateLinkleSession(blank player_key) expected error")
 	}
 	if _, err := s.GetLinkleSession(ctx, uuid.Nil); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("GetLinkleSession(uuid.Nil) = %v, want ErrNotFound", err)
 	}
-	if _, err := s.GetDailySession(ctx, "", "classic", time.Now()); !errors.Is(err, db.ErrNotFound) {
+	if _, err := s.GetDailySession(ctx, "", "linkle", time.Now()); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("GetDailySession(blank player) = %v, want ErrNotFound", err)
 	}
 	if err := s.ApplyLinkleTurn(ctx, nil, 1, nil); err == nil {
@@ -104,7 +104,7 @@ func TestLinkleStoreValidationOffline(t *testing.T) {
 	if got, err := s.ListLinkleTurns(ctx, uuid.Nil); err != nil || len(got) != 0 {
 		t.Errorf("ListLinkleTurns(uuid.Nil) = (%v, %v), want ([], nil)", got, err)
 	}
-	if got, err := s.ListRecentLinkleSessions(ctx, "  ", "classic", 10); err != nil || len(got) != 0 {
+	if got, err := s.ListRecentLinkleSessions(ctx, "  ", "linkle", 10); err != nil || len(got) != 0 {
 		t.Errorf("ListRecentLinkleSessions(blank player) = (%v, %v), want ([], nil)", got, err)
 	}
 }
@@ -577,7 +577,7 @@ func TestPostgres_LinkleGamesAndDailyPuzzles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListLinkleGames: %v", err)
 	}
-	wantOrder := []string{"forsguesser", "classic", "linkgrid", "emotle", "rankle", "hear_the_chat"}
+	wantOrder := []string{"forsguesser", "linkle", "linkgrid", "emotle", "rankle", "hear_the_chat"}
 	if len(games) != len(wantOrder) {
 		t.Fatalf("seeded linkle_games count = %d, want %d", len(games), len(wantOrder))
 	}
@@ -587,9 +587,9 @@ func TestPostgres_LinkleGamesAndDailyPuzzles(t *testing.T) {
 		}
 	}
 
-	orig, err := store.GetLinkleGame(ctx, "classic")
+	orig, err := store.GetLinkleGame(ctx, "linkle")
 	if err != nil {
-		t.Fatalf("GetLinkleGame(classic): %v", err)
+		t.Fatalf("GetLinkleGame(linkle): %v", err)
 	}
 	t.Cleanup(func() {
 		_ = store.UpdateLinkleGameConfig(context.Background(), orig)
@@ -613,14 +613,14 @@ func TestPostgres_LinkleGamesAndDailyPuzzles(t *testing.T) {
 
 	// Daily puzzle create + idempotent race handling.
 	puzzleDate := time.Date(2026, 7, 15, 19, 30, 0, 0, time.FixedZone("CEST", 2*3600))
-	if _, err := store.GetDailyPuzzle(ctx, "classic", puzzleDate); !errors.Is(err, db.ErrNotFound) {
+	if _, err := store.GetDailyPuzzle(ctx, "linkle", puzzleDate); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("GetDailyPuzzle(before create) = %v, want ErrNotFound", err)
 	}
 
 	p1 := &db.LinkleDailyPuzzle{
-		GameID:       "classic",
+		GameID:       "linkle",
 		PuzzleDate:   puzzleDate,
-		SeedKey:      "daily:classic:2026-07-15",
+		SeedKey:      "daily:linkle:2026-07-15",
 		FilterDSL:    `available && !muted`,
 		InitialBoard: json.RawMessage(`{"rounds":[1,2,3]}`),
 	}
@@ -633,9 +633,9 @@ func TestPostgres_LinkleGamesAndDailyPuzzles(t *testing.T) {
 
 	// Second caller racing with a different seed/board gets the original canonical puzzle back!
 	p2 := &db.LinkleDailyPuzzle{
-		GameID:       "classic",
+		GameID:       "linkle",
 		PuzzleDate:   puzzleDate,
-		SeedKey:      "daily:classic:raced-different-seed",
+		SeedKey:      "daily:linkle:raced-different-seed",
 		FilterDSL:    `views >= 1m`,
 		InitialBoard: json.RawMessage(`{"rounds":[9,9,9]}`),
 	}

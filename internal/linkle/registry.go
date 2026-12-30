@@ -4,7 +4,7 @@ package linkle
 func DefaultPlugins() []GamePlugin {
 	return []GamePlugin{
 		NewForsGuesser(),
-		NewClassic(),
+		NewLinkle(),
 		NewLinkGrid(),
 		NewEmotle(),
 		NewRankle(),

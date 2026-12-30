@@ -201,9 +201,9 @@ func (c *gaFakeClues) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID,
 	msgs := make([]ChatBurstMsg, 0, 14)
 	for i := 0; i < 14; i++ {
 		msgs = append(msgs, ChatBurstMsg{
-			DtMS:   int64(i * 400),
-			BajNum: i + 1,
-			Color:  "#22c55e",
+			DtMS:  int64(i * 400),
+			User:  fmt.Sprintf("baj_%d", i+1),
+			Color: "#22c55e",
 			Tokens: []ChatToken{
 				{Text: fmt.Sprintf("reaction %d ", i)},
 				{Emote: "LULE", EmoteURL: "/media/assets/emotes/lule.webp"},
@@ -313,7 +313,7 @@ func gaBuildRichPool(linkCount, chapterCount int) *gaFakePool {
 		}
 		fp.links = append(fp.links, item)
 
-		// Assign distinct emote vectors so Classic gets warm/mid/wild decoys and LinkGrid gets mutually distinctive picks.
+		// Assign distinct emote vectors so Linkle gets warm/mid/wild decoys and LinkGrid gets mutually distinctive picks.
 		grp := emoteGroups[i%len(emoteGroups)]
 		stats := make([]db.EmoteStat, 0, len(grp)+1)
 		// Add a unique per-link emote on higher indices so cosine varies smoothly.
@@ -1007,16 +1007,16 @@ func TestSelectSymmetricPairedBoard(t *testing.T) {
 	}
 }
 
-// --- Linkle Classic Tests ---
+// --- Linkle Tests ---
 
-func TestClassicSpecAndDeterminism(t *testing.T) {
-	plugin := NewClassic()
+func TestLinkleSpecAndDeterminism(t *testing.T) {
+	plugin := NewLinkle()
 	spec := plugin.Spec()
-	if spec.ID != GameClassic || spec.BoardType != BoardTypeCards || spec.Entity != "link" {
-		t.Fatalf("unexpected classic spec: %+v", spec)
+	if spec.ID != GameLinkle || spec.BoardType != BoardTypeCards || spec.Entity != "link" {
+		t.Fatalf("unexpected linkle spec: %+v", spec)
 	}
-	if spec.BaseFilterDSL != classicBaseDSL || spec.DefaultFilter != classicDefaultDSL {
-		t.Fatalf("unexpected classic DSLs: base=%q default=%q", spec.BaseFilterDSL, spec.DefaultFilter)
+	if spec.BaseFilterDSL != linkleBaseDSL || spec.DefaultFilter != linkleDefaultDSL {
+		t.Fatalf("unexpected linkle DSLs: base=%q default=%q", spec.BaseFilterDSL, spec.DefaultFilter)
 	}
 
 	pool := gaBuildRichPool(40, 0)
@@ -1025,9 +1025,9 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 
 	res1, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:      db.LinkleModeDaily,
-		SeedKey:   "classic-seed-1",
+		SeedKey:   "linkle-seed-1",
 		FilterDSL: spec.DefaultFilter,
-		RNG:       SeededRNG("classic-seed-1"),
+		RNG:       SeededRNG("linkle-seed-1"),
 		Pool:      pool,
 		Clues:     c1,
 	})
@@ -1036,9 +1036,9 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 	}
 	res2, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:      db.LinkleModeDaily,
-		SeedKey:   "classic-seed-1",
+		SeedKey:   "linkle-seed-1",
 		FilterDSL: spec.DefaultFilter,
-		RNG:       SeededRNG("classic-seed-1"),
+		RNG:       SeededRNG("linkle-seed-1"),
 		Pool:      pool,
 		Clues:     c2,
 	})
@@ -1046,37 +1046,37 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 		t.Fatalf("BuildBoard 2 failed: %v", err)
 	}
 	if !bytes.Equal(res1.InitialBoard, res2.InitialBoard) {
-		t.Fatalf("expected deterministic board for Classic")
+		t.Fatalf("expected deterministic board for Linkle")
 	}
 	if res1.RoundCount != 5 || res1.MaxScore != 5000 {
 		t.Fatalf("expected 5 rounds / 5000 max score, got %d / %d", res1.RoundCount, res1.MaxScore)
 	}
 	if c1.visualCallCount != 0 || c1.audioCallCount != 0 {
-		t.Fatalf("expected Classic BuildBoard to defer Vision & Audio, got visual=%d audio=%d",
+		t.Fatalf("expected Linkle BuildBoard to defer Vision & Audio, got visual=%d audio=%d",
 			c1.visualCallCount, c1.audioCallCount)
 	}
 	if len(c1.thumbCropCalls) != 8 {
-		t.Fatalf("expected 8 parallel thumb fetches for Round 0 only in Classic BuildBoard, got %d", len(c1.thumbCropCalls))
+		t.Fatalf("expected 8 parallel thumb fetches for Round 0 only in Linkle BuildBoard, got %d", len(c1.thumbCropCalls))
 	}
 	// WarmTargets: Round 0 visual+3.5s audio, Round 0 8s audio, then Rounds 1..4 visual+3.5s audio = 6 total.
 	if len(res1.WarmTargets) != 6 {
 		t.Fatalf("expected 6 WarmTargets (R0 visual+3.5s, R0 8s, R1..R4 visual+3.5s), got %d", len(res1.WarmTargets))
 	}
-	if len(res1.WarmTargets[0].OffsetsMS) == 0 || !res1.WarmTargets[0].Req.NeedLinkBox || !res1.WarmTargets[0].Req.HideCamInFrame || res1.WarmTargets[0].AudioDurMS != classicShortAudioMS {
-		t.Fatalf("unexpected Classic WarmTarget[0]: %+v", res1.WarmTargets[0])
+	if len(res1.WarmTargets[0].OffsetsMS) == 0 || !res1.WarmTargets[0].Req.NeedLinkBox || !res1.WarmTargets[0].Req.HideCamInFrame || res1.WarmTargets[0].AudioDurMS != linkleShortAudioMS {
+		t.Fatalf("unexpected Linkle WarmTarget[0]: %+v", res1.WarmTargets[0])
 	}
-	if len(res1.WarmTargets[1].OffsetsMS) != 0 || res1.WarmTargets[1].AudioDurMS != classicLongAudioMS {
-		t.Fatalf("unexpected Classic WarmTarget[1]: %+v", res1.WarmTargets[1])
+	if len(res1.WarmTargets[1].OffsetsMS) != 0 || res1.WarmTargets[1].AudioDurMS != linkleLongAudioMS {
+		t.Fatalf("unexpected Linkle WarmTarget[1]: %+v", res1.WarmTargets[1])
 	}
 	for i := 2; i < 6; i++ {
-		if len(res1.WarmTargets[i].OffsetsMS) == 0 || !res1.WarmTargets[i].Req.NeedLinkBox || res1.WarmTargets[i].AudioDurMS != classicShortAudioMS {
-			t.Fatalf("unexpected Classic WarmTarget[%d]: %+v", i, res1.WarmTargets[i])
+		if len(res1.WarmTargets[i].OffsetsMS) == 0 || !res1.WarmTargets[i].Req.NeedLinkBox || res1.WarmTargets[i].AudioDurMS != linkleShortAudioMS {
+			t.Fatalf("unexpected Linkle WarmTarget[%d]: %+v", i, res1.WarmTargets[i])
 		}
 	}
 
-	var st classicBoardState
+	var st linkleBoardState
 	if err := json.Unmarshal(res1.InitialBoard, &st); err != nil {
-		t.Fatalf("unmarshal classic board: %v", err)
+		t.Fatalf("unmarshal linkle board: %v", err)
 	}
 	if len(st.Rounds) != 5 || st.CurrentRound != 0 || st.MaxScore != 5000 {
 		t.Fatalf("expected 5-round state at round 0, got rounds=%d cur=%d max=%d", len(st.Rounds), st.CurrentRound, st.MaxScore)
@@ -1125,7 +1125,7 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 	// Verify uniform target selection spans multiple option positions across seeds.
 	targetPositions := map[string]bool{}
 	for s := 0; s < 30; s++ {
-		seed := fmt.Sprintf("classic-uniform-%d", s)
+		seed := fmt.Sprintf("linkle-uniform-%d", s)
 		r, err := plugin.BuildBoard(context.Background(), BuildParams{
 			SeedKey: seed,
 			RNG:     SeededRNG(seed),
@@ -1134,7 +1134,7 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 		if err != nil {
 			t.Fatalf("uniform seed %s failed: %v", seed, err)
 		}
-		var ust classicBoardState
+		var ust linkleBoardState
 		_ = json.Unmarshal(r.InitialBoard, &ust)
 		targetPositions[ust.Rounds[0].TargetOptionKey] = true
 	}
@@ -1143,14 +1143,14 @@ func TestClassicSpecAndDeterminism(t *testing.T) {
 	}
 }
 
-func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
-	plugin := NewClassic()
+func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
+	plugin := NewLinkle()
 	pool := gaBuildRichPool(40, 0)
 	clues := &gaFakeClues{}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
 		Mode:    db.LinkleModeDaily,
-		SeedKey: "classic-win-flow",
-		RNG:     SeededRNG("classic-win-flow"),
+		SeedKey: "linkle-win-flow",
+		RNG:     SeededRNG("linkle-win-flow"),
 		Pool:    pool,
 		Clues:   clues,
 	})
@@ -1158,17 +1158,17 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		t.Fatalf("BuildBoard failed: %v", err)
 	}
 	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
-		t.Fatalf("expected zero sync visual/audio calls on Classic BuildBoard, got visual=%d audio=%d",
+		t.Fatalf("expected zero sync visual/audio calls on Linkle BuildBoard, got visual=%d audio=%d",
 			clues.visualCallCount, clues.audioCallCount)
 	}
 
 	board := res.InitialBoard
-	var st classicBoardState
+	var st linkleBoardState
 	_ = json.Unmarshal(board, &st)
 	r0 := st.Rounds[0]
 
 	// Zero-leak verification before any action on Round 0.
-	sess := gaNewSession(GameClassic, db.LinkleModeDaily, board, 0, res.RoundCount, 0, res.MaxScore, db.LinkleStatusActive)
+	sess := gaNewSession(GameLinkle, db.LinkleModeDaily, board, 0, res.RoundCount, 0, res.MaxScore, db.LinkleStatusActive)
 	view, err := plugin.RenderPublicView(ViewParams{Session: sess, Signer: gaTestSigner})
 	if err != nil {
 		t.Fatalf("RenderPublicView failed: %v", err)
@@ -1213,7 +1213,7 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		t.Fatalf("skip_clue failed: %v", err)
 	}
 	board = skipOut.NextBoard
-	st = classicBoardState{}
+	st = linkleBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if st.Rounds[0].Attempt != 1 || st.Rounds[0].UnlockedClues != 2 {
 		t.Fatalf("expected attempt=1 unlocked=2 after skip_clue, got %d/%d", st.Rounds[0].Attempt, st.Rounds[0].UnlockedClues)
@@ -1229,10 +1229,10 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		if opt.Key == st.Rounds[0].TargetOptionKey {
 			continue
 		}
-		if opt.TargetCosine >= classicWarmCosineMin && warmKey == "" {
+		if opt.TargetCosine >= linkleWarmCosineMin && warmKey == "" {
 			warmKey = opt.Key
 		}
-		if opt.TargetCosine < classicWarmCosineMin && coldKey == "" {
+		if opt.TargetCosine < linkleWarmCosineMin && coldKey == "" {
 			coldKey = opt.Key
 		}
 	}
@@ -1250,7 +1250,7 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		t.Fatalf("warm guess failed: %v", err)
 	}
 	board = warmOut.NextBoard
-	st = classicBoardState{}
+	st = linkleBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if st.Rounds[0].UnlockedClues != 3 {
 		t.Fatalf("expected 3 unlocked clues after warm miss, got %d", st.Rounds[0].UnlockedClues)
@@ -1289,7 +1289,7 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		t.Fatalf("cold guess failed: %v", err)
 	}
 	board = coldOut.NextBoard
-	st = classicBoardState{}
+	st = linkleBoardState{}
 	_ = json.Unmarshal(board, &st)
 	if clues.visualCallCount != 1 || clues.audioCallCount != 1 || st.Rounds[0].Clues[3].Asset == nil || st.Rounds[0].Clues[3].Pending {
 		t.Fatalf("expected Clue 4 (PlayerFrame) resolved lazily, got visualCalls=%d audioCalls=%d clue=%+v",
@@ -1355,7 +1355,7 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		}
 		board = adv.NextBoard
 
-		var curSt classicBoardState
+		var curSt linkleBoardState
 		_ = json.Unmarshal(board, &curSt)
 		if !curSt.Rounds[rIdx].BaseLoaded {
 			t.Fatalf("expected round %d BaseLoaded=true after next_round", rIdx)
@@ -1421,7 +1421,7 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	}
 	finalJSON, _ := json.Marshal(finalView)
 	if strings.Contains(string(finalJSON), "Outcome:") || strings.Contains(string(finalJSON), "Watched to end") {
-		t.Fatalf("found forbidden Outcome slop in final Classic view: %s", string(finalJSON))
+		t.Fatalf("found forbidden Outcome slop in final Linkle view: %s", string(finalJSON))
 	}
 	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
@@ -1431,17 +1431,17 @@ func TestClassicZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	}
 }
 
-func TestClassicYouTubeIDRewatchMatch(t *testing.T) {
-	plugin := NewClassic()
+func TestLinkleYouTubeIDRewatchMatch(t *testing.T) {
+	plugin := NewLinkle()
 	targetID := gaMakeDeterministicUUID("rewatch", 1)
 	altID := gaMakeDeterministicUUID("rewatch", 2)
 	archID := gaMakeDeterministicUUID("rewatch-arch", 1)
 
-	st := classicBoardState{
+	st := linkleBoardState{
 		Status:       db.LinkleStatusActive,
 		CurrentRound: 0,
 		MaxScore:     1000,
-		Rounds: []classicRoundState{
+		Rounds: []linkleRoundState{
 			{
 				Status:          db.LinkleStatusActive,
 				Attempt:         0,
@@ -1452,8 +1452,8 @@ func TestClassicYouTubeIDRewatchMatch(t *testing.T) {
 				TargetYouTubeID: "dQw4w9WgXcQ",
 				TargetOptionKey: "opt_0",
 				TargetTitle:     "Rewatched Classic",
-				Clues:           []classicClueItem{{ID: "clue_1", Kind: ClueKindEmoteProfile, Label: "Emotes"}},
-				Options: []classicOptionItem{
+				Clues:           []linkleClueItem{{ID: "clue_1", Kind: ClueKindEmoteProfile, Label: "Emotes"}},
+				Options: []linkleOptionItem{
 					{Key: "opt_0", Label: "A", LinkID: targetID, ArchiveID: archID, YouTubeID: "dQw4w9WgXcQ"},
 					{Key: "opt_1", Label: "B", LinkID: altID, ArchiveID: archID, YouTubeID: "dQw4w9WgXcQ"},
 				},
@@ -1475,8 +1475,8 @@ func TestClassicYouTubeIDRewatchMatch(t *testing.T) {
 	}
 }
 
-func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
-	plugin := NewClassic()
+func TestLinkleLossFallbackAndNarrowPool(t *testing.T) {
+	plugin := NewLinkle()
 
 	// Narrow pool (< 8 links) -> ErrPoolTooNarrow
 	if _, err := plugin.BuildBoard(context.Background(), BuildParams{
@@ -1491,15 +1491,15 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 	pool := gaBuildRichPool(16, 0)
 	failClues := &gaFakeClues{failAudio: true, failVisual: true}
 	res, err := plugin.BuildBoard(context.Background(), BuildParams{
-		SeedKey: "classic-fallback",
-		RNG:     SeededRNG("classic-fallback"),
+		SeedKey: "linkle-fallback",
+		RNG:     SeededRNG("linkle-fallback"),
 		Pool:    pool,
 		Clues:   failClues,
 	})
 	if err != nil {
 		t.Fatalf("expected fallback BuildBoard to succeed, got %v", err)
 	}
-	var st classicBoardState
+	var st linkleBoardState
 	_ = json.Unmarshal(res.InitialBoard, &st)
 	if len(st.Rounds) != 5 || len(st.Rounds[0].Clues) != 5 {
 		t.Fatalf("expected 5 rounds and 5 clues even with audio+vision failures, got rounds=%d clues=%d",
@@ -1522,7 +1522,7 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 			}
 			board = adv.NextBoard
 		}
-		var curSt classicBoardState
+		var curSt linkleBoardState
 		_ = json.Unmarshal(board, &curSt)
 		var wrongs []string
 		for _, opt := range curSt.Rounds[rIdx].Options {
@@ -1545,7 +1545,7 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 	if lastOut.Status != db.LinkleStatusLost || lastOut.Score != 0 {
 		t.Fatalf("expected Status=lost and score=0 after missing all 5 rounds, got %s / %d", lastOut.Status, lastOut.Score)
 	}
-	st = classicBoardState{}
+	st = linkleBoardState{}
 	_ = json.Unmarshal(board, &st)
 	r0 := st.Rounds[0]
 	if r0.Clues[2].Kind != ClueKindThumbCrop || r0.Clues[2].Asset == nil || r0.Clues[3].Kind != ClueKindVideoMeta || r0.Clues[4].Kind != ClueKindVideoMeta {
@@ -1559,8 +1559,8 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 	// Also verify Clue 5 (8s audio) resolves cleanly when audio succeeds, and pure offline nil Clues works.
 	okClues := &gaFakeClues{}
 	okRes, err := plugin.BuildBoard(context.Background(), BuildParams{
-		SeedKey: "classic-tier5",
-		RNG:     SeededRNG("classic-tier5"),
+		SeedKey: "linkle-tier5",
+		RNG:     SeededRNG("linkle-tier5"),
 		Pool:    pool,
 		Clues:   okClues,
 	})
@@ -1579,9 +1579,9 @@ func TestClassicLossFallbackAndNarrowPool(t *testing.T) {
 		}
 		t5Board = out.NextBoard
 	}
-	var t5St classicBoardState
+	var t5St linkleBoardState
 	_ = json.Unmarshal(t5Board, &t5St)
-	if t5St.Rounds[0].Clues[4].Kind != ClueKindAudioSlice || t5St.Rounds[0].Clues[4].Audio == nil || t5St.Rounds[0].Clues[4].Audio.DurationMS != classicLongAudioMS {
+	if t5St.Rounds[0].Clues[4].Kind != ClueKindAudioSlice || t5St.Rounds[0].Clues[4].Audio == nil || t5St.Rounds[0].Clues[4].Audio.DurationMS != linkleLongAudioMS {
 		t.Fatalf("expected Clue 5 (8s audio) resolved on tier 5 unlock, got %+v", t5St.Rounds[0].Clues[4])
 	}
 	if okClues.audioCallCount != 2 || okClues.visualCallCount != 1 {

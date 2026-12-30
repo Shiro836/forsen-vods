@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"math"
 	"sort"
@@ -69,10 +70,16 @@ var chatSpoilerStopwords = map[string]struct{}{
 	"every": {}, "first": {}, "last": {}, "next": {}, "back": {}, "down": {}, "well": {},
 }
 
-var anonymizedBajColors = []string{
+var chatterFallbackColors = []string{
 	"#60a5fa", "#34d399", "#fbbf24", "#f87171", "#a78bfa",
 	"#fb7185", "#38bdf8", "#4ade80", "#facc15", "#c084fc",
 	"#2dd4bf", "#fb923c",
+}
+
+func fallbackChatterColor(key string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return chatterFallbackColors[int(h.Sum32())%len(chatterFallbackColors)]
 }
 
 // ChatObjectStore is the narrow storage interface needed to read archived chat manifests and chunks.
@@ -778,9 +785,8 @@ func finalizeEmoteStats(
 }
 
 // LoadCleanChatBurstFromMinIO loads a short sanitized chat replay centered at centerMS,
-// resolving both native Twitch `te` spans and 7TV/BTTV/FFZ manifest emotes, anonymizing
-// chatters to Baj #1..#N, stripping bots/URLs/years, and whitelisting emotes before
-// masking spoiler title/channel words as `[███]`.
+// resolving both native Twitch `te` spans and 7TV/BTTV/FFZ manifest emotes, stripping
+// bots/URLs/years, and whitelisting emotes before masking spoiler title/channel words as `[███]`.
 func LoadCleanChatBurstFromMinIO(
 	ctx context.Context,
 	store ChatObjectStore,
@@ -871,26 +877,19 @@ func LoadCleanChatBurstFromMinIO(
 		matched = matched[lo : lo+signalMaxBurstMessages]
 	}
 
-	bajIDByChatter := make(map[string]int, len(matched))
 	out := make([]ChatBurstMsg, 0, len(matched))
 	for _, msg := range matched {
 		tokens := tokenizeCleanBurstMessage(msg, manifest, spoilerWords)
 		if len(tokens) == 0 {
 			continue
 		}
-		key := canonicalChatterKey(msg)
-		bajNum, ok := bajIDByChatter[key]
-		if !ok {
-			bajNum = len(bajIDByChatter) + 1
-			bajIDByChatter[key] = bajNum
-		}
 		color := strings.TrimSpace(msg.Color)
 		if color == "" {
-			color = anonymizedBajColors[(bajNum-1)%len(anonymizedBajColors)]
+			color = fallbackChatterColor(canonicalChatterKey(msg))
 		}
 		out = append(out, ChatBurstMsg{
 			DtMS:   max(int64(0), msg.OffsetMS-winStart),
-			BajNum: bajNum,
+			User:   strings.TrimSpace(msg.User),
 			Color:  color,
 			Tokens: tokens,
 		})

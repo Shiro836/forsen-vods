@@ -33,7 +33,7 @@
 <div class="linkle-chat-feed" role="log" aria-label="{{.Label}}">
   {{range .Chat}}
   <div class="linkle-chat-line">
-    <span class="linkle-chat-user" style="color: {{if .Color}}{{.Color}}{{else}}var(--color-accent){{end}};">Baj #{{.BajNum}}</span><span class="linkle-chat-sep">:</span>
+    <span class="linkle-chat-user" style="color: {{if .Color}}{{.Color}}{{else}}var(--color-accent){{end}};">{{.User}}</span><span class="linkle-chat-sep">:</span>
     <span class="linkle-chat-tokens">
       {{- range .Tokens -}}
         {{- if .Masked -}}

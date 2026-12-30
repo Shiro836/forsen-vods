@@ -190,8 +190,8 @@ test('buildSessionURL sets session, removes new=1, and preserves mode/entity/fil
     '/games/forsguesser?entity=link&filter=views+%3E+1000&session=sess-123'
   );
   assert.equal(
-    buildSessionURL('/games/classic', '?session=old-id&mode=daily', 'new-id'),
-    '/games/classic?session=new-id&mode=daily'
+    buildSessionURL('/games/linkle', '?session=old-id&mode=daily', 'new-id'),
+    '/games/linkle?session=new-id&mode=daily'
   );
   assert.equal(
     buildSessionURL('/games/rankle', '?new=1', 'abc'),

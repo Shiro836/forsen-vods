@@ -128,10 +128,10 @@ func (f *gbClueFake) LoadCleanChatBurst(_ context.Context, archiveID uuid.UUID, 
 		return append([]ChatBurstMsg(nil), msgs...), nil
 	}
 	return []ChatBurstMsg{
-		{DtMS: -500, BajNum: 1, Color: "#FF0000", Tokens: []ChatToken{{Text: "line one"}}},
-		{DtMS: 0, BajNum: 2, Color: "#00FF00", Tokens: []ChatToken{{Text: "line two"}}},
-		{DtMS: 500, BajNum: 3, Color: "#0000FF", Tokens: []ChatToken{{Text: "line three"}}},
-		{DtMS: 1000, BajNum: 4, Color: "#FFFFFF", Tokens: []ChatToken{{Text: "line four"}}},
+		{DtMS: -500, User: "baj_1", Color: "#FF0000", Tokens: []ChatToken{{Text: "line one"}}},
+		{DtMS: 0, User: "baj_2", Color: "#00FF00", Tokens: []ChatToken{{Text: "line two"}}},
+		{DtMS: 500, User: "baj_3", Color: "#0000FF", Tokens: []ChatToken{{Text: "line three"}}},
+		{DtMS: 1000, User: "baj_4", Color: "#FFFFFF", Tokens: []ChatToken{{Text: "line four"}}},
 	}, nil
 }
 
@@ -962,10 +962,10 @@ func gbBuildHearTheChatFixture() (*gbPoolFake, *gbClueFake) {
 			TopEmotes:             em,
 		}
 		clues.chatByArch[aid] = []ChatBurstMsg{
-			{DtMS: -200, BajNum: 1, Color: "#ff0000", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 1 for %d", i+1)}}},
-			{DtMS: 0, BajNum: 2, Color: "#00ff00", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 2 for %d", i+1)}}},
-			{DtMS: 300, BajNum: 3, Color: "#0000ff", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 3 for %d", i+1)}}},
-			{DtMS: 600, BajNum: 4, Color: "#aaaaaa", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 4 for %d", i+1)}}},
+			{DtMS: -200, User: "baj_1", Color: "#ff0000", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 1 for %d", i+1)}}},
+			{DtMS: 0, User: "baj_2", Color: "#00ff00", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 2 for %d", i+1)}}},
+			{DtMS: 300, User: "baj_3", Color: "#0000ff", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 3 for %d", i+1)}}},
+			{DtMS: 600, User: "baj_4", Color: "#aaaaaa", Tokens: []ChatToken{{Text: fmt.Sprintf("msg 4 for %d", i+1)}}},
 		}
 	}
 	return pool, clues
@@ -1517,11 +1517,11 @@ func TestHearTheChatRichChatPrioritizationAndMaxCapture(t *testing.T) {
 	// Seed every archive with bare single-emote lines first, followed by rich multi-token & multi-word lines.
 	for aid := range clues.chatByArch {
 		clues.chatByArch[aid] = []ChatBurstMsg{
-			{DtMS: 0, BajNum: 1, Tokens: []ChatToken{{Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
-			{DtMS: 100, BajNum: 2, Tokens: []ChatToken{{Text: "what a throw"}, {Emote: "OMEGALUL", EmoteURL: "/media/omegalul.webp"}}},
-			{DtMS: 200, BajNum: 3, Tokens: []ChatToken{{Emote: "Aware", EmoteURL: "/media/aware.webp"}}},
-			{DtMS: 300, BajNum: 4, Tokens: []ChatToken{{Text: "this video is actually insane"}}},
-			{DtMS: 400, BajNum: 5, Tokens: []ChatToken{{Text: "classic"}, {Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
+			{DtMS: 0, User: "baj_1", Tokens: []ChatToken{{Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
+			{DtMS: 100, User: "baj_2", Tokens: []ChatToken{{Text: "what a throw"}, {Emote: "OMEGALUL", EmoteURL: "/media/omegalul.webp"}}},
+			{DtMS: 200, User: "baj_3", Tokens: []ChatToken{{Emote: "Aware", EmoteURL: "/media/aware.webp"}}},
+			{DtMS: 300, User: "baj_4", Tokens: []ChatToken{{Text: "this video is actually insane"}}},
+			{DtMS: 400, User: "baj_5", Tokens: []ChatToken{{Text: "classic"}, {Emote: "LULE", EmoteURL: "/media/lule.webp"}}},
 		}
 	}
 
@@ -1544,12 +1544,12 @@ func TestHearTheChatRichChatPrioritizationAndMaxCapture(t *testing.T) {
 		if len(tgt.Chat) != htcMaxChatLines {
 			t.Fatalf("expected BuildBoard to capture %d chat lines on %s, got %d", htcMaxChatLines, tgt.Key, len(tgt.Chat))
 		}
-		// First 3 lines must be the 3 rich lines (Baj #2, #4, #5), followed by fallback single-emote Baj #1.
-		gotBajs := []int{tgt.Chat[0].BajNum, tgt.Chat[1].BajNum, tgt.Chat[2].BajNum, tgt.Chat[3].BajNum}
-		wantBajs := []int{2, 4, 5, 1}
-		for i := range wantBajs {
-			if gotBajs[i] != wantBajs[i] {
-				t.Fatalf("target %s chat order = %v, want %v (rich lines first)", tgt.Key, gotBajs, wantBajs)
+		// First 3 lines must be the 3 rich lines (baj_2, baj_4, baj_5), followed by fallback single-emote baj_1.
+		gotUsers := []string{tgt.Chat[0].User, tgt.Chat[1].User, tgt.Chat[2].User, tgt.Chat[3].User}
+		wantUsers := []string{"baj_2", "baj_4", "baj_5", "baj_1"}
+		for i := range wantUsers {
+			if gotUsers[i] != wantUsers[i] {
+				t.Fatalf("target %s chat order = %v, want %v (rich lines first)", tgt.Key, gotUsers, wantUsers)
 			}
 		}
 	}
@@ -1565,8 +1565,8 @@ func TestHearTheChatRichChatPrioritizationAndMaxCapture(t *testing.T) {
 		if len(ct.Chat) != 2 {
 			t.Fatalf("expected 2 chat lines on Try 1 for %s, got %d", ct.Key, len(ct.Chat))
 		}
-		if ct.Chat[0].BajNum != 2 || ct.Chat[1].BajNum != 4 {
-			t.Fatalf("expected Try 1 to show top 2 rich lines (Baj #2 & #4), got #%d & #%d", ct.Chat[0].BajNum, ct.Chat[1].BajNum)
+		if ct.Chat[0].User != "baj_2" || ct.Chat[1].User != "baj_4" {
+			t.Fatalf("expected Try 1 to show top 2 rich lines (baj_2 & baj_4), got %q & %q", ct.Chat[0].User, ct.Chat[1].User)
 		}
 	}
 }

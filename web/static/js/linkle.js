@@ -254,7 +254,7 @@ function buildChatFeed(messages, label = '', compact = false) {
     }
     const userEl = el('span', {
       className: 'linkle-chat-user',
-      text: `Baj #${msg.baj_num ?? ''}`,
+      text: msg.user || '',
     });
     userEl.style.color = msg.color || 'var(--color-accent)';
     feed.append(
@@ -505,7 +505,7 @@ class ClueDeckController {
       tabsHost.replaceChildren(...tabNodes);
     }
 
-    // 3. Skip (+1 Clue) button (Classic dual deck)
+    // 3. Skip (+1 Clue) button (Linkle dual deck)
     const skipBtn = deck.querySelector('[data-action="skip-clue"]');
     if (skipBtn) {
       const canSkip = isActive && Boolean(view.can_unlock_clue);
@@ -881,7 +881,7 @@ class TimelineController {
 }
 
 /* ============================================================================
-   4. CardsController (Linkle Classic)
+   4. CardsController (Linkle)
    ============================================================================ */
 
 class CardsController {

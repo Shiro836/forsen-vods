@@ -723,8 +723,11 @@ func TestCoreLoadCleanChatBurstEmotesAndSpoilerMasking(t *testing.T) {
 	if len(burst) != 3 {
 		t.Fatalf("len(burst) = %d, want 3 (bot stripped)", len(burst))
 	}
-	if burst[0].BajNum != 1 || burst[1].BajNum != 2 || burst[2].BajNum != 1 {
-		t.Fatalf("deterministic Baj numbering failed: %d, %d, %d", burst[0].BajNum, burst[1].BajNum, burst[2].BajNum)
+	if burst[0].User != "alice" || burst[1].User != "bob" || burst[2].User != "alice" {
+		t.Fatalf("unexpected chat burst usernames: %q, %q, %q", burst[0].User, burst[1].User, burst[2].User)
+	}
+	if burst[0].Color == "" || burst[0].Color != burst[2].Color {
+		t.Fatalf("expected deterministic non-empty fallback color for same chatter, got %q vs %q", burst[0].Color, burst[2].Color)
 	}
 
 	// Message 0 tokens: Twitch Kappa emote, 7TV Minecraft emote (NOT masked!), masked speedrun, "in", masked 2025, URL stripped.
@@ -1178,8 +1181,8 @@ func TestCoreMediaClueServiceThreeOffsetFallbackAndCaching(t *testing.T) {
 
 func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 	store := coreNewFakeStore()
-	store.games["classic"] = db.LinkleGameConfig{
-		GameID:       "classic",
+	store.games["linkle"] = db.LinkleGameConfig{
+		GameID:       "linkle",
 		Visibility:   db.LinkleVisibilityPublic,
 		DailyEnabled: true,
 		SortOrder:    1,
@@ -1200,14 +1203,14 @@ func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 		AssetSecret: []byte("engine-secret"),
 	})
 	eng.Register(
-		&coreFakePlugin{spec: GameSpec{ID: "classic", Name: "Classic", Entity: "link", BoardType: BoardTypeCards, SupportsDaily: true}},
+		&coreFakePlugin{spec: GameSpec{ID: "linkle", Name: "Linkle", Entity: "link", BoardType: BoardTypeCards, SupportsDaily: true}},
 		&coreFakePlugin{spec: GameSpec{ID: "modgame", Name: "Mod Game", Entity: "link", BoardType: BoardTypeCards}},
 		&coreFakePlugin{spec: GameSpec{ID: "admingame", Name: "Admin Game", Entity: "chapter", BoardType: BoardTypeTimeline}},
 	)
 
 	// Visibility gating checks.
 	pubList, err := eng.ListGames(context.Background(), "")
-	if err != nil || len(pubList) != 1 || pubList[0].Spec.ID != "classic" {
+	if err != nil || len(pubList) != 1 || pubList[0].Spec.ID != "linkle" {
 		t.Fatalf("public ListGames = %+v, err=%v", pubList, err)
 	}
 	modList, err := eng.ListGames(context.Background(), db.RoleMod)
@@ -1225,7 +1228,7 @@ func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 	// Start daily session & test 23505 race recovery.
 	day := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	v1, err := eng.StartSession(context.Background(), StartSessionReq{
-		GameID:    "classic",
+		GameID:    "linkle",
 		Mode:      db.LinkleModeDaily,
 		PlayerKey: "player-1",
 		Now:       day,
@@ -1238,7 +1241,7 @@ func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 	raceDay := day.AddDate(0, 0, 1)
 	raceSess := &db.LinkleSession{
 		ID:         uuid.New(),
-		GameID:     "classic",
+		GameID:     "linkle",
 		Mode:       db.LinkleModeDaily,
 		DailyDate:  &raceDay,
 		PlayerKey:  "player-race",
@@ -1250,7 +1253,7 @@ func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 	}
 	store.raceWinnerSession = raceSess
 	vRace, err := eng.StartSession(context.Background(), StartSessionReq{
-		GameID:    "classic",
+		GameID:    "linkle",
 		Mode:      db.LinkleModeDaily,
 		PlayerKey: "player-race",
 		Now:       raceDay,
@@ -1272,7 +1275,7 @@ func TestCoreEngineVisibilityDailyRaceAndVersionConflict(t *testing.T) {
 	// Direct conflict test via a wrapper store that bumps version mid-turn.
 	conflictStore := &coreConflictStore{coreFakeStore: store}
 	conflictEng := NewEngine(EngineConfig{Store: conflictStore, AssetSecret: []byte("engine-secret")})
-	conflictEng.Register(&coreFakePlugin{spec: GameSpec{ID: "classic", Name: "Classic", Entity: "link", BoardType: BoardTypeCards}})
+	conflictEng.Register(&coreFakePlugin{spec: GameSpec{ID: "linkle", Name: "Linkle", Entity: "link", BoardType: BoardTypeCards}})
 	if _, err := conflictEng.SubmitTurn(context.Background(), v1.SessionID, "", "player-1", TurnAction{Kind: "guess", OptionKey: "opt_2"}); !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("expected ErrVersionConflict, got %v", err)
 	}

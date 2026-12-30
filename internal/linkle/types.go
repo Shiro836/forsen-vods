@@ -10,10 +10,10 @@ import (
 	"github.com/Shiro836/forsen-vods/internal/db"
 )
 
-// Canonical game IDs matching seeded rows in linkle_games (migration 014).
+// Canonical game IDs matching seeded rows in linkle_games (migrations 014-015).
 const (
 	GameForsGuesser = "forsguesser"
-	GameClassic     = "classic"
+	GameLinkle      = "linkle"
 	GameLinkGrid    = "linkgrid"
 	GameEmotle      = "emotle"
 	GameRankle      = "rankle"
@@ -23,7 +23,7 @@ const (
 // Board UI primitive types rendered by shared web templates.
 const (
 	BoardTypeTimeline = "timeline" // ForsGuesser date slider + progressive clues
-	BoardTypeCards    = "cards"    // Linkle Classic 8-card progressive deduction board
+	BoardTypeCards    = "cards"    // Linkle 8-card progressive deduction board
 	BoardTypeWire     = "wire"     // Link Grid & Hear the Chat 4->6 Mastermind wiring
 	BoardTypeKeypad   = "keypad"   // Emote-le 24-emote visual keypad
 	BoardTypeOrder    = "order"    // Views Rankle 5-link tap-to-swap ordering
@@ -101,10 +101,10 @@ type ChatToken struct {
 	Masked   bool   `json:"masked,omitempty"`
 }
 
-// ChatBurstMsg is a sanitized, anonymized chat message with mirrored 7TV/BTTV/FFZ/Twitch emotes.
+// ChatBurstMsg is a sanitized chat message with mirrored 7TV/BTTV/FFZ/Twitch emotes.
 type ChatBurstMsg struct {
 	DtMS   int64       `json:"dt_ms"`
-	BajNum int         `json:"baj_num"`
+	User   string      `json:"user"`
 	Color  string      `json:"color"`
 	Tokens []ChatToken `json:"tokens"`
 }
@@ -324,7 +324,7 @@ type OrderView struct {
 // TurnAction is a user action submitted via POST /games/{slug}/sessions/{id}/turn.
 type TurnAction struct {
 	Kind       string            `json:"kind"`                  // "guess", "unlock_clue", "skip_clue", "next_round"
-	OptionKey  string            `json:"option_key,omitempty"`  // Classic card pick
+	OptionKey  string            `json:"option_key,omitempty"`  // Linkle card pick
 	DateISO    string            `json:"date_iso,omitempty"`    // ForsGuesser YYYY-MM-DD
 	Pairs      map[string]string `json:"pairs,omitempty"`       // WireGrid dossierKey -> targetKey
 	EmoteCodes []string          `json:"emote_codes,omitempty"` // Emote-le 3 picked emotes
