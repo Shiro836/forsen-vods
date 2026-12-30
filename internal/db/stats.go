@@ -3,17 +3,27 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
+)
+
+const (
+	SiteCounterVODDownloadsCompleted = "vod_downloads_completed"
+	SiteCounterVODDownloadBytes      = "vod_download_bytes"
+	SiteCounterClipDownloads         = "clip_downloads"
+	SiteCounterClipDownloadBytes     = "clip_download_bytes"
+	SiteCounterClipsCreated          = "clips_created"
+	SiteCounterVODViews              = "vod_views"
 )
 
 type PublicStats struct {
-	TotalArchives        int
-	ReadyArchives        int
-	AV1Archives          int
-	RecordingArchives    int
-	ImportingArchives    int
-	RecordedArchives     int
-	TranscodingArchives  int
-	FailedArchives       int
+	TotalArchives          int
+	ReadyArchives          int
+	AV1Archives            int
+	RecordingArchives      int
+	ImportingArchives      int
+	RecordedArchives       int
+	TranscodingArchives    int
+	FailedArchives         int
 	H264RetainedArchives   int
 	LinksWarningArchives   int
 	ChatArchivedCount      int
@@ -21,8 +31,8 @@ type PublicStats struct {
 	MutedArchives          int
 	MissingChapterArchives int
 	TotalDurationMS        int64
-	TotalSourceBytes     int64
-	TotalArchivedBytes   int64
+	TotalSourceBytes       int64
+	TotalArchivedBytes     int64
 
 	TotalLinks          int
 	YouTubeLinks        int
@@ -49,11 +59,44 @@ type PublicStats struct {
 	JobsCancelled int
 
 	TotalUsers       int
+	ActiveUsers24h   int
+	ActiveUsers7d    int
+	ActiveUsers30d   int
 	EmoteAssetsTotal int
+
+	UniqueGames         int
+	LinkleSessionsTotal int
+
+	LifetimeVODDownloads      int64
+	LifetimeVODDownloadBytes  int64
+	LifetimeClipDownloads     int64
+	LifetimeClipDownloadBytes int64
+	LifetimeClipsCreated      int64
+	LifetimeVODViews          int64
 }
 
 func countFilterInt(cond string) string {
 	return "COALESCE(COUNT(*) FILTER (WHERE " + cond + "), 0)::int"
+}
+
+// IncrementSiteCounter atomically adds delta to a persistent site_counters key.
+func (s *Store) IncrementSiteCounter(ctx context.Context, key string, delta int64) error {
+	key = strings.TrimSpace(key)
+	if key == "" || delta <= 0 {
+		return nil
+	}
+	q := Psql.Insert("site_counters").
+		Columns("key", "value").
+		Values(key, delta).
+		Suffix(OnConflictDoUpdate(
+			[]string{"key"},
+			"value = site_counters.value + EXCLUDED.value",
+			"updated_at = NOW()",
+		))
+	if _, err := s.Exec(ctx, q); err != nil {
+		return fmt.Errorf("db: increment site counter %q: %w", key, err)
+	}
+	return nil
 }
 
 func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
@@ -163,11 +206,58 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 		return nil, fmt.Errorf("db: public stats jobs: %w", err)
 	}
 
-	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(*), 0)::int").From("users")).Scan(&stats.TotalUsers); err != nil {
+	usersQ := Psql.Select(
+		"COALESCE(COUNT(*), 0)::int",
+		countFilterInt("last_seen_at >= NOW() - INTERVAL '24 hours'"),
+		countFilterInt("last_seen_at >= NOW() - INTERVAL '7 days'"),
+		countFilterInt("last_seen_at >= NOW() - INTERVAL '30 days'"),
+	).From("users")
+	if err := s.QueryRow(ctx, usersQ).Scan(
+		&stats.TotalUsers,
+		&stats.ActiveUsers24h,
+		&stats.ActiveUsers7d,
+		&stats.ActiveUsers30d,
+	); err != nil {
 		return nil, fmt.Errorf("db: public stats users: %w", err)
 	}
 	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(*), 0)::int").From("emote_assets")).Scan(&stats.EmoteAssetsTotal); err != nil {
 		return nil, fmt.Errorf("db: public stats emote_assets: %w", err)
+	}
+	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(DISTINCT game_name) FILTER (WHERE game_name <> ''), 0)::int").From("archive_chapters")).Scan(&stats.UniqueGames); err != nil {
+		return nil, fmt.Errorf("db: public stats unique games: %w", err)
+	}
+	if err := s.QueryRow(ctx, Psql.Select("COALESCE(COUNT(*), 0)::int").From("linkle_sessions")).Scan(&stats.LinkleSessionsTotal); err != nil {
+		return nil, fmt.Errorf("db: public stats linkle_sessions: %w", err)
+	}
+
+	type counterRow struct {
+		key string
+		val int64
+	}
+	countersQ := Psql.Select("key", "value").From("site_counters")
+	rows, err := CollectRows(ctx, s, countersQ, func(r Row) (counterRow, error) {
+		var row counterRow
+		err := r.Scan(&row.key, &row.val)
+		return row, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: public stats site_counters: %w", err)
+	}
+	for _, row := range rows {
+		switch row.key {
+		case SiteCounterVODDownloadsCompleted:
+			stats.LifetimeVODDownloads = row.val
+		case SiteCounterVODDownloadBytes:
+			stats.LifetimeVODDownloadBytes = row.val
+		case SiteCounterClipDownloads:
+			stats.LifetimeClipDownloads = row.val
+		case SiteCounterClipDownloadBytes:
+			stats.LifetimeClipDownloadBytes = row.val
+		case SiteCounterClipsCreated:
+			stats.LifetimeClipsCreated = row.val
+		case SiteCounterVODViews:
+			stats.LifetimeVODViews = row.val
+		}
 	}
 
 	return stats, nil

@@ -57,8 +57,11 @@ type Server struct {
 	healthMu       sync.Mutex
 	healthCached   healthCacheEntry
 
-	startedAt          time.Time
-	startupDBCheckWin  time.Duration
+	lastSeenMu sync.Mutex
+	lastSeenAt map[string]time.Time
+
+	startedAt         time.Time
+	startupDBCheckWin time.Duration
 
 	userChatCache *userChatIndexCache
 
@@ -142,6 +145,7 @@ func NewServer(deps Deps) (*Server, error) {
 		fullVODSem:      make(chan struct{}, maxFullVODDownloads),
 		bundleUploadSem: make(chan struct{}, maxRemoteBundleUploads),
 		healthCacheTTL: defaultHealthCacheTTL,
+		lastSeenAt:     make(map[string]time.Time),
 		startedAt:      time.Now(),
 		userChatCache:  newUserChatIndexCache(deps.Store, maxUserIndexCacheEntries),
 	}

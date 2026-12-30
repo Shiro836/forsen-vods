@@ -25,6 +25,8 @@ const (
 	oauthStateCookieName = "forsen_vods_oauth_state"
 	sessionTTL           = 7 * 24 * time.Hour
 	oauthStateTTL        = 10 * time.Minute
+	userLastSeenThrottle = 5 * time.Minute
+	userLastSeenMaxCache = 10000
 
 	defaultTwitchAuthorizeURL = "https://id.twitch.tv/oauth2/authorize"
 	defaultTwitchTokenURL     = "https://id.twitch.tv/oauth2/token"
@@ -187,8 +189,50 @@ func (s *Server) currentUser(r *http.Request) *SessionUser {
 			u.IsAdmin = isAdmin
 			u.IsMod = isMod || isAdmin
 		}
+		s.touchUserLastSeen(r.Context(), u.TwitchID)
 	}
 	return u
+}
+
+func (s *Server) touchUserLastSeen(ctx context.Context, twitchUserID string) {
+	if s.db == nil || twitchUserID == "" {
+		return
+	}
+	now := time.Now()
+	s.lastSeenMu.Lock()
+	if s.lastSeenAt == nil {
+		s.lastSeenAt = make(map[string]time.Time)
+	}
+	if prev, ok := s.lastSeenAt[twitchUserID]; ok && now.Sub(prev) < userLastSeenThrottle {
+		s.lastSeenMu.Unlock()
+		return
+	}
+	if len(s.lastSeenAt) >= userLastSeenMaxCache {
+		for k, ts := range s.lastSeenAt {
+			if now.Sub(ts) >= userLastSeenThrottle {
+				delete(s.lastSeenAt, k)
+			}
+		}
+	}
+	s.lastSeenAt[twitchUserID] = now
+	s.lastSeenMu.Unlock()
+
+	qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.db.TouchUserLastSeen(qCtx, twitchUserID); err != nil {
+		s.logger.Warn("touch user last_seen_at failed", "twitch_id", twitchUserID, "err", err)
+	}
+}
+
+func (s *Server) recordSiteCounter(ctx context.Context, key string, delta int64) {
+	if s.db == nil || key == "" || delta <= 0 {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.db.IncrementSiteCounter(qCtx, key, delta); err != nil {
+		s.logger.Warn("increment site counter failed", "key", key, "delta", delta, "err", err)
+	}
 }
 
 func (s *Server) optionalUser(next http.Handler) http.Handler {

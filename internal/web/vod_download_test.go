@@ -536,7 +536,19 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 	beforeClipBytes := promMetricVal(t, metrics.ClipDownloadBytesTotal.WithLabelValues("h264"))
 	beforeViews := promMetricVal(t, metrics.VODPageViewsTotal.WithLabelValues("av1"))
 
-	// 1. Watch page view
+	// 1. Watch page view (GET increments; HEAD must not)
+	recHead := httptest.NewRecorder()
+	srv.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/vod/"+av1ID.String(), nil))
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("HEAD /vod status = %d, want 200", recHead.Code)
+	}
+	if got := promMetricVal(t, metrics.VODPageViewsTotal.WithLabelValues("av1")); got != beforeViews {
+		t.Errorf("HEAD /vod incremented VODPageViewsTotal(av1) to %v, want %v", got, beforeViews)
+	}
+	if got := fdb.siteCounters[db.SiteCounterVODViews]; got != 0 {
+		t.Errorf("HEAD /vod incremented site counter vod_views to %d, want 0", got)
+	}
+
 	recView := httptest.NewRecorder()
 	srv.ServeHTTP(recView, httptest.NewRequest(http.MethodGet, "/vod/"+av1ID.String(), nil))
 	if recView.Code != http.StatusOK {
@@ -544,6 +556,9 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 	}
 	if got := promMetricVal(t, metrics.VODPageViewsTotal.WithLabelValues("av1")); got != beforeViews+1 {
 		t.Errorf("VODPageViewsTotal(av1) = %v, want %v", got, beforeViews+1)
+	}
+	if got := fdb.siteCounters[db.SiteCounterVODViews]; got != 1 {
+		t.Errorf("site counter vod_views = %d, want 1", got)
 	}
 
 	// 2. Watched AV1 segment via /media/*
@@ -556,7 +571,7 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 		t.Errorf("MediaRequestsTotal(segment,av1,cached) = %v, want %v", got, beforeSeg+1)
 	}
 
-	// 3. Full VOD download streams 50 bytes
+	// 3. Full VOD download streams 50 bytes and increments persistent site_counters
 	recDL := httptest.NewRecorder()
 	srv.ServeHTTP(recDL, httptest.NewRequest(http.MethodGet, "/vod/"+av1ID.String()+"/download", nil))
 	if recDL.Code != http.StatusOK {
@@ -568,8 +583,14 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 	if got := promMetricVal(t, metrics.VODDownloadBytesTotal.WithLabelValues("av1")); got != beforeDLBytes+50 {
 		t.Errorf("VODDownloadBytesTotal(av1) = %v, want %v", got, beforeDLBytes+50)
 	}
+	if got := fdb.siteCounters[db.SiteCounterVODDownloadsCompleted]; got != 1 {
+		t.Errorf("site counter vod_downloads_completed = %d, want 1", got)
+	}
+	if got := fdb.siteCounters[db.SiteCounterVODDownloadBytes]; got != 50 {
+		t.Errorf("site counter vod_download_bytes = %d, want 50", got)
+	}
 
-	// 4. Clip download redirect records count and stored byte size
+	// 4. Clip download redirect records count, stored byte size, and persistent site_counters
 	recClip := httptest.NewRecorder()
 	srv.ServeHTTP(recClip, httptest.NewRequest(http.MethodGet, "/clips/"+clipID.String()+"/download", nil))
 	if recClip.Code != http.StatusOK {
@@ -580,5 +601,96 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 	}
 	if got := promMetricVal(t, metrics.ClipDownloadBytesTotal.WithLabelValues("h264")); got != beforeClipBytes+123456 {
 		t.Errorf("ClipDownloadBytesTotal(h264) = %v, want %v", got, beforeClipBytes+123456)
+	}
+	if got := fdb.siteCounters[db.SiteCounterClipDownloads]; got != 1 {
+		t.Errorf("site counter clip_downloads = %d, want 1", got)
+	}
+	if got := fdb.siteCounters[db.SiteCounterClipDownloadBytes]; got != 123456 {
+		t.Errorf("site counter clip_download_bytes = %d, want 123456", got)
+	}
+}
+
+func TestSSEConnLimiterTracksUniqueOnlineVisitorsAndTabs(t *testing.T) {
+	lim := newSSEConnLimiter(10, 4, 4)
+
+	relT1, ok := lim.Acquire("twitch-1", "")
+	if !ok {
+		t.Fatal("first twitch tab rejected")
+	}
+	relT2, ok := lim.Acquire("twitch-1", "")
+	if !ok {
+		t.Fatal("second tab for same twitch user rejected")
+	}
+	relG1, ok := lim.Acquire("", "203.0.113.10")
+	if !ok {
+		t.Fatal("guest 1 rejected")
+	}
+	relG2, ok := lim.Acquire("", "203.0.113.10")
+	if !ok {
+		t.Fatal("second tab for guest 1 rejected")
+	}
+	relG3, ok := lim.Acquire("", "203.0.113.11")
+	if !ok {
+		t.Fatal("guest 2 rejected")
+	}
+
+	// 1 unique Twitch user (2 tabs), 2 unique guests (3 tabs), 5 total open tabs.
+	if got := promMetricVal(t, metrics.OnlineVisitors.WithLabelValues("twitch")); got != 1 {
+		t.Errorf("OnlineVisitors(twitch) = %v, want 1", got)
+	}
+	if got := promMetricVal(t, metrics.OnlineVisitors.WithLabelValues("guest")); got != 2 {
+		t.Errorf("OnlineVisitors(guest) = %v, want 2", got)
+	}
+	if got := promMetricVal(t, metrics.SSEActiveConnections); got != 5 {
+		t.Errorf("SSEActiveConnections = %v, want 5", got)
+	}
+
+	// Closing 1 tab of twitch-1 keeps unique twitch visitors at 1.
+	relT1()
+	if got := promMetricVal(t, metrics.OnlineVisitors.WithLabelValues("twitch")); got != 1 {
+		t.Errorf("OnlineVisitors(twitch) after closing 1 of 2 tabs = %v, want 1", got)
+	}
+	if got := promMetricVal(t, metrics.SSEActiveConnections); got != 4 {
+		t.Errorf("SSEActiveConnections = %v, want 4", got)
+	}
+
+	relT2()
+	relG1()
+	relG2()
+	relG3()
+
+	if got := promMetricVal(t, metrics.OnlineVisitors.WithLabelValues("twitch")); got != 0 {
+		t.Errorf("OnlineVisitors(twitch) after release = %v, want 0", got)
+	}
+	if got := promMetricVal(t, metrics.OnlineVisitors.WithLabelValues("guest")); got != 0 {
+		t.Errorf("OnlineVisitors(guest) after release = %v, want 0", got)
+	}
+	if got := promMetricVal(t, metrics.SSEActiveConnections); got != 0 {
+		t.Errorf("SSEActiveConnections after release = %v, want 0", got)
+	}
+}
+
+func TestTouchUserLastSeenIsThrottled(t *testing.T) {
+	srv, fdb, _, _, _, _ := setupVODDownloadFixtures(t)
+	cookie := mustSessionCookie(t, srv, "forsenbaj")
+
+	for range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+		}
+	}
+
+	fdb.mu.Lock()
+	var totalTouches int
+	for _, n := range fdb.lastSeenTouches {
+		totalTouches += n
+	}
+	fdb.mu.Unlock()
+	if totalTouches != 1 {
+		t.Errorf("TouchUserLastSeen calls = %d, want 1 (throttled within 5m)", totalTouches)
 	}
 }

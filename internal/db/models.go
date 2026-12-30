@@ -94,13 +94,14 @@ const (
 )
 
 type User struct {
-	ID           uuid.UUID `json:"id"`
-	TwitchUserID string    `json:"twitch_user_id"`
-	TwitchLogin  string    `json:"twitch_login"`
-	DisplayName  string    `json:"display_name"`
-	AvatarURL    string    `json:"avatar_url"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           uuid.UUID  `json:"id"`
+	TwitchUserID string     `json:"twitch_user_id"`
+	TwitchLogin  string     `json:"twitch_login"`
+	DisplayName  string     `json:"display_name"`
+	AvatarURL    string     `json:"avatar_url"`
+	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type PermissionEntry struct {

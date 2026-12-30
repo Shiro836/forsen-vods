@@ -54,8 +54,19 @@ type SnapshotStats struct {
 	JobsFailed           int
 	JobsCompleted        int
 	JobsCancelled        int
-	TotalUsers           int
-	EmoteAssetsTotal     int
+	TotalUsers                int
+	ActiveUsers24h            int
+	ActiveUsers7d             int
+	ActiveUsers30d            int
+	EmoteAssetsTotal          int
+	UniqueGames               int
+	LinkleSessionsTotal       int
+	LifetimeVODDownloads      int64
+	LifetimeVODDownloadBytes  int64
+	LifetimeClipDownloads     int64
+	LifetimeClipDownloadBytes int64
+	LifetimeClipsCreated      int64
+	LifetimeVODViews          int64
 }
 
 const (
@@ -416,6 +427,17 @@ func UpdateSnapshot(stats *SnapshotStats, freeGiB float64, freeOK bool, liveReco
 		JobsByStatus.WithLabelValues("cancelled").Set(float64(stats.JobsCancelled))
 
 		UsersTotal.Set(float64(stats.TotalUsers))
+		UsersActive.WithLabelValues("24h").Set(float64(stats.ActiveUsers24h))
+		UsersActive.WithLabelValues("7d").Set(float64(stats.ActiveUsers7d))
+		UsersActive.WithLabelValues("30d").Set(float64(stats.ActiveUsers30d))
+		UniqueGamesTotal.Set(float64(stats.UniqueGames))
+		LinkleSessionsTotal.Set(float64(stats.LinkleSessionsTotal))
+		LifetimeVODDownloadsTotal.Set(float64(stats.LifetimeVODDownloads))
+		LifetimeVODDownloadBytesTotal.Set(float64(stats.LifetimeVODDownloadBytes))
+		LifetimeClipDownloadsTotal.Set(float64(stats.LifetimeClipDownloads))
+		LifetimeClipDownloadBytesTotal.Set(float64(stats.LifetimeClipDownloadBytes))
+		LifetimeClipsCreatedTotal.Set(float64(stats.LifetimeClipsCreated))
+		LifetimeVODViewsTotal.Set(float64(stats.LifetimeVODViews))
 		EmoteAssetsTotal.Set(float64(stats.EmoteAssetsTotal))
 	}
 

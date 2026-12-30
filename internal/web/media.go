@@ -248,14 +248,16 @@ func (s *Server) handleClipDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Bypass /_minio_cache/ so large clip downloads do not evict hot HLS segments from Nginx tmpfs RAM cache.
-	if _, ok := s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename, ""); ok {
+	if _, ok := s.serveMinIOObject(w, r, clip.FilePath, true, "public, max-age=86400, immutable", filename, ""); ok && r.Method == http.MethodGet {
 		format := clip.Format
 		if format == "" {
 			format = "unknown"
 		}
 		metrics.ClipDownloadsTotal.WithLabelValues(format).Inc()
+		s.recordSiteCounter(r.Context(), db.SiteCounterClipDownloads, 1)
 		if clip.FileSizeBytes > 0 {
 			metrics.ClipDownloadBytesTotal.WithLabelValues(format).Add(float64(clip.FileSizeBytes))
+			s.recordSiteCounter(r.Context(), db.SiteCounterClipDownloadBytes, clip.FileSizeBytes)
 		}
 	}
 }

@@ -114,6 +114,16 @@ var (
 	})
 
 	// SSE & in-process EventBus.
+	OnlineVisitors = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "baj_vods_online_visitors",
+		Help: "Current number of unique visitors online via active SSE connections, split by auth (twitch, guest).",
+	}, []string{"auth"})
+
+	SSEActiveConnections = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_sse_active_connections",
+		Help: "Current number of active SSE connections (open browser tabs, not multiplied by topics).",
+	})
+
 	SSEConnectionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "baj_vods_sse_connections_total",
 		Help: "Total SSE connection attempts by outcome (accepted, rejected_limit, rejected_auth, rejected_bad_request).",
@@ -400,7 +410,52 @@ var (
 
 	UsersTotal = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "baj_vods_users_total",
-		Help: "Total registered Twitch users in PostgreSQL.",
+		Help: "Total unique Twitch accounts that have signed in to BAJ VODS.",
+	})
+
+	UsersActive = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "baj_vods_users_active",
+		Help: "Unique signed-in Twitch accounts seen within recent windows (24h, 7d, 30d).",
+	}, []string{"window"})
+
+	UniqueGamesTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_unique_games_total",
+		Help: "Total distinct games recorded across archived stream chapters.",
+	})
+
+	LinkleSessionsTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_linkle_sessions_total",
+		Help: "Total BAJ Games (Linkle) sessions played all-time.",
+	})
+
+	LifetimeVODDownloadsTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_vod_downloads_total",
+		Help: "Persistent all-time count of completed full VOD downloads from PostgreSQL.",
+	})
+
+	LifetimeVODDownloadBytesTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_vod_download_bytes_total",
+		Help: "Persistent all-time total bytes delivered by full VOD downloads from PostgreSQL.",
+	})
+
+	LifetimeClipDownloadsTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_clip_downloads_total",
+		Help: "Persistent all-time count of clip downloads from PostgreSQL.",
+	})
+
+	LifetimeClipDownloadBytesTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_clip_download_bytes_total",
+		Help: "Persistent all-time total bytes delivered by clip downloads from PostgreSQL.",
+	})
+
+	LifetimeClipsCreatedTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_clips_created_total",
+		Help: "Persistent all-time count of completed clip exports from PostgreSQL (survives 24h clip expiration).",
+	})
+
+	LifetimeVODViewsTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_vod_views_total",
+		Help: "Persistent all-time count of VOD watch page opens from PostgreSQL.",
 	})
 
 	EmoteAssetsTotal = promauto.NewGauge(prometheus.GaugeOpts{
@@ -413,6 +468,11 @@ var (
 		Help: "Total capacity in bytes of the scratch tmpfs filesystem.",
 	})
 )
+
+func init() {
+	OnlineVisitors.WithLabelValues("twitch").Set(0)
+	OnlineVisitors.WithLabelValues("guest").Set(0)
+}
 
 // ClassifyMediaKey maps an allowlisted /media/ object key into bounded Prometheus
 // labels (kind, codec) without leaking archive UUIDs or filenames.

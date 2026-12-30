@@ -256,10 +256,17 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 	dlStart := time.Now()
 	metrics.VODDownloadsActive.Inc()
 	dlResult := "completed"
+	var totalWritten int64
 	defer func() {
 		metrics.VODDownloadsActive.Dec()
 		metrics.VODDownloadsTotal.WithLabelValues(codecLabel, rangeLabel, dlResult).Inc()
 		metrics.VODDownloadDurationSeconds.WithLabelValues(codecLabel, rangeLabel).Observe(time.Since(dlStart).Seconds())
+		if dlResult == "completed" && rangeLabel == "full" {
+			s.recordSiteCounter(ctx, db.SiteCounterVODDownloadsCompleted, 1)
+		}
+		if totalWritten > 0 {
+			s.recordSiteCounter(ctx, db.SiteCounterVODDownloadBytes, totalWritten)
+		}
 	}()
 
 	buf := make([]byte, fullVODCopyBufSize)
@@ -271,6 +278,7 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			written, err := s.streamVODDownloadPart(ctx, dstWriter, part.Key, 0, -1, buf)
 			if written > 0 {
+				totalWritten += written
 				metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
 			}
 			if err != nil {
@@ -306,6 +314,7 @@ func (s *Server) handleVODDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		written, err := s.streamVODDownloadPart(ctx, dstWriter, part.Key, partStartOffset, toWrite, buf)
 		if written > 0 {
+			totalWritten += written
 			metrics.VODDownloadBytesTotal.WithLabelValues(codecLabel).Add(float64(written))
 		}
 		if err != nil {

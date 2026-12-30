@@ -51,6 +51,12 @@ func newSSEConnLimiter(globalMax, userMax, ipMax int) *sseConnLimiter {
 	}
 }
 
+func (l *sseConnLimiter) publishMetricsLocked() {
+	metrics.OnlineVisitors.WithLabelValues("twitch").Set(float64(len(l.byUser)))
+	metrics.OnlineVisitors.WithLabelValues("guest").Set(float64(len(l.byIP)))
+	metrics.SSEActiveConnections.Set(float64(l.globalCount))
+}
+
 func (l *sseConnLimiter) Acquire(userID, clientIP string) (release func(), ok bool) {
 	if l == nil {
 		return func() {}, true
@@ -73,6 +79,7 @@ func (l *sseConnLimiter) Acquire(userID, clientIP string) (release func(), ok bo
 		l.byIP[clientIP]++
 	}
 	l.globalCount++
+	l.publishMetricsLocked()
 
 	var once sync.Once
 	return func() {
@@ -91,6 +98,7 @@ func (l *sseConnLimiter) Acquire(userID, clientIP string) (release func(), ok bo
 					delete(l.byIP, clientIP)
 				}
 			}
+			l.publishMetricsLocked()
 		})
 	}, true
 }

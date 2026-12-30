@@ -16,7 +16,7 @@ var (
 	ErrLastAdmin   = errors.New("db: cannot revoke the last remaining admin")
 
 	userColumns = []string{
-		"id", "twitch_user_id", "twitch_login", "display_name", "avatar_url", "created_at", "updated_at",
+		"id", "twitch_user_id", "twitch_login", "display_name", "avatar_url", "last_seen_at", "created_at", "updated_at",
 	}
 	permissionColumns = []string{
 		"id", "twitch_user_id", "twitch_login", "role", "status",
@@ -57,20 +57,36 @@ func (s *Store) UpsertUser(ctx context.Context, twitchUserID, login, displayName
 		"twitch_login = EXCLUDED.twitch_login",
 		"display_name = EXCLUDED.display_name",
 		"avatar_url = EXCLUDED.avatar_url",
+		"last_seen_at = NOW()",
 		"updated_at = NOW()",
 	)
 	q := Psql.Insert("users").
-		Columns("twitch_user_id", "twitch_login", "display_name", "avatar_url").
-		Values(twitchUserID, login, displayName, avatarURL).
+		Columns("twitch_user_id", "twitch_login", "display_name", "avatar_url", "last_seen_at").
+		Values(twitchUserID, login, displayName, avatarURL, sq.Expr("NOW()")).
 		Suffix(conflict + " " + Returning(userColumns...))
 
 	var u User
 	if err := s.QueryRow(ctx, q).Scan(
-		&u.ID, &u.TwitchUserID, &u.TwitchLogin, &u.DisplayName, &u.AvatarURL, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.TwitchUserID, &u.TwitchLogin, &u.DisplayName, &u.AvatarURL, &u.LastSeenAt, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("db: upsert user %q: %w", login, err)
 	}
 	return &u, nil
+}
+
+// TouchUserLastSeen updates last_seen_at for an authenticated Twitch user.
+func (s *Store) TouchUserLastSeen(ctx context.Context, twitchUserID string) error {
+	twitchUserID = strings.TrimSpace(twitchUserID)
+	if twitchUserID == "" {
+		return nil
+	}
+	q := Psql.Update("users").
+		Set("last_seen_at", sq.Expr("NOW()")).
+		Where(sq.Eq{"twitch_user_id": twitchUserID})
+	if _, err := s.Exec(ctx, q); err != nil {
+		return fmt.Errorf("db: touch user last_seen_at %q: %w", twitchUserID, err)
+	}
+	return nil
 }
 
 func (s *Store) GetUserRoles(ctx context.Context, twitchUserID string) (isMod bool, isAdmin bool, err error) {

@@ -187,10 +187,16 @@ type ClipWebDB interface {
 // UserPermissionDB is the narrow database contract for Twitch OAuth users and RBAC roles.
 type UserPermissionDB interface {
 	UpsertUser(ctx context.Context, twitchUserID, login, displayName, avatarURL string) (*db.User, error)
+	TouchUserLastSeen(ctx context.Context, twitchUserID string) error
 	GetUserRoles(ctx context.Context, twitchUserID string) (isMod bool, isAdmin bool, err error)
 	GrantRole(ctx context.Context, twitchUserID, twitchLogin, role, grantedBy string) error
 	RevokeRole(ctx context.Context, twitchUserID, role, revokedBy string) error
 	ListGrantedRoles(ctx context.Context, role string) ([]db.PermissionEntry, error)
+}
+
+// SiteCounterDB is the narrow database contract for persistent site-wide lifetime counters.
+type SiteCounterDB interface {
+	IncrementSiteCounter(ctx context.Context, key string, delta int64) error
 }
 
 // LinkleWebDB is the narrow database contract for Linkle signal coverage stats.
@@ -208,6 +214,7 @@ type ArchiveDB interface {
 	SegmentModDB
 	ClipWebDB
 	UserPermissionDB
+	SiteCounterDB
 	LinkleWebDB
 }
 

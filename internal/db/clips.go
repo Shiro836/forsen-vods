@@ -139,6 +139,9 @@ func (s *Store) CompleteClip(ctx context.Context, id uuid.UUID, snappedStartMS, 
 	if err := s.execRequired(ctx, q); err != nil {
 		return fmt.Errorf("db: complete clip %s: %w", id, err)
 	}
+	if err := s.IncrementSiteCounter(ctx, SiteCounterClipsCreated, 1); err != nil {
+		return fmt.Errorf("db: complete clip %s counter: %w", id, err)
+	}
 	return nil
 }
 

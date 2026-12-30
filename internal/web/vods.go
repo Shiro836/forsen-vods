@@ -564,16 +564,19 @@ func (s *Server) handleVODWatch(w http.ResponseWriter, r *http.Request) {
 		currentUserID = user.TwitchID
 	}
 
-	viewState := "other"
-	switch {
-	case archive.Status == db.StatusRecording:
-		viewState = "live"
-	case archive.ActiveCodec == db.CodecAV1:
-		viewState = "av1"
-	case archive.ActiveCodec == db.CodecH264:
-		viewState = "h264"
+	if r.Method == http.MethodGet {
+		viewState := "other"
+		switch {
+		case archive.Status == db.StatusRecording:
+			viewState = "live"
+		case archive.ActiveCodec == db.CodecAV1:
+			viewState = "av1"
+		case archive.ActiveCodec == db.CodecH264:
+			viewState = "h264"
+		}
+		metrics.VODPageViewsTotal.WithLabelValues(viewState).Inc()
+		s.recordSiteCounter(ctx, db.SiteCounterVODViews, 1)
 	}
-	metrics.VODPageViewsTotal.WithLabelValues(viewState).Inc()
 
 	view := vodViewData{
 		baseViewData: baseViewData{

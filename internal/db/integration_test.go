@@ -762,10 +762,41 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 		t.Fatalf("ListVODCatalogInTimeWindow = (%+v, %v)", byWin, err)
 	}
 
+	// Persistent site_counters + user activity touch.
+	if err := store.TouchUserLastSeen(ctx, u1ID); err != nil {
+		t.Fatalf("TouchUserLastSeen: %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterVODDownloadsCompleted, 2); err != nil {
+		t.Fatalf("IncrementSiteCounter(vod_downloads_completed): %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterVODDownloadsCompleted, 3); err != nil {
+		t.Fatalf("IncrementSiteCounter(vod_downloads_completed #2): %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterVODDownloadBytes, 1024); err != nil {
+		t.Fatalf("IncrementSiteCounter(vod_download_bytes): %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterClipDownloads, 4); err != nil {
+		t.Fatalf("IncrementSiteCounter(clip_downloads): %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterClipDownloadBytes, 2048); err != nil {
+		t.Fatalf("IncrementSiteCounter(clip_download_bytes): %v", err)
+	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterVODViews, 7); err != nil {
+		t.Fatalf("IncrementSiteCounter(vod_views): %v", err)
+	}
+
 	// Public stats aggregate check across all tables.
 	stats, err := store.GetPublicStats(ctx)
 	if err != nil || stats.TotalArchives < 1 || stats.TotalUsers < 1 || stats.EmoteAssetsTotal < 1 {
 		t.Fatalf("GetPublicStats = (%+v, %v)", stats, err)
+	}
+	if stats.ActiveUsers24h < 1 || stats.ActiveUsers7d < 1 || stats.ActiveUsers30d < 1 {
+		t.Errorf("GetPublicStats active users = (24h=%d, 7d=%d, 30d=%d), want all >= 1", stats.ActiveUsers24h, stats.ActiveUsers7d, stats.ActiveUsers30d)
+	}
+	if stats.LifetimeVODDownloads != 5 || stats.LifetimeVODDownloadBytes != 1024 ||
+		stats.LifetimeClipDownloads != 4 || stats.LifetimeClipDownloadBytes != 2048 ||
+		stats.LifetimeClipsCreated < 1 || stats.LifetimeVODViews != 7 {
+		t.Errorf("GetPublicStats lifetime counters = %+v, unexpected values", stats)
 	}
 }
 

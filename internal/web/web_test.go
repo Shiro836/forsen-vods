@@ -52,6 +52,8 @@ type fakeDB struct {
 	lastLinkFilter db.LinkFilter
 	retriedIDs    []uuid.UUID
 	users             map[string]*db.User
+	lastSeenTouches   map[string]int
+	siteCounters      map[string]int64
 	permissions       map[string]map[string]*db.PermissionEntry
 	vodCatalogRes     *db.VODCatalogListResult
 	lastCatalogFilter db.VODCatalogFilter
@@ -572,9 +574,30 @@ func (f *fakeDB) UpsertUser(_ context.Context, twitchUserID, login, displayName,
 	u.TwitchLogin = strings.ToLower(strings.TrimSpace(login))
 	u.DisplayName = displayName
 	u.AvatarURL = avatarURL
+	u.LastSeenAt = &now
 	u.UpdatedAt = now
 	cp := *u
 	return &cp, nil
+}
+
+func (f *fakeDB) TouchUserLastSeen(_ context.Context, twitchUserID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastSeenTouches == nil {
+		f.lastSeenTouches = make(map[string]int)
+	}
+	f.lastSeenTouches[twitchUserID]++
+	return nil
+}
+
+func (f *fakeDB) IncrementSiteCounter(_ context.Context, key string, delta int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.siteCounters == nil {
+		f.siteCounters = make(map[string]int64)
+	}
+	f.siteCounters[key] += delta
+	return nil
 }
 
 func (f *fakeDB) GetUserRoles(_ context.Context, twitchUserID string) (bool, bool, error) {

@@ -202,7 +202,8 @@ PostgreSQL 17 runs in Docker (`deploy/docker-compose.postgres.yml`, `127.0.0.1:5
 | `emote_assets` | Content-addressed mirrored emote/badge registry (`PRIMARY KEY (provider, external_id, scale)` for `twitch`, `7tv`, `bttv`, `ffz`, `twitch_badge`). |
 | `archive_links` | Auto-extracted YouTube reactions and mod-curated custom segments (`kind IN ('youtube','custom')`, `source IN ('auto','manual')`, `start_ms`/`end_ms`/`watched_ms`, `yt_duration_ms`, `yt_start_sec`, `yt_view_count`, `thumbnail_key`, `channel_avatar_key`). Indexed on `(archive_id, start_ms)`, channel/views, and `pg_trgm` across title, channel, tag, `youtube_id`, and `url`. |
 | `clips` | User-requested clip exports (`format IN ('copy','h264')`, `status IN ('queued','running','ready','failed')`, `job_id` FK to `jobs`, `created_by`, `snapped_start_ms`/`snapped_end_ms`, `expires_at`). Indexed for duplicate reuse `(archive_id, start_ms, end_ms, format)` and active per-user caps. Legacy `clip_jobs` and `transcode_jobs` tables are dropped. |
-| `users` | Twitch OAuth2 user profiles (`twitch_user_id UNIQUE`, `twitch_login`, `display_name`, `avatar_url`). |
+| `users` | Twitch OAuth2 user profiles (`twitch_user_id UNIQUE`, `twitch_login`, `display_name`, `avatar_url`, `last_seen_at`). |
+| `site_counters` | Persistent all-time integer counters (`key PRIMARY KEY`, `value`, `updated_at`) for completed full VOD downloads, download bytes, clip downloads, clips created, and VOD watch page views. |
 | `permissions` | DB-backed RBAC grants (`role IN ('mod','admin')`, `status IN ('granted','denied')`, audit columns `granted_by`, `revoked_by`, `revoked_at`). |
 | `vod_catalog` | Date-sorted map of discovered external/native VOD sources (`UNIQUE (source_name, external_id)`), explicitly linked to `archives` via `archive_id` FK (`ON DELETE SET NULL`), service-reconciled `disposition IN ('active','superseded','fragment')`, and multi-part `group_key` (zero fuzzy SQL heuristics). |
 | `job_batches` | Logical DAG batch grouping (`name`, optional `archive_id`, `created_by`). |
@@ -385,7 +386,7 @@ Operates identically on live H.264 MPEG-TS and archived AV1 CMAF fMP4 via `segme
 
 ## 13. Observability, Reaper & Graceful Shutdown
 
-- **Metrics (`internal/metrics/`)**: Dedicated Prometheus listener (`METRICS_ADDR=:8188`) exporting HTTP request metrics (excluding multi-GB download/upload streaming routes from latency histograms), `pgxpool` stats, SSE active client counts (low-cardinality per canonical topic), live recorder telemetry, tmpfs headroom, and 15s DB snapshot gauges (`PublicStats`). Grafana renders the public dashboard embedded on `/metrics`.
+- **Metrics (`internal/metrics/`)**: Dedicated Prometheus listener (`METRICS_ADDR=:8188`) exporting HTTP request metrics (excluding multi-GB download/upload streaming routes from latency histograms), `pgxpool` stats, deduplicated online visitor gauges (`baj_vods_online_visitors{auth="twitch"|"guest"}`) and active SSE tab/topic counts, live recorder telemetry, tmpfs headroom, and 15s DB snapshot gauges (`PublicStats`, including active Twitch users and persistent `site_counters` all-time totals). Grafana renders the public dashboard embedded on `/metrics`.
 - **Health (`GET /api/health`)**: Cached 5s JSON probe checking DB ping, MinIO bucket access, tmpfs free GiB vs. `TMP_MIN_FREE_GIB`, live recorder state, and running transcode/clip counts (used by deployment checks to avoid restarting during active jobs).
 - **Reaper (`internal/reaper/`)**: Sweeps leftover scratch directories on startup before workers begin, and runs periodically to remove expired `clips` (MinIO + DB), orphaned scratch subdirs, and aged H.264 sources past `H264_RETENTION_HOURS`.
 - **Deterministic Graceful Shutdown (`SIGINT`/`SIGTERM`, 40s budget)**:
