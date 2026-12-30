@@ -20,7 +20,7 @@
       </div>
       <div class="mini-clip-actions">
         {{if eq .Status "ready"}}
-        <a class="btn btn-sm" href="/clips/{{.ID}}/download" download>Download ({{formatBytes .FileSizeBytes}})</a>
+        <a class="btn btn-sm" href="/clips/{{.ID}}/download" rel="nofollow noopener" download>Download ({{formatBytes .FileSizeBytes}})</a>
         {{else}}
         <span class="badge badge-neutral">{{.Status}}</span>
         {{end}}

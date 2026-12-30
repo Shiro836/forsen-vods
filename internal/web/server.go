@@ -186,7 +186,9 @@ func (s *Server) FlushPendingCounters(ctx context.Context) {
 func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Auth & health endpoints
+	// Auth, crawler policy & health endpoints
+	mux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+	mux.HandleFunc("HEAD /robots.txt", s.handleRobotsTxt)
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("GET /auth/twitch/login", s.handleTwitchLogin)
 	mux.HandleFunc("GET /auth/twitch/callback", s.handleTwitchCallback)
@@ -294,10 +296,12 @@ func (s *Server) buildHandler() http.Handler {
 	return metrics.Middleware(
 		s.recoverMiddleware(
 			s.loggingMiddleware(
-				s.securityHeadersMiddleware(
-					s.maxBodyMiddleware(
-						s.csrfMiddleware(
-							s.responseETagMiddleware(mux),
+				s.botGuardMiddleware(
+					s.securityHeadersMiddleware(
+						s.maxBodyMiddleware(
+							s.csrfMiddleware(
+								s.responseETagMiddleware(mux),
+							),
 						),
 					),
 				),

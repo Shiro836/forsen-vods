@@ -50,7 +50,7 @@
 
   {{- if eq .Job.Status "ready" -}}
   <div class="clip-status-actions">
-    <a class="btn btn-primary" href="/clips/{{.Job.ID}}/download" download>
+    <a class="btn btn-primary" href="/clips/{{.Job.ID}}/download" rel="nofollow noopener" download>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
         <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
       </svg>

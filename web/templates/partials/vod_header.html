@@ -84,7 +84,7 @@
       </button>
 
       {{if and (ne .Archive.Status "recording") (ne .Archive.SegmentIndexKey "")}}
-      <a class="btn btn-sm btn-download-vod" href="/vod/{{.Archive.ID}}/download" download title="Download Full VOD ({{if eq .Archive.ActiveCodec "av1"}}AV1 MP4{{else}}H.264 TS{{end}})">
+      <a class="btn btn-sm btn-download-vod" href="/vod/{{.Archive.ID}}/download" rel="nofollow noopener" download title="Download Full VOD ({{if eq .Archive.ActiveCodec "av1"}}AV1 MP4{{else}}H.264 TS{{end}})">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
         </svg>

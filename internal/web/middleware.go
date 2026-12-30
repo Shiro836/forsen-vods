@@ -51,6 +51,9 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", s.cspHeader)
+		if robotsTag := robotsTagForRequest(r); robotsTag != "" {
+			w.Header().Set("X-Robots-Tag", robotsTag)
+		}
 		if s.cookieSecure() {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

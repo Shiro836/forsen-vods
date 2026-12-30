@@ -176,7 +176,8 @@ func NormalizeRoute(path string) string {
 	}
 
 	switch path {
-	case "/login",
+	case "/robots.txt",
+		"/login",
 		"/auth/twitch/login",
 		"/auth/twitch/callback",
 		"/auth/logout",

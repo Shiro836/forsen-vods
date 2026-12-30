@@ -27,6 +27,11 @@ var (
 		Help: "Total mutating HTTP requests rejected by CSRF/Origin checks.",
 	})
 
+	BotsBlockedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_bots_blocked_total",
+		Help: "Total scraper/bot HTTP requests rejected by Go bot guard middleware by scope (site, download).",
+	}, []string{"scope"})
+
 	AuthEventsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "baj_vods_auth_events_total",
 		Help: "Total authentication events (login_success, login_failed, logout).",
