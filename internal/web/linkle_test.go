@@ -933,3 +933,47 @@ func TestLinkleJSONSessionAndTurnAPI(t *testing.T) {
 		t.Fatalf("pool too narrow JSON POST /sessions = %d, want 422", rec.Code)
 	}
 }
+
+func TestGamesHubDailyPrimaryAndPracticeSecondary(t *testing.T) {
+	srv, _, _, _, eng := newLinkleTestServer(t)
+
+	// Enable Linkle publicly with Daily enabled, and ForsGuesser publicly with Daily disabled.
+	linkleEntry := eng.games[linkle.GameLinkle]
+	linkleEntry.Config.Visibility = db.LinkleVisibilityPublic
+	linkleEntry.Config.DailyEnabled = true
+	eng.games[linkle.GameLinkle] = linkleEntry
+
+	fgEntry := eng.games[linkle.GameForsGuesser]
+	fgEntry.Config.Visibility = db.LinkleVisibilityPublic
+	fgEntry.Config.DailyEnabled = false
+	eng.games[linkle.GameForsGuesser] = fgEntry
+
+	req := httptest.NewRequest(http.MethodGet, "/games", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /games = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+
+	// Linkle (Daily enabled): Daily is the primary CTA (.linkle-play-cta), Practice is secondary.
+	dailyPrimary := `<a class="btn btn-sm linkle-play-cta" href="/games/linkle?mode=daily">`
+	practiceSecondary := `<a class="btn btn-sm" href="/games/linkle?new=1">Practice</a>`
+	idxDaily := strings.Index(body, dailyPrimary)
+	idxPractice := strings.Index(body, practiceSecondary)
+	if idxDaily < 0 {
+		t.Fatalf("expected Linkle Daily primary CTA in /games HTML")
+	}
+	if idxPractice < 0 {
+		t.Fatalf("expected Linkle Practice secondary button in /games HTML")
+	}
+	if idxDaily > idxPractice {
+		t.Fatalf("expected Linkle Daily primary CTA before Practice secondary button")
+	}
+
+	// ForsGuesser (Daily disabled for public): Practice is the primary CTA.
+	fgPracticePrimary := `<a class="btn btn-sm linkle-play-cta" href="/games/forsguesser?new=1">`
+	if !strings.Contains(body, fgPracticePrimary) {
+		t.Fatalf("expected ForsGuesser Practice primary CTA when daily is disabled")
+	}
+}

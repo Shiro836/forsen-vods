@@ -3328,7 +3328,8 @@ class LinkleArenaController {
         }
       }
 
-      const topMode = this.stage.closest('.linkle-play-shell')?.querySelector('[data-topbar-mode]');
+      const shell = this.stage.closest('.linkle-play-shell');
+      const topMode = shell?.querySelector('[data-topbar-mode]');
       if (topMode && nextView.mode) {
         topMode.textContent = nextView.mode.toUpperCase();
         topMode.classList.remove('badge-success', 'badge-accent', 'badge-neutral');
@@ -3336,6 +3337,11 @@ class LinkleArenaController {
           nextView.mode === 'daily' ? 'badge-success' : nextView.mode === 'custom' ? 'badge-accent' : 'badge-neutral'
         );
       }
+      const isDaily = nextView.mode === 'daily';
+      const topDaily = shell?.querySelector('[data-topbar-daily]');
+      if (topDaily) topDaily.toggleAttribute('hidden', isDaily);
+      const topPractice = shell?.querySelector('[data-topbar-practice]');
+      if (topPractice) topPractice.textContent = isDaily ? 'Practice' : 'New Round';
 
       const effect = {
         action_kind: 'new_session',

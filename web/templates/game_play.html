@@ -62,9 +62,10 @@
       {{end}}
 
       {{if and .Game.SupportsDaily (or .Config.DailyEnabled (and .User .User.IsAdmin))}}
-      {{if or (not .View) (ne .View.Mode "daily")}}
-      <a class="btn btn-sm" href="/games/{{.Game.ID}}?mode=daily">Daily</a>
-      {{end}}
+      <a class="btn btn-sm linkle-play-cta"
+         href="/games/{{.Game.ID}}?mode=daily"
+         data-topbar-daily
+         {{if and .View (eq .View.Mode "daily")}}hidden{{end}}>Daily</a>
       {{end}}
 
       <form method="post" action="/games/{{.Game.ID}}/sessions" class="linkle-inline-form">
@@ -74,9 +75,10 @@
         <button type="submit"
                 class="btn btn-sm"
                 data-action="new-session"
+                data-topbar-practice
                 data-mode="{{if .CustomFilter}}custom{{else}}practice{{end}}"
                 {{if .EntityMode}}data-entity="{{.EntityMode}}"{{end}}
-                {{if .CustomFilter}}data-filter="{{.CustomFilter}}"{{end}}>New Round</button>
+                {{if .CustomFilter}}data-filter="{{.CustomFilter}}"{{end}}>{{if and .View (eq .View.Mode "daily")}}Practice{{else}}New Round{{end}}</button>
       </form>
 
       {{if and .User .User.IsAdmin}}

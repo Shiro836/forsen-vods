@@ -119,14 +119,21 @@
     {{end}}
 
     <div class="linkle-hub-card-actions">
+      {{if and .Spec.SupportsDaily (or .Config.DailyEnabled (and $.User $.User.IsAdmin))}}
+      <a class="btn btn-sm linkle-play-cta" href="/games/{{.Spec.ID}}?mode=daily">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M5 3.5L12.5 8L5 12.5V3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span>Daily</span>
+      </a>
+      <a class="btn btn-sm" href="/games/{{.Spec.ID}}?new=1">Practice</a>
+      {{else}}
       <a class="btn btn-sm linkle-play-cta" href="/games/{{.Spec.ID}}?new=1">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M5 3.5L12.5 8L5 12.5V3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
         </svg>
-        <span>Play</span>
+        <span>Practice</span>
       </a>
-      {{if and .Spec.SupportsDaily (or .Config.DailyEnabled (and $.User $.User.IsAdmin))}}
-      <a class="btn btn-sm" href="/games/{{.Spec.ID}}?mode=daily">Daily</a>
       {{end}}
     </div>
   </article>
