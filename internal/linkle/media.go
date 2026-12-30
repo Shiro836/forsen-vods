@@ -13,6 +13,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/mediautil"
+	"github.com/Shiro836/forsen-vods/internal/metrics"
 	"github.com/Shiro836/forsen-vods/internal/storage"
 )
 
@@ -30,9 +32,15 @@ const (
 	// ClueStoragePrefix is the mandatory MinIO key prefix for all opaque cached clue derivatives.
 	ClueStoragePrefix = "linkle/clues/"
 
-	defaultAssetTokenTTL      = 15 * time.Minute
+	defaultAssetTokenTTL       = 15 * time.Minute
 	defaultMediaExtractTimeout = 45 * time.Second
-	mediaDownloadConcurrency  = 4
+	mediaDownloadConcurrency   = 4
+
+	segIndexCacheMaxEntries   = 128
+	segIndexCacheTTL          = 10 * time.Minute
+	frameByteCacheMaxEntries  = 32
+	frameByteCacheTTL         = 10 * time.Minute
+	keyframeSnapMaxDistanceMS = 2200
 )
 
 // MediaObjectStore is the narrow consumer-side MinIO storage contract required by MediaClueService.
@@ -175,20 +183,16 @@ type sfCall[T any] struct {
 	err  error
 }
 
-func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func() (T, error)) (T, error) {
+// StartOrJoin launches fn in a background goroutine if key is not already in-flight,
+// returning the shared call handle and whether the call was already running.
+func (g *singleflightGroup[T]) StartOrJoin(key string, fn func() (T, error)) (*sfCall[T], bool) {
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*sfCall[T])
 	}
 	if c, ok := g.calls[key]; ok {
 		g.mu.Unlock()
-		select {
-		case <-c.done:
-			return c.val, c.err
-		case <-ctx.Done():
-			var zero T
-			return zero, ctx.Err()
-		}
+		return c, true
 	}
 	c := &sfCall[T]{done: make(chan struct{})}
 	g.calls[key] = c
@@ -207,6 +211,11 @@ func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func() (T,
 		c.val, c.err = fn()
 	}()
 
+	return c, false
+}
+
+func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func() (T, error)) (T, error) {
+	c, _ := g.StartOrJoin(key, fn)
 	select {
 	case <-c.done:
 		return c.val, c.err
@@ -214,6 +223,97 @@ func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func() (T,
 		var zero T
 		return zero, ctx.Err()
 	}
+}
+
+// boundedTTLCache is a small, thread-safe, bounded LRU-by-access cache with TTL expiration.
+type boundedTTLCache[T any] struct {
+	mu      sync.Mutex
+	maxSize int
+	ttl     time.Duration
+	entries map[string]*cacheEntry[T]
+	order   []string // oldest first
+}
+
+type cacheEntry[T any] struct {
+	val       T
+	expiresAt time.Time
+}
+
+func newBoundedTTLCache[T any](maxSize int, ttl time.Duration) *boundedTTLCache[T] {
+	return &boundedTTLCache[T]{
+		maxSize: maxSize,
+		ttl:     ttl,
+		entries: make(map[string]*cacheEntry[T], maxSize),
+	}
+}
+
+func (c *boundedTTLCache[T]) Get(key string) (T, bool) {
+	var zero T
+	if c == nil || c.maxSize <= 0 {
+		return zero, false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[key]
+	if !ok {
+		return zero, false
+	}
+	if !ent.expiresAt.IsZero() && now.After(ent.expiresAt) {
+		delete(c.entries, key)
+		c.removeOrderLocked(key)
+		return zero, false
+	}
+	c.touchOrderLocked(key)
+	return ent.val, true
+}
+
+func (c *boundedTTLCache[T]) Set(key string, val T) {
+	if c == nil || c.maxSize <= 0 {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]*cacheEntry[T], c.maxSize)
+	}
+	exp := time.Time{}
+	if c.ttl > 0 {
+		exp = now.Add(c.ttl)
+	}
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = &cacheEntry[T]{val: val, expiresAt: exp}
+		c.touchOrderLocked(key)
+		return
+	}
+	for len(c.order) >= c.maxSize {
+		evictKey := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, evictKey)
+	}
+	c.entries[key] = &cacheEntry[T]{val: val, expiresAt: exp}
+	c.order = append(c.order, key)
+}
+
+func (c *boundedTTLCache[T]) touchOrderLocked(key string) {
+	c.removeOrderLocked(key)
+	c.order = append(c.order, key)
+}
+
+func (c *boundedTTLCache[T]) removeOrderLocked(key string) {
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			return
+		}
+	}
+}
+
+type cachedFrame struct {
+	jpegBytes []byte
+	width     int
+	height    int
 }
 
 type mediaStorageDownloader struct {
@@ -228,10 +328,30 @@ func (d mediaStorageDownloader) GetFile(ctx context.Context, key, dstPath string
 	return nil
 }
 
+func isImmutableArchiveForCache(archive *db.Archive) bool {
+	if archive == nil {
+		return false
+	}
+	switch archive.Status {
+	case db.StatusRecording, db.StatusImporting, db.StatusTranscoding:
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *MediaClueService) loadArchiveSegmentIndex(ctx context.Context, archive *db.Archive) (*mediautil.SegmentIndex, error) {
 	if archive == nil {
 		return nil, fmt.Errorf("linkle: archive is nil")
 	}
+	cacheable := isImmutableArchiveForCache(archive) && s.segIdxCache != nil
+	cacheKey := fmt.Sprintf("%s:%s:%s:%s", archive.ID.String(), archive.ActiveCodec, archive.HLSAV1Key, archive.SegmentIndexKey)
+	if cacheable {
+		if cached, ok := s.segIdxCache.Get(cacheKey); ok && cached != nil && len(cached.Segments) > 0 {
+			return cached, nil
+		}
+	}
+
 	candidates := make([]string, 0, 3)
 	av1Key := fmt.Sprintf("archives/%s/av1/segments.json", archive.ID.String())
 	h264Key := fmt.Sprintf("archives/%s/h264/segments.json", archive.ID.String())
@@ -255,6 +375,9 @@ func (s *MediaClueService) loadArchiveSegmentIndex(ctx context.Context, archive 
 		seen[key] = struct{}{}
 		idx, err := s.storage.GetSegmentIndex(ctx, key)
 		if err == nil && idx != nil && len(idx.Segments) > 0 {
+			if cacheable {
+				s.segIdxCache.Set(cacheKey, idx)
+			}
 			return idx, nil
 		}
 		if err != nil {
@@ -333,8 +456,52 @@ func (s *MediaClueService) stageLocalPlaylist(
 	return playlistPath, nil
 }
 
-// extractFrame1080pJPEG stages only the 1-2 overlapping HLS segments onto local tmpfs
-// and extracts a single native-resolution (1920x1080) JPEG frame without any loopback server.
+// extractFrameCached returns a 1080p JPEG for (archiveID, offsetMS), hitting the bounded
+// in-memory byte cache first and deduplicating concurrent extractions via frameExtractSF
+// so Vision prewarm, programmatic fast-path, and crop rendering never invoke FFmpeg twice.
+func (s *MediaClueService) extractFrameCached(ctx context.Context, archiveID uuid.UUID, offsetMS int64) (cachedFrame, error) {
+	cacheKey := fmt.Sprintf("%s:%d", archiveID.String(), offsetMS)
+	if s.frameCache != nil {
+		if cf, ok := s.frameCache.Get(cacheKey); ok && len(cf.jpegBytes) > 0 {
+			return cf, nil
+		}
+	}
+	return s.frameExtractSF.Do(ctx, cacheKey, func() (cachedFrame, error) {
+		if s.frameCache != nil {
+			if cf, ok := s.frameCache.Get(cacheKey); ok && len(cf.jpegBytes) > 0 {
+				return cf, nil
+			}
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.extractTimeout)
+		defer cancel()
+
+		archive, err := s.store.GetArchiveByID(sfCtx, archiveID)
+		if err != nil {
+			return cachedFrame{}, fmt.Errorf("linkle: get archive %s: %w", archiveID, err)
+		}
+		start := time.Now()
+		data, w, h, err := s.extractFrame1080pJPEG(sfCtx, archive, offsetMS)
+		if err != nil {
+			return cachedFrame{}, err
+		}
+		metrics.LinkleClueResolveDurationSeconds.WithLabelValues("frame_extract").Observe(time.Since(start).Seconds())
+		cf := cachedFrame{jpegBytes: data, width: w, height: h}
+		if s.frameCache != nil && len(data) > 0 {
+			s.frameCache.Set(cacheKey, cf)
+		}
+		return cf, nil
+	})
+}
+
+// extractFrame1080pJPEG stages the minimal overlapping HLS segment(s) onto local tmpfs
+// and extracts a single native-resolution (1920x1080) JPEG frame.
+//
+// Fast path: when the nearest segment boundary keyframe sits within 2.2s of offsetMS
+// (true for standard 4s AV1 CMAF and 2s H.264 segments, strictly inside LinkSafeOffsets'
+// 3s safety padding), we stage ONLY that single segment and decode its leading IDR frame
+// with `-skip_frame nokey` (~175ms vs ~440-700ms for full-GOP software AV1 decode).
+// Both Vision and Programmatic share this exact deterministic extraction so bounding
+// boxes always match the cropped image pixel-for-pixel.
 func (s *MediaClueService) extractFrame1080pJPEG(ctx context.Context, archive *db.Archive, offsetMS int64) ([]byte, int, int, error) {
 	if s.frameExtractor != nil {
 		return s.frameExtractor(ctx, archive.ID, offsetMS)
@@ -359,7 +526,6 @@ func (s *MediaClueService) extractFrame1080pJPEG(ctx context.Context, archive *d
 		firstIdx = len(segIdx.Segments) - 1
 		lastIdx = firstIdx
 	}
-	// Stage at most 2 contiguous segments (e.g. when offset lands near a segment boundary).
 	if lastIdx > firstIdx+1 {
 		lastIdx = firstIdx + 1
 	}
@@ -370,27 +536,52 @@ func (s *MediaClueService) extractFrame1080pJPEG(ctx context.Context, archive *d
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
-	segs := segIdx.Segments[firstIdx : lastIdx+1]
-	playlistPath, err := s.stageLocalPlaylist(ctx, workDir, segIdx, segs)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("linkle: stage frame playlist: %w", err)
+	outJPG := filepath.Join(workDir, "frame.jpg")
+	isFMP4 := strings.EqualFold(segIdx.Container, "fmp4")
+
+	// Choose nearest segment leading keyframe (distance <= 2.2s) for fast single-frame decode.
+	bestSegIdx := firstIdx
+	distFirst := absInt64(offsetMS - segIdx.Segments[firstIdx].StartMS)
+	bestDist := distFirst
+	if firstIdx+1 < len(segIdx.Segments) {
+		distNext := absInt64(segIdx.Segments[firstIdx+1].StartMS - offsetMS)
+		if distNext < bestDist {
+			bestSegIdx = firstIdx + 1
+			bestDist = distNext
+		}
 	}
 
-	relMS := max(int64(0), offsetMS-segs[0].StartMS)
-	outJPG := filepath.Join(workDir, "frame.jpg")
-	args := []string{
-		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-		"-allowed_extensions", "ALL",
-		"-i", playlistPath,
-		"-ss", mediautil.FormatSecondsArg(relMS),
-		"-frames:v", "1",
-		"-an", "-sn", "-dn",
-		"-q:v", "3",
-		"-update", "1",
-		outJPG,
+	extracted := false
+	if bestDist <= keyframeSnapMaxDistanceMS {
+		if fastErr := s.extractSingleSegmentKeyframe(ctx, workDir, segIdx, segIdx.Segments[bestSegIdx], isFMP4, outJPG); fastErr == nil {
+			if st, statErr := os.Stat(outJPG); statErr == nil && st.Size() > 0 {
+				extracted = true
+			}
+		}
 	}
-	if err := mediautil.RunFFmpeg(ctx, s.ffmpegBin, args); err != nil {
-		return nil, 0, 0, fmt.Errorf("linkle: extract native 1080p frame: %w", err)
+
+	if !extracted {
+		// Exact playlist fallback when segment exceeds keyframeSnapMaxDistanceMS or has no leading IDR.
+		segs := segIdx.Segments[firstIdx : lastIdx+1]
+		playlistPath, err := s.stageLocalPlaylist(ctx, workDir, segIdx, segs)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("linkle: stage frame playlist: %w", err)
+		}
+		relMS := max(int64(0), offsetMS-segs[0].StartMS)
+		args := []string{
+			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+			"-allowed_extensions", "ALL",
+			"-i", playlistPath,
+			"-ss", mediautil.FormatSecondsArg(relMS),
+			"-frames:v", "1",
+			"-an", "-sn", "-dn",
+			"-q:v", "3",
+			"-update", "1",
+			outJPG,
+		}
+		if err := mediautil.RunFFmpeg(ctx, s.ffmpegBin, args); err != nil {
+			return nil, 0, 0, fmt.Errorf("linkle: extract native 1080p frame: %w", err)
+		}
 	}
 
 	data, err := os.ReadFile(outJPG)
@@ -402,6 +593,83 @@ func (s *MediaClueService) extractFrame1080pJPEG(ctx context.Context, archive *d
 		return nil, 0, 0, fmt.Errorf("linkle: decode extracted frame config: %w", err)
 	}
 	return data, cfg.Width, cfg.Height, nil
+}
+
+func (s *MediaClueService) extractSingleSegmentKeyframe(
+	ctx context.Context,
+	workDir string,
+	segIdx *mediautil.SegmentIndex,
+	seg mediautil.SegmentEntry,
+	isFMP4 bool,
+	outJPG string,
+) error {
+	var inputPath string
+	if isFMP4 {
+		if strings.TrimSpace(segIdx.InitKey) == "" {
+			return fmt.Errorf("linkle: fmp4 segment index missing init_key")
+		}
+		initPath := filepath.Join(workDir, "fast_init.mp4")
+		segPath := filepath.Join(workDir, "fast_seg.m4s")
+		tasks := []mediautil.DownloadTask{
+			{Key: segIdx.InitKey, DstPath: initPath},
+			{Key: seg.Key, DstPath: segPath},
+		}
+		if err := mediautil.DownloadFiles(ctx, mediaStorageDownloader{store: s.storage}, tasks, 2); err != nil {
+			return err
+		}
+		inputPath = filepath.Join(workDir, "fast_clip.mp4")
+		if err := concatTwoFiles(initPath, segPath, inputPath); err != nil {
+			return err
+		}
+	} else {
+		inputPath = filepath.Join(workDir, "fast_seg.ts")
+		if _, err := s.storage.DownloadToFile(ctx, seg.Key, inputPath); err != nil {
+			return err
+		}
+	}
+
+	args := []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-skip_frame", "nokey",
+		"-i", inputPath,
+		"-frames:v", "1",
+		"-an", "-sn", "-dn",
+		"-q:v", "3",
+		"-update", "1",
+		outJPG,
+	}
+	return mediautil.RunFFmpeg(ctx, s.ffmpegBin, args)
+}
+
+func concatTwoFiles(firstPath, secondPath, dstPath string) error {
+	out, err := os.Create(dstPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+
+	for _, p := range []string{firstPath, secondPath} {
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return out.Close()
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // extractAudioSliceM4A stages the overlapping HLS segments onto tmpfs and losslessly

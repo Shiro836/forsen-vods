@@ -2,9 +2,10 @@
 <div class="linkle-cards-layout">
   {{template "game_clue_deck_dual" .}}
 
-  <div class="linkle-cards-grid" data-cards-board role="list" aria-label="Candidate links">
+  {{$isRevealed := or (ne .View.Status "active") .View.RoundRevealed}}
+  <div class="linkle-cards-grid{{if $isRevealed}} is-revealed{{end}}" data-cards-board role="list" aria-label="Link choices">
     {{range .View.Options}}
-    {{$disabled := or (ne $.View.Status "active") $.View.RoundRevealed .Eliminated}}
+    {{$disabled := or $isRevealed .Eliminated}}
     <article class="linkle-option-card{{if .Eliminated}} is-eliminated{{end}}{{if .Feedback}} is-{{.Feedback}}{{end}}"
              data-option-key="{{.Key}}"
              role="listitem">
@@ -18,10 +19,10 @@
           <img class="linkle-option-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
           {{end}}
           <span class="badge badge-duration linkle-option-label tabular-nums">{{.Label}}</span>
-          <span class="badge linkle-option-feedback{{if eq .Feedback "exact"}} badge-success{{else if eq .Feedback "warm"}} badge-warn{{else if .Feedback}} badge-neutral{{end}}"
+          <span class="badge linkle-option-feedback{{if eq .Feedback "exact"}} badge-success{{else if eq .Feedback "answer"}} badge-accent{{else if eq .Feedback "warm"}} badge-warn{{else if .Feedback}} badge-neutral{{end}}"
                 data-option-feedback
                 {{if not .Feedback}}hidden{{end}}>
-            {{- if eq .Feedback "exact" -}}Match{{- else if eq .Feedback "warm" -}}Warm{{- else if .Feedback -}}Cold{{- end -}}
+            {{- if eq .Feedback "exact" -}}Solved{{- else if eq .Feedback "answer" -}}Answer{{- else if eq .Feedback "warm" -}}Warm{{- else if .Feedback -}}Cold{{- end -}}
           </span>
           {{if .DurationText}}
           <span class="badge badge-duration linkle-option-dur tabular-nums">{{.DurationText}}</span>

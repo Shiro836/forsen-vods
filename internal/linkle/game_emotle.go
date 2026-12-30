@@ -34,7 +34,7 @@ func (emotlePlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameEmotle,
 		Name:          "Emote-le",
-		Tagline:       "Read the link and deduce chat's Top-3 distinctive emotes from a 24-emote visual keypad in 5 tries.",
+		Tagline:       "Guess chat's top 3 emotes for a link in 5 tries.",
 		Entity:        "link",
 		BoardType:     BoardTypeKeypad,
 		BaseFilterDSL: `ready && kind == "youtube" && available && has_chat && has_signals && distinctive_emotes >= 3 && unique_chatters >= 15`,
@@ -349,7 +349,7 @@ func (emotlePlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutco
 			score = 280
 		}
 		state.Score = score
-		notice = fmt.Sprintf("Locked in all 3 Top emotes on try %d/%d!", attempt, maxAttempts)
+		notice = fmt.Sprintf("Found all 3 on try %d/%d · +%d pts", attempt, maxAttempts, score)
 	} else if attempt >= maxAttempts {
 		state.Status = db.LinkleStatusLost
 		discoveredExact := 0
@@ -362,9 +362,9 @@ func (emotlePlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutco
 			discoveredExact = emotleTargetSize
 		}
 		state.Score = discoveredExact * 150
-		notice = fmt.Sprintf("Out of tries — found %d/%d exact emotes.", discoveredExact, emotleTargetSize)
+		notice = fmt.Sprintf("Out of tries · %d/%d found", discoveredExact, emotleTargetSize)
 	} else {
-		notice = fmt.Sprintf("Try %d/%d: %d exact.", attempt, maxAttempts, rowExact)
+		notice = fmt.Sprintf("Try %d/%d · %d exact", attempt, maxAttempts, rowExact)
 	}
 
 	nextRaw, err := json.Marshal(state)
@@ -443,8 +443,8 @@ func (p emotlePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 		Score:       state.Score,
 		MaxScore:    state.MaxScore,
 		Version:     vp.Session.Version,
-		PromptTitle: "Deduce Chat's Top-3 Emotes",
-		PromptSub:   fmt.Sprintf("%d unique chatters reacted to this link. Pick 3 emotes per try.", state.UniqueChatters),
+		PromptTitle: "Pick chat's top 3 emotes",
+		PromptSub:   fmt.Sprintf("%d chatters reacted to this link.", state.UniqueChatters),
 		Keypad: &KeypadView{
 			PromptCard: promptCard,
 			AudioURL:   audioURL,
@@ -462,7 +462,7 @@ func (p emotlePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 			{
 				ID:     "top_emotes_reveal",
 				Kind:   ClueKindEmoteProfile,
-				Label:  "Chat's Top-6 Distinctive Emotes",
+				Label:  "Top 6 Emotes",
 				Locked: false,
 				Emotes: breakdown,
 			},
@@ -481,7 +481,7 @@ func (p emotlePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 			facts = append(facts, line)
 		}
 
-		headline := fmt.Sprintf("Solved in %d/%d!", len(state.Rows), maxAttempts)
+		headline := fmt.Sprintf("Solved in %d/%d", len(state.Rows), maxAttempts)
 		if status != db.LinkleStatusWon {
 			headline = "Out of tries"
 		}
@@ -492,7 +492,7 @@ func (p emotlePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 			Score:        state.Score,
 			MaxScore:     state.MaxScore,
 			WatchURL:     watchURL,
-			WatchLabel:   "Watch link in VOD",
+			WatchLabel:   "Watch in VOD",
 			ShareText:    shareText,
 			ShareOneLine: shareOneLine,
 			Facts:        facts,

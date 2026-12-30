@@ -14,10 +14,13 @@ type TurnEffect struct {
 	RoundChanged    bool     `json:"round_changed,omitempty"`
 	RoundRevealed   bool     `json:"round_revealed,omitempty"`
 	StatusChanged   bool     `json:"status_changed,omitempty"`
+	RoundOutcome    string   `json:"round_outcome,omitempty"`
 	ScoreDelta      int      `json:"score_delta,omitempty"`
 	UnlockedClueIDs []string `json:"unlocked_clue_ids,omitempty"`
 	EliminatedKey   string   `json:"eliminated_key,omitempty"`
+	EliminatedTone  string   `json:"eliminated_tone,omitempty"`
 	ExactKey        string   `json:"exact_key,omitempty"`
+	AnswerKey       string   `json:"answer_key,omitempty"`
 	LockedKeys      []string `json:"locked_keys,omitempty"`
 	WrongKeys       []string `json:"wrong_keys,omitempty"`
 	RevealedRow     int      `json:"revealed_row,omitempty"`
@@ -51,22 +54,35 @@ func DiffTurnEffect(prev, next *PublicBoardView, action TurnAction) *TurnEffect 
 	}
 
 	// Linkle (BoardTypeCards): top-level Options list.
-	if len(next.Options) > 0 && eff.ActionKind == "guess" {
-		if optKey := strings.TrimSpace(action.OptionKey); optKey != "" {
-			for _, opt := range next.Options {
-				if opt.Key != optKey {
-					continue
+	if len(next.Options) > 0 {
+		if eff.ActionKind == "guess" {
+			if optKey := strings.TrimSpace(action.OptionKey); optKey != "" {
+				for _, opt := range next.Options {
+					if opt.Key != optKey {
+						continue
+					}
+					switch {
+					case opt.Feedback == "exact":
+						eff.ExactKey = opt.Key
+					case opt.Eliminated || opt.Feedback == "wrong" || opt.Feedback == "warm" || opt.Feedback == "cold":
+						eff.EliminatedKey = opt.Key
+						if opt.Feedback == "warm" || opt.Feedback == "cold" {
+							eff.EliminatedTone = opt.Feedback
+						}
+					}
+					break
 				}
-				switch {
-				case opt.Feedback == "exact":
-					eff.ExactKey = opt.Key
-				case opt.Eliminated || opt.Feedback == "wrong" || opt.Feedback == "warm" || opt.Feedback == "cold":
-					eff.EliminatedKey = opt.Key
-				}
+			}
+		}
+		for _, opt := range next.Options {
+			if opt.Feedback == "answer" {
+				eff.AnswerKey = opt.Key
 				break
 			}
 		}
 	}
+
+	eff.RoundOutcome = inferRoundOutcome(next)
 
 	// Link Grid & Hear the Chat (BoardTypeWire).
 	if next.Wire != nil {
@@ -223,6 +239,44 @@ func diffUnlockedClues(prev, next *PublicBoardView) []string {
 		}
 	}
 	return newlyUnlocked
+}
+
+func inferRoundOutcome(next *PublicBoardView) string {
+	if next == nil {
+		return ""
+	}
+	isRevealed := next.RoundRevealed || next.Status != db.LinkleStatusActive
+	if !isRevealed {
+		return ""
+	}
+	if len(next.Options) > 0 {
+		for _, opt := range next.Options {
+			if opt.Feedback == "exact" {
+				return db.LinkleStatusWon
+			}
+		}
+		for _, opt := range next.Options {
+			if opt.Feedback == "answer" {
+				return db.LinkleStatusLost
+			}
+		}
+	}
+	if next.RoundCount > 1 && next.Reveal != nil {
+		if next.Reveal.Score > 0 {
+			return db.LinkleStatusWon
+		}
+		return db.LinkleStatusLost
+	}
+	if next.Status == db.LinkleStatusWon || next.Status == db.LinkleStatusLost {
+		return next.Status
+	}
+	if next.Reveal != nil {
+		if next.Reveal.Score > 0 {
+			return db.LinkleStatusWon
+		}
+		return db.LinkleStatusLost
+	}
+	return ""
 }
 
 func equalStringSlices(a, b []string) bool {

@@ -32,7 +32,7 @@ func (ranklePlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameRankle,
 		Name:          "Views Rankle",
-		Tagline:       "Order 5 links from highest to lowest YouTube views in 4 tries with Wordle positional lock-in.",
+		Tagline:       "Rank 5 links from most to fewest YouTube views in 4 tries.",
 		Entity:        "link",
 		BoardType:     BoardTypeOrder,
 		BaseFilterDSL: `ready && kind == "youtube" && available && has_views && views > 0`,
@@ -273,13 +273,13 @@ func (ranklePlugin) ApplyAction(_ context.Context, p ActionParams) (*ActionOutco
 		if state.Score < 400 {
 			state.Score = 400
 		}
-		notice = fmt.Sprintf("Perfect ranking on try %d/%d!", attempt, maxAttempts)
+		notice = fmt.Sprintf("Perfect order on try %d/%d · +%d pts", attempt, maxAttempts, state.Score)
 	} else if attempt >= maxAttempts {
 		state.Status = db.LinkleStatusLost
 		state.Score = len(state.LockedKeys) * 150
-		notice = fmt.Sprintf("Out of tries — locked %d/%d slots.", len(state.LockedKeys), rankleItemCount)
+		notice = fmt.Sprintf("Out of tries · %d/%d locked", len(state.LockedKeys), rankleItemCount)
 	} else {
-		notice = fmt.Sprintf("Try %d/%d: %d/5 locked in.", attempt, maxAttempts, len(state.LockedKeys))
+		notice = fmt.Sprintf("Try %d/%d · %d/5 locked", attempt, maxAttempts, len(state.LockedKeys))
 	}
 
 	nextRaw, err := json.Marshal(state)
@@ -388,10 +388,10 @@ func (p ranklePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 		Score:       state.Score,
 		MaxScore:    state.MaxScore,
 		Version:     vp.Session.Version,
-		PromptTitle: "Rank by YouTube Views",
-		PromptSub:   "Order from #1 Highest views to #5 Lowest views. Exact slots lock green.",
+		PromptTitle: "Rank by YouTube views",
+		PromptSub:   "Highest (#1) to lowest (#5). Exact slots lock in.",
 		Order: &OrderView{
-			MetricLabel: "YouTube Views (Highest #1 -> Lowest #5)",
+			MetricLabel: "YouTube Views (#1 Highest to #5 Lowest)",
 			Items:       cards,
 			LockedKeys:  lockedCopy,
 			History:     histCopy,
@@ -411,18 +411,18 @@ func (p ranklePlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, error) 
 			}
 			facts = append(facts, fmt.Sprintf("#%d %s (%s) — %s views", i+1, it.Title, it.ChannelName, FormatViewsShort(it.ViewCount)))
 		}
-		headline := fmt.Sprintf("Ranked all 5 in %d/%d!", len(state.History), maxAttempts)
+		headline := fmt.Sprintf("Ranked all 5 in %d/%d", len(state.History), maxAttempts)
 		if status != db.LinkleStatusWon {
-			headline = fmt.Sprintf("Locked %d/5 slots", len(state.LockedKeys))
+			headline = fmt.Sprintf("Locked %d/5", len(state.LockedKeys))
 		}
 		shareText, shareOneLine := rankleFormatShare(state.History, status == db.LinkleStatusWon, state.Score, state.MaxScore, maxAttempts)
 		view.Reveal = &RevealSummary{
 			Headline:     headline,
-			Subline:      "True YouTube view counts revealed",
+			Subline:      "Actual YouTube views",
 			Score:        state.Score,
 			MaxScore:     state.MaxScore,
 			WatchURL:     topWatchURL,
-			WatchLabel:   "Watch #1 link in VOD",
+			WatchLabel:   "Watch #1 in VOD",
 			ShareText:    shareText,
 			ShareOneLine: shareOneLine,
 			Facts:        facts,

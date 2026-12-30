@@ -75,6 +75,16 @@ func (g *VisionGate) currentCapLocked() int {
 	return g.offlineCap
 }
 
+// IsBusy reports whether all VisionGate slots are currently occupied.
+func (g *VisionGate) IsBusy() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inFlight >= g.currentCapLocked()
+}
+
 // Acquire waits for a Vision slot honoring priority and timeout. Returns ErrVisionBusy
 // when the wait timeout elapses before a slot becomes available.
 func (g *VisionGate) Acquire(ctx context.Context, priority VisionPriority, timeout time.Duration) (func(), error) {

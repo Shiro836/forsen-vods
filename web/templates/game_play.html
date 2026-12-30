@@ -90,8 +90,8 @@
   {{else}}
     <section id="game-stage" class="linkle-stage" data-game-id="{{.Game.ID}}" data-board-kind="{{.Game.BoardType}}" data-status="error">
       <div class="linkle-error-panel">
-        <h2 class="panel-title">Could not start session</h2>
-        <p class="panel-copy">{{if .ErrorMsg}}{{.ErrorMsg}}{{else}}No eligible puzzle items matched this filter.{{end}}</p>
+        <h2 class="panel-title">Couldn't start game</h2>
+        <p class="panel-copy">{{if .ErrorMsg}}{{.ErrorMsg}}{{else}}No matching VODs or links found for this filter.{{end}}</p>
         <div class="linkle-reveal-actions">
           <a class="btn btn-sm" href="/games">Back to Games</a>
           {{if and .User .User.IsAdmin}}

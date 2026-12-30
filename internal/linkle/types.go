@@ -142,6 +142,7 @@ type WarmTarget struct {
 	Req        LayoutRequirement `json:"req"`
 	AudioStart int64             `json:"audio_start_ms,omitempty"`
 	AudioDurMS int64             `json:"audio_dur_ms,omitempty"`
+	ThumbKeys  []string          `json:"thumb_keys,omitempty"`
 }
 
 // PublicClue is the strictly zero-leak client projection of a single clue slot.
@@ -323,7 +324,7 @@ type OrderView struct {
 
 // TurnAction is a user action submitted via POST /games/{slug}/sessions/{id}/turn.
 type TurnAction struct {
-	Kind       string            `json:"kind"`                  // "guess", "unlock_clue", "skip_clue", "next_round"
+	Kind       string            `json:"kind"`                  // "guess", "unlock_clue", "next_round"
 	OptionKey  string            `json:"option_key,omitempty"`  // Linkle card pick
 	DateISO    string            `json:"date_iso,omitempty"`    // ForsGuesser YYYY-MM-DD
 	Pairs      map[string]string `json:"pairs,omitempty"`       // WireGrid dossierKey -> targetKey

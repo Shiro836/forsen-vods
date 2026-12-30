@@ -42,7 +42,7 @@ func (g *linkGridPlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameLinkGrid,
 		Name:          "Link Grid",
-		Tagline:       "Wire 4 chat reaction dossiers to 6 candidate links in 4 tries. Correct pairs lock green; misses unlock deeper clues.",
+		Tagline:       "Match 4 chat reactions to 6 links in 4 tries. Misses unlock more clues.",
 		Entity:        "link",
 		BoardType:     BoardTypeWire,
 		BaseFilterDSL: lgBaseDSL,
@@ -363,7 +363,7 @@ func lgBuildDossierClues(
 		deck = append(deck, lgClueItem{
 			ID:    prefix + "_chat",
 			Kind:  ClueKindChatBurst,
-			Label: "Peak Chat",
+			Label: "Chat",
 			Chat:  chatMsgs,
 		})
 	}
@@ -373,7 +373,7 @@ func lgBuildDossierClues(
 		deck = append(deck, lgClueItem{
 			ID:      prefix + "_audio",
 			Kind:    ClueKindAudioSlice,
-			Label:   "Reaction Audio (3.5s)",
+			Label:   "Audio (3.5s)",
 			Pending: true,
 		})
 	}
@@ -543,14 +543,14 @@ func (g *linkGridPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Acti
 		state.Status = db.LinkleStatusWon
 		state.Score = score
 		scoreDelta = score
-		notice = fmt.Sprintf("All %d links wired on try %d/%d! +%d pts", len(state.Dossiers), state.Attempt, lgMaxAttempts, score)
+		notice = fmt.Sprintf("Matched all %d on try %d/%d · +%d pts", len(state.Dossiers), state.Attempt, lgMaxAttempts, score)
 
 	case state.Attempt >= lgMaxAttempts:
 		score := lockedCount * lgLossPtsPerLock
 		state.Status = db.LinkleStatusLost
 		state.Score = score
 		scoreDelta = score
-		notice = fmt.Sprintf("Out of tries — %d/%d pairs locked (%d pts).", lockedCount, len(state.Dossiers), score)
+		notice = fmt.Sprintf("Out of tries · %d/%d matched (%d pts)", lockedCount, len(state.Dossiers), score)
 
 	default:
 		// Escalate clues for all remaining unlocked dossiers, lazily resolving audio
@@ -569,9 +569,9 @@ func (g *linkGridPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Acti
 			lgResolveDossierAudios(ctx, p.Clues, state.Dossiers, needAudio)
 		}
 		if newlyLocked > 0 {
-			notice = fmt.Sprintf("Locked %d new pair(s) (%d/%d total) — deeper clues unlocked for remaining dossiers.", newlyLocked, lockedCount, len(state.Dossiers))
+			notice = fmt.Sprintf("Locked %d new (%d/%d) — next clue unlocked.", newlyLocked, lockedCount, len(state.Dossiers))
 		} else {
-			notice = fmt.Sprintf("0 new locks (%d/%d total) — deeper clues unlocked for remaining dossiers.", lockedCount, len(state.Dossiers))
+			notice = fmt.Sprintf("No new matches (%d/%d) — next clue unlocked.", lockedCount, len(state.Dossiers))
 		}
 	}
 
@@ -699,9 +699,9 @@ func (g *linkGridPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error
 				facts = append(facts, fmt.Sprintf("%s %s → #%s %s", mark, d.Badge, t.Label, t.Title))
 			}
 		}
-		headline := fmt.Sprintf("Grid Complete in %d/%d Tries!", state.Attempt, lgMaxAttempts)
+		headline := fmt.Sprintf("Matched all 4 in %d/%d", state.Attempt, lgMaxAttempts)
 		if status == db.LinkleStatusLost {
-			headline = "Grid Revealed"
+			headline = "Out of tries"
 		}
 		var watchURL string
 		if len(state.Dossiers) > 0 {
@@ -713,7 +713,7 @@ func (g *linkGridPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error
 			Score:        state.Score,
 			MaxScore:     lgMaxScore,
 			WatchURL:     watchURL,
-			WatchLabel:   "Watch first link in VOD",
+			WatchLabel:   "Watch in VOD",
 			ShareText:    shareText,
 			ShareOneLine: shareOneLine,
 			Facts:        facts,
@@ -735,8 +735,8 @@ func (g *linkGridPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error
 		Score:       state.Score,
 		MaxScore:    lgMaxScore,
 		Version:     p.Session.Version,
-		PromptTitle: "Wire the 4 chat reactions to their matching links",
-		PromptSub:   "Match all 4 dossiers to 4 of the 6 candidate links. Correct pairs lock green permanently.",
+		PromptTitle: "Match the 4 chat reactions to their links",
+		PromptSub:   "4 of the 6 links match. Right pairs lock in; misses unlock more clues.",
 		Wire: &WireView{
 			Dossiers:    dossiers,
 			Targets:     targets,

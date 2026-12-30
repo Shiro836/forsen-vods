@@ -6,7 +6,7 @@
      data-wire-audio="{{if .View.Wire.IsAudioMode}}1{{else}}0{{end}}">
 
   <div class="linkle-wire-columns">
-    <div class="linkle-wire-dossiers linkle-wire-dossier-list" aria-label="{{if .View.Wire.IsAudioMode}}Audio clips{{else}}Reaction dossiers{{end}}">
+    <div class="linkle-wire-dossiers linkle-wire-dossier-list" aria-label="{{if .View.Wire.IsAudioMode}}Audio clips{{else}}Chat reactions{{end}}">
       {{range .View.Wire.Dossiers}}
       {{$lastUnlockedID := ""}}
       {{$firstAudioURL := ""}}
@@ -115,7 +115,7 @@
 
     <div class="linkle-wire-gutter" aria-hidden="true"></div>
 
-    <div class="linkle-wire-targets linkle-wire-target-grid" aria-label="{{if .View.Wire.IsAudioMode}}Candidate chat dossiers{{else}}Candidate links{{end}}">
+    <div class="linkle-wire-targets linkle-wire-target-grid" aria-label="{{if .View.Wire.IsAudioMode}}Chat cards{{else}}Link cards{{end}}">
       {{if .View.Wire.IsAudioMode}}
         {{range .View.Wire.ChatTargets}}
         {{$lockedBy := .LockedBy}}
@@ -141,7 +141,7 @@
               {{if .ThumbURL}}
               <img class="linkle-wire-chat-thumb" src="{{.ThumbURL}}" alt="" loading="lazy">
               {{else}}
-              <span class="linkle-wire-visual-placeholder">Visual clue unlocks Try 3</span>
+              <span class="linkle-wire-visual-placeholder">Thumbnail unlocks on Try 3</span>
               {{end}}
             </div>
 
@@ -186,7 +186,7 @@
             </div>
 
             <div class="linkle-wire-target-footer" data-target-footer>
-              <span class="linkle-wire-target-label" data-target-title>{{if .Title}}{{.Title}}{{else}}Unidentified moment{{end}}</span>
+              <span class="linkle-wire-target-label" data-target-title>{{if .Title}}{{.Title}}{{else}}Hidden until matched{{end}}</span>
               <a class="linkle-option-watch"
                  data-target-watch
                  href="{{if .WatchURL}}{{.WatchURL}}{{else}}#{{end}}"
@@ -254,7 +254,7 @@
     <input type="hidden" name="kind" value="guess">
     <input type="hidden" name="pairs_json" data-wire-pairs-input value="{}">
 
-    <div class="linkle-wire-summary" aria-label="Current wiring summary">
+    <div class="linkle-wire-summary" aria-label="Current matches">
       {{range .View.Wire.Dossiers}}
       {{$lockedTargetNum := ""}}
       {{if .LockedTo}}
@@ -279,8 +279,8 @@
 
     <div class="linkle-wire-footer-actions">
       <div class="linkle-wire-active-actions" data-wire-active-actions{{if ne .View.Status "active"}} hidden{{end}}>
-        <button type="button" class="btn btn-sm" data-action="clear-wire">Clear Unlocked</button>
-        <button type="submit" class="btn btn-sm linkle-submit-btn" data-action="submit-wire" disabled>Check Wiring</button>
+        <button type="button" class="btn btn-sm" data-action="clear-wire">Clear</button>
+        <button type="submit" class="btn btn-sm linkle-submit-btn" data-action="submit-wire" disabled>Check Matches</button>
       </div>
 
       <div class="linkle-wire-finished-actions" data-wire-finished-actions{{if eq .View.Status "active"}} hidden{{end}}>

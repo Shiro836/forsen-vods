@@ -1058,19 +1058,24 @@ func TestLinkleSpecAndDeterminism(t *testing.T) {
 	if len(c1.thumbCropCalls) != 8 {
 		t.Fatalf("expected 8 parallel thumb fetches for Round 0 only in Linkle BuildBoard, got %d", len(c1.thumbCropCalls))
 	}
-	// WarmTargets: Round 0 visual+3.5s audio, Round 0 8s audio, then Rounds 1..4 visual+3.5s audio = 6 total.
-	if len(res1.WarmTargets) != 6 {
-		t.Fatalf("expected 6 WarmTargets (R0 visual+3.5s, R0 8s, R1..R4 visual+3.5s), got %d", len(res1.WarmTargets))
+	// WarmTargets: 2 per round (visual+3.5s audio+later-round thumbs, plus 8s audio) across 5 rounds = 10 total.
+	if len(res1.WarmTargets) != 10 {
+		t.Fatalf("expected 10 WarmTargets (2 per round across 5 rounds), got %d", len(res1.WarmTargets))
 	}
-	if len(res1.WarmTargets[0].OffsetsMS) == 0 || !res1.WarmTargets[0].Req.NeedLinkBox || !res1.WarmTargets[0].Req.HideCamInFrame || res1.WarmTargets[0].AudioDurMS != linkleShortAudioMS {
-		t.Fatalf("unexpected Linkle WarmTarget[0]: %+v", res1.WarmTargets[0])
-	}
-	if len(res1.WarmTargets[1].OffsetsMS) != 0 || res1.WarmTargets[1].AudioDurMS != linkleLongAudioMS {
-		t.Fatalf("unexpected Linkle WarmTarget[1]: %+v", res1.WarmTargets[1])
-	}
-	for i := 2; i < 6; i++ {
-		if len(res1.WarmTargets[i].OffsetsMS) == 0 || !res1.WarmTargets[i].Req.NeedLinkBox || res1.WarmTargets[i].AudioDurMS != linkleShortAudioMS {
-			t.Fatalf("unexpected Linkle WarmTarget[%d]: %+v", i, res1.WarmTargets[i])
+	for r := 0; r < 5; r++ {
+		vis := res1.WarmTargets[r*2]
+		longAud := res1.WarmTargets[r*2+1]
+		if len(vis.OffsetsMS) == 0 || !vis.Req.NeedLinkBox || !vis.Req.HideCamInFrame || vis.AudioDurMS != linkleShortAudioMS {
+			t.Fatalf("unexpected Linkle visual WarmTarget for round %d: %+v", r, vis)
+		}
+		if r == 0 && len(vis.ThumbKeys) != 0 {
+			t.Fatalf("expected Round 0 WarmTarget not to duplicate already-materialized thumbs, got %d", len(vis.ThumbKeys))
+		}
+		if r > 0 && len(vis.ThumbKeys) != 8 {
+			t.Fatalf("expected Round %d WarmTarget to include 8 card thumbs for prewarm, got %d", r, len(vis.ThumbKeys))
+		}
+		if len(longAud.OffsetsMS) != 0 || longAud.AudioDurMS != linkleLongAudioMS {
+			t.Fatalf("unexpected Linkle long-audio WarmTarget for round %d: %+v", r, longAud)
 		}
 	}
 
@@ -1181,6 +1186,9 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	if view.Reveal != nil || view.RoundRevealed || view.HasNextRound {
 		t.Fatalf("LEAK: Reveal/RoundRevealed/HasNextRound must be empty while active")
 	}
+	if view.CanUnlockClue || view.NextClueLabel != "" {
+		t.Fatalf("expected CanUnlockClue=false and empty NextClueLabel (skip removed), got %v / %q", view.CanUnlockClue, view.NextClueLabel)
+	}
 	if view.RoundIndex != 0 || view.RoundCount != 5 || view.MaxScore != 5000 {
 		t.Fatalf("expected Round 1/5 (5000 max), got idx=%d count=%d max=%d", view.RoundIndex, view.RoundCount, view.MaxScore)
 	}
@@ -1194,7 +1202,7 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		}
 	}
 
-	// next_round before round finishes must fail.
+	// next_round before round finishes and removed skip_clue action must both fail with ErrInvalidAction.
 	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "next_round"},
@@ -1202,42 +1210,49 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidAction) {
 		t.Fatalf("expected ErrInvalidAction for next_round before round solved, got %v", err)
 	}
-
-	// Attempt 1: skip_clue -> unlocks Clue 2 (ChatBurst, already resolved) with zero visual/audio calls.
-	skipOut, err := plugin.ApplyAction(context.Background(), ActionParams{
+	if _, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
 		Action: TurnAction{Kind: "skip_clue"},
 		Clues:  clues,
-	})
-	if err != nil {
-		t.Fatalf("skip_clue failed: %v", err)
-	}
-	board = skipOut.NextBoard
-	st = linkleBoardState{}
-	_ = json.Unmarshal(board, &st)
-	if st.Rounds[0].Attempt != 1 || st.Rounds[0].UnlockedClues != 2 {
-		t.Fatalf("expected attempt=1 unlocked=2 after skip_clue, got %d/%d", st.Rounds[0].Attempt, st.Rounds[0].UnlockedClues)
-	}
-	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
-		t.Fatalf("expected zero visual/audio calls when unlocking Clue 2, got visual=%d audio=%d",
-			clues.visualCallCount, clues.audioCallCount)
+	}); !errors.Is(err, ErrInvalidAction) {
+		t.Fatalf("expected ErrInvalidAction for removed skip_clue action, got %v", err)
 	}
 
-	// Pick a warm decoy (the symmetric partner!) and a cold decoy (another pair).
-	var warmKey, coldKey string
+	// Pick a warm decoy (the symmetric partner!) and two cold decoys (other pairs).
+	var warmKey string
+	var coldKeys []string
 	for _, opt := range st.Rounds[0].Options {
 		if opt.Key == st.Rounds[0].TargetOptionKey {
 			continue
 		}
 		if opt.TargetCosine >= linkleWarmCosineMin && warmKey == "" {
 			warmKey = opt.Key
-		}
-		if opt.TargetCosine < linkleWarmCosineMin && coldKey == "" {
-			coldKey = opt.Key
+		} else if opt.TargetCosine < linkleWarmCosineMin {
+			coldKeys = append(coldKeys, opt.Key)
 		}
 	}
-	if warmKey == "" || coldKey == "" {
-		t.Fatalf("expected both warm partner and cold decoys from symmetric paired board (warm=%q cold=%q)", warmKey, coldKey)
+	if warmKey == "" || len(coldKeys) < 2 {
+		t.Fatalf("expected warm partner and >=2 cold decoys from symmetric paired board (warm=%q cold=%v)", warmKey, coldKeys)
+	}
+
+	// Attempt 1: wrong cold guess -> unlocks Clue 2 (ChatBurst, already resolved) with zero visual/audio calls.
+	miss1Out, err := plugin.ApplyAction(context.Background(), ActionParams{
+		Board:  board,
+		Action: TurnAction{Kind: "guess", OptionKey: coldKeys[0]},
+		Clues:  clues,
+	})
+	if err != nil {
+		t.Fatalf("cold guess 1 failed: %v", err)
+	}
+	board = miss1Out.NextBoard
+	st = linkleBoardState{}
+	_ = json.Unmarshal(board, &st)
+	if st.Rounds[0].Attempt != 1 || st.Rounds[0].UnlockedClues != 2 {
+		t.Fatalf("expected attempt=1 unlocked=2 after miss 1, got %d/%d", st.Rounds[0].Attempt, st.Rounds[0].UnlockedClues)
+	}
+	if clues.visualCallCount != 0 || clues.audioCallCount != 0 {
+		t.Fatalf("expected zero visual/audio calls when unlocking Clue 2, got visual=%d audio=%d",
+			clues.visualCallCount, clues.audioCallCount)
 	}
 
 	// Attempt 2: wrong warm guess -> Eliminated + Feedback="warm", unlocks Clue 3 (3.5s audio).
@@ -1282,11 +1297,11 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	// Attempt 3: wrong cold guess -> Eliminated + Feedback="cold", unlocks Clue 4 (Vision PlayerFrame).
 	coldOut, err := plugin.ApplyAction(context.Background(), ActionParams{
 		Board:  board,
-		Action: TurnAction{Kind: "guess", OptionKey: coldKey},
+		Action: TurnAction{Kind: "guess", OptionKey: coldKeys[1]},
 		Clues:  clues,
 	})
 	if err != nil {
-		t.Fatalf("cold guess failed: %v", err)
+		t.Fatalf("cold guess 2 failed: %v", err)
 	}
 	board = coldOut.NextBoard
 	st = linkleBoardState{}
@@ -1304,7 +1319,7 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 		t.Fatalf("unexpected Clue 4 MetaLine (must be clean Video/Watched without Outcome slop): %q", c4View.Clues[3].MetaLine)
 	}
 	for _, opt := range st.Rounds[0].Options {
-		if opt.Key == coldKey && (!opt.Eliminated || opt.Feedback != "cold") {
+		if opt.Key == coldKeys[1] && (!opt.Eliminated || opt.Feedback != "cold") {
 			t.Fatalf("expected cold option eliminated+cold, got %+v", opt)
 		}
 	}
@@ -1415,6 +1430,19 @@ func TestLinkleZeroLeakSkipWarmColdAndFiveRoundFlow(t *testing.T) {
 	}
 	if finalView.RoundHistory[0].Subline != "Solved in 4/5" || finalView.RoundHistory[4].Subline != "Missed" {
 		t.Fatalf("unexpected RoundHistory sublines: R1=%q R5=%q", finalView.RoundHistory[0].Subline, finalView.RoundHistory[4].Subline)
+	}
+	// On Round 5 loss, the true answer card MUST be marked feedback="answer" (NOT "exact"!).
+	var foundAnswer, foundExact bool
+	for _, opt := range finalView.Options {
+		if opt.Feedback == "answer" {
+			foundAnswer = true
+		}
+		if opt.Feedback == "exact" {
+			foundExact = true
+		}
+	}
+	if !foundAnswer || foundExact {
+		t.Fatalf("expected lost Round 5 to mark true answer as feedback='answer' (foundAnswer=%v foundExact=%v)", foundAnswer, foundExact)
 	}
 	if finalView.Reveal == nil || finalView.Reveal.ShareText == "" || finalView.Reveal.ShareOneLine == "" {
 		t.Fatalf("expected 5-round share summaries on completion, got %+v", finalView.Reveal)
@@ -1556,7 +1584,7 @@ func TestLinkleLossFallbackAndNarrowPool(t *testing.T) {
 		t.Fatalf("found Outcome slop in fallback VideoMeta: %q / %q", r0.Clues[3].MetaLine, r0.Clues[4].MetaLine)
 	}
 
-	// Also verify Clue 5 (8s audio) resolves cleanly when audio succeeds, and pure offline nil Clues works.
+	// Also verify Clue 5 (8s audio) resolves cleanly when audio succeeds via 4 wrong guesses, and pure offline nil Clues works.
 	okClues := &gaFakeClues{}
 	okRes, err := plugin.BuildBoard(context.Background(), BuildParams{
 		SeedKey: "linkle-tier5",
@@ -1567,15 +1595,23 @@ func TestLinkleLossFallbackAndNarrowPool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBoard tier5 failed: %v", err)
 	}
+	var okSt linkleBoardState
+	_ = json.Unmarshal(okRes.InitialBoard, &okSt)
+	var okWrongs []string
+	for _, opt := range okSt.Rounds[0].Options {
+		if opt.Key != okSt.Rounds[0].TargetOptionKey {
+			okWrongs = append(okWrongs, opt.Key)
+		}
+	}
 	t5Board := okRes.InitialBoard
 	for i := 0; i < 4; i++ {
 		out, sErr := plugin.ApplyAction(context.Background(), ActionParams{
 			Board:  t5Board,
-			Action: TurnAction{Kind: "skip_clue"},
+			Action: TurnAction{Kind: "guess", OptionKey: okWrongs[i]},
 			Clues:  okClues,
 		})
 		if sErr != nil {
-			t.Fatalf("skip_clue %d failed: %v", i, sErr)
+			t.Fatalf("wrong guess %d failed: %v", i, sErr)
 		}
 		t5Board = out.NextBoard
 	}
@@ -1593,10 +1629,10 @@ func TestLinkleLossFallbackAndNarrowPool(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		out, sErr := plugin.ApplyAction(context.Background(), ActionParams{
 			Board:  nilBoard,
-			Action: TurnAction{Kind: "skip_clue"},
+			Action: TurnAction{Kind: "guess", OptionKey: okWrongs[i]},
 		})
 		if sErr != nil {
-			t.Fatalf("nil-Clues skip_clue %d failed: %v", i, sErr)
+			t.Fatalf("nil-Clues guess %d failed: %v", i, sErr)
 		}
 		nilBoard = out.NextBoard
 	}

@@ -770,43 +770,173 @@ func (e *Engine) launchPrewarm(targets []WarmTarget) {
 		)
 		defer cancel()
 
-		for _, target := range copied {
-			if warmCtx.Err() != nil {
-				return
+		mcs, isMCS := e.clues.(*MediaClueService)
+
+		var audioTargets []WarmTarget
+		var visualTargets []WarmTarget
+		var thumbKeys []string
+		seenThumb := make(map[string]struct{})
+		for _, t := range copied {
+			if t.AudioDurMS > 0 {
+				audioTargets = append(audioTargets, t)
 			}
-			if len(target.OffsetsMS) > 0 {
-				if mcs, ok := e.clues.(*MediaClueService); ok {
-					if _, err := mcs.EnsureVisualCluesAtOffsets(warmCtx, target.ArchiveID, target.OffsetsMS, target.Req); err != nil {
-						e.logger.Warn("linkle prewarm visual clues failed",
-							"archive_id", target.ArchiveID,
-							"entity_kind", target.EntityKind,
-							"err", err,
-						)
-					}
-				} else if target.EntityKind == "link" && target.LinkID != nil && e.pool != nil {
-					if cands, err := e.pool.GetLinks(warmCtx, []uuid.UUID{*target.LinkID}); err == nil && len(cands) > 0 {
-						if _, err := e.clues.EnsureLinkVisualClues(warmCtx, cands[0], target.Req); err != nil {
-							e.logger.Warn("linkle prewarm link clues failed", "link_id", target.LinkID, "err", err)
-						}
-					}
-				} else if target.EntityKind == "chapter" && target.ChapterID != nil && e.pool != nil {
-					if cands, err := e.pool.GetChapters(warmCtx, []int64{*target.ChapterID}); err == nil && len(cands) > 0 {
-						if _, err := e.clues.EnsureChapterVisualClues(warmCtx, cands[0], target.Req); err != nil {
-							e.logger.Warn("linkle prewarm chapter clues failed", "chapter_id", target.ChapterID, "err", err)
-						}
-					}
-				}
+			if len(t.OffsetsMS) > 0 {
+				visualTargets = append(visualTargets, t)
 			}
-			if target.AudioDurMS > 0 {
-				if _, err := e.clues.EnsureAudioClipAsset(warmCtx, target.ArchiveID, target.AudioStart, target.AudioDurMS); err != nil {
-					e.logger.Warn("linkle prewarm audio clue failed",
-						"archive_id", target.ArchiveID,
-						"audio_start_ms", target.AudioStart,
-						"err", err,
-					)
+			for _, tk := range t.ThumbKeys {
+				tk = strings.TrimSpace(tk)
+				if tk == "" {
+					continue
 				}
+				if _, dup := seenThumb[tk]; dup {
+					continue
+				}
+				seenThumb[tk] = struct{}{}
+				thumbKeys = append(thumbKeys, tk)
 			}
 		}
+
+		var tracksWG sync.WaitGroup
+
+		// Track 1 (Fast local media track): warm Round 0's audio clips (e.g. 3.5s + 8s)
+		// and primary raw 1080p frame IMMEDIATELY in parallel (~150-300ms) so fast players
+		// never block on Vision LLM for audio clues or programmatic frame rendering, then
+		// warm later rounds' audio, raw frames, and card thumbnails.
+		if len(audioTargets) > 0 || len(thumbKeys) > 0 || (isMCS && len(visualTargets) > 0) {
+			tracksWG.Add(1)
+			go func() {
+				defer tracksWG.Done()
+				type fastJob func()
+				var jobs []fastJob
+
+				// Interleave Round 0 audio + Round 0 raw frame first so Round 0 finishes ASAP.
+				round0AudioCount := min(2, len(audioTargets))
+				for i := 0; i < round0AudioCount; i++ {
+					t := audioTargets[i]
+					jobs = append(jobs, func() {
+						if _, err := e.clues.EnsureAudioClipAsset(warmCtx, t.ArchiveID, t.AudioStart, t.AudioDurMS); err != nil && warmCtx.Err() == nil {
+							e.logger.Warn("linkle prewarm audio clue failed",
+								"archive_id", t.ArchiveID,
+								"audio_start_ms", t.AudioStart,
+								"err", err,
+							)
+						}
+					})
+				}
+				if isMCS && len(visualTargets) > 0 && len(visualTargets[0].OffsetsMS) > 0 {
+					t0 := visualTargets[0]
+					jobs = append(jobs, func() {
+						if err := mcs.PrewarmRawFrame(warmCtx, t0.ArchiveID, t0.OffsetsMS[0]); err != nil && warmCtx.Err() == nil {
+							e.logger.Warn("linkle prewarm raw frame failed",
+								"archive_id", t0.ArchiveID,
+								"offset_ms", t0.OffsetsMS[0],
+								"err", err,
+							)
+						}
+					})
+				}
+				for _, tk := range thumbKeys {
+					key := tk
+					jobs = append(jobs, func() {
+						if _, err := e.clues.EnsureThumbAsset(warmCtx, key, false); err != nil && warmCtx.Err() == nil {
+							e.logger.Warn("linkle prewarm thumb clue failed",
+								"thumb_key", key,
+								"err", err,
+							)
+						}
+					})
+				}
+				for i := round0AudioCount; i < len(audioTargets); i++ {
+					t := audioTargets[i]
+					jobs = append(jobs, func() {
+						if _, err := e.clues.EnsureAudioClipAsset(warmCtx, t.ArchiveID, t.AudioStart, t.AudioDurMS); err != nil && warmCtx.Err() == nil {
+							e.logger.Warn("linkle prewarm audio clue failed",
+								"archive_id", t.ArchiveID,
+								"audio_start_ms", t.AudioStart,
+								"err", err,
+							)
+						}
+					})
+				}
+				if isMCS && len(visualTargets) > 1 {
+					for i := 1; i < len(visualTargets); i++ {
+						ti := visualTargets[i]
+						if len(ti.OffsetsMS) == 0 {
+							continue
+						}
+						jobs = append(jobs, func() {
+							if err := mcs.PrewarmRawFrame(warmCtx, ti.ArchiveID, ti.OffsetsMS[0]); err != nil && warmCtx.Err() == nil {
+								e.logger.Warn("linkle prewarm raw frame failed",
+									"archive_id", ti.ArchiveID,
+									"offset_ms", ti.OffsetsMS[0],
+									"err", err,
+								)
+							}
+						})
+					}
+				}
+
+				// Run fast media jobs with bounded concurrency (2 workers) in priority order.
+				jobCh := make(chan fastJob, len(jobs))
+				for _, fn := range jobs {
+					jobCh <- fn
+				}
+				close(jobCh)
+
+				workers := min(2, len(jobs))
+				var fastWG sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					fastWG.Add(1)
+					go func() {
+						defer fastWG.Done()
+						for fn := range jobCh {
+							if warmCtx.Err() != nil {
+								return
+							}
+							fn()
+						}
+					}()
+				}
+				fastWG.Wait()
+			}()
+		}
+
+		// Track 2 (Authoritative Vision LLM track): runs concurrently with Track 1 so
+		// Round 0 Vision starts immediately at t=0 without blocking Round 0 audio clips.
+		if len(visualTargets) > 0 {
+			tracksWG.Add(1)
+			go func() {
+				defer tracksWG.Done()
+				for _, target := range visualTargets {
+					if warmCtx.Err() != nil {
+						return
+					}
+					if isMCS {
+						if _, err := mcs.EnsureVisualCluesAtOffsets(warmCtx, target.ArchiveID, target.OffsetsMS, target.Req); err != nil && warmCtx.Err() == nil {
+							e.logger.Warn("linkle prewarm visual clues failed",
+								"archive_id", target.ArchiveID,
+								"entity_kind", target.EntityKind,
+								"err", err,
+							)
+						}
+					} else if target.EntityKind == "link" && target.LinkID != nil && e.pool != nil {
+						if cands, err := e.pool.GetLinks(warmCtx, []uuid.UUID{*target.LinkID}); err == nil && len(cands) > 0 {
+							if _, err := e.clues.EnsureLinkVisualClues(warmCtx, cands[0], target.Req); err != nil && warmCtx.Err() == nil {
+								e.logger.Warn("linkle prewarm link clues failed", "link_id", target.LinkID, "err", err)
+							}
+						}
+					} else if target.EntityKind == "chapter" && target.ChapterID != nil && e.pool != nil {
+						if cands, err := e.pool.GetChapters(warmCtx, []int64{*target.ChapterID}); err == nil && len(cands) > 0 {
+							if _, err := e.clues.EnsureChapterVisualClues(warmCtx, cands[0], target.Req); err != nil && warmCtx.Err() == nil {
+								e.logger.Warn("linkle prewarm chapter clues failed", "chapter_id", target.ChapterID, "err", err)
+							}
+						}
+					}
+				}
+			}()
+		}
+
+		tracksWG.Wait()
 	}()
 }
 

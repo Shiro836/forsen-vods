@@ -40,7 +40,7 @@ func (hearTheChatPlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameHearTheChat,
 		Name:          "Hear the Chat",
-		Tagline:       "Wire 4 unmuted VOD reaction audio clips to 6 chat reaction dossiers in 4 tries. Pure sound-to-baj translation.",
+		Tagline:       "Match 4 stream audio clips to 6 chat reactions in 4 tries.",
 		Entity:        "link",
 		BoardType:     BoardTypeWire,
 		BaseFilterDSL: `ready && kind == "youtube" && available && has_chat && has_signals && !muted && peak_clean_msgs >= 6 && watched_ms >= 20s`,
@@ -367,11 +367,11 @@ func (hearTheChatPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Acti
 		if state.Score < 400 {
 			state.Score = 400
 		}
-		notice = fmt.Sprintf("All 4 audio clips wired on try %d/%d!", state.Attempt, maxAttempts)
+		notice = fmt.Sprintf("Matched all 4 on try %d/%d · +%d pts", state.Attempt, maxAttempts, state.Score)
 	} else if state.Attempt >= maxAttempts {
 		state.Status = db.LinkleStatusLost
 		state.Score = lockedCount * 150
-		notice = fmt.Sprintf("Out of tries — wired %d/%d clips.", lockedCount, len(state.Dossiers))
+		notice = fmt.Sprintf("Out of tries · %d/%d matched", lockedCount, len(state.Dossiers))
 	} else {
 		// Advance clue tier after each miss.
 		if state.ClueTier < state.Attempt+1 {
@@ -382,11 +382,11 @@ func (hearTheChatPlugin) ApplyAction(ctx context.Context, p ActionParams) (*Acti
 		}
 		switch state.ClueTier {
 		case 2:
-			notice = fmt.Sprintf("Locked %d/4 (+%d). Unlocked +1 chat line per dossier!", lockedCount, newlyLocked)
+			notice = fmt.Sprintf("Locked %d/4 (+%d) — extra chat line unlocked.", lockedCount, newlyLocked)
 		case 3:
-			notice = fmt.Sprintf("Locked %d/4 (+%d). Unlocked 7.5s audio & cropped thumbnails!", lockedCount, newlyLocked)
+			notice = fmt.Sprintf("Locked %d/4 (+%d) — 7.5s audio & thumbnails unlocked.", lockedCount, newlyLocked)
 		default:
-			notice = fmt.Sprintf("Locked %d/4 (+%d). Final try!", lockedCount, newlyLocked)
+			notice = fmt.Sprintf("Locked %d/4 (+%d) — final try.", lockedCount, newlyLocked)
 		}
 	}
 
@@ -432,7 +432,7 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 		clues = append(clues, PublicClue{
 			ID:       d.Key + "_audio_45",
 			Kind:     ClueKindAudioSlice,
-			Label:    "4.5s reaction audio",
+			Label:    "4.5s audio",
 			Locked:   false,
 			AudioURL: htcSignAsset(vp.Signer, d.Audio45),
 		})
@@ -440,7 +440,7 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 			clues = append(clues, PublicClue{
 				ID:       d.Key + "_audio_75",
 				Kind:     ClueKindAudioSlice,
-				Label:    "7.5s extended audio",
+				Label:    "7.5s audio",
 				Locked:   false,
 				AudioURL: htcSignAsset(vp.Signer, d.Audio75),
 			})
@@ -448,7 +448,7 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 			clues = append(clues, PublicClue{
 				ID:     d.Key + "_audio_75",
 				Kind:   ClueKindAudioSlice,
-				Label:  "7.5s extended audio (Try 3)",
+				Label:  "7.5s audio (Try 3)",
 				Locked: true,
 			})
 		}
@@ -519,8 +519,8 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 		Score:       state.Score,
 		MaxScore:    state.MaxScore,
 		Version:     vp.Session.Version,
-		PromptTitle: "Wire Audio Clips to Chat Reactions",
-		PromptSub:   "Match 4 unmuted VOD reaction clips to 6 chat dossiers. Correct wires lock green.",
+		PromptTitle: "Match the 4 audio clips to their chat",
+		PromptSub:   "4 of the 6 chats match. Right pairs lock in; misses unlock more clues.",
 		Wire: &WireView{
 			Dossiers:    dossiers,
 			ChatTargets: chatTargets,
@@ -541,7 +541,7 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 			}
 			facts = append(facts, fmt.Sprintf("Clip %s -> Chat #%s: %s (%s)", d.Badge, t.Label, t.Title, t.ChannelName))
 		}
-		headline := fmt.Sprintf("All 4 wired in %d/%d!", state.Attempt, maxAttempts)
+		headline := fmt.Sprintf("Matched all 4 in %d/%d", state.Attempt, maxAttempts)
 		if status != db.LinkleStatusWon {
 			locked := 0
 			for _, d := range state.Dossiers {
@@ -549,12 +549,12 @@ func (p hearTheChatPlugin) RenderPublicView(vp ViewParams) (*PublicBoardView, er
 					locked++
 				}
 			}
-			headline = fmt.Sprintf("Wired %d/4 audio clips", locked)
+			headline = fmt.Sprintf("Matched %d/4", locked)
 		}
 		shareText, shareOneLine := htcFormatShare(state.History, status == db.LinkleStatusWon, state.Score, state.MaxScore, maxAttempts)
 		view.Reveal = &RevealSummary{
 			Headline:     headline,
-			Subline:      "All audio-to-chat pairings revealed",
+			Subline:      "All clips matched",
 			Score:        state.Score,
 			MaxScore:     state.MaxScore,
 			WatchURL:     firstWatchURL,

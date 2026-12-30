@@ -119,7 +119,7 @@ flowchart LR
 │   ├── chat/                # Live IRC WS + SSE, 7TV/BTTV/FFZ/Twitch mirror, JustLog import/merge, uid user index
 │   ├── transcode/           # Pure-Go MPEG-TS PSI/PTS run splitter, sprites, NVENC/SVT AV1 CMAF, audio patch, remote bundles
 │   ├── links/               # Raw-1x RGB24 contact-sheet Vision LLM + YouTube API v3 live/offline link tracker
-│   ├── linkle/              # Modular game engine, chat/emote signal computer, Vision frame layout/clue-hider, media clue cache & 6 game plugins
+│   ├── linkle/              # Modular game engine, chat/emote signal computer, double-path Vision + programmatic CV frame layout/clue-hider, media clue cache & 6 game plugins
 │   ├── ingest/              # Helix poller, checkpointed live HLS DVR, multi-source backfill, catalog sync, gap stitch, unmute
 │   ├── cutter/              # Loopback HLS clip cutter (Mode A copy, Mode B GPU-parallel h264_nvenc)
 │   ├── reaper/              # Startup/periodic cleanup of scratch dirs, expired clips, aged H.264 sources

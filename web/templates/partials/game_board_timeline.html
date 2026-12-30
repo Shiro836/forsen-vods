@@ -13,7 +13,7 @@
 
     <div class="linkle-timeline-console-head">
       <div class="linkle-timeline-console-meta">
-        <label class="linkle-slider-label" for="linkle-date-slider-{{.View.SessionID}}">Chronometer</label>
+        <label class="linkle-slider-label" for="linkle-date-slider-{{.View.SessionID}}">Stream Date</label>
         {{if .View.Timeline.EntityKind}}
         <span class="badge badge-neutral" data-timeline-entity>{{if eq .View.Timeline.EntityKind "chapter"}}Chapter{{else}}Link{{end}}</span>
         {{end}}
@@ -78,7 +78,7 @@
 
     <div class="linkle-timeline-footer">
       <div class="linkle-timeline-active-actions" data-timeline-active-actions{{if $isRevealed}} hidden{{end}}>
-        <button type="submit" class="btn btn-sm linkle-submit-btn" data-action="submit-timeline">Lock In Date</button>
+        <button type="submit" class="btn btn-sm linkle-submit-btn" data-action="submit-timeline">Guess Date</button>
       </div>
 
       <div class="linkle-timeline-reveal-summary" data-timeline-reveal-summary{{if not (and $isRevealed .View.Reveal)}} hidden{{end}}>

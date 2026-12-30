@@ -132,6 +132,87 @@ export function animateLockPulse(el) {
 }
 
 /**
+ * 260ms compositor pop for winning/revealed answer cards.
+ */
+export function animateWinPop(el) {
+  if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return null;
+  return el.animate(
+    [
+      { scale: '1' },
+      { scale: '1.03', offset: 0.45 },
+      { scale: '1' },
+    ],
+    { duration: 260, easing: EASE_OUT_EXPO }
+  );
+}
+
+/**
+ * 260ms highlight pop for newly unlocked clue tabs.
+ */
+export function animateClueUnlock(el) {
+  if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return null;
+  return el.animate(
+    [
+      { scale: '0.93', opacity: 0.7 },
+      { scale: '1.06', opacity: 1, offset: 0.55 },
+      { scale: '1', opacity: 1 },
+    ],
+    { duration: 260, easing: EASE_OUT_EXPO }
+  );
+}
+
+/**
+ * 220ms compositor slide-up + fade-in for reveal dock appearance.
+ */
+export function animateRevealEnter(el) {
+  if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return null;
+  return el.animate(
+    [
+      { translate: '0px 8px', opacity: 0 },
+      { translate: '0px 0px', opacity: 1 },
+    ],
+    { duration: 220, easing: EASE_OUT_EXPO }
+  );
+}
+
+/**
+ * 1150ms compositor float-and-fade for inline HUD +points delta pills.
+ */
+export function animateScoreDelta(el, onDone) {
+  const finish = () => {
+    if (typeof onDone === 'function') onDone();
+  };
+  if (!el) {
+    finish();
+    return null;
+  }
+  if (prefersReducedMotion() || typeof el.animate !== 'function') {
+    window.setTimeout(finish, 900);
+    return null;
+  }
+  if (typeof el.getAnimations === 'function') {
+    for (const anim of el.getAnimations()) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  const anim = el.animate(
+    [
+      { translate: '0px 4px', scale: '0.88', opacity: 0 },
+      { translate: '0px 0px', scale: '1.05', opacity: 1, offset: 0.16 },
+      { translate: '0px 0px', scale: '1', opacity: 1, offset: 0.74 },
+      { translate: '0px -4px', scale: '0.96', opacity: 0 },
+    ],
+    { duration: 1150, easing: EASE_OUT_EXPO }
+  );
+  anim.finished.catch(() => {}).then(finish);
+  return anim;
+}
+
+/**
  * 150ms pop-in animation for emote keypad tiles.
  */
 export function animateTilePop(el) {

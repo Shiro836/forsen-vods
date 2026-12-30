@@ -86,7 +86,7 @@
     {{else if eq .Kind "yt_logo_crop"}}
     <span class="badge badge-neutral">YouTube Logo</span>
     {{else if eq .Kind "player_frame"}}
-    <span class="badge badge-neutral">{{if gt .MaskedCount 0}}Frame (Giveaways Hidden){{else}}Frame{{end}}</span>
+    <span class="badge badge-neutral">Frame</span>
     {{end}}
   </header>
   <div class="linkle-clue-body">
@@ -118,7 +118,7 @@
   {{end}}
 {{end}}
 
-<section class="linkle-clue-deck is-vertical" data-clue-deck aria-label="Evidence deck">
+<section class="linkle-clue-deck is-vertical" data-clue-deck aria-label="Clues">
   <div class="linkle-pinned-clue" data-pinned-clue>
     {{if .View.Clues}}
       {{$c0 := index .View.Clues 0}}
@@ -128,7 +128,7 @@
     {{end}}
   </div>
 
-  <div class="linkle-clue-tabs" data-clue-tabs role="tablist" aria-label="Evidence clues">
+  <div class="linkle-clue-tabs" data-clue-tabs role="tablist" aria-label="Clue tabs">
     {{range $i, $c := .View.Clues}}
       {{if gt $i 0}}
         {{if not $c.Locked}}
@@ -177,7 +177,7 @@
     {{end}}
 
     <div class="linkle-clue-empty-hint" data-clue-empty-hint{{if ne $activeTabID ""}} hidden{{end}}>
-      <span>Unlock Clue 2 from the rail above for additional visual or chat evidence.</span>
+      <span>Unlock another clue above for more hints.</span>
     </div>
 
     <div class="linkle-clue-audio-dock" data-clue-audio-dock{{if not $hasAudio}} hidden{{end}}>
@@ -204,9 +204,9 @@
   {{end}}
 {{end}}
 
-<section class="linkle-clue-deck is-dual" data-clue-deck aria-label="Evidence deck">
+<section class="linkle-clue-deck is-dual" data-clue-deck aria-label="Clues">
   <div class="linkle-clue-stepper" data-clue-tabs>
-    <div class="linkle-clue-stepper-tabs" role="tablist" aria-label="Unlocked clues">
+    <div class="linkle-clue-stepper-tabs" role="tablist" aria-label="Clue tabs">
       {{range $i, $c := .View.Clues}}
         {{if eq $i 0}}
         <span class="linkle-clue-tab is-pinned is-unlocked" data-clue-pinned="{{$c.ID}}">
@@ -229,18 +229,6 @@
         </span>
         {{end}}
       {{end}}
-    </div>
-
-    <div class="linkle-clue-stepper-action">
-      <button type="button"
-              class="btn btn-xs linkle-skip-rail-btn"
-              data-action="skip-clue"
-              {{if not (and (eq .View.Status "active") (not .View.RoundRevealed) .View.CanUnlockClue)}}disabled{{end}}>
-        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M4 3.5L9.5 8L4 12.5V3.5ZM11.5 3.5V12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span data-skip-clue-label>Skip (+1 Clue{{if .View.NextClueLabel}}: {{.View.NextClueLabel}}{{end}})</span>
-      </button>
     </div>
   </div>
 
@@ -271,7 +259,7 @@
       {{end}}
 
       <div class="linkle-clue-empty-hint" data-clue-empty-hint{{if ne $activeTabID ""}} hidden{{end}}>
-        <span>Pick a candidate below or click Skip (+1 Clue) to reveal more evidence.</span>
+        <span>Wrong picks unlock the next clue here.</span>
       </div>
 
       <div class="linkle-clue-audio-dock" data-clue-audio-dock{{if not $hasAudio}} hidden{{end}}>

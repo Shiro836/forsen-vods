@@ -324,15 +324,19 @@ func (f *coreFakeStore) ListChapters(_ context.Context, archiveID uuid.UUID) ([]
 }
 
 type coreFakeStorage struct {
-	mu       sync.Mutex
-	objects  map[string][]byte
-	getCalls map[string]int
+	mu          sync.Mutex
+	objects     map[string][]byte
+	getCalls    map[string]int
+	segIndices  map[string]*mediautil.SegmentIndex
+	segIdxCalls map[string]int
 }
 
 func coreNewFakeStorage() *coreFakeStorage {
 	return &coreFakeStorage{
-		objects:  make(map[string][]byte),
-		getCalls: make(map[string]int),
+		objects:     make(map[string][]byte),
+		getCalls:    make(map[string]int),
+		segIndices:  make(map[string]*mediautil.SegmentIndex),
+		segIdxCalls: make(map[string]int),
 	}
 }
 
@@ -369,8 +373,15 @@ func (s *coreFakeStorage) Exists(_ context.Context, key string) (bool, error) {
 	return ok, nil
 }
 
-func (s *coreFakeStorage) GetSegmentIndex(_ context.Context, _ string) (*mediautil.SegmentIndex, error) {
-	return nil, storage.ErrNotFound
+func (s *coreFakeStorage) GetSegmentIndex(_ context.Context, key string) (*mediautil.SegmentIndex, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.segIdxCalls[key]++
+	idx, ok := s.segIndices[key]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	return idx, nil
 }
 
 type coreFakeAnalyzer struct {
@@ -1350,5 +1361,356 @@ func TestCoreRegisterDAGHandlers(t *testing.T) {
 	sum, err := sc.ComputeArchiveSignals(context.Background(), aid)
 	if err != nil || sum.ArchiveID != aid {
 		t.Fatalf("ComputeArchiveSignals empty archive: sum=%+v err=%v", sum, err)
+	}
+}
+
+// --- 6. Double-Path Visual Pipeline, Caching & Parallel Prewarm Tests ---
+
+func coreSyntheticYTFrameJPEG(t *testing.T) []byte {
+	t.Helper()
+	img := coreSolidImage(1920, 1080, color.RGBA{255, 255, 255, 255})
+	synthDrawChrome(img, false, false)
+	synthDrawYTLogo(img, 73, 106, false, false)
+	synthDrawVideoContent(img, 18, 155, 1338, 752, false)
+	synthDrawYTTitleRow(img, 18, 907, false)
+	synthDrawYTSidebar(img, 1380, 370, false)
+	synthDrawWebcam(img, 1410, 0, 510, 365)
+	return coreEncodeTestJPEG(t, img)
+}
+
+func TestCoreDoublePathFastUserAndAsyncVisionUpgrade(t *testing.T) {
+	store := coreNewFakeStore()
+	objStore := coreNewFakeStorage()
+	archiveID := uuid.New()
+	store.archives[archiveID] = &db.Archive{ID: archiveID, Status: db.StatusReady}
+
+	ytJPG := coreSyntheticYTFrameJPEG(t)
+	var extractCalls atomic.Int32
+	var visionCalls atomic.Int32
+	releaseVision := make(chan struct{})
+	visionDone := make(chan struct{})
+
+	analyzer := &coreFakeAnalyzer{
+		fn: func(_ int) (*db.FrameLayout, error) {
+			visionCalls.Add(1)
+			<-releaseVision
+			defer close(visionDone)
+			return &db.FrameLayout{
+				FrameWidth:     1920,
+				FrameHeight:    1080,
+				CamVisible:     true,
+				Cam:            db.PixelRect{X: 1410, Y: 0, W: 510, H: 365},
+				LinkBoxVisible: true,
+				LinkBoxLayout:  db.LinkBoxLayoutDefault,
+				LinkBox:        db.PixelRect{X: 18, Y: 155, W: 1338, H: 752},
+				YTLogoVisible:  true,
+				YTLogo:         db.PixelRect{X: 69, Y: 103, W: 108, H: 24},
+				Model:          "qwen3.5-vl",
+			}, nil
+		},
+	}
+
+	svc := NewMediaClueService(MediaClueServiceConfig{
+		Store:             store,
+		Storage:           objStore,
+		Vision:            analyzer,
+		AssetSecret:       []byte("double-path-secret"),
+		VisionGraceWindow: 25 * time.Millisecond,
+	})
+	svc.frameExtractor = func(_ context.Context, _ uuid.UUID, _ int64) ([]byte, int, int, error) {
+		extractCalls.Add(1)
+		return ytJPG, 1920, 1080, nil
+	}
+
+	req := LayoutRequirement{NeedCam: true, NeedLinkBox: true, NeedYTLogo: true, HideCamInFrame: true}
+
+	// 1. Fast interactive user clicks while Vision is blocked: must return promptly via Programmatic Path B!
+	t0 := time.Now()
+	fastSet, err := svc.EnsureVisualCluesAtOffsets(context.Background(), archiveID, []int64{45_000}, req)
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("fast programmatic path failed: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("fast path blocked unexpectedly (%v)", elapsed)
+	}
+	if !IsProgrammaticLayout(fastSet.Layout) {
+		t.Fatalf("expected programmatic layout while Vision blocked, got model=%q", fastSet.Layout.Model)
+	}
+	if fastSet.PlayerAsset == nil || fastSet.CamAsset == nil || fastSet.YTLogoAsset == nil {
+		t.Fatalf("expected all 3 visual assets from programmatic path, got %+v", fastSet)
+	}
+	// Programmatic layout must NEVER poison PostgreSQL frame_layouts!
+	if _, err := store.GetFrameLayout(context.Background(), archiveID, 45_000); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("expected PG frame_layouts to remain empty until Vision finishes, got err=%v", err)
+	}
+
+	// 2. Let background Vision finish and verify it upgrades PostgreSQL cache asynchronously!
+	close(releaseVision)
+	select {
+	case <-visionDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background Vision did not finish")
+	}
+	// Wait briefly for UpsertFrameLayout right after AnalyzeFrame returns.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if fl, err := store.GetFrameLayout(context.Background(), archiveID, 45_000); err == nil && fl != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 3. Subsequent interactive request must hit PostgreSQL Vision cache, produce canonical
+	//    keys distinct from prog_* keys, and reuse cached 1080p JPEG with ZERO extra FFmpeg/Vision calls!
+	visionSet, err := svc.EnsureVisualCluesAtOffsets(context.Background(), archiveID, []int64{45_000}, req)
+	if err != nil {
+		t.Fatalf("post-upgrade Vision cache call failed: %v", err)
+	}
+	if IsProgrammaticLayout(visionSet.Layout) || visionSet.Layout.Model != "qwen3.5-vl" {
+		t.Fatalf("expected authoritative Vision layout after upgrade, got model=%q", visionSet.Layout.Model)
+	}
+	if visionSet.PlayerAsset.StorageKey == fastSet.PlayerAsset.StorageKey {
+		t.Fatalf("canonical Vision key collided with programmatic key %q (cache poisoning!)", visionSet.PlayerAsset.StorageKey)
+	}
+	if visionCalls.Load() != 1 {
+		t.Fatalf("vision calls = %d, want 1 (singleflight deduplicated)", visionCalls.Load())
+	}
+	if extractCalls.Load() != 1 {
+		t.Fatalf("frame extract calls = %d, want 1 (in-memory frameCache shared across paths)", extractCalls.Load())
+	}
+}
+
+type coreBusyGatedAnalyzer struct {
+	gate *VisionGate
+	fn   func(ctx context.Context) (*db.FrameLayout, error)
+}
+
+func (a *coreBusyGatedAnalyzer) Gate() *VisionGate { return a.gate }
+func (a *coreBusyGatedAnalyzer) AnalyzeFrame(ctx context.Context, _ []byte, _, _ int) (*db.FrameLayout, error) {
+	return a.fn(ctx)
+}
+
+func TestCoreDoublePathBusyGateSkipsGraceWait(t *testing.T) {
+	store := coreNewFakeStore()
+	objStore := coreNewFakeStorage()
+	archiveID := uuid.New()
+	store.archives[archiveID] = &db.Archive{ID: archiveID, Status: db.StatusReady}
+
+	ytJPG := coreSyntheticYTFrameJPEG(t)
+	gate := NewVisionGate(func() bool { return true }) // cap = 1
+	rel, err := gate.Acquire(context.Background(), VisionPriorityLow, time.Second)
+	if err != nil {
+		t.Fatalf("occupy gate: %v", err)
+	}
+	defer rel()
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	analyzer := &coreBusyGatedAnalyzer{
+		gate: gate,
+		fn: func(_ context.Context) (*db.FrameLayout, error) {
+			<-blockCh
+			return nil, ErrVisionBusy
+		},
+	}
+
+	svc := NewMediaClueService(MediaClueServiceConfig{
+		Store:             store,
+		Storage:           objStore,
+		Vision:            analyzer,
+		AssetSecret:       []byte("busy-secret"),
+		VisionGraceWindow: 2 * time.Second, // deliberately huge — busy gate must skip waiting!
+	})
+	svc.frameExtractor = func(_ context.Context, _ uuid.UUID, _ int64) ([]byte, int, int, error) {
+		return ytJPG, 1920, 1080, nil
+	}
+
+	t0 := time.Now()
+	set, err := svc.EnsureVisualCluesAtOffsets(context.Background(), archiveID, []int64{12_000}, LayoutRequirement{NeedLinkBox: true})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("busy-gate fast path failed: %v", err)
+	}
+	if !IsProgrammaticLayout(set.Layout) {
+		t.Fatalf("expected programmatic layout when gate busy, got %q", set.Layout.Model)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("busy gate should skip 2s grace wait, took %v", elapsed)
+	}
+}
+
+func TestCoreDoublePathThreeOffsetFallbackProgrammatic(t *testing.T) {
+	store := coreNewFakeStore()
+	objStore := coreNewFakeStorage()
+	archiveID := uuid.New()
+	store.archives[archiveID] = &db.Archive{ID: archiveID, Status: db.StatusReady}
+
+	blankJPG := coreEncodeTestJPEG(t, coreSolidImage(1920, 1080, color.RGBA{40, 20, 90, 255}))
+	ytJPG := coreSyntheticYTFrameJPEG(t)
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	analyzer := &coreFakeAnalyzer{
+		fn: func(_ int) (*db.FrameLayout, error) {
+			<-blockCh
+			return nil, ErrVisionBusy
+		},
+	}
+
+	svc := NewMediaClueService(MediaClueServiceConfig{
+		Store:             store,
+		Storage:           objStore,
+		Vision:            analyzer,
+		AssetSecret:       []byte("fallback-secret"),
+		VisionGraceWindow: -1, // immediate programmatic
+	})
+	svc.frameExtractor = func(_ context.Context, _ uuid.UUID, offsetMS int64) ([]byte, int, int, error) {
+		if offsetMS == 10_000 {
+			return blankJPG, 1920, 1080, nil // offset 0: no YT / no cam -> rejected!
+		}
+		return ytJPG, 1920, 1080, nil // offset 1: full YT layout -> accepted!
+	}
+
+	set, err := svc.EnsureVisualCluesAtOffsets(
+		context.Background(),
+		archiveID,
+		[]int64{10_000, 20_000, 30_000},
+		LayoutRequirement{NeedCam: true, NeedLinkBox: true, NeedYTLogo: true},
+	)
+	if err != nil {
+		t.Fatalf("programmatic 3-offset fallback failed: %v", err)
+	}
+	if !set.FallbackUsed || set.OffsetMS != 20_000 || !IsProgrammaticLayout(set.Layout) {
+		t.Fatalf("expected programmatic fallback to 20000ms, got offset=%d fallback=%t model=%q", set.OffsetMS, set.FallbackUsed, set.Layout.Model)
+	}
+}
+
+func TestCoreSegmentIndexCacheAndRecordingBypass(t *testing.T) {
+	store := coreNewFakeStore()
+	objStore := coreNewFakeStorage()
+	readyID := uuid.New()
+	recID := uuid.New()
+
+	readyArch := &db.Archive{ID: readyID, Status: db.StatusReady, ActiveCodec: db.CodecAV1}
+	recArch := &db.Archive{ID: recID, Status: db.StatusRecording, ActiveCodec: db.CodecH264}
+
+	readyKey := "archives/" + readyID.String() + "/av1/segments.json"
+	recKey := "archives/" + recID.String() + "/h264/segments.json"
+	sampleIdx := &mediautil.SegmentIndex{
+		Container:       "fmp4",
+		TotalDurationMS: 8000,
+		Segments:        []mediautil.SegmentEntry{{Key: "seg0.m4s", StartMS: 0, DurationMS: 4000}},
+	}
+	objStore.segIndices[readyKey] = sampleIdx
+	objStore.segIndices[recKey] = sampleIdx
+
+	svc := NewMediaClueService(MediaClueServiceConfig{
+		Store:       store,
+		Storage:     objStore,
+		AssetSecret: []byte("segcache-secret"),
+	})
+
+	// Ready archive: 3 loads -> strictly 1 MinIO fetch!
+	for i := 0; i < 3; i++ {
+		if _, err := svc.loadArchiveSegmentIndex(context.Background(), readyArch); err != nil {
+			t.Fatalf("ready load %d: %v", i, err)
+		}
+	}
+	if got := objStore.segIdxCalls[readyKey]; got != 1 {
+		t.Fatalf("ready archive segIdx MinIO calls = %d, want 1 (cached)", got)
+	}
+
+	// Recording archive: 3 loads -> strictly 3 MinIO fetches (never cache mutable archive)!
+	for i := 0; i < 3; i++ {
+		if _, err := svc.loadArchiveSegmentIndex(context.Background(), recArch); err != nil {
+			t.Fatalf("recording load %d: %v", i, err)
+		}
+	}
+	if got := objStore.segIdxCalls[recKey]; got != 3 {
+		t.Fatalf("recording archive segIdx MinIO calls = %d, want 3 (uncached)", got)
+	}
+}
+
+func TestCoreParallelPrewarmAudioNotBlockedByVision(t *testing.T) {
+	store := coreNewFakeStore()
+	objStore := coreNewFakeStorage()
+	archiveID := uuid.New()
+	store.archives[archiveID] = &db.Archive{ID: archiveID, Status: db.StatusReady}
+
+	ytJPG := coreSyntheticYTFrameJPEG(t)
+	visionGate := make(chan struct{})
+	defer close(visionGate)
+
+	var audioDoneCount atomic.Int32
+	audioAllDone := make(chan struct{})
+	var rawFrameDone atomic.Int32
+	rawFrameReady := make(chan struct{})
+	var rawFrameOnce sync.Once
+
+	analyzer := &coreFakeAnalyzer{
+		fn: func(_ int) (*db.FrameLayout, error) {
+			<-visionGate // Vision hangs!
+			return &db.FrameLayout{}, nil
+		},
+	}
+
+	svc := NewMediaClueService(MediaClueServiceConfig{
+		Store:       store,
+		Storage:     objStore,
+		Vision:      analyzer,
+		AssetSecret: []byte("prewarm-secret"),
+	})
+	svc.frameExtractor = func(_ context.Context, _ uuid.UUID, _ int64) ([]byte, int, int, error) {
+		rawFrameDone.Add(1)
+		rawFrameOnce.Do(func() { close(rawFrameReady) })
+		return ytJPG, 1920, 1080, nil
+	}
+	svc.audioExtractor = func(_ context.Context, _ uuid.UUID, _, _ int64) ([]byte, error) {
+		if audioDoneCount.Add(1) == 2 {
+			close(audioAllDone)
+		}
+		return []byte("fake-m4a-audio"), nil
+	}
+
+	eng := NewEngine(EngineConfig{
+		Store:          store,
+		Clues:          svc,
+		AssetSecret:    []byte("prewarm-secret"),
+		PrewarmTimeout: 5 * time.Second,
+	})
+
+	// Launch prewarm with Linkle-like WarmTargets: Round 0 visual+shortAudio, then Round 0 longAudio.
+	eng.launchPrewarm([]WarmTarget{
+		{
+			ArchiveID:  archiveID,
+			EntityKind: "link",
+			OffsetsMS:  []int64{30_000, 60_000},
+			Req:        LayoutRequirement{NeedLinkBox: true, HideCamInFrame: true},
+			AudioStart: 25_000,
+			AudioDurMS: 3500,
+		},
+		{
+			ArchiveID:  archiveID,
+			EntityKind: "link",
+			AudioStart: 20_000,
+			AudioDurMS: 8000,
+		},
+	})
+
+	// BOTH audio clips AND raw frame prewarm MUST finish immediately even though Vision is completely blocked!
+	select {
+	case <-audioAllDone:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("audio prewarm was blocked by Vision (completed=%d/2)", audioDoneCount.Load())
+	}
+	select {
+	case <-rawFrameReady:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("raw frame prewarm was blocked by Vision")
+	}
+	if rawFrameDone.Load() != 1 {
+		t.Fatalf("raw frame extract count = %d, want 1 (shared via frameCache)", rawFrameDone.Load())
 	}
 }

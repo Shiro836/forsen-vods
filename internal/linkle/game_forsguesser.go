@@ -46,7 +46,7 @@ func (g *forsGuesserPlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameForsGuesser,
 		Name:          "ForsGuesser",
-		Tagline:       "Travel through streams and pinpoint the exact date from progressive link, chat, face, and YouTube UI clues.",
+		Tagline:       "5 rounds. Guess the stream date from link, chat, cam, and audio clues.",
 		Entity:        "both",
 		BoardType:     BoardTypeTimeline,
 		BaseFilterDSL: fgLinkBaseDSL,
@@ -750,7 +750,7 @@ func fgMaterializeRoundBase(ctx context.Context, clues ClueProvider, r *fgRoundS
 	deck = append(deck, fgClueItem{
 		ID:       "clue_link",
 		Kind:     ClueKindLinkCard,
-		Label:    "Watched Link",
+		Label:    "Link",
 		Cost:     0,
 		Asset:    thumbRef,
 		Title:    link.Title,
@@ -762,7 +762,7 @@ func fgMaterializeRoundBase(ctx context.Context, clues ClueProvider, r *fgRoundS
 		deck = append(deck, fgClueItem{
 			ID:    "clue_chat",
 			Kind:  ClueKindChatBurst,
-			Label: "Stream Chat",
+			Label: "Chat",
 			Cost:  fgClueUnlockCost,
 			Chat:  chat,
 		})
@@ -772,7 +772,7 @@ func fgMaterializeRoundBase(ctx context.Context, clues ClueProvider, r *fgRoundS
 		deck = append(deck, fgClueItem{
 			ID:      "clue_cam",
 			Kind:    ClueKindCamCrop,
-			Label:   "Forsen's Face",
+			Label:   "Cam",
 			Cost:    fgClueUnlockCost,
 			Pending: true,
 		})
@@ -787,7 +787,7 @@ func fgMaterializeRoundBase(ctx context.Context, clues ClueProvider, r *fgRoundS
 			deck = append(deck, fgClueItem{
 				ID:      "clue_audio",
 				Kind:    ClueKindAudioSlice,
-				Label:   "VOD Audio (4s)",
+				Label:   "Audio (4s)",
 				Cost:    fgClueUnlockCost,
 				Pending: true,
 			})
@@ -855,7 +855,7 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 		deck = append(deck, fgClueItem{
 			ID:          "clue_player",
 			Kind:        ClueKindPlayerFrame,
-			Label:       "Gameplay Frame",
+			Label:       "Frame",
 			Cost:        0,
 			Asset:       &playerCopy,
 			MaskedCount: vis.MaskedCount,
@@ -865,7 +865,7 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 	deck = append(deck, fgClueItem{
 		ID:        "clue_chapter",
 		Kind:      ClueKindChapterCard,
-		Label:     "Game Category",
+		Label:     "Game",
 		Cost:      0,
 		StaticURL: fgBoxArtURL(ch.BoxArtURL),
 		Title:     ch.GameName,
@@ -878,7 +878,7 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 		deck = append(deck, fgClueItem{
 			ID:    "clue_chat",
 			Kind:  ClueKindChatBurst,
-			Label: "Stream Chat",
+			Label: "Chat",
 			Cost:  fgClueUnlockCost,
 			Chat:  chat,
 		})
@@ -889,7 +889,7 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 		deck = append(deck, fgClueItem{
 			ID:    "clue_cam",
 			Kind:  ClueKindCamCrop,
-			Label: "Forsen's Face",
+			Label: "Cam",
 			Cost:  fgClueUnlockCost,
 			Asset: &camCopy,
 		})
@@ -899,7 +899,7 @@ func fgMaterializeChapterRound(ctx context.Context, clues ClueProvider, r *fgRou
 		deck = append(deck, fgClueItem{
 			ID:      "clue_audio",
 			Kind:    ClueKindAudioSlice,
-			Label:   "VOD Audio (4s)",
+			Label:   "Audio (4s)",
 			Cost:    fgClueUnlockCost,
 			Pending: true,
 		})
@@ -1041,7 +1041,7 @@ func (g *forsGuesserPlugin) ApplyAction(ctx context.Context, p ActionParams) (*A
 			}
 		}
 
-		notice := "No additional clues available for this round"
+		notice := "No more clues for this round."
 		if unlockedClue != nil {
 			notice = fmt.Sprintf("Unlocked %s (-%d max pts)", unlockedClue.Label, unlockedClue.Cost)
 		}
@@ -1084,11 +1084,11 @@ func (g *forsGuesserPlugin) ApplyAction(ctx context.Context, p ActionParams) (*A
 		cur.RoundScore = roundScore
 		state.TotalScore += roundScore
 
-		notice := fmt.Sprintf("%d days off — +%d pts", daysOff, roundScore)
+		notice := fmt.Sprintf("%d days off · +%d pts", daysOff, roundScore)
 		if daysOff == 0 {
-			notice = fmt.Sprintf("Exact date! +%d pts", roundScore)
+			notice = fmt.Sprintf("Exact date · +%d pts", roundScore)
 		} else if daysOff == 1 {
-			notice = fmt.Sprintf("1 day off — +%d pts", roundScore)
+			notice = fmt.Sprintf("1 day off · +%d pts", roundScore)
 		}
 
 		if state.CurrentRound >= len(state.Rounds)-1 {
@@ -1231,10 +1231,10 @@ func (g *forsGuesserPlugin) RenderPublicView(p ViewParams) (*PublicBoardView, er
 		reveal = &rev
 	}
 
-	promptTitle := fmt.Sprintf("Round %d of %d — Pinpoint the Stream Date", state.CurrentRound+1, len(state.Rounds))
-	promptSub := "Slide to the stream date and lock in your guess. Unlock extra clues if you need a hint."
+	promptTitle := "When was this stream?"
+	promptSub := "Pick the stream date. Unlock more clues if you need a hint."
 	if cur.EntityKind == fgEntityChapter {
-		promptSub = "Identify when this gameplay stream happened. Unlock chat, cam, or audio if needed."
+		promptSub = "Pick the stream date for this game. Unlock more clues if needed."
 	}
 
 	status := state.Status
@@ -1289,11 +1289,11 @@ func fgBuildRoundReveal(r fgRoundState, roundNum int, minDay time.Time, spanDays
 	var watchURL, watchLabel, headline string
 	if r.EntityKind == fgEntityLink && r.Link != nil {
 		watchURL = WatchLinkURL(r.ArchiveID, r.Link.ID)
-		watchLabel = "Watch link in VOD"
+		watchLabel = "Watch in VOD"
 		headline = fmt.Sprintf("Round %d: %s", roundNum, r.Link.Title)
 	} else if r.Chapter != nil {
 		watchURL = WatchChapterURL(r.ArchiveID, r.PrimaryOffsetMS)
-		watchLabel = "Watch gameplay in VOD"
+		watchLabel = "Watch in VOD"
 		headline = fmt.Sprintf("Round %d: %s", roundNum, r.Chapter.GameName)
 	} else {
 		headline = fmt.Sprintf("Round %d: %s", roundNum, r.ActualDate)

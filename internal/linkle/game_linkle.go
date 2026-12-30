@@ -44,7 +44,7 @@ func (g *linklePlugin) Spec() GameSpec {
 	return GameSpec{
 		ID:            GameLinkle,
 		Name:          "Linkle",
-		Tagline:       "5 rounds of 8 links with escalating clues from chat emotes to reaction audio. Eliminate decoys and nail each link.",
+		Tagline:       "5 rounds. Match chat reactions and clues to the right YouTube link.",
 		Entity:        "link",
 		BoardType:     BoardTypeCards,
 		BaseFilterDSL: linkleBaseDSL,
@@ -82,7 +82,7 @@ type linkleRoundState struct {
 	TargetMeta      *linkleTargetMeta  `json:"target_meta,omitempty"`
 	TargetEmotes    []db.EmoteStat      `json:"target_emotes,omitempty"`
 	WonOptionKey    string              `json:"won_option_key,omitempty"`
-	History         []string            `json:"history,omitempty"` // "warm", "cold", "skip", "exact"
+	History         []string            `json:"history,omitempty"` // "warm", "cold", "exact"
 	Clues           []linkleClueItem   `json:"clues,omitempty"`
 	Options         []linkleOptionItem `json:"options"`
 }
@@ -312,11 +312,20 @@ func (g *linklePlugin) BuildBoard(ctx context.Context, p BuildParams) (*BuildRes
 	linkleMaterializeRoundBase(ctx, p.Clues, &rounds[0])
 
 	// Emit Round 0's locked PlayerFrame + 3.5s/8s Audio FIRST, followed by Rounds 1..N targets'
-	// PlayerFrame + 3.5s Audio so background warming prioritizes the active round.
-	warmTargets := make([]WarmTarget, 0, len(roundTargets)+1)
+	// PlayerFrame + 3.5s/8s Audio + card thumbnails so Track 1 pre-crops them before next_round.
+	warmTargets := make([]WarmTarget, 0, len(roundTargets)*2)
 	for i, target := range roundTargets {
 		peakOffset := linklePeakOffset(target)
-		warmTargets = append(warmTargets, linkleBuildRoundWarmTargets(target, peakOffset, i == 0)...)
+		var roundThumbs []string
+		if i > 0 {
+			roundThumbs = make([]string, 0, len(rounds[i].Options))
+			for _, opt := range rounds[i].Options {
+				if opt.ThumbKey != "" {
+					roundThumbs = append(roundThumbs, opt.ThumbKey)
+				}
+			}
+		}
+		warmTargets = append(warmTargets, linkleBuildRoundWarmTargets(target, peakOffset, true, roundThumbs)...)
 	}
 
 	maxScore := len(rounds) * linkleRoundMaxScore
@@ -522,7 +531,7 @@ func linkleMetaLines(target db.LinkCandidate) (metaLine, extendedMeta string) {
 	return metaLine, extendedMeta
 }
 
-func linkleBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, includeLongAudio bool) []WarmTarget {
+func linkleBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, includeLongAudio bool, thumbKeys []string) []WarmTarget {
 	linkID := target.ID
 	wtVisualAndShort := WarmTarget{
 		ArchiveID:  target.ArchiveID,
@@ -533,6 +542,7 @@ func linkleBuildRoundWarmTargets(target db.LinkCandidate, peakOffset int64, incl
 			NeedLinkBox:    true,
 			HideCamInFrame: true,
 		},
+		ThumbKeys: thumbKeys,
 	}
 	if !target.IsMuted {
 		wtVisualAndShort.AudioStart = linkleClampAudioStart(target, peakOffset-linkleShortAudioMS, linkleShortAudioMS)
@@ -563,7 +573,7 @@ func linkleBuildInitialClues(
 	deck = append(deck, linkleClueItem{
 		ID:     "clue_1",
 		Kind:   ClueKindEmoteProfile,
-		Label:  "Chat Emote Profile",
+		Label:  "Top Emotes",
 		Emotes: EmoteStatsToBars(targetEmotes, linkleTopEmoteCount),
 	})
 
@@ -572,14 +582,14 @@ func linkleBuildInitialClues(
 		deck = append(deck, linkleClueItem{
 			ID:    "clue_2",
 			Kind:  ClueKindChatBurst,
-			Label: "Peak Chat Burst",
+			Label: "Chat",
 			Chat:  chatMsgs,
 		})
 	} else {
 		deck = append(deck, linkleClueItem{
 			ID:       "clue_2",
 			Kind:     ClueKindVideoMeta,
-			Label:    "Watch Details",
+			Label:    "Video Info",
 			MetaLine: metaLine,
 		})
 	}
@@ -589,14 +599,14 @@ func linkleBuildInitialClues(
 		deck = append(deck, linkleClueItem{
 			ID:      "clue_3",
 			Kind:    ClueKindAudioSlice,
-			Label:   "Reaction Audio (3.5s)",
+			Label:   "Audio (3.5s)",
 			Pending: true,
 		})
 	} else if target.ThumbnailKey != "" {
 		deck = append(deck, linkleClueItem{
 			ID:      "clue_3",
 			Kind:    ClueKindThumbCrop,
-			Label:   "Thumbnail Crop",
+			Label:   "Thumbnail",
 			Pending: true,
 		})
 	} else {
@@ -612,7 +622,7 @@ func linkleBuildInitialClues(
 	deck = append(deck, linkleClueItem{
 		ID:       "clue_4",
 		Kind:     ClueKindPlayerFrame,
-		Label:    "Video Frame & Info",
+		Label:    "Frame",
 		MetaLine: metaLine,
 		Pending:  true,
 	})
@@ -622,14 +632,14 @@ func linkleBuildInitialClues(
 		deck = append(deck, linkleClueItem{
 			ID:      "clue_5",
 			Kind:    ClueKindAudioSlice,
-			Label:   "Extended Audio (8s)",
+			Label:   "Audio (8s)",
 			Pending: true,
 		})
 	} else {
 		deck = append(deck, linkleClueItem{
 			ID:       "clue_5",
 			Kind:     ClueKindVideoMeta,
-			Label:    "Extended Video Info",
+			Label:    "Video Info",
 			MetaLine: extendedMeta,
 		})
 	}
@@ -698,7 +708,7 @@ func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *
 				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startShort, linkleShortAudioMS); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindAudioSlice
-					c.Label = "Reaction Audio (3.5s)"
+					c.Label = "Audio (3.5s)"
 					c.Audio = &rc
 					continue
 				}
@@ -707,7 +717,7 @@ func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *
 				if ref, err := clues.EnsureThumbAsset(ctx, target.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindThumbCrop
-					c.Label = "Thumbnail Crop"
+					c.Label = "Thumbnail"
 					c.Asset = &rc
 					continue
 				}
@@ -734,7 +744,7 @@ func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *
 				if vis != nil {
 					pc := *vis.PlayerAsset
 					c.Kind = ClueKindPlayerFrame
-					c.Label = "Video Frame & Info"
+					c.Label = "Frame"
 					c.Asset = &pc
 					c.MetaLine = metaLine
 					c.MaskedCount = vis.MaskedCount
@@ -746,7 +756,7 @@ func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *
 				if ref, err := clues.EnsureThumbAsset(ctx, target.ThumbnailKey, true); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindThumbCrop
-					c.Label = "Thumbnail Crop & Info"
+					c.Label = "Thumbnail"
 					c.Asset = &rc
 					c.MetaLine = metaLine
 					continue
@@ -762,13 +772,13 @@ func linkleResolveUnlockedClues(ctx context.Context, clues ClueProvider, round *
 				if ref, err := clues.EnsureAudioClipAsset(ctx, target.ArchiveID, startLong, linkleLongAudioMS); err == nil && ref.StorageKey != "" {
 					rc := ref
 					c.Kind = ClueKindAudioSlice
-					c.Label = "Extended Audio (8s)"
+					c.Label = "Audio (8s)"
 					c.Audio = &rc
 					continue
 				}
 			}
 			c.Kind = ClueKindVideoMeta
-			c.Label = "Extended Video Info"
+			c.Label = "Video Info"
 			c.MetaLine = extendedMeta
 		}
 	}
@@ -806,35 +816,6 @@ func (g *linklePlugin) ApplyAction(ctx context.Context, p ActionParams) (*Action
 	cur := &state.Rounds[state.CurrentRound]
 
 	switch p.Action.Kind {
-	case "skip_clue":
-		if cur.Revealed || cur.Status != db.LinkleStatusActive {
-			return nil, fmt.Errorf("%w: current round is already finished; advance to next round", ErrInvalidAction)
-		}
-		if cur.UnlockedClues >= len(cur.Clues) {
-			return nil, fmt.Errorf("%w: all clues are already unlocked; pick a link", ErrInvalidAction)
-		}
-		if cur.Attempt >= linkleMaxAttempts-1 {
-			return nil, fmt.Errorf("%w: final attempt must be a link guess", ErrInvalidAction)
-		}
-		cur.Attempt++
-		cur.UnlockedClues++
-		cur.History = append(cur.History, "skip")
-		linkleResolveUnlockedClues(ctx, p.Clues, cur)
-
-		raw, err := json.Marshal(state)
-		if err != nil {
-			return nil, fmt.Errorf("linkle/linkle: marshal board: %w", err)
-		}
-		return &ActionOutcome{
-			NextBoard:  raw,
-			Status:     state.Status,
-			Score:      state.TotalScore,
-			MaxScore:   state.MaxScore,
-			ScoreDelta: 0,
-			RoundIndex: state.CurrentRound,
-			Notice:     fmt.Sprintf("Unlocked clue %d: %s", cur.UnlockedClues, cur.Clues[cur.UnlockedClues-1].Label),
-		}, nil
-
 	case "guess":
 		if cur.Revealed || cur.Status != db.LinkleStatusActive {
 			return nil, fmt.Errorf("%w: current round is already finished; advance to next round", ErrInvalidAction)
@@ -884,7 +865,7 @@ func (g *linklePlugin) ApplyAction(ctx context.Context, p ActionParams) (*Action
 				MaxScore:   state.MaxScore,
 				ScoreDelta: roundScore,
 				RoundIndex: state.CurrentRound,
-				Notice:     fmt.Sprintf("Nailed it on try %d/%d! +%d pts", cur.Attempt, linkleMaxAttempts, roundScore),
+				Notice:     fmt.Sprintf("Correct on try %d/%d · +%d pts", cur.Attempt, linkleMaxAttempts, roundScore),
 			}, nil
 		}
 
@@ -897,22 +878,28 @@ func (g *linklePlugin) ApplyAction(ctx context.Context, p ActionParams) (*Action
 			cur.History = append(cur.History, "cold")
 		}
 
-		notice := "Cold miss — next clue unlocked."
-		if opt.Feedback == "warm" {
-			notice = "Warm miss (similar chat reaction!) — next clue unlocked."
-		}
-
+		var notice string
 		if cur.Attempt >= linkleMaxAttempts {
 			cur.Status = db.LinkleStatusLost
 			cur.Revealed = true
 			cur.Score = 0
-			notice = fmt.Sprintf("Out of tries! The answer was %s.", cur.TargetTitle)
+			notice = fmt.Sprintf("Out of tries. Answer: %s", cur.TargetTitle)
 			if state.CurrentRound >= len(state.Rounds)-1 {
 				linkleFinalizeSessionStatus(&state)
 			}
 		} else if cur.UnlockedClues < len(cur.Clues) {
 			cur.UnlockedClues++
 			linkleResolveUnlockedClues(ctx, p.Clues, cur)
+			nextLabel := cur.Clues[cur.UnlockedClues-1].Label
+			if opt.Feedback == "warm" {
+				notice = fmt.Sprintf("Warm miss — similar chat vibe. Unlocked %s.", nextLabel)
+			} else {
+				notice = fmt.Sprintf("Cold miss — unlocked %s.", nextLabel)
+			}
+		} else if opt.Feedback == "warm" {
+			notice = "Warm miss — similar chat vibe."
+		} else {
+			notice = "Cold miss."
 		}
 
 		raw, err := json.Marshal(state)
@@ -1038,16 +1025,14 @@ func (g *linklePlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error) 
 		if roundRevealed {
 			card.WatchURL = WatchLinkURL(opt.ArchiveID, opt.LinkID)
 			if opt.Key == cur.TargetOptionKey && card.Feedback == "" {
-				card.Feedback = "exact"
+				if cur.Status == db.LinkleStatusWon {
+					card.Feedback = "exact"
+				} else {
+					card.Feedback = "answer"
+				}
 			}
 		}
 		options = append(options, card)
-	}
-
-	canSkip := !roundRevealed && status == db.LinkleStatusActive && cur.UnlockedClues < len(cur.Clues) && cur.Attempt < linkleMaxAttempts-1
-	var nextLabel string
-	if canSkip {
-		nextLabel = cur.Clues[cur.UnlockedClues].Label
 	}
 
 	history := make([]RevealSummary, 0, state.CurrentRound+1)
@@ -1065,36 +1050,26 @@ func (g *linklePlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error) 
 			Score:      r.Score,
 			MaxScore:   linkleRoundMaxScore,
 			WatchURL:   WatchLinkURL(r.TargetArchiveID, r.TargetLinkID),
-			WatchLabel: "Watch link in VOD",
+			WatchLabel: "Watch in VOD",
 		})
 	}
 
 	var reveal *RevealSummary
 	if roundRevealed {
-		headline := fmt.Sprintf("Solved: %s", cur.TargetTitle)
-		if cur.Status != db.LinkleStatusWon {
-			headline = fmt.Sprintf("Answer: %s", cur.TargetTitle)
-		}
-
 		facts := linkleBuildRevealFacts(cur)
 		rev := &RevealSummary{
-			Headline:   headline,
+			Headline:   cur.TargetTitle,
 			Subline:    cur.TargetChannel,
 			Score:      cur.Score,
 			MaxScore:   linkleRoundMaxScore,
 			WatchURL:   WatchLinkURL(cur.TargetArchiveID, cur.TargetLinkID),
-			WatchLabel: "Watch link in VOD",
+			WatchLabel: "Watch in VOD",
 			Facts:      facts,
 		}
 		if status != db.LinkleStatusActive {
 			rev.ShareText, rev.ShareOneLine = linkleBuildRunShareText(p.Session.Mode, state.TotalScore, maxScore, state.Rounds)
 		}
 		reveal = rev
-	}
-
-	promptTitle := "Which link triggered this chat reaction?"
-	if len(state.Rounds) > 1 {
-		promptTitle = fmt.Sprintf("Round %d of %d — Which link triggered this chat reaction?", state.CurrentRound+1, len(state.Rounds))
 	}
 
 	return &PublicBoardView{
@@ -1112,12 +1087,12 @@ func (g *linklePlugin) RenderPublicView(p ViewParams) (*PublicBoardView, error) 
 		Score:         state.TotalScore,
 		MaxScore:      maxScore,
 		Version:       p.Session.Version,
-		PromptTitle:   promptTitle,
-		PromptSub:     "Pick the matching YouTube link from the 8 candidates below. Wrong picks eliminate decoys and unlock the next clue.",
+		PromptTitle:   "Which link triggered this chat?",
+		PromptSub:     "Pick the matching link. Wrong picks unlock the next clue.",
 		Clues:         clues,
-		CanUnlockClue: canSkip,
-		NextClueLabel: nextLabel,
-		NextClueCost:  linkleAttemptPenalty,
+		CanUnlockClue: false,
+		NextClueLabel: "",
+		NextClueCost:  0,
 		Options:       options,
 		RoundRevealed: roundRevealed,
 		HasNextRound:  hasNextRound,
@@ -1175,8 +1150,6 @@ func linkleBuildRunShareText(mode string, totalScore, maxScore int, rounds []lin
 				cells = append(cells, "🟩")
 			case "warm":
 				cells = append(cells, "🟧")
-			case "skip":
-				cells = append(cells, "⏭️")
 			default:
 				cells = append(cells, "⬛")
 			}

@@ -304,15 +304,15 @@ func linkleUserError(err error) string {
 	case err == nil:
 		return ""
 	case errors.Is(err, linkle.ErrPoolTooNarrow):
-		return "Not enough eligible stream links or chapters match this filter. Try loosening the filter or running signal backfill."
+		return "Not enough matching links or chapters for this filter."
 	case errors.Is(err, linkle.ErrVersionConflict):
 		return "Another move was submitted at the same time. Refresh or try again."
 	case errors.Is(err, linkle.ErrSessionNotActive):
-		return "This game session is already finished."
+		return "This game is already finished."
 	case errors.Is(err, linkle.ErrVisionBusy):
-		return "Visual clue analyzer is temporarily busy. Please retry in a few seconds."
+		return "Clue generator is busy. Try again in a few seconds."
 	case errors.Is(err, linkle.ErrVisionUnavailable):
-		return "Visual clue analyzer is not configured on this server."
+		return "Clue generator is not configured."
 	case errors.Is(err, linkle.ErrInvalidAction):
 		msg := strings.TrimSpace(strings.TrimPrefix(err.Error(), linkle.ErrInvalidAction.Error()))
 		msg = strings.TrimPrefix(msg, ":")
@@ -320,7 +320,7 @@ func linkleUserError(err error) string {
 		if msg != "" {
 			return msg
 		}
-		return "Invalid move. Please check your selection and try again."
+		return "Invalid move. Try again."
 	case errors.Is(err, linkle.ErrGameForbidden):
 		return "This game mode is not available for your account."
 	default:

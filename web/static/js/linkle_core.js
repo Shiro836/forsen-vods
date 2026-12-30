@@ -423,6 +423,57 @@ function collectOrderLockedKeys(orderView) {
 }
 
 /**
+ * Infer the current round's binary outcome ("won" | "lost" | "") from a PublicBoardView.
+ */
+export function inferRoundOutcome(view) {
+  if (!view || typeof view !== 'object') return '';
+  const isRevealed = Boolean(view.round_revealed) || (view.status && view.status !== 'active');
+  if (!isRevealed) return '';
+
+  if (Array.isArray(view.options) && view.options.length > 0) {
+    if (view.options.some((opt) => opt && opt.feedback === 'exact')) {
+      return 'won';
+    }
+    if (view.options.some((opt) => opt && opt.feedback === 'answer')) {
+      return 'lost';
+    }
+  }
+
+  if (Number(view.round_count || 0) > 1 && view.reveal) {
+    return Number(view.reveal.score || 0) > 0 ? 'won' : 'lost';
+  }
+  if (view.status === 'won' || view.status === 'lost') {
+    return view.status;
+  }
+  if (view.reveal) {
+    return Number(view.reveal.score || 0) > 0 ? 'won' : 'lost';
+  }
+  return '';
+}
+
+/**
+ * Resolve semantic toast bar styling variant from the latest view and turn effect.
+ */
+export function resolveToastVariant(view, effect = null) {
+  if (!view || typeof view !== 'object') return 'default';
+  const outcome = (effect && effect.round_outcome) || inferRoundOutcome(view);
+  if (outcome === 'won') return 'success';
+  if (outcome === 'lost') return 'error';
+  if (effect && effect.eliminated_tone === 'warm') return 'warn';
+  if (effect && effect.eliminated_tone === 'cold') return 'cold';
+  if (
+    effect &&
+    Array.isArray(effect.wrong_keys) &&
+    effect.wrong_keys.length > 0 &&
+    (!Array.isArray(effect.locked_keys) || effect.locked_keys.length === 0)
+  ) {
+    return 'warn';
+  }
+  if (view.notice) return 'info';
+  return 'default';
+}
+
+/**
  * Pure client fallback matching the backend TurnEffect shape by diffing two PublicBoardView snapshots.
  */
 export function diffBoardViews(prevView, nextView, action = null) {
@@ -432,10 +483,13 @@ export function diffBoardViews(prevView, nextView, action = null) {
     round_changed: false,
     round_revealed: false,
     status_changed: false,
+    round_outcome: '',
     score_delta: 0,
     unlocked_clue_ids: [],
     eliminated_key: '',
+    eliminated_tone: '',
     exact_key: '',
+    answer_key: '',
     locked_keys: [],
     wrong_keys: [],
     revealed_row: 0,
@@ -462,6 +516,7 @@ export function diffBoardViews(prevView, nextView, action = null) {
   }
 
   effect.round_revealed = Boolean(nextView.round_revealed) && !(hasPrev && prevView.round_revealed);
+  effect.round_outcome = inferRoundOutcome(nextView);
 
   if (effect.round_changed) {
     return effect;
@@ -506,9 +561,10 @@ export function diffBoardViews(prevView, nextView, action = null) {
   }
   effect.unlocked_clue_ids = Array.from(unlockedSet);
 
-  // 2. Cards (options): eliminated_key and exact_key
+  // 2. Cards (options): eliminated_key, eliminated_tone, exact_key, and answer_key
   if (Array.isArray(nextView.options)) {
     const prevOpts = new Map();
+    const nextOpts = new Map();
     if (hasPrev && Array.isArray(prevView.options)) {
       for (const opt of prevView.options) {
         if (opt && opt.key) prevOpts.set(opt.key, opt);
@@ -518,6 +574,7 @@ export function diffBoardViews(prevView, nextView, action = null) {
     const newlyExact = [];
     for (const opt of nextView.options) {
       if (!opt || !opt.key) continue;
+      nextOpts.set(opt.key, opt);
       const prevOpt = prevOpts.get(opt.key);
       if (opt.eliminated && !(prevOpt && prevOpt.eliminated)) {
         newlyEliminated.push(opt.key);
@@ -525,12 +582,21 @@ export function diffBoardViews(prevView, nextView, action = null) {
       if (opt.feedback === 'exact' && !(prevOpt && prevOpt.feedback === 'exact')) {
         newlyExact.push(opt.key);
       }
+      if (opt.feedback === 'answer' && !effect.answer_key) {
+        effect.answer_key = opt.key;
+      }
     }
     const preferredKey = action && typeof action.option_key === 'string' ? action.option_key : '';
     if (preferredKey && newlyEliminated.includes(preferredKey)) {
       effect.eliminated_key = preferredKey;
     } else if (newlyEliminated.length > 0) {
       effect.eliminated_key = newlyEliminated[0];
+    }
+    if (effect.eliminated_key) {
+      const fb = nextOpts.get(effect.eliminated_key)?.feedback || '';
+      if (fb === 'warm' || fb === 'cold') {
+        effect.eliminated_tone = fb;
+      }
     }
     if (preferredKey && newlyExact.includes(preferredKey)) {
       effect.exact_key = preferredKey;

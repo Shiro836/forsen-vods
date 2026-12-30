@@ -10,10 +10,12 @@ import {
   dayOffsetToISO,
   diffBoardViews,
   formatSharePct,
+  inferRoundOutcome,
   isWireComplete,
   moveOrderItem,
   reorderUnlockedToSlot,
   resolveActiveClueTab,
+  resolveToastVariant,
   swapOrderItems,
   toggleKeypadCode,
 } from './linkle_core.js';
@@ -21,12 +23,16 @@ import {
 import {
   animateCableDraw,
   animateCableRetract,
+  animateClueUnlock,
   animateLockPulse,
+  animateRevealEnter,
   animateRowReveal,
   animateScoreCount,
+  animateScoreDelta,
   animateShake,
   animateTilePop,
   animateTimelineReveal,
+  animateWinPop,
   flipReorder,
   prefersReducedMotion,
 } from './linkle_fx.js';
@@ -34,11 +40,11 @@ import {
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const DEFAULT_BOARD_HINTS = {
-  timeline: 'Inspect the clues, dial in a stream date, and lock in your guess.',
-  cards: 'Use the clues above to pick the reacted video from the 8 candidates.',
-  wire: 'Select a dossier on the left, then click its matching card on the right.',
-  keypad: 'Select the 3 top chat emotes for this link from the keypad.',
-  order: 'Drag, swap, or nudge cards from highest views (#1) to lowest (#5).',
+  timeline: 'Drag the slider or use -1d / +1d, then guess.',
+  cards: 'Pick one of the 8 links below.',
+  wire: 'Click A–D or drag a port to connect a card.',
+  keypad: 'Pick 3 emotes · Enter submits, Backspace removes.',
+  order: 'Drag grips, click Swap, or use arrows to reorder.',
 };
 
 /* ============================================================================
@@ -505,16 +511,7 @@ class ClueDeckController {
       tabsHost.replaceChildren(...tabNodes);
     }
 
-    // 3. Skip (+1 Clue) button (Linkle dual deck)
-    const skipBtn = deck.querySelector('[data-action="skip-clue"]');
-    if (skipBtn) {
-      const canSkip = isActive && Boolean(view.can_unlock_clue);
-      skipBtn.disabled = !canSkip;
-      const labelEl = skipBtn.querySelector('[data-skip-clue-label]') || skipBtn;
-      labelEl.textContent = view.next_clue_label ? `Skip (+1 Clue: ${view.next_clue_label})` : 'Skip (+1 Clue)';
-    }
-
-    // 4. Secondary Clue Panels (preserve [data-clue-empty-hint] & [data-clue-audio-dock]!)
+    // 3. Secondary Clue Panels (preserve [data-clue-empty-hint] & [data-clue-audio-dock]!)
     const panelsHost = deck.querySelector('[data-clue-panels]');
     if (panelsHost) {
       const emptyHint = panelsHost.querySelector('[data-clue-empty-hint]');
@@ -630,7 +627,13 @@ class ClueDeckController {
     if (unlockedIDs.length > 0 && tabsHost) {
       for (const id of unlockedIDs) {
         const btn = tabsHost.querySelector(`[data-clue-tab="${cssEscape(id)}"]`);
-        if (btn) animateLockPulse(btn);
+        if (btn) {
+          btn.classList.add('is-just-unlocked');
+          animateClueUnlock(btn);
+          window.setTimeout(() => {
+            btn.classList.remove('is-just-unlocked');
+          }, 1100);
+        }
       }
     }
   }
@@ -920,7 +923,7 @@ class CardsController {
 
   applyFeedbackBadge(badgeEl, feedback) {
     if (!badgeEl) return;
-    badgeEl.classList.remove('badge-success', 'badge-warn', 'badge-danger', 'badge-neutral');
+    badgeEl.classList.remove('badge-success', 'badge-accent', 'badge-warn', 'badge-danger', 'badge-neutral');
     if (!feedback) {
       badgeEl.textContent = '';
       badgeEl.toggleAttribute('hidden', true);
@@ -929,7 +932,10 @@ class CardsController {
     badgeEl.toggleAttribute('hidden', false);
     if (feedback === 'exact') {
       badgeEl.classList.add('badge-success');
-      badgeEl.textContent = 'Match';
+      badgeEl.textContent = 'Solved';
+    } else if (feedback === 'answer') {
+      badgeEl.classList.add('badge-accent');
+      badgeEl.textContent = 'Answer';
     } else if (feedback === 'warm' || feedback === 'near') {
       badgeEl.classList.add('badge-warn');
       badgeEl.textContent = 'Warm';
@@ -1008,6 +1014,7 @@ class CardsController {
     this.clues.reconcile(view, effect);
     const isActive = view.status === 'active' && !view.round_revealed;
     const options = Array.isArray(view.options) ? view.options : [];
+    this.board.classList.toggle('is-revealed', !isActive);
 
     if (effect.round_changed) {
       this.board.replaceChildren(...options.map((opt) => this.buildOptionCard(opt, isActive)));
@@ -1019,7 +1026,7 @@ class CardsController {
       if (!card) continue;
 
       card.classList.toggle('is-eliminated', Boolean(opt.eliminated));
-      for (const st of ['exact', 'warm', 'cold', 'near', 'far', 'wrong']) {
+      for (const st of ['exact', 'answer', 'warm', 'cold', 'near', 'far', 'wrong']) {
         card.classList.toggle(`is-${st}`, opt.feedback === st);
       }
 
@@ -1046,11 +1053,25 @@ class CardsController {
 
     if (effect.eliminated_key) {
       const elimCard = this.board.querySelector(`article[data-option-key="${cssEscape(effect.eliminated_key)}"]`);
-      if (elimCard) animateShake(elimCard);
+      if (elimCard) {
+        const flashClass =
+          effect.eliminated_tone === 'warm' || elimCard.classList.contains('is-warm')
+            ? 'is-flash-warm'
+            : 'is-flash-cold';
+        elimCard.classList.add(flashClass);
+        animateShake(elimCard);
+        window.setTimeout(() => {
+          elimCard.classList.remove(flashClass);
+        }, 380);
+      }
     }
     if (effect.exact_key) {
       const exactCard = this.board.querySelector(`article[data-option-key="${cssEscape(effect.exact_key)}"]`);
-      if (exactCard) animateLockPulse(exactCard);
+      if (exactCard) animateWinPop(exactCard);
+    }
+    if (effect.answer_key) {
+      const answerCard = this.board.querySelector(`article[data-option-key="${cssEscape(effect.answer_key)}"]`);
+      if (answerCard) animateWinPop(answerCard);
     }
   }
 }
@@ -1977,7 +1998,7 @@ class WireController {
             { className: 'linkle-wire-visual-slot', dataset: { targetVisualSlot: '' } },
             t.thumb_url
               ? el('img', { className: 'linkle-wire-chat-thumb', src: t.thumb_url, alt: '', loading: 'lazy' })
-              : el('span', { className: 'linkle-wire-visual-placeholder', text: 'Visual clue unlocks Try 3' })
+              : el('span', { className: 'linkle-wire-visual-placeholder', text: 'Thumbnail unlocks on Try 3' })
           );
           const body = el(
             'div',
@@ -1988,7 +2009,7 @@ class WireController {
             el(
               'div',
               { className: 'linkle-wire-target-footer', dataset: { targetFooter: '' } },
-              el('span', { className: 'linkle-wire-target-label', dataset: { targetTitle: '' }, text: t.title || 'Unidentified moment' }),
+              el('span', { className: 'linkle-wire-target-label', dataset: { targetTitle: '' }, text: t.title || 'Hidden until matched' }),
               watchLink
             )
           );
@@ -3158,13 +3179,6 @@ class LinkleArenaController {
       if (unlockBtn && !unlockBtn.disabled && this.stage.contains(unlockBtn)) {
         event.preventDefault();
         this.submitTurn({ kind: 'unlock_clue', clue_id: unlockBtn.dataset.clueId || '' }, unlockBtn);
-        return;
-      }
-
-      const skipBtn = target.closest('[data-action="skip-clue"]');
-      if (skipBtn && !skipBtn.disabled && this.stage.contains(skipBtn)) {
-        event.preventDefault();
-        this.submitTurn({ kind: 'skip_clue' }, skipBtn);
       }
     });
   }
@@ -3177,6 +3191,8 @@ class LinkleArenaController {
     toast.textContent = text || fallback;
     toast.classList.toggle('is-error', Boolean(text && variant === 'error'));
     toast.classList.toggle('is-success', Boolean(text && variant === 'success'));
+    toast.classList.toggle('is-warn', Boolean(text && variant === 'warn'));
+    toast.classList.toggle('is-cold', Boolean(text && variant === 'cold'));
     toast.classList.toggle('is-info', Boolean(text && variant === 'info'));
     if (text && variant === 'error') {
       animateShake(toast);
@@ -3187,6 +3203,10 @@ class LinkleArenaController {
     if (!(triggerEl instanceof Element)) return;
     triggerEl.classList.toggle('is-busy', busy);
     triggerEl.setAttribute('aria-busy', busy ? 'true' : 'false');
+    const parentCard = triggerEl.closest('.linkle-option-card');
+    if (parentCard) {
+      parentCard.classList.toggle('is-pending', busy);
+    }
   }
 
   async submitTurn(action, triggerEl = null) {
@@ -3322,10 +3342,13 @@ class LinkleArenaController {
         round_changed: true,
         round_revealed: false,
         status_changed: prevView?.status !== nextView.status,
+        round_outcome: '',
         score_delta: 0,
         unlocked_clue_ids: [],
         eliminated_key: '',
+        eliminated_tone: '',
         exact_key: '',
+        answer_key: '',
         locked_keys: [],
         wrong_keys: [],
         revealed_row: 0,
@@ -3341,37 +3364,42 @@ class LinkleArenaController {
   }
 
   reconcileStage(prevView, nextView, effect) {
+    const roundOutcome = effect.round_outcome || inferRoundOutcome(nextView);
     this.stage.dataset.sessionId = nextView.session_id || '';
     this.stage.dataset.version = String(nextView.version ?? 0);
     this.stage.dataset.status = nextView.status || 'active';
+    this.stage.dataset.roundOutcome = roundOutcome;
 
+    const toastVariant = resolveToastVariant(nextView, effect);
     if (nextView.notice) {
-      this.showToast(nextView.notice, nextView.status === 'won' ? 'success' : 'info');
-    } else if (nextView.status === 'won') {
-      this.showToast('Solved!', 'success');
-    } else if (nextView.status === 'lost') {
-      this.showToast('Round finished.', 'info');
+      this.showToast(nextView.notice, toastVariant);
+    } else if (roundOutcome === 'won') {
+      this.showToast('Solved.', 'success');
+    } else if (roundOutcome === 'lost') {
+      this.showToast('Out of tries.', 'error');
     } else {
       this.showToast('', 'default');
     }
 
-    this.reconcileHUD(prevView, nextView, effect);
+    this.reconcileHUD(prevView, nextView, effect, roundOutcome);
 
     if (this.boardController) {
       this.boardController.reconcile(nextView, effect);
     }
 
-    this.reconcileRevealDock(nextView);
+    this.reconcileRevealDock(nextView, roundOutcome);
   }
 
-  reconcileHUD(prevView, nextView, effect) {
+  reconcileHUD(prevView, nextView, effect, roundOutcome = '') {
     const kicker = this.stage.querySelector('[data-hud-kicker]');
     if (kicker) {
       const stateWord =
-        nextView.status === 'won'
-          ? 'SOLVED'
-          : nextView.status === 'lost'
-            ? 'FINISHED'
+        roundOutcome === 'won'
+          ? nextView.board_type === 'timeline'
+            ? 'SCORED'
+            : 'SOLVED'
+          : roundOutcome === 'lost'
+            ? 'MISSED'
             : nextView.round_revealed
               ? 'REVEALED'
               : 'ACTIVE';
@@ -3428,10 +3456,31 @@ class LinkleArenaController {
       }
       const toVal = Number(nextView.score ?? 0);
       animateScoreCount(numSpan, fromVal, toVal);
+
+      const delta = !isNewSession ? toVal - fromVal : 0;
+      const scoreBlock = this.stage.querySelector('[data-hud-score-block]');
+      const deltaEl = this.stage.querySelector('[data-hud-score-delta]');
+      if (delta > 0) {
+        if (scoreBlock) {
+          scoreBlock.classList.add('is-score-gain');
+          window.setTimeout(() => {
+            scoreBlock.classList.remove('is-score-gain');
+          }, 1150);
+        }
+        if (deltaEl) {
+          deltaEl.textContent = `+${delta}`;
+          deltaEl.toggleAttribute('hidden', false);
+          animateScoreDelta(deltaEl, () => {
+            deltaEl.toggleAttribute('hidden', true);
+          });
+        }
+      } else if (isNewSession && deltaEl) {
+        deltaEl.toggleAttribute('hidden', true);
+      }
     }
   }
 
-  reconcileRevealDock(view) {
+  reconcileRevealDock(view, roundOutcome = '') {
     const dock = this.stage.querySelector('[data-reveal-dock]');
     if (!dock) return;
 
@@ -3441,9 +3490,26 @@ class LinkleArenaController {
     if (!show) return;
 
     const rev = view.reveal;
-    dock.classList.toggle('is-won', view.status === 'won');
-    dock.classList.toggle('is-lost', view.status === 'lost');
-    dock.classList.toggle('is-round', view.status === 'active');
+    const outcome = roundOutcome || inferRoundOutcome(view);
+    dock.classList.toggle('is-won', outcome === 'won');
+    dock.classList.toggle('is-lost', outcome === 'lost');
+    dock.classList.toggle('is-round', !outcome && view.status === 'active');
+
+    const outcomeEl = dock.querySelector('[data-reveal-outcome]');
+    if (outcomeEl) {
+      outcomeEl.classList.remove('badge-success', 'badge-danger', 'badge-accent');
+      if (outcome) {
+        outcomeEl.toggleAttribute('hidden', false);
+        outcomeEl.classList.add(outcome === 'won' ? 'badge-success' : 'badge-danger');
+        if (view.board_type === 'timeline') {
+          outcomeEl.textContent = Number(rev.days_off) === 0 ? 'EXACT' : outcome === 'won' ? 'SCORED' : 'MISSED';
+        } else {
+          outcomeEl.textContent = outcome === 'won' ? 'SOLVED' : 'MISSED';
+        }
+      } else {
+        outcomeEl.toggleAttribute('hidden', true);
+      }
+    }
 
     const headlineEl = dock.querySelector('[data-reveal-headline]');
     if (headlineEl) headlineEl.textContent = rev.headline || '';
@@ -3475,7 +3541,7 @@ class LinkleArenaController {
       watchEl.toggleAttribute('hidden', !rev.watch_url);
       if (rev.watch_url) watchEl.setAttribute('href', rev.watch_url);
       const watchLabel = watchEl.querySelector('[data-reveal-watch-label]');
-      if (watchLabel) watchLabel.textContent = rev.watch_label || 'Watch exact moment';
+      if (watchLabel) watchLabel.textContent = rev.watch_label || 'Watch in VOD';
     }
 
     const nextForm = dock.querySelector('[data-next-round-form]');
@@ -3555,7 +3621,16 @@ class LinkleArenaController {
     }
 
     if (wasHidden) {
-      animateLockPulse(dock);
+      animateRevealEnter(dock);
+      if (typeof dock.getBoundingClientRect === 'function' && typeof dock.scrollIntoView === 'function') {
+        const rect = dock.getBoundingClientRect();
+        if (rect.bottom > window.innerHeight || rect.top < 0) {
+          dock.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'nearest',
+          });
+        }
+      }
     }
   }
 }

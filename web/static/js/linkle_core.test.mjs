@@ -13,10 +13,12 @@ import {
   dayOffsetToISO,
   diffBoardViews,
   formatSharePct,
+  inferRoundOutcome,
   isWireComplete,
   moveOrderItem,
   reorderUnlockedToSlot,
   resolveActiveClueTab,
+  resolveToastVariant,
   swapOrderItems,
   toggleKeypadCode,
 } from './linkle_core.js';
@@ -326,7 +328,10 @@ test('diffBoardViews detects clues, cards, wire, keypad, order, and round transi
   assert.equal(eCards.score_delta, -200);
   assert.deepEqual(eCards.unlocked_clue_ids, ['c1']);
   assert.equal(eCards.eliminated_key, 'opt_0');
+  assert.equal(eCards.eliminated_tone, 'cold');
   assert.equal(eCards.exact_key, '');
+  assert.equal(eCards.answer_key, '');
+  assert.equal(eCards.round_outcome, '');
   assert.equal(eCards.round_changed, false);
 
   // Exact card win
@@ -341,8 +346,29 @@ test('diffBoardViews detects clues, cards, wire, keypad, order, and round transi
   };
   const eWin = diffBoardViews(nextCards, winCards, { kind: 'guess', option_key: 'opt_1' });
   assert.equal(eWin.exact_key, 'opt_1');
+  assert.equal(eWin.answer_key, '');
+  assert.equal(eWin.round_outcome, 'won');
   assert.equal(eWin.status_changed, true);
   assert.equal(eWin.round_revealed, true);
+
+  // Round loss reveals true answer with feedback="answer" (even if overall 5-round session status is "won")
+  const lostFinalRound = {
+    ...nextCards,
+    status: 'won',
+    round_count: 5,
+    round_revealed: true,
+    reveal: { score: 0, max_score: 1000 },
+    options: [
+      { key: 'opt_0', eliminated: true, feedback: 'warm' },
+      { key: 'opt_1', eliminated: false, feedback: 'answer' },
+    ],
+  };
+  const eLostRound = diffBoardViews(prevCards, lostFinalRound, { kind: 'guess', option_key: 'opt_0' });
+  assert.equal(eLostRound.eliminated_key, 'opt_0');
+  assert.equal(eLostRound.eliminated_tone, 'warm');
+  assert.equal(eLostRound.exact_key, '');
+  assert.equal(eLostRound.answer_key, 'opt_1');
+  assert.equal(eLostRound.round_outcome, 'lost');
 
   // 2. Wire: newly locked + wrong dossiers + dossier clue unlock
   const prevWire = {
@@ -423,4 +449,41 @@ test('diffBoardViews detects clues, cards, wire, keypad, order, and round transi
   );
   assert.equal(eNextRound.round_changed, true);
   assert.deepEqual(eNextRound.unlocked_clue_ids, []);
+});
+
+test('inferRoundOutcome and resolveToastVariant distinguish win, loss, warm, cold, and info', () => {
+  assert.equal(inferRoundOutcome({ status: 'active', round_revealed: false }), '');
+  assert.equal(inferRoundOutcome({ status: 'won', round_count: 1 }), 'won');
+  assert.equal(inferRoundOutcome({ status: 'lost', round_count: 1 }), 'lost');
+  assert.equal(
+    inferRoundOutcome({
+      status: 'active',
+      round_count: 5,
+      round_revealed: true,
+      options: [{ key: 'opt_0', feedback: 'answer' }],
+      reveal: { score: 0 },
+    }),
+    'lost'
+  );
+  assert.equal(
+    inferRoundOutcome({
+      status: 'active',
+      round_count: 5,
+      round_revealed: true,
+      options: [{ key: 'opt_0', feedback: 'exact' }],
+      reveal: { score: 820 },
+    }),
+    'won'
+  );
+
+  assert.equal(resolveToastVariant({ status: 'won', notice: 'Solved' }, { round_outcome: 'won' }), 'success');
+  assert.equal(resolveToastVariant({ status: 'lost', notice: 'Out of tries' }, { round_outcome: 'lost' }), 'error');
+  assert.equal(resolveToastVariant({ status: 'active', notice: 'Warm miss' }, { eliminated_tone: 'warm' }), 'warn');
+  assert.equal(resolveToastVariant({ status: 'active', notice: 'Cold miss' }, { eliminated_tone: 'cold' }), 'cold');
+  assert.equal(
+    resolveToastVariant({ status: 'active', notice: 'No matches' }, { wrong_keys: ['d_0'], locked_keys: [] }),
+    'warn'
+  );
+  assert.equal(resolveToastVariant({ status: 'active', notice: 'Round 2 of 5' }, {}), 'info');
+  assert.equal(resolveToastVariant({ status: 'active', notice: '' }, {}), 'default');
 });

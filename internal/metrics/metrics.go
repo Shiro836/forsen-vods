@@ -157,6 +157,17 @@ var (
 		Name: "baj_vods_tmpfs_free_bytes",
 		Help: "Free bytes available on the scratch tmpfs filesystem.",
 	})
+
+	LinkleVisualPathTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "baj_vods_linkle_visual_path_total",
+		Help: "Total BAJ Games visual clue resolutions by path (vision_cache, vision_live, programmatic).",
+	}, []string{"path"})
+
+	LinkleClueResolveDurationSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "baj_vods_linkle_clue_resolve_duration_seconds",
+		Help:    "Duration in seconds to resolve BAJ Games media clues by kind.",
+		Buckets: []float64{0.005, 0.015, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20},
+	}, []string{"kind"})
 )
 
 // NormalizeRoute collapses dynamic path segments (UUIDs, media keys, static asset paths)

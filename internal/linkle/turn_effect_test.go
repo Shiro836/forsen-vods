@@ -164,8 +164,8 @@ func TestDiffTurnEffectLinkleExactAndEliminated(t *testing.T) {
 		},
 	}
 	eff := DiffTurnEffect(prev, afterMiss, TurnAction{Kind: "guess", OptionKey: "opt_0"})
-	if eff.EliminatedKey != "opt_0" || eff.ExactKey != "" {
-		t.Fatalf("miss effect = %+v, want EliminatedKey=opt_0 ExactKey=''", eff)
+	if eff.EliminatedKey != "opt_0" || eff.EliminatedTone != "warm" || eff.ExactKey != "" || eff.AnswerKey != "" || eff.RoundOutcome != "" {
+		t.Fatalf("miss effect = %+v, want EliminatedKey=opt_0 EliminatedTone=warm ExactKey='' AnswerKey='' RoundOutcome=''", eff)
 	}
 	if !reflect.DeepEqual(eff.UnlockedClueIDs, []string{"clue_2"}) {
 		t.Fatalf("UnlockedClueIDs = %v, want [clue_2]", eff.UnlockedClueIDs)
@@ -178,7 +178,7 @@ func TestDiffTurnEffectLinkleExactAndEliminated(t *testing.T) {
 		Status:        db.LinkleStatusWon,
 		Score:         800,
 		RoundRevealed: true,
-		Reveal:        &RevealSummary{Headline: "Solved", Score: 800},
+		Reveal:        &RevealSummary{Headline: "Target Video", Score: 800},
 		Clues: []PublicClue{
 			{ID: "clue_1", Locked: false},
 			{ID: "clue_2", Locked: false},
@@ -189,11 +189,31 @@ func TestDiffTurnEffectLinkleExactAndEliminated(t *testing.T) {
 		},
 	}
 	eff = DiffTurnEffect(afterMiss, afterHit, TurnAction{Kind: "guess", OptionKey: "opt_1"})
-	if eff.ExactKey != "opt_1" || eff.EliminatedKey != "" {
-		t.Fatalf("hit effect = %+v, want ExactKey=opt_1", eff)
+	if eff.ExactKey != "opt_1" || eff.EliminatedKey != "" || eff.AnswerKey != "" || eff.RoundOutcome != db.LinkleStatusWon {
+		t.Fatalf("hit effect = %+v, want ExactKey=opt_1 RoundOutcome=won", eff)
 	}
 	if !eff.StatusChanged || !eff.RoundRevealed || eff.ScoreDelta != 800 {
 		t.Fatalf("hit flags = %+v, want StatusChanged+RoundRevealed+ScoreDelta=800", eff)
+	}
+
+	// Final-round miss on a multi-round session: overall session status is won (from earlier rounds),
+	// but the round itself is lost and reveals true answer via Feedback="answer".
+	afterLoss := &PublicBoardView{
+		GameID:        GameLinkle,
+		BoardType:     BoardTypeCards,
+		Status:        db.LinkleStatusWon,
+		RoundCount:    5,
+		Score:         3000,
+		RoundRevealed: true,
+		Reveal:        &RevealSummary{Headline: "Target Video", Score: 0},
+		Options: []PublicOptionCard{
+			{Key: "opt_0", Title: "Wrong Video", Eliminated: true, Feedback: "cold"},
+			{Key: "opt_1", Title: "Target Video", Feedback: "answer"},
+		},
+	}
+	effLoss := DiffTurnEffect(prev, afterLoss, TurnAction{Kind: "guess", OptionKey: "opt_0"})
+	if effLoss.EliminatedKey != "opt_0" || effLoss.EliminatedTone != "cold" || effLoss.ExactKey != "" || effLoss.AnswerKey != "opt_1" || effLoss.RoundOutcome != db.LinkleStatusLost {
+		t.Fatalf("loss effect = %+v, want EliminatedKey=opt_0 EliminatedTone=cold AnswerKey=opt_1 RoundOutcome=lost", effLoss)
 	}
 }
 
