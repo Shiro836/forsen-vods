@@ -120,16 +120,13 @@ func TestIsBlockedScraperUA_BlocksScrapersWithZeroFalsePositives(t *testing.T) {
 	}
 }
 
-func TestIsBlockedDownloadUA_BlocksBotsAllowsBrowsersAndCLITools(t *testing.T) {
+func TestIsBlockedDownloadUA_BlocksCrawlersAllowsBrowsersScriptsAndCLITools(t *testing.T) {
 	mustBlockOnDownload := []string{
 		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.4; +https://openai.com/gptbot)",
+		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Reflectionbot/1.0; +https://reflection.ai/bot)",
 		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
 		"Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
 		"facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/134.0.0.0 Safari/537.36",
-		"python-requests/2.32.3",
-		"Go-http-client/1.1",
-		"axios/1.7.9",
 	}
 	for _, ua := range mustBlockOnDownload {
 		if !IsBlockedDownloadUA(ua) {
@@ -138,6 +135,7 @@ func TestIsBlockedDownloadUA_BlocksBotsAllowsBrowsersAndCLITools(t *testing.T) {
 	}
 
 	mustAllowOnDownload := []string{
+		"",
 		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
 		"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0",
 		"curl/8.12.1",
@@ -147,6 +145,11 @@ func TestIsBlockedDownloadUA_BlocksBotsAllowsBrowsersAndCLITools(t *testing.T) {
 		"Lavf/61.7.100",
 		"mpv 0.39.0",
 		"VLC/3.0.21 LibVLC/3.0.21",
+		"python-requests/2.32.3",
+		"aiohttp/3.11.0",
+		"Go-http-client/1.1",
+		"axios/1.7.9",
+		"undici",
 	}
 	for _, ua := range mustAllowOnDownload {
 		if IsBlockedDownloadUA(ua) {

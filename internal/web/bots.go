@@ -61,17 +61,15 @@ var blockedScraperUARe = regexp.MustCompile(
 		`|(?i)(?:^|[\s(/;,])(?:Buck/|Devin/|Turnitin(?:/|\s|\)|$)|Sogou\s+(?:web|inst|Pic|head|Orion|Test)\s+spider)`,
 )
 
-// blockedDownloadOnlyUARe blocks additional crawlers, link-preview unfurlers,
-// headless browser frameworks, and generic HTTP scraping libraries strictly on
-// multi-GB file download endpoints (/vod/{id}/download, /clips/{id}/download).
-// Real browsers and user media tools (curl, Wget, yt-dlp, aria2, ffmpeg, mpv, VLC)
-// remain allowed.
+// blockedDownloadOnlyUARe blocks search-engine spiders and link-preview unfurlers
+// strictly on multi-GB file download endpoints (/vod/{id}/download, /clips/{id}/download)
+// while keeping real browsers, CLI downloaders (curl, Wget, yt-dlp, aria2, ffmpeg, mpv, VLC),
+// and user API/script HTTP clients (python-requests, aiohttp, httpx, Go-http-client, axios, etc.)
+// allowed.
 var blockedDownloadOnlyUARe = regexp.MustCompile(
 	`(?i)(?:^|[\s(/;,])(?:` +
 		`Googlebot|Bingbot|DuckDuckBot|Applebot|Slurp|Yandex|` +
-		`Discordbot|Twitterbot|TelegramBot|WhatsApp|Slackbot|redditbot|facebookexternalhit|LinkedInBot|Pinterestbot|` +
-		`HeadlessChrome|PhantomJS|Puppeteer|Playwright|Selenium|webdriver|` +
-		`python-requests|python-urllib|aiohttp|httpx|libwww-perl|Apache-HttpClient|okhttp|axios|node-fetch|undici|Go-http-client|RestSharp|WinHTTP` +
+		`Discordbot|Twitterbot|TelegramBot|WhatsApp|Slackbot|redditbot|facebookexternalhit|LinkedInBot|Pinterestbot` +
 		`)(?:[\s()/;:,]|$)`,
 )
 
