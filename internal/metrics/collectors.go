@@ -458,6 +458,11 @@ var (
 		Help: "Persistent all-time count of VOD watch page opens from PostgreSQL.",
 	})
 
+	LifetimeWatchedSecondsTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "baj_vods_lifetime_watched_seconds_total",
+		Help: "Persistent all-time seconds of video streamed to viewers from PostgreSQL (4s per AV1 segment, 2s per H.264 segment).",
+	})
+
 	EmoteAssetsTotal = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "baj_vods_emote_assets_total",
 		Help: "Total mirrored emote and badge assets stored in PostgreSQL.",

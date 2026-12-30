@@ -13,6 +13,7 @@ const (
 	SiteCounterClipDownloadBytes     = "clip_download_bytes"
 	SiteCounterClipsCreated          = "clips_created"
 	SiteCounterVODViews              = "vod_views"
+	SiteCounterWatchedSeconds        = "watched_seconds"
 )
 
 type PublicStats struct {
@@ -73,6 +74,7 @@ type PublicStats struct {
 	LifetimeClipDownloadBytes int64
 	LifetimeClipsCreated      int64
 	LifetimeVODViews          int64
+	LifetimeWatchedSeconds    int64
 }
 
 func countFilterInt(cond string) string {
@@ -257,6 +259,8 @@ func (s *Store) GetPublicStats(ctx context.Context) (*PublicStats, error) {
 			stats.LifetimeClipsCreated = row.val
 		case SiteCounterVODViews:
 			stats.LifetimeVODViews = row.val
+		case SiteCounterWatchedSeconds:
+			stats.LifetimeWatchedSeconds = row.val
 		}
 	}
 

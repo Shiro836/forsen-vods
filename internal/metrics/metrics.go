@@ -67,6 +67,7 @@ type SnapshotStats struct {
 	LifetimeClipDownloadBytes int64
 	LifetimeClipsCreated      int64
 	LifetimeVODViews          int64
+	LifetimeWatchedSeconds    int64
 }
 
 const (
@@ -438,6 +439,7 @@ func UpdateSnapshot(stats *SnapshotStats, freeGiB float64, freeOK bool, liveReco
 		LifetimeClipDownloadBytesTotal.Set(float64(stats.LifetimeClipDownloadBytes))
 		LifetimeClipsCreatedTotal.Set(float64(stats.LifetimeClipsCreated))
 		LifetimeVODViewsTotal.Set(float64(stats.LifetimeVODViews))
+		LifetimeWatchedSecondsTotal.Set(float64(stats.LifetimeWatchedSeconds))
 		EmoteAssetsTotal.Set(float64(stats.EmoteAssetsTotal))
 	}
 

@@ -10,18 +10,18 @@
     {
       "id": 1,
       "type": "row",
-      "title": "Overview",
+      "title": "Overview (All-Time)",
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
       "panels": []
     },
     {
       "id": 2,
-      "title": "Twitch Stream",
+      "title": "Stream",
       "description": "Whether Forsen is currently live on Twitch and being recorded by BAJ VODS.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -58,11 +58,11 @@
     },
     {
       "id": 3,
-      "title": "Visitors Online",
-      "description": "Unique people currently browsing vods.forsen.fun right now (signed-in Twitch users plus anonymous guests; multiple open tabs from the same person count as 1).",
+      "title": "Online Now",
+      "description": "Unique people currently on vods.forsen.fun right now (signed-in Twitch users plus anonymous guests; multiple tabs from the same person count as 1).",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 4, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -72,7 +72,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -91,11 +91,11 @@
     },
     {
       "id": 4,
-      "title": "Twitch Users (All-Time)",
+      "title": "Twitch Users",
       "description": "Total unique Twitch accounts that have ever signed in to BAJ VODS globally.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 8, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -105,7 +105,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -124,24 +124,24 @@
     },
     {
       "id": 5,
-      "title": "Total Downloads",
-      "description": "Persistent all-time total of completed full VOD downloads plus clip downloads (excludes cancelled or partial probes).",
+      "title": "Hours Watched",
+      "description": "Persistent all-time hours of real video playback streamed to viewers (computed from served 4s AV1 and 2s H.264 video segments; ignores crawlers/bots).",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 12, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 1 },
       "targets": [
         {
           "refId": "A",
           "instant": true,
-          "expr": "(max(baj_vods_lifetime_vod_downloads_total) + max(baj_vods_lifetime_clip_downloads_total)) or vector(0)"
+          "expr": "(max(baj_vods_lifetime_watched_seconds_total) / 3600) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0,
+          "unit": "suffix: h",
+          "decimals": 1,
           "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0"
+          "noValue": "0 h"
         },
         "overrides": []
       },
@@ -157,23 +157,24 @@
     },
     {
       "id": 6,
-      "title": "Data Downloaded",
-      "description": "Persistent all-time total bytes delivered by full VOD downloads and clip downloads.",
+      "title": "Total Downloads",
+      "description": "Persistent all-time total of completed full VOD downloads plus clip downloads (excludes cancelled or partial probes).",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 16, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 4 },
       "targets": [
         {
           "refId": "A",
           "instant": true,
-          "expr": "(max(baj_vods_lifetime_vod_download_bytes_total) + max(baj_vods_lifetime_clip_download_bytes_total)) or vector(0)"
+          "expr": "(max(baj_vods_lifetime_vod_downloads_total) + max(baj_vods_lifetime_clip_downloads_total)) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes",
+          "unit": "locale",
+          "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0 B"
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -189,186 +190,21 @@
     },
     {
       "id": 7,
-      "title": "VOD Views (All-Time)",
-      "description": "Persistent all-time number of times a VOD watch page (/vod/...) was opened.",
+      "title": "Data Downloaded",
+      "description": "Persistent all-time total data delivered by full VOD downloads and clip downloads.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 20, "y": 1 },
+      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 4 },
       "targets": [
         {
           "refId": "A",
           "instant": true,
-          "expr": "max(baj_vods_lifetime_vod_views_total) or vector(0)"
+          "expr": "(max(baj_vods_lifetime_vod_download_bytes_total) + max(baj_vods_lifetime_clip_download_bytes_total)) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 22 }
-      }
-    },
-    {
-      "id": 8,
-      "title": "VODs Archived",
-      "description": "Total full 1080p60 AV1 streams archived and ready to watch.",
-      "type": "stat",
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 4 },
-      "targets": [
-        {
-          "refId": "A",
-          "instant": true,
-          "expr": "max(baj_vods_archives_total{tier=\"av1\"}) or vector(0)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 22 }
-      }
-    },
-    {
-      "id": 9,
-      "title": "Hours of VODs",
-      "description": "Total hours of archived Forsen streams across the entire library.",
-      "type": "stat",
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 4, "y": 4 },
-      "targets": [
-        {
-          "refId": "A",
-          "instant": true,
-          "expr": "(max(baj_vods_archive_duration_seconds_total) / 3600) or vector(0)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "suffix: h",
-          "decimals": 0,
-          "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0 h"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 22 }
-      }
-    },
-    {
-      "id": 10,
-      "title": "YouTube Links",
-      "description": "Total YouTube videos and custom stream segments indexed across all VODs.",
-      "type": "stat",
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 8, "y": 4 },
-      "targets": [
-        {
-          "refId": "A",
-          "instant": true,
-          "expr": "sum(baj_vods_links_total) or vector(0)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 22 }
-      }
-    },
-    {
-      "id": 11,
-      "title": "Hours of Links",
-      "description": "Total hours Forsen spent watching indexed YouTube links.",
-      "type": "stat",
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 12, "y": 4 },
-      "targets": [
-        {
-          "refId": "A",
-          "instant": true,
-          "expr": "(max(baj_vods_links_watched_seconds_total) / 3600) or vector(0)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "suffix: h",
-          "decimals": 0,
-          "color": { "mode": "fixed", "fixedColor": "text" },
-          "noValue": "0 h"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "value",
-        "graphMode": "none",
-        "justifyMode": "auto",
-        "text": { "titleSize": 12, "valueSize": 22 }
-      }
-    },
-    {
-      "id": 12,
-      "title": "Archive Size",
-      "description": "Total storage used by archived 1080p60 AV1 video files.",
-      "type": "stat",
-      "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 16, "y": 4 },
-      "targets": [
-        {
-          "refId": "A",
-          "instant": true,
-          "expr": "max(baj_vods_archive_bytes_total{tier=\"av1_archived\"}) or vector(0)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
+          "unit": "decbytes",
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0 B"
         },
@@ -385,12 +221,44 @@
       }
     },
     {
-      "id": 13,
+      "id": 8,
+      "title": "Archive Size",
+      "description": "Total storage used by archived 1080p60 AV1 video files.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "max(baj_vods_archive_bytes_total{tier=\"av1_archived\"}) or vector(0)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "decbytes",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 B"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 22 }
+      }
+    },
+    {
+      "id": 9,
       "title": "Saved by AV1",
       "description": "Percentage of storage saved by re-encoding raw Twitch H.264 streams to 1080p60 AV1.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 4, "x": 20, "y": 4 },
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 4 },
       "targets": [
         {
           "refId": "A",
@@ -418,30 +286,22 @@
       }
     },
     {
-      "id": 14,
-      "type": "row",
-      "title": "Visitors, Downloads & Twitch Users",
-      "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 7 },
-      "panels": []
-    },
-    {
-      "id": 15,
-      "title": "VOD Views (Selected Range)",
-      "description": "Exact number of VOD watch page opens (/vod/...) during the selected time range (default: last 24 hours).",
+      "id": 10,
+      "title": "VODs Archived",
+      "description": "Total full 1080p60 AV1 streams archived and ready to watch.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 8 },
+      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 7 },
       "targets": [
         {
           "refId": "A",
           "instant": true,
-          "expr": "round(sum(increase(baj_vods_vod_page_views_total[$__range]))) or vector(0)"
+          "expr": "max(baj_vods_archives_total{tier=\"av1\"}) or vector(0)"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -459,12 +319,152 @@
       }
     },
     {
-      "id": 16,
-      "title": "Full VOD Downloads (Selected Range)",
-      "description": "Completed full VOD file downloads (/vod/{id}/download) during the selected time range (excludes cancelled or partial probes).",
+      "id": 11,
+      "title": "Hours of VODs",
+      "description": "Total hours of archived Forsen streams across the entire library.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 8 },
+      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "(max(baj_vods_archive_duration_seconds_total) / 3600) or vector(0)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: h",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 h"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 22 }
+      }
+    },
+    {
+      "id": 12,
+      "title": "YouTube Links",
+      "description": "Total YouTube videos and custom stream segments indexed across all VODs.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "sum(baj_vods_links_total) or vector(0)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "locale",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 22 }
+      }
+    },
+    {
+      "id": 13,
+      "title": "Hours of Links",
+      "description": "Total hours Forsen spent watching indexed YouTube links.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "(max(baj_vods_links_watched_seconds_total) / 3600) or vector(0)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: h",
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 h"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 22 }
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Activity (Selected Time Range)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 10 },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "title": "Hours Watched",
+      "description": "Real hours of video streamed to viewers during the selected time range (default: last 24 hours; computed from served video segments).",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 6, "x": 0, "y": 11 },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "(((sum(increase(baj_vods_media_requests_total{kind=\"segment\",codec=\"av1\"}[$__range])) or vector(0)) * 4) + ((sum(increase(baj_vods_media_requests_total{kind=\"segment\",codec=\"h264\"}[$__range])) or vector(0)) * 2)) / 3600"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: h",
+          "decimals": 1,
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "noValue": "0 h"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "text": { "titleSize": 12, "valueSize": 22 }
+      }
+    },
+    {
+      "id": 16,
+      "title": "VOD Downloads",
+      "description": "Completed full VOD file downloads during the selected time range (excludes cancelled or partial probes).",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 3, "w": 6, "x": 6, "y": 11 },
       "targets": [
         {
           "refId": "A",
@@ -474,7 +474,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -493,11 +493,11 @@
     },
     {
       "id": 17,
-      "title": "Clip Downloads (Selected Range)",
-      "description": "Completed clip file downloads (/clips/{id}/download) during the selected time range.",
+      "title": "Clip Downloads",
+      "description": "Clip file downloads during the selected time range.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 8 },
+      "gridPos": { "h": 3, "w": 6, "x": 12, "y": 11 },
       "targets": [
         {
           "refId": "A",
@@ -507,7 +507,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -526,11 +526,11 @@
     },
     {
       "id": 18,
-      "title": "Active Twitch Users (Last 7d)",
-      "description": "Unique Twitch accounts that visited BAJ VODS while signed in during the last 7 days.",
+      "title": "Active Users (7d)",
+      "description": "Unique signed-in Twitch accounts seen on BAJ VODS during the last 7 days.",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 8 },
+      "gridPos": { "h": 3, "w": 6, "x": 18, "y": 11 },
       "targets": [
         {
           "refId": "A",
@@ -540,7 +540,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "locale",
           "decimals": 0,
           "color": { "mode": "fixed", "fixedColor": "text" },
           "noValue": "0"
@@ -559,11 +559,11 @@
     },
     {
       "id": 19,
-      "title": "People Online Over Time",
-      "description": "Unique visitors currently on vods.forsen.fun at each point in time, split between signed-in Twitch users and anonymous guests (multiple tabs per person count as 1).",
+      "title": "People Online",
+      "description": "Unique visitors currently on vods.forsen.fun over time, split between signed-in Twitch users and anonymous guests (multiple tabs per person count as 1).",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 11 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 14 },
       "targets": [
         {
           "refId": "A",
@@ -606,7 +606,7 @@
       "description": "Exact count of completed full VOD downloads, clip downloads, and newly cut clips per time bucket (1-hour bars on the 24h view).",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 11 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 14 },
       "targets": [
         {
           "refId": "A",
@@ -652,35 +652,29 @@
     },
     {
       "id": 21,
-      "title": "VOD Watch Page Views per Hour",
-      "description": "Exact number of times viewers opened a VOD watch page (/vod/...) per time bucket (1-hour bars on the 24h view), split by playback format.",
+      "title": "Hours Watched per Hour",
+      "description": "Real hours of video streamed to viewers per time bucket (1-hour bars on the 24h view), computed from served 4s AV1 and 2s H.264 segments.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 18 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 21 },
       "targets": [
         {
           "refId": "A",
           "interval": "1h",
-          "expr": "round(sum(increase(baj_vods_vod_page_views_total{state=\"av1\"}[$__interval]))) or vector(0)",
+          "expr": "((sum(increase(baj_vods_media_requests_total{kind=\"segment\",codec=\"av1\"}[$__interval])) or vector(0)) * 4) / 3600",
           "legendFormat": "AV1 VODs"
         },
         {
           "refId": "B",
           "interval": "1h",
-          "expr": "round(sum(increase(baj_vods_vod_page_views_total{state=\"live\"}[$__interval]))) or vector(0)",
-          "legendFormat": "Live Stream"
-        },
-        {
-          "refId": "C",
-          "interval": "1h",
-          "expr": "round(sum(increase(baj_vods_vod_page_views_total{state=\"h264\"}[$__interval]))) or vector(0)",
-          "legendFormat": "H.264 VODs"
+          "expr": "((sum(increase(baj_vods_media_requests_total{kind=\"segment\",codec=\"h264\"}[$__interval])) or vector(0)) * 2) / 3600",
+          "legendFormat": "H.264 / Live"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0,
+          "unit": "suffix: h",
+          "decimals": 2,
           "min": 0,
           "color": { "mode": "palette-classic" },
           "custom": {
@@ -703,11 +697,11 @@
     },
     {
       "id": 22,
-      "title": "Outbound Streaming & Download Speed",
+      "title": "Outbound Speed",
       "description": "Live outbound transfer speed in bytes/sec: total video & chat served out of MinIO storage vs. direct full-VOD file downloads.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 18 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 21 },
       "targets": [
         {
           "refId": "A",
@@ -747,15 +741,15 @@
       "type": "row",
       "title": "Twitch Users & Community",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 },
       "panels": [
         {
           "id": 24,
-          "title": "Twitch Users Online Now",
+          "title": "Twitch Online",
           "description": "Unique signed-in Twitch accounts currently browsing the site.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 0, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 0, "y": 29 },
           "targets": [
             {
               "refId": "A",
@@ -765,7 +759,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -784,11 +778,11 @@
         },
         {
           "id": 25,
-          "title": "Active Twitch Users (24h)",
+          "title": "Active (24h)",
           "description": "Unique signed-in Twitch accounts seen on the site in the last 24 hours.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 4, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 6, "y": 29 },
           "targets": [
             {
               "refId": "A",
@@ -798,7 +792,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -817,11 +811,11 @@
         },
         {
           "id": 26,
-          "title": "Active Twitch Users (30d)",
+          "title": "Active (30d)",
           "description": "Unique signed-in Twitch accounts seen on the site in the last 30 days.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 8, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 12, "y": 29 },
           "targets": [
             {
               "refId": "A",
@@ -831,7 +825,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -850,11 +844,11 @@
         },
         {
           "id": 27,
-          "title": "Unique Games Archived",
+          "title": "Unique Games",
           "description": "Distinct games recorded across all stream chapters.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 12, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 18, "y": 29 },
           "targets": [
             {
               "refId": "A",
@@ -864,7 +858,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -883,11 +877,11 @@
         },
         {
           "id": 28,
-          "title": "Emotes & Badges Saved",
+          "title": "Emotes Saved",
           "description": "Total 7TV, BTTV, FFZ, and Twitch emote/badge images mirrored locally for chat replay.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 16, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 0, "y": 32 },
           "targets": [
             {
               "refId": "A",
@@ -897,7 +891,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -916,11 +910,11 @@
         },
         {
           "id": 29,
-          "title": "Linkle Games Played",
+          "title": "Linkle Played",
           "description": "Total BAJ Games (Linkle) sessions started all-time.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 4, "x": 20, "y": 26 },
+          "gridPos": { "h": 3, "w": 6, "x": 6, "y": 32 },
           "targets": [
             {
               "refId": "A",
@@ -930,7 +924,73 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
+              "decimals": 0,
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 22 }
+          }
+        },
+        {
+          "id": 66,
+          "title": "Clips Created",
+          "description": "Persistent all-time total of clips exported via Clip Studio.",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 12, "y": 32 },
+          "targets": [
+            {
+              "refId": "A",
+              "instant": true,
+              "expr": "max(baj_vods_lifetime_clips_created_total) or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "locale",
+              "decimals": 0,
+              "color": { "mode": "fixed", "fixedColor": "text" },
+              "noValue": "0"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "orientation": "auto",
+            "textMode": "value",
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "text": { "titleSize": 12, "valueSize": 22 }
+          }
+        },
+        {
+          "id": 67,
+          "title": "VOD Page Opens",
+          "description": "All-time raw HTTP GET hits on /vod/{id} pages (includes bots/crawlers and refreshes).",
+          "type": "stat",
+          "datasource": { "type": "prometheus", "uid": "Prometheus" },
+          "gridPos": { "h": 3, "w": 6, "x": 18, "y": 32 },
+          "targets": [
+            {
+              "refId": "A",
+              "instant": true,
+              "expr": "max(baj_vods_lifetime_vod_views_total) or vector(0)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -953,7 +1013,7 @@
           "description": "Twitch OAuth login and logout events per time bucket.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 35 },
           "targets": [
             {
               "refId": "A",
@@ -999,11 +1059,11 @@
         },
         {
           "id": 31,
-          "title": "Total Storage Used Over Time (MinIO Bucket)",
+          "title": "Total Bucket Storage (MinIO)",
           "description": "Total MinIO bucket size including AV1 videos, temporary H.264 recordings, chat archives, hover sprites, and mirrored emotes.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 35 },
           "targets": [
             {
               "refId": "A",
@@ -1013,7 +1073,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "bytes",
+              "unit": "decbytes",
               "color": { "mode": "palette-classic" },
               "custom": {
                 "drawStyle": "line",
@@ -1039,15 +1099,15 @@
       "type": "row",
       "title": "Live Stream & Chat",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
       "panels": [
         {
           "id": 33,
-          "title": "Forsen Twitch Viewers (Live)",
+          "title": "Twitch Viewers",
           "description": "Forsen's live viewer count on Twitch right now (0 when offline).",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 8, "x": 0, "y": 27 },
+          "gridPos": { "h": 3, "w": 8, "x": 0, "y": 30 },
           "targets": [
             {
               "refId": "A",
@@ -1057,7 +1117,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1076,11 +1136,11 @@
         },
         {
           "id": 34,
-          "title": "Current Stream Duration",
+          "title": "Stream Duration",
           "description": "Elapsed duration of the currently recording live stream (0 when offline).",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 8, "x": 8, "y": 27 },
+          "gridPos": { "h": 3, "w": 8, "x": 8, "y": 30 },
           "targets": [
             {
               "refId": "A",
@@ -1108,11 +1168,11 @@
         },
         {
           "id": 35,
-          "title": "Open Browser Tabs (SSE)",
+          "title": "Open Tabs (SSE)",
           "description": "Total open live-updating browser tabs currently connected to vods.forsen.fun.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 8, "x": 16, "y": 27 },
+          "gridPos": { "h": 3, "w": 8, "x": 16, "y": 30 },
           "targets": [
             {
               "refId": "A",
@@ -1122,7 +1182,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1141,11 +1201,11 @@
         },
         {
           "id": 36,
-          "title": "Forsen Twitch Viewers Over Time",
+          "title": "Twitch Viewers Over Time",
           "description": "Forsen's live Twitch viewer count recorded during broadcasts.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 30 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 33 },
           "targets": [
             {
               "refId": "A",
@@ -1182,7 +1242,7 @@
           "description": "Rate of live Twitch IRC chat messages being recorded during a stream.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 30 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 33 },
           "targets": [
             {
               "refId": "A",
@@ -1218,7 +1278,7 @@
           "description": "Video segments ingested per minute across live recording, backfill, and gap stitching.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 37 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 40 },
           "targets": [
             {
               "refId": "A",
@@ -1250,11 +1310,11 @@
         },
         {
           "id": 39,
-          "title": "My Chat Index Cache Hit Rate",
+          "title": "My Chat Cache Hit Rate",
           "description": "Cache hit rate for fast per-user 'My Chat' lookups.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 37 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 40 },
           "targets": [
             {
               "refId": "A",
@@ -1292,15 +1352,15 @@
       "type": "row",
       "title": "Clip Studio",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
       "panels": [
         {
           "id": 41,
-          "title": "Clips Created (All-Time)",
+          "title": "Clips Created",
           "description": "Persistent all-time total of clips exported via Clip Studio (preserved even after clips expire after 24h).",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 6, "x": 0, "y": 28 },
+          "gridPos": { "h": 3, "w": 6, "x": 0, "y": 31 },
           "targets": [
             {
               "refId": "A",
@@ -1310,7 +1370,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1329,11 +1389,11 @@
         },
         {
           "id": 42,
-          "title": "Clip Downloads (All-Time)",
+          "title": "Clip Downloads",
           "description": "Persistent all-time total of clip downloads.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 6, "x": 6, "y": 28 },
+          "gridPos": { "h": 3, "w": 6, "x": 6, "y": 31 },
           "targets": [
             {
               "refId": "A",
@@ -1343,7 +1403,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1362,11 +1422,11 @@
         },
         {
           "id": 43,
-          "title": "Clips Stored Now (24h TTL)",
+          "title": "Clips Stored",
           "description": "Ready clips currently stored in MinIO waiting for download (clips expire automatically after 24 hours).",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 6, "x": 12, "y": 28 },
+          "gridPos": { "h": 3, "w": 6, "x": 12, "y": 31 },
           "targets": [
             {
               "refId": "A",
@@ -1376,7 +1436,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1395,11 +1455,11 @@
         },
         {
           "id": 44,
-          "title": "Active Clip Jobs",
-          "description": "Clip exports currently cutting right now.",
+          "title": "Cutting Now",
+          "description": "Clip exports currently running right now.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 3, "w": 6, "x": 18, "y": 28 },
+          "gridPos": { "h": 3, "w": 6, "x": 18, "y": 31 },
           "targets": [
             {
               "refId": "A",
@@ -1409,7 +1469,7 @@
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1432,7 +1492,7 @@
           "description": "Clips cut per time bucket by export mode (copy vs H.264) and outcome.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 31 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 34 },
           "targets": [
             {
               "refId": "A",
@@ -1470,7 +1530,7 @@
           "description": "How long Clip Studio takes to cut and upload clips.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 34 },
           "targets": [
             {
               "refId": "A",
@@ -1511,7 +1571,7 @@
       "type": "row",
       "title": "Web Traffic & Speed",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
       "panels": [
         {
           "id": 48,
@@ -1519,7 +1579,7 @@
           "description": "Total HTTP requests per second handled by BAJ VODS, grouped by HTTP status code.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
           "targets": [
             {
               "refId": "A",
@@ -1550,11 +1610,11 @@
         },
         {
           "id": 49,
-          "title": "Page Response Time (p50 / p95 / p99)",
-          "description": "Server render latency for web pages and API routes (excludes long-lived SSE and multi-GB downloads).",
+          "title": "Page Response Time",
+          "description": "Server render latency (p50/p95/p99) for web pages and API routes (excludes SSE and multi-GB downloads).",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
           "targets": [
             {
               "refId": "A",
@@ -1599,7 +1659,7 @@
           "description": "Top 8 routes by HTTP request rate (includes crawlers and HTMX partials).",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 36 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 39 },
           "targets": [
             {
               "refId": "A",
@@ -1634,7 +1694,7 @@
           "description": "HLS video chunks served per second, split by codec (AV1 vs H.264) and Nginx cache tier.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 36 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 39 },
           "targets": [
             {
               "refId": "A",
@@ -1670,15 +1730,15 @@
       "type": "row",
       "title": "Video Processing & Link AI",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 },
       "panels": [
         {
           "id": 53,
-          "title": "Last AV1 Encode Speed",
+          "title": "Last AV1 Speed",
           "description": "Realtime speed multiplier (stream duration / encode wall time) of the most recent local AV1 transcode.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 6, "x": 0, "y": 30 },
+          "gridPos": { "h": 7, "w": 6, "x": 0, "y": 33 },
           "targets": [
             {
               "refId": "A",
@@ -1711,7 +1771,7 @@
           "description": "Current count of running, queued, and failed background jobs (downloads, transcodes, chat imports, link scans).",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 18, "x": 6, "y": 30 },
+          "gridPos": { "h": 7, "w": 18, "x": 6, "y": 33 },
           "targets": [
             {
               "refId": "A",
@@ -1758,7 +1818,7 @@
           "description": "Inference latency of Vision LLM link detection and layout scans.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 37 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 40 },
           "targets": [
             {
               "refId": "A",
@@ -1794,11 +1854,11 @@
         },
         {
           "id": 56,
-          "title": "YouTube & Twitch API Latency p95",
+          "title": "YouTube & Twitch API Latency",
           "description": "95th percentile latency of external YouTube Data API v3 and Twitch Helix/GQL requests.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 37 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 40 },
           "targets": [
             {
               "refId": "A",
@@ -1834,11 +1894,11 @@
         },
         {
           "id": 57,
-          "title": "Link Resolution Outcomes (24h)",
+          "title": "Link Resolution Outcomes",
           "description": "How detected YouTube links were verified (primary API, homoglyph secondary, Vision fallback, or dropped).",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 44 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 47 },
           "targets": [
             {
               "refId": "A",
@@ -1890,11 +1950,11 @@
         },
         {
           "id": 58,
-          "title": "Archive Hygiene (Muted & Chapters)",
+          "title": "Archive Hygiene",
           "description": "Counts of ready VODs that still have muted audio segments or missing game chapters.",
           "type": "stat",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 44 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 47 },
           "targets": [
             {
               "refId": "A",
@@ -1912,18 +1972,18 @@
               "refId": "C",
               "instant": true,
               "expr": "sum(baj_vods_archives_feature_count{feature=\"links_warning\"}) or vector(0)",
-              "legendFormat": "Link Scan Warnings"
+              "legendFormat": "Link Warnings"
             },
             {
               "refId": "D",
               "instant": true,
               "expr": "sum(baj_vods_unmute_recovered_seconds_total) or vector(0)",
-              "legendFormat": "Audio Recovered (s)"
+              "legendFormat": "Audio Fixed (s)"
             }
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "locale",
               "decimals": 0,
               "color": { "mode": "fixed", "fixedColor": "text" },
               "noValue": "0"
@@ -1947,7 +2007,7 @@
       "type": "row",
       "title": "Server Internals",
       "collapsed": true,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 33 },
       "panels": [
         {
           "id": 60,
@@ -1955,7 +2015,7 @@
           "description": "RAM-backed tmpfs scratch disk used for transcoding, clipping, and stitching.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 31 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 34 },
           "targets": [
             {
               "refId": "A",
@@ -1995,7 +2055,7 @@
           "description": "Memory usage of the BAJ VODS Go process.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 34 },
           "targets": [
             {
               "refId": "A",
@@ -2035,7 +2095,7 @@
           "description": "Active goroutines inside the BAJ VODS server.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 38 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 41 },
           "targets": [
             {
               "refId": "A",
@@ -2070,7 +2130,7 @@
           "description": "PostgreSQL pgxpool connection states (acquired, idle, total, max).",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 38 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 41 },
           "targets": [
             {
               "refId": "A",
@@ -2105,7 +2165,7 @@
           "description": "95th percentile latency of Go-side MinIO S3 operations.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 45 },
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 48 },
           "targets": [
             {
               "refId": "A",
@@ -2140,7 +2200,7 @@
           "description": "Expired clips, temporary scratch directories, and aged raw H.264 sources cleaned up automatically.",
           "type": "timeseries",
           "datasource": { "type": "prometheus", "uid": "Prometheus" },
-          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 45 },
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 48 },
           "targets": [
             {
               "refId": "A",

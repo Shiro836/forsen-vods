@@ -1,14 +1,17 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Shiro836/forsen-vods/internal/config"
+	"github.com/Shiro836/forsen-vods/internal/db"
 	"github.com/Shiro836/forsen-vods/internal/events"
 	"github.com/Shiro836/forsen-vods/internal/metrics"
 	webassets "github.com/Shiro836/forsen-vods/web"
@@ -57,8 +60,9 @@ type Server struct {
 	healthMu       sync.Mutex
 	healthCached   healthCacheEntry
 
-	lastSeenMu sync.Mutex
-	lastSeenAt map[string]time.Time
+	lastSeenMu        sync.Mutex
+	lastSeenAt        map[string]time.Time
+	pendingWatchedSec atomic.Int64
 
 	startedAt         time.Time
 	startupDBCheckWin time.Duration
@@ -162,6 +166,21 @@ func (s *Server) Handler() http.Handler {
 // ServeHTTP allows *Server to be passed directly as http.Server.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
+}
+
+// FlushPendingCounters persists buffered video watch-time seconds into PostgreSQL.
+func (s *Server) FlushPendingCounters(ctx context.Context) {
+	if s.db == nil {
+		return
+	}
+	delta := s.pendingWatchedSec.Swap(0)
+	if delta <= 0 {
+		return
+	}
+	if err := s.db.IncrementSiteCounter(ctx, db.SiteCounterWatchedSeconds, delta); err != nil {
+		s.pendingWatchedSec.Add(delta)
+		s.logger.Warn("flush watched_seconds failed", "delta", delta, "err", err)
+	}
 }
 
 func (s *Server) buildHandler() http.Handler {

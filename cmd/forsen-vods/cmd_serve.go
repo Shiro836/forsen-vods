@@ -451,6 +451,7 @@ func runServe(args []string) error {
 	startWorker("reaper", storageReaper.Run)
 	startWorker("metrics", func(ctx context.Context) error {
 		fetchSnapshotStats := func(qCtx context.Context) (*metrics.SnapshotStats, error) {
+			webSrv.FlushPendingCounters(qCtx)
 			st, err := store.GetPublicStats(qCtx)
 			if err != nil || st == nil {
 				return nil, err
@@ -505,6 +506,9 @@ func runServe(args []string) error {
 		_ = httpSrv.Close()
 	}
 	cancelHTTP()
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 3*time.Second)
+	webSrv.FlushPendingCounters(flushCtx)
+	cancelFlush()
 	if metricsSrv != nil {
 		metricsShutdownCtx, cancelMetrics := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := metricsSrv.Shutdown(metricsShutdownCtx); err != nil {
@@ -612,5 +616,6 @@ func toMetricsSnapshotStats(st *db.PublicStats) *metrics.SnapshotStats {
 		LifetimeClipDownloadBytes: st.LifetimeClipDownloadBytes,
 		LifetimeClipsCreated:      st.LifetimeClipsCreated,
 		LifetimeVODViews:          st.LifetimeVODViews,
+		LifetimeWatchedSeconds:    st.LifetimeWatchedSeconds,
 	}
 }

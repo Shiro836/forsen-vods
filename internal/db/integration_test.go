@@ -784,6 +784,9 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 	if err := store.IncrementSiteCounter(ctx, db.SiteCounterVODViews, 7); err != nil {
 		t.Fatalf("IncrementSiteCounter(vod_views): %v", err)
 	}
+	if err := store.IncrementSiteCounter(ctx, db.SiteCounterWatchedSeconds, 3600); err != nil {
+		t.Fatalf("IncrementSiteCounter(watched_seconds): %v", err)
+	}
 
 	// Public stats aggregate check across all tables.
 	stats, err := store.GetPublicStats(ctx)
@@ -795,7 +798,7 @@ func TestPostgres_ClipsPermissionsEmotesCatalogAndStats(t *testing.T) {
 	}
 	if stats.LifetimeVODDownloads != 5 || stats.LifetimeVODDownloadBytes != 1024 ||
 		stats.LifetimeClipDownloads != 4 || stats.LifetimeClipDownloadBytes != 2048 ||
-		stats.LifetimeClipsCreated < 1 || stats.LifetimeVODViews != 7 {
+		stats.LifetimeClipsCreated < 1 || stats.LifetimeVODViews != 7 || stats.LifetimeWatchedSeconds != 3600 {
 		t.Errorf("GetPublicStats lifetime counters = %+v, unexpected values", stats)
 	}
 }

@@ -174,6 +174,14 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	if cacheMode, ok := s.serveMinIOObject(w, r, key, mutable, cacheControl, "", cacheVersion); ok {
 		kind, codec := metrics.ClassifyMediaKey(key)
 		metrics.MediaRequestsTotal.WithLabelValues(kind, codec, cacheMode).Inc()
+		if kind == "segment" && r.Method == http.MethodGet {
+			switch codec {
+			case "av1":
+				s.pendingWatchedSec.Add(4)
+			case "h264":
+				s.pendingWatchedSec.Add(2)
+			}
+		}
 	}
 }
 

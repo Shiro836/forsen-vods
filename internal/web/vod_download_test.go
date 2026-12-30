@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -561,7 +562,7 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 		t.Errorf("site counter vod_views = %d, want 1", got)
 	}
 
-	// 2. Watched AV1 segment via /media/*
+	// 2. Watched AV1 segment via /media/* buffers 4s of real watch time and flushes to site_counters
 	recSeg := httptest.NewRecorder()
 	srv.ServeHTTP(recSeg, httptest.NewRequest(http.MethodGet, "/media/archives/"+av1ID.String()+"/av1/seg_000000.m4s", nil))
 	if recSeg.Code != http.StatusOK {
@@ -569,6 +570,10 @@ func TestDownloadAndWatchedSegmentMetrics(t *testing.T) {
 	}
 	if got := promMetricVal(t, metrics.MediaRequestsTotal.WithLabelValues("segment", "av1", "cached")); got != beforeSeg+1 {
 		t.Errorf("MediaRequestsTotal(segment,av1,cached) = %v, want %v", got, beforeSeg+1)
+	}
+	srv.FlushPendingCounters(context.Background())
+	if got := fdb.siteCounters[db.SiteCounterWatchedSeconds]; got != 4 {
+		t.Errorf("site counter watched_seconds = %d, want 4", got)
 	}
 
 	// 3. Full VOD download streams 50 bytes and increments persistent site_counters

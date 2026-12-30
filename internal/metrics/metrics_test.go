@@ -467,6 +467,7 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 		LifetimeClipDownloadBytes: 512_000_000,
 		LifetimeClipsCreated:      42,
 		LifetimeVODViews:          6066,
+		LifetimeWatchedSeconds:    143004,
 	}
 
 	UpdateSnapshot(stats, 32.0, true, false, 0, 0)
@@ -498,6 +499,7 @@ func TestUpdateSnapshotExtendedGaugesAndNilDBPoolCollector(t *testing.T) {
 		{"LifetimeClipDownloadBytesTotal", LifetimeClipDownloadBytesTotal, 512_000_000},
 		{"LifetimeClipsCreatedTotal", LifetimeClipsCreatedTotal, 42},
 		{"LifetimeVODViewsTotal", LifetimeVODViewsTotal, 6066},
+		{"LifetimeWatchedSecondsTotal", LifetimeWatchedSecondsTotal, 143004},
 		{"EmoteAssetsTotal", EmoteAssetsTotal, 1234},
 	}
 	for _, c := range checks {
